@@ -17,6 +17,11 @@ path = "src/lib.rs"
 name = "nerofs-server"
 path = "src/main.rs"
 
+[features]
+default = ["s3"]
+# S3 copies of object-mode datasets (`[[s3]]`). Without it such a dataset is refused at start.
+s3 = ["nerofs-storage/s3"]
+
 [[bin]]
 name = "nerofs"
 path = "src/bin/nerofs.rs"
@@ -31,6 +36,10 @@ nerofs-vfs = { path = "../nerofs-vfs" }
 nerofs-metadata = { path = "../nerofs-metadata" }
 nerofs-storage = { path = "../nerofs-storage" }
 nerofs-journal = { path = "../nerofs-journal" }
+# Owner and mode checks of secret files, free space of the host file system (as nerofs-nfs).
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+# Wipes secrets read from files.
+zeroize = "1.9.2"
 # Pre-1.0 crates are pinned with `=` (RUST_TECHNOLOGY_EVALUATION.md).
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std", "ansi", "json"] }

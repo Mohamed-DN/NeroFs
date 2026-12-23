@@ -234,7 +234,17 @@ fn a_dataset_that_did_not_open_is_loud() {
              metadata_dir = \"{r}/{name}/m\"\ndata_dir = \"{r}/{name}/d\"\n"
         )
     };
-    let text = config_text(dir.path()) + &extra("secretbad") + &extra("secretlost");
+    // The third one is encrypted, and its key holder is refused at the second start.
+    let sealed = format!(
+        "mode = \"object\"\nencryption = true\nkey_holder = \"disk\"\nlocal_capacity_gib = 1\n\
+         [[key_holder]]\nname = \"disk\"\nkind = \"local-file\"\ndir = \"{r}/holder\"\nkek_file = \"{r}/kek\"\n"
+    );
+    let text = config_text(dir.path())
+        + &extra("secretbad")
+        + &extra("secretlost")
+        + &extra("secretsealed")
+        + &sealed;
+    nerofs_server::generate_kek_file(&dir.path().join("kek")).unwrap();
     let server = Process::start_with(dir.path(), 64 * 1024, &text);
     assert_eq!(server.get("/readyz"), (200, "ready\n".to_owned()));
     let count = |text: &str, n: u8| {
@@ -247,11 +257,14 @@ fn a_dataset_that_did_not_open_is_loud() {
     // One loses its data, the other everything, the identity too.
     let id = std::fs::read_to_string(dir.path().join("secretbad/m/dataset-id")).unwrap();
     let id = id.trim();
+    let sealed = std::fs::read_to_string(dir.path().join("secretsealed/m/dataset-id")).unwrap();
+    let sealed = sealed.trim();
+    std::fs::remove_file(dir.path().join("kek")).unwrap();
     std::fs::remove_dir_all(dir.path().join("secretbad/d")).unwrap();
     std::fs::remove_dir_all(dir.path().join("secretlost")).unwrap();
     std::fs::write(dir.path().join("secretlost"), b"").unwrap();
     let mut server = Process::start_with(dir.path(), 64 * 1024, &text);
-    for name in ["secretbad", "secretlost"] {
+    for name in ["secretbad", "secretlost", "secretsealed"] {
         let logged = |l: &str| l.contains("ERROR") && l.contains(name);
         assert!(server.log.lines().any(logged), "{name}: {}", server.log);
     }
@@ -261,12 +274,13 @@ fn a_dataset_that_did_not_open_is_loud() {
     reasons.sort();
     let mut expected = [
         format!("dataset {id}: not open"),
+        format!("dataset {sealed}: not open"),
         "dataset with an unreadable id: not open".to_owned(),
     ];
     expected.sort();
     assert_eq!(reasons, expected);
     let (_, metrics) = server.get("/metrics");
-    count(&metrics, 2);
+    count(&metrics, 3);
     let line = format!("nerofs_dataset_writable{{dataset=\"{id}\"}} 0");
     assert!(metrics.lines().any(|l| l == line), "{line}\n{metrics}");
     for text in [&ready, &metrics] {

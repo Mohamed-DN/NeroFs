@@ -12,6 +12,10 @@ publish.workspace = true
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
 nerofs-core = { path = "../nerofs-core" }
+# TLS client of the OpenBao key holder (ADR-0014 D7, TM-CX-02). Pre-1.0 crates are pinned with `=`.
+rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "=0.8.5"
+rustls-pki-types = "1.16.0"
 # OpenBao Transit API JSON payloads (WP-2.1a, Q2-06).
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

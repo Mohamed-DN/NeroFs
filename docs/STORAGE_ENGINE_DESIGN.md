@@ -76,7 +76,7 @@ flowchart LR
 | Compression | Header byte frozen in `NFCE` (`compression = 0` = none only in Phase 2 per `Q2-12`); codecs deferred to Phase 5 | `0` (none, `Q2-12`) |
 | Encryption at rest | `NFCE` (84-byte header) with AES-256-GCM via `aws-lc-rs`, fresh 32-byte salt per chunk deriving a unique `(key, nonce)` via HKDF-SHA256 from `K_d.data` (epoch-bound). **Local tier encrypted too.** Journal payloads are decrypted in process during carve, re-chunked under `K_d.cdc`, and re-encrypted with fresh salts (`Q2-30`) | Per dataset (immutable at creation, `ADR-0014` D1) |
 | Local pack files (`NFPK`) | Immutable versioned packs (`nerofs-storage::object::pack`): 86-byte header (`NFPK`, stamp, `dataset_id`, `pack_id`, BLAKE3 header hash) + raw `NFCE` envelopes + sorted 48-byte-entry index + 64-byte footer (`NKPF`, BLAKE3 over `index ‖ footer[0..32]`) | Target 16 MiB packs *(tune)* |
-| Manifests (`NFMF`) | Stored under `M ‖ ino ‖ 0` (wrapped in `NFMV` under `K_ds.metadata` when encrypted). One above 16 MiB continues under `M ‖ ino ‖ offset`, in pieces of 16 MiB keyed by their offset in the stored value; older versions refuse such a dataset. From 2^20 extents on, a file takes no more edits (`FileTooLarge`): about 1 TiB in writes of 1 MiB, 4 GiB in writes of 4 KiB, until the carve pass joins small writes. 84-byte header + strictly contiguous `Hole` / `Chunk` extents covering `[0..file_size)` with **zero gaps** (`INV-3`). Keyless BLAKE3 `merkle_root` covers identity and `(offset, len, kind, address)` (`I-01`) | Always on |
+| Manifests (`NFMF`) | Stored under `M ‖ ino ‖ 0` (wrapped in `NFMV` under `K_ds.metadata` when encrypted). One above 1 MiB − 8 KiB continues under `M ‖ ino ‖ offset`, in pieces of that size keyed by their offset in the stored value (pieces of 16 MiB, written before, are read and replaced); older versions refuse such a dataset. From 2^20 extents on, a file takes no more edits (`FileTooLarge`): about 1 TiB in writes of 1 MiB, 4 GiB in writes of 4 KiB, until the carve pass joins small writes. 84-byte header + strictly contiguous `Hole` / `Chunk` extents covering `[0..file_size)` with **zero gaps** (`INV-3`). Keyless BLAKE3 `merkle_root` covers identity and `(offset, len, kind, address)` (`I-01`) | Always on |
 | Local tier (`LocalTier`) | Size-bounded pack store (`PackBackend` trait, `FsPackBackend`, `SimObject` with `B-P2-10` kill semantics). When full, returns `ErrorKind::NoSpace` (never drops). Sticky-failed (`INV-2`) on I/O errors | Size-bounded |
 | Remote tier | S3-compatible via `RemoteStore` (`crates/nerofs-storage/src/object/remote.rs`), `S3RemoteStore` behind feature `s3` on `object_store =0.14.3` (`rustls` + `aws-lc-rs`, zero OpenSSL/`ring`), `NFRO` 104-byte self-describing footer (`I-04`/`TM-RP-02`), `RemoteBridge`, bounded LRU `ChunkReadCache` + `SeqTracker` prefetch, metadata cursor `W` (`PREFIX_DRAINED`) + `O ‖ pack_id` (`PREFIX_REMOTE_PACK`), `Record::RemoteCommit` (`0x0170`), `Durability::RemoteDurable`, offline mode with `ErrorKind::Unavailable` → `NFS3ERR_JUKEBOX` | Implemented and Tested (`WP-2.2a`) |
 | Verification (`INV-6`) | Keyless (scrub/GC/pack read): `BLAKE3(envelope) == address` + pack hashes + manifest `merkle_root`. With key (`ObjectData::read_at`): AEAD open + `(dataset_id, domain_id, key_epoch)` AAD + `keyed_tag(pt) == inner.tag == manifest.tag` + `plain_len`. Always fails closed (`Corrupt`, never zero-fill) | Always on |
@@ -139,11 +139,15 @@ verify and reclaim storage cleanly. *(Residual limits are tracked in `ADR-0014`.
 
 - **GC, compaction, reconcile, and dataset purge (`WP-2.2b`, Implemented and Tested):**
   - Mark-and-sweep keyed by object identity (`pack_id` + `ChunkAddress`) in `Vfs::run_gc`
-    (`crates/nerofs-vfs/src/vfs/gc.rs`), holding `drain_lock → remote_op_lock → mutation` across
-    flush, checkpoint, mark, compaction, sweep, and `Record::RemoteGc` (`0x0171`) commit (`INV-7`).
+    (`crates/nerofs-vfs/src/vfs/gc.rs`), in the lock order `drain_lock → turn at the store (RemoteTurns) → mutation`.
+    `mutation` is held only while a bounded group of packs is checked again and removed, or its
+    `Record::RemoteGc` (`0x0171`) is committed (`INV-7`), so writers do not wait for copies or the store.
+    The local tier is swept and compacted first and needs nothing from the store (`WP-2.2c`).
   - Shared `GcHolds` registry (`crates/nerofs-storage/src/object/gc.rs`): open-unlinked hook
-    (`WP-2.4a`), snapshot hook (`WP-2.5c`), and RAII `CarveHoldGuard` / `DrainHoldGuard` (per-chunk
+    (`WP-2.4a`), chunks written while a collection runs, and RAII `CarveHoldGuard` / `DrainHoldGuard` (per-chunk
     carve guards acquired before `LocalTier::stage_chunk`).
+  - Chunks that snapshots keep are read from the engine once per mark (`WP-2.5c` §8). What a snapshot adds after it
+    was live at the mark, or was written since, so the checks before a deletion need not read them again.
   - Monotonic grace period (`T-O6`, `DEFAULT_GC_GRACE = 3600 s`) via `Clock::monotonic()`,
     conservatively reset on dataset reopen; `GcTracker::retain_orphans` clears disappeared or
     pinned orphan timestamps.

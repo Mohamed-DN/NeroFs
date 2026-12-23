@@ -38,7 +38,7 @@ TasksMax=128
 CPUWeight=20
 IOWeight=20
 
-InaccessiblePaths=-/var/lib/nerofs -/run/nerofs -/var/lib/nerofs-backup
+InaccessiblePaths=-/etc/nerofs/secrets -/var/lib/nerofs -/run/nerofs -/var/lib/nerofs-backup
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes

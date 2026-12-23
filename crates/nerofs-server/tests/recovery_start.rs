@@ -31,7 +31,11 @@ fn config(root: &Path) -> Config {
 
 /// Writes one durable file in the root directory of the dataset.
 fn put(stack: &NfsStack, name: &[u8], content: &[u8]) {
-    let vfs = stack.dataset("main").expect("dataset").vfs();
+    let vfs = stack
+        .dataset("main")
+        .expect("dataset")
+        .vfs()
+        .expect("native");
     let p = Principal::root();
     let f = vfs.create(&p, InodeId::ROOT, name, 0o644).unwrap();
     vfs.write(&p, f.ino, 0, content, Durability::LocalDurable)
@@ -185,7 +189,11 @@ fn a_complete_journal_still_rebuilds_a_lost_metadata_file() {
     fill(&config);
     std::fs::remove_file(dir.path().join("m/metadata.redb")).unwrap();
     let stack = NfsStack::open(&config).expect("rebuilt from the journal");
-    let vfs = stack.dataset("main").expect("dataset").vfs();
+    let vfs = stack
+        .dataset("main")
+        .expect("dataset")
+        .vfs()
+        .expect("native");
     let old = vfs
         .lookup(&Principal::root(), InodeId::ROOT, b"old")
         .unwrap();
@@ -240,7 +248,11 @@ fn never_replaces(config: &Config, data: &Path) -> Result<bool, String> {
     let result = NfsStack::open(config)
         .map_err(|e| e.to_string())
         .map(|stack| {
-            let vfs = stack.dataset("main").expect("dataset").vfs();
+            let vfs = stack
+                .dataset("main")
+                .expect("dataset")
+                .vfs()
+                .expect("native");
             let p = Principal::root();
             let old = vfs.lookup(&p, InodeId::ROOT, b"old");
             let known = old.is_ok_and(|a| a.size == OLD.len() as u64);
@@ -337,6 +349,7 @@ fn a_cut_journal_does_not_empty_files_created_since_the_checkpoint() {
         .dataset("main")
         .expect("dataset")
         .vfs()
+        .expect("native")
         .sync()
         .unwrap();
     while !old_content_is_there(&live.path().join("d")) {
@@ -371,7 +384,11 @@ fn an_old_file_far_above_the_reserved_ids_stops_new_files_not_the_start() {
         copy(&at(part), &at(&format!("{part}-old")));
     }
     let stack = NfsStack::open(&config).unwrap();
-    let vfs = stack.dataset("main").expect("dataset").vfs();
+    let vfs = stack
+        .dataset("main")
+        .expect("dataset")
+        .vfs()
+        .expect("native");
     let p = Principal::root();
     // Directories take inode ids but have no data file.
     for i in 0..1040 {
@@ -394,7 +411,7 @@ fn an_old_file_far_above_the_reserved_ids_stops_new_files_not_the_start() {
     // `/readyz` and the metrics learn of it at the first refusal.
     let config = self::config(again.path());
     let stack = NfsStack::open(&config).unwrap();
-    let vfs = stack.dataset("main").expect("dataset").vfs();
+    let vfs = stack.dataset("main").expect("dataset").vfs().unwrap();
     let create = |n: u32| vfs.create(&p, InodeId::ROOT, format!("n{n}").as_bytes(), 0o644);
     let mut n = 0;
     while create(n).is_ok() {
@@ -417,7 +434,7 @@ fn files_newer_than_the_checkpoint_are_found_in_its_block_of_ids() {
     let at = |p: &str| dir.path().join(p);
     let stack = NfsStack::open(&config).unwrap();
     put(&stack, b"first", b"before the checkpoint");
-    let vfs = stack.dataset("main").expect("dataset").vfs();
+    let vfs = stack.dataset("main").expect("dataset").vfs().unwrap();
     let p = Principal::root();
     vfs.create(&p, InodeId::ROOT, b"gone", 0o644).unwrap();
     vfs.unlink(&p, InodeId::ROOT, b"gone").unwrap();
@@ -447,7 +464,11 @@ fn an_old_file_far_above_the_reserved_ids_is_found_when_the_metadata_is_lost() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = config(dir.path());
     let stack = NfsStack::open(&config).unwrap();
-    let vfs = stack.dataset("main").expect("dataset").vfs();
+    let vfs = stack
+        .dataset("main")
+        .expect("dataset")
+        .vfs()
+        .expect("native");
     for i in 0..1040 {
         let name = format!("d{i}");
         vfs.mkdir(&Principal::root(), InodeId::ROOT, name.as_bytes(), 0o755)
@@ -466,7 +487,11 @@ fn a_crash_before_the_metadata_is_durable_still_recovers() {
     let dir = tempfile::tempdir().expect("tempdir");
     let live = config(dir.path());
     let stack = NfsStack::open(&live).unwrap();
-    let vfs = stack.dataset("main").expect("dataset").vfs();
+    let vfs = stack
+        .dataset("main")
+        .expect("dataset")
+        .vfs()
+        .expect("native");
     let p = Principal::root();
     for i in 0..60 {
         put(&stack, format!("f{i}").as_bytes(), b"kept");
@@ -484,7 +509,11 @@ fn a_crash_before_the_metadata_is_durable_still_recovers() {
     stack.close().unwrap();
     std::fs::remove_file(crashed.path().join("m/metadata.redb")).unwrap();
     let stack = NfsStack::open(&config(crashed.path())).expect("recovers");
-    let vfs = stack.dataset("main").expect("dataset").vfs();
+    let vfs = stack
+        .dataset("main")
+        .expect("dataset")
+        .vfs()
+        .expect("native");
     assert!(vfs.lookup(&p, InodeId::ROOT, b"f0").is_err());
     assert_eq!(vfs.lookup(&p, InodeId::ROOT, b"f59").unwrap().size, 4);
     stack.close().unwrap();

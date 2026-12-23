@@ -29,6 +29,7 @@ use nerofs_core::id::Lsn;
 use nerofs_core::{Error, ErrorKind, Result};
 
 use crate::engine::{Commit, Entry, MAX_KEY, MAX_VALUE, ReadTxn, WriteTxn, bounds_valid};
+use crate::manifest::is_full_piece;
 use crate::schema::{PREFIX_MANIFEST, PREFIX_SNAPSHOT, corrupt, parse_manifest_key, snapshot_key};
 use crate::snapshot::{
     PREFIX_PRESERVED, PROTECTED_PREFIXES, SnapshotKey, SnapshotRecord, SnapshotState,
@@ -516,7 +517,7 @@ pub fn restore_growth<R: ReadTxn>(
 fn is_manifest_piece(key: &[u8], value: Option<&[u8]>) -> bool {
     key.first() == Some(&PREFIX_MANIFEST)
         && value.is_some_and(|v| {
-            v.len() == MAX_PROTECTED_VALUE || parse_manifest_key(key).is_ok_and(|(_, at)| at > 0)
+            is_full_piece(v.len()) || parse_manifest_key(key).is_ok_and(|(_, at)| at > 0)
         })
 }
 

@@ -101,7 +101,7 @@ against new unwrapped writers.
 `MAX_KEY` (4 096) leaves room for the 9 added bytes. A protected value may have at most
 `MAX_VALUE − 1` bytes, which is 16 MiB: check it at the original `put`, so that preserving cannot fail later.
 
-A manifest above 16 MiB is stored in several rows. A checkpoint and a restore write all of them, changed or
+A manifest above 1 MiB (16 MiB before WP-2.2c) is stored in several rows. A checkpoint and a restore write all of them, changed or
 not, so the rows that a snapshot preserved of a manifest are the whole manifest
 (`nerofs-metadata/src/manifest.rs`). The exception: while a newer snapshot in state `Deleting` still holds the
 manifest, an older one may have markers for pieces added since and nothing else. A cleanup moves the manifest rows of one file in one step or not at
@@ -390,6 +390,8 @@ refused at the mutation rather than carried into the epoch bits.
 
 `mark = chunks of live manifests ∪ chunks of every manifest with an H‖*‖M‖* row ∪ existing holds`
 
+- Since WP-2.2c writers go on after the mark. A chunk that was dead then can come back and be left to a snapshot
+  before the deletion: `GcHolds::keep_new_chunks` holds what is written while a collection runs.
 - `for_each_preserved` walks the `H` rows themselves, not the `S` records. `H` rows count in **every** state, `Deleting` too, until the row itself is gone.
 - The metadata engine is the source of truth, read at every pass. Do not use the in-memory
   `GcHolds::add_snapshot` registry: it is empty after a restart and one missed refill deletes data.

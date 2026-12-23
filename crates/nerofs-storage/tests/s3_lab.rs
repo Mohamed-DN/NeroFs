@@ -64,6 +64,7 @@ fn env_store(prefix: &str) -> S3RemoteStore {
         allow_insecure_http_lab: true,
         force_path_style: true,
         request_timeout: Duration::from_secs(15),
+        ca_pem: None,
     };
     S3RemoteStore::open(&cfg).expect("open S3RemoteStore")
 }

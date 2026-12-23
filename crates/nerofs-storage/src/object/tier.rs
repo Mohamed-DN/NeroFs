@@ -149,6 +149,18 @@ impl FsPackBackend {
     /// I/O errors creating or inspecting the directory.
     pub fn open(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(&root).map_err(|e| map_io("create pack dir", e))?;
+        // A crash while a pack was written leaves its temporary file; nothing refers to it.
+        for entry in fs::read_dir(&root).map_err(|e| map_io("list pack dir", e))? {
+            let entry = entry.map_err(|e| map_io("read pack dir entry", e))?;
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".tmp"))
+                .is_some_and(|n| parse_pack_filename(n).is_some())
+            {
+                fs::remove_file(entry.path()).map_err(|e| map_io("remove temp pack", e))?;
+            }
+        }
         Ok(Self { root })
     }
 
@@ -230,8 +242,11 @@ fn map_io(what: &str, e: std::io::Error) -> Error {
     Error::new(kind, format!("{what}: {e}"))
 }
 
+/// Suffix of every pack file name.
+pub const PACK_SUFFIX: &str = ".nfpk";
+
 fn parse_pack_filename(name: &str) -> Option<u64> {
-    let hex = name.strip_suffix(".nfpk")?;
+    let hex = name.strip_suffix(PACK_SUFFIX)?;
     if hex.len() != 16
         || !hex
             .bytes()
@@ -773,7 +788,7 @@ pub struct LocalPackSummary {
     pub chunks: Vec<(ChunkAddress, u32)>,
 }
 
-/// Receipt returned by [`LocalTier::stage_compacted_pack`] after copy-before-delete compaction.
+/// Receipt for the new pack of a copy-before-delete compaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactedLocalPack {
     /// Newly written and durably synced replacement pack id.
@@ -853,6 +868,10 @@ struct TierState {
     repair_bytes: u64,
     failed: bool,
 }
+
+/// How far above its own pack ids a tier goes to avoid ids that the store names. Anyone with access to
+/// the bucket can name an object near the end of the id space, which must not use that space up.
+const MAX_SKIPPED_PACK_IDS: u64 = 1 << 32;
 
 impl TierState {
     fn check_writable(&self) -> Result<()> {
@@ -1054,6 +1073,24 @@ impl<B: PackBackend> LocalTier<B> {
             .ok_or_else(|| Error::new(ErrorKind::NoSpace, "pack id space exhausted"))?;
         let mut st = self.lock()?;
         st.next_pack_id = st.next_pack_id.max(next);
+        Ok(())
+    }
+
+    /// Leaves out `used` ids, which objects in the store already have, when later packs are named.
+    ///
+    /// Object names are not authenticated, so an id far above those of this dataset is ignored: it
+    /// would use up the id space.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn skip_pack_ids(&self, used: &[u64]) -> Result<()> {
+        let mut st = self.lock()?;
+        let limit = st.next_pack_id.saturating_add(MAX_SKIPPED_PACK_IDS);
+        let highest = used.iter().copied().filter(|&id| id <= limit).max();
+        if let Some(next) = highest.and_then(|id| id.checked_add(1)) {
+            st.next_pack_id = st.next_pack_id.max(next);
+        }
         Ok(())
     }
 
@@ -1405,6 +1442,77 @@ impl<B: PackBackend> LocalTier<B> {
             .collect())
     }
 
+    /// Packs outside `keep` whose chunks in `live` all have a verified copy in a pack that stays,
+    /// each with its chunks that have none. A crash during compaction leaves such packs.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn spare_packs(
+        &self,
+        keep: &BTreeSet<u64>,
+        live: &BTreeSet<ChunkAddress>,
+    ) -> Result<Vec<(u64, BTreeSet<ChunkAddress>)>> {
+        let packs = {
+            let st = self.lock()?;
+            let entries: usize = st.pack_chunks.values().map(Vec::len).sum();
+            if entries <= st.chunks.len() {
+                return Ok(Vec::new());
+            }
+            st.pack_chunks.clone()
+        };
+        let mut copies: BTreeMap<ChunkAddress, Vec<LocatedChunk>> = BTreeMap::new();
+        for (&pack_id, entries) in &packs {
+            for &(addr, offset, length) in entries {
+                copies.entry(addr).or_default().push(LocatedChunk {
+                    pack_id,
+                    offset,
+                    length,
+                });
+            }
+        }
+        let mut spare = Vec::new();
+        for (&pid, entries) in packs.iter().rev() {
+            let has_other = |addr: &ChunkAddress| {
+                copies
+                    .get(addr)
+                    .is_some_and(|c| c.iter().any(|l| l.pack_id != pid))
+            };
+            // Whole dead packs are not the subject here.
+            let is_live = |addr: &ChunkAddress| live.contains(addr);
+            if keep.contains(&pid)
+                || !entries.iter().any(|(a, ..)| is_live(a))
+                || !entries.iter().all(|(a, ..)| !is_live(a) || has_other(a))
+            {
+                continue;
+            }
+            let verified = |addr: &ChunkAddress| {
+                copies.get(addr).is_some_and(|c| {
+                    c.iter()
+                        .any(|&l| l.pack_id != pid && self.read_located(l, *addr, true).is_ok())
+                })
+            };
+            // Also of dead chunks: one that is stored again before the pack goes may count on the
+            // copy in it.
+            let only_here: BTreeSet<ChunkAddress> = entries
+                .iter()
+                .map(|&(a, ..)| a)
+                .filter(|a| !verified(a))
+                .collect();
+            if only_here.iter().any(is_live) {
+                continue;
+            }
+            spare.push((pid, only_here));
+            // It does not count as a copy for the packs that follow.
+            for (addr, ..) in entries {
+                if let Some(c) = copies.get_mut(addr) {
+                    c.retain(|l| l.pack_id != pid);
+                }
+            }
+        }
+        Ok(spare)
+    }
+
     /// Copy-before-delete compaction (`WP-2.2b`, `INV-5`, `INV-6`, `INV-7`): copies every unique
     /// chunk from `source_pack_ids` that is in `live_chunks` into a brand-new durably fsynced pack,
     /// temporarily allowing `used_bytes > max_bytes` until [`Self::remove_packs`] deletes the
@@ -1414,7 +1522,7 @@ impl<B: PackBackend> LocalTier<B> {
     /// [`CompactedLocalPack::source_pack_ids`]: damage in one pack must not stop reclamation.
     /// [`Self::compact_packs`] also reports those packs.
     ///
-    /// Returns `Ok(None)` if zero live chunks remain or if the compacted pack would not save space.
+    /// There is no copy if zero live chunks remain or if the new pack would not save space.
     ///
     /// # Errors
     ///
@@ -1433,7 +1541,8 @@ impl<B: PackBackend> LocalTier<B> {
     /// # Errors
     ///
     /// `ReadOnly` if failed; `NoSpace` if the new pack does not fit on the disk; other backend
-    /// errors writing it (which trip the sticky latch).
+    /// errors writing it. One while the pack's name is made durable trips the sticky latch: names of
+    /// other packs may be lost with it.
     pub fn compact_packs(
         &self,
         source_pack_ids: &[u64],
@@ -1546,13 +1655,11 @@ impl<B: PackBackend> LocalTier<B> {
 
     /// Writes and syncs a pack that nothing refers to yet, without holding the lock.
     pub(super) fn write_sealed(&self, pack_id: u64, bytes: &[u8]) -> Result<()> {
-        let written = match self.backend.write_pack(pack_id, bytes) {
-            // A full disk costs the caller its new pack and nothing already stored.
-            Err(e) if e.kind() == ErrorKind::NoSpace => return Err(e),
-            res => res,
-        };
-        let res = written
-            .and_then(|()| self.backend.sync_pack(pack_id))
+        // Nothing already stored is touched, and a pack that was not written has left nothing.
+        self.backend.write_pack(pack_id, bytes)?;
+        let res = self
+            .backend
+            .sync_pack(pack_id)
             .and_then(|()| self.backend.sync_dir());
         if res.is_err() {
             self.lock()?.failed = true;
@@ -1674,8 +1781,8 @@ impl<B: PackBackend> LocalTier<B> {
         }
         st.pack_ids.retain(|pid| !remove_set.contains(pid));
         st.sealed_bytes = st.pack_sizes.values().copied().sum();
-        // Rebuild `chunks` strictly in memory while still holding `st` so concurrent reads never
-        // observe a deleted pack id (G2 Important #4).
+        // Rebuild `chunks` strictly in memory while still holding `st` (G2 Important #4). A read
+        // that had looked a chunk up before looks again when its pack is gone.
         let mut rebuilt = BTreeMap::new();
         for &pid in &st.pack_ids {
             if let Some(entries) = st.pack_chunks.get(&pid) {
@@ -1766,6 +1873,28 @@ mod tests {
     use super::*;
 
     const DS: DatasetId = DatasetId::from_bytes([0x5A; 16]);
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "looks at the test's own directory"
+    )]
+    fn opening_a_pack_directory_removes_only_temporary_packs() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FsPackBackend::open(dir.path().to_owned()).unwrap();
+        backend.write_pack(1, b"kept").unwrap();
+        for name in ["0000000000000002.nfpk.tmp", "notes.tmp", "x.nfpk.tmp"] {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let backend = FsPackBackend::open(dir.path().to_owned()).unwrap();
+        assert_eq!(backend.read_pack(1).unwrap(), b"kept");
+        let mut left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["0000000000000001.nfpk", "notes.tmp", "x.nfpk.tmp"]);
+    }
 
     #[test]
     #[allow(
@@ -2027,7 +2156,8 @@ mod tests {
         let packs = old.clone();
         *backend.hook.lock().unwrap() = Some(Box::new(move || {
             let live = BTreeSet::from([a]);
-            mover.stage_compacted_pack(&packs, &live).unwrap().unwrap();
+            let copy = mover.stage_compacted_pack(&packs, &live).unwrap();
+            assert!(copy.is_some());
             mover.remove_packs(&packs).unwrap();
         }));
         assert_eq!(tier.get_chunk(a).unwrap(), vec![0x11; 400]);

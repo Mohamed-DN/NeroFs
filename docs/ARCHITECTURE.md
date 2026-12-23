@@ -126,7 +126,8 @@ policy engine. They differ only in the data plane behind `DataPlane`, which adve
 immutability). The VFS exposes a feature only if the dataset's plane has the capability or the
 core can provide it on top.
 
-- **Virtual Object Mode** (default for new datasets): NeroFS owns layout. Content-defined chunks
+- **Virtual Object Mode** (planned default for new datasets; today the server creates a native dataset
+  unless `mode = "object"` is set, Experimental): NeroFS owns layout. Content-defined chunks
   (FastCDC, as DittoFS), each chunk checksummed (BLAKE3), optional compress-then-encrypt, packed
   into blocks on a local tier, drained to remote object stores. All enterprise features (snapshots,
   versioning, dedup, tiering, immutability) are native here.
@@ -261,7 +262,8 @@ by interop tests against AD and FreeIPA.
 ### 4.9 Encryption at rest covers every tier
 
 Per-dataset encryption applies to the journal, the metadata engine files and the local chunk tier,
-not only to remote chunks (DittoFS encrypts remote blocks only). Keys and KMS options are in
+not only to remote chunks (DittoFS encrypts remote blocks only). It exists for Virtual Object Mode only
+(Experimental, `CONFIGURATION.md`); a Native File Mode dataset is not encrypted by NeroFS. Keys and KMS options are in
 `SECURITY_ARCHITECTURE.md` §5. This supersedes THREAT_MODEL TM-CX-03's assumption that journal and
 metadata encryption is delegated to the host in v1; host-level disk encryption (LUKS) remains a
 supported additional layer.

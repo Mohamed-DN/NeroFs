@@ -18,10 +18,12 @@ explains mounting, everyday use, security and troubleshooting for both.
 > - **What works:** NFSv3 over TCP, all 22 procedures except `MKNOD`; MOUNT v3; an optional minimal
 >   rpcbind; network zones with a deny-by-default gate; root squash; writes that are durable
 >   once acknowledged (see section 10); quotas and a status command for the owner; a clean shutdown on SIGTERM.
-> - **What does not:** file locking (no NLM/NSM, so clients mount with `nolock`), NFSv4, SMB, S3,
->   WebDAV, SFTP, snapshots, a management UI. Section 10 has the full list.
-> - **In the code, but not reachable from the server yet:** encryption, object mode, the S3 remote
->   tier, garbage collection, ACLs, extended attributes and case-insensitive names. No
+> - **Experimental:** object mode, encryption, S3 copies and garbage collection (section 13), and names
+>   that are not case-sensitive (`profile`). Off unless you configure them.
+> - **What does not:** file locking (no NLM/NSM, so clients mount with `nolock`), NFSv4, SMB, WebDAV,
+>   SFTP, serving files over the S3 protocol, snapshots, a management UI. Section 10 has the
+>   full list.
+> - **In the code, but not reachable from the server yet:** ACLs and extended attributes. No
 >   configuration key turns them on.
 
 ## Contents
@@ -38,6 +40,7 @@ explains mounting, everyday use, security and troubleshooting for both.
 10. [Known limitations](#10-known-limitations)
 11. [Troubleshooting](#11-troubleshooting)
 12. [What was checked](#12-what-was-checked)
+13. [Encrypted datasets and S3 copies (experimental)](#13-encrypted-datasets-and-s3-copies-experimental)
 
 ## 1. Requirements
 
@@ -114,12 +117,14 @@ cargo build --release --locked -p nerofs-server
 
 The binary is `target/release/nerofs-server`. `--locked` makes cargo use the exact versions in `Cargo.lock`.
 
-The command line has three commands and one option:
+The commands:
 
 | Command | Effect |
 |---|---|
 | `nerofs-server check --config <PATH>` | Validates the configuration file and exits. `0` valid, `1` invalid. |
 | `nerofs-server serve --config <PATH>` | Opens the datasets, binds the listeners and serves until SIGTERM or SIGINT. |
+| `nerofs-server keygen --out <PATH>` | Creates the root key file for encrypted datasets (section 13). |
+| `nerofs-server switch-profile --config <PATH> --dataset <NAME> --to <PROFILE>` | Changes the file name rules of a dataset while the server is stopped ([`CONFIGURATION.md`](CONFIGURATION.md)). |
 | `nerofs-server verify-copy --config <PATH>` | Checks that every file in a restored copy of a dataset has its data; used by `nerofs-backup drill`. Refuses a configuration with a listener, because it changes what it opens. |
 
 A bare `nerofs-server --config <PATH>` is refused with exit status 2: only `serve` starts a
@@ -133,7 +138,7 @@ A dataset is three directories that the server owns completely:
 |---|---|
 | `journal_dir` | the write-ahead journal |
 | `metadata_dir` | the metadata database, `dataset-id` and `nfs-handle-keys` |
-| `data_dir` | file contents |
+| `data_dir` | file contents: one host file per file, or pack files in object mode (section 13) |
 
 Rules, all enforced at `serve`:
 
@@ -465,7 +470,9 @@ The authoritative list is in [`PROTOCOL_COMPATIBILITY.md`](PROTOCOL_COMPATIBILIT
   reach copies outside that directory. A recycle bin, such as `.nerosmb-deleted` of the SMB bridge, must lie inside the
   protected directory, or be emptied or erased with it.
 - **Hard links** need a metadata file system with hard link support.
-- **One process per dataset directory set;** no clustering, no remote tier.
+- **One process per dataset directory set;** no clustering.
+- **Not encrypted by default.** A dataset without `mode = "object"` stores file contents and names
+  in clear; use disk encryption on the host. Object mode has its own limits (section 13.7).
 - **No format stability before the first release** ([upgrade policy](OPERATIONS.md#8-upgrade)).
 
 ## 11. Troubleshooting
@@ -509,3 +516,268 @@ packaged service has its own automated check ([`OPERATIONS.md`](OPERATIONS.md#10
 - Not tested in this loopback run: the `rpcbind` listener on port 111, the `/etc/fstab` line,
   Windows and macOS. Two-VM LAN interop, `pjdfstest` and the crash loops were run separately
   ([evidence](../plan/phase-2/reports/mini-beta-evidence.md)).
+
+## 13. Encrypted datasets and S3 copies (experimental)
+
+> **Read this first.**
+>
+> - **These modes are EXPERIMENTAL. Keep another copy of the data.** They have not been checked on the
+>   lab VM yet; section 13.8 says what was run.
+> - **Lost keys mean lost data, for ever.** Without the root key (KEK), the key holder or
+>   `metadata_dir/keystore`, nobody can read an encrypted dataset. There is no recovery key.
+> - **The S3 bucket alone is not a backup you can restore from.** File names, the lists of which
+>   chunks make up a file, and the wrapped keys stay in `metadata_dir`.
+> - **`mode` and `encryption` are fixed when the dataset is created.** To move existing data, create a
+>   new dataset and copy the files.
+> - **Never run two servers with the same dataset id on one bucket** (a cloned VM, or a restored backup
+>   next to the original). Each deletes the objects of the other.
+
+A dataset with `mode = "object"` stores files as verified chunks in pack files instead of one host file
+per file. That mode can encrypt, and can keep a second copy of the file data in an S3-compatible
+store. Every key is described in [`CONFIGURATION.md`](CONFIGURATION.md).
+
+You need a server whose `--help` lists `keygen`. The steps add a dataset named `vault` to the setup
+of section 2 and use the same `NERO_DIR`.
+
+### 13.1 Create the root key
+
+```sh
+mkdir -p "$NERO_DIR/secrets" && chmod 700 "$NERO_DIR" "$NERO_DIR/secrets"
+./target/release/nerofs-server keygen --out "$NERO_DIR/secrets/vault.kek"
+```
+
+Copy `vault.kek` now to a safe place away from this machine. The command never overwrites a file.
+
+This example keeps the root key on the same disk as the data, which is enough to try it out. Whoever takes that disk
+then has both, and the encryption protects only the copy in S3. For real use put `secrets` and the key holder
+directory on another device, or use an OpenBao server. If a device is not mounted, the encrypted datasets stay closed
+and the log says that the key is missing. Before the first encrypted dataset exists the server cannot know that: it then
+warns that it creates `weks.sealed`, so check that the path is the one you meant.
+
+### 13.2 Create the encrypted dataset
+
+```sh
+mkdir -p "$NERO_DIR"/vault/{journal,metadata,data}
+chmod 700 "$NERO_DIR"/vault "$NERO_DIR"/vault/{journal,metadata,data}
+cat >> "$NERO_DIR/nerofs.toml" <<TOML
+
+[[key_holder]]
+name = "disk"
+kind = "local-file"
+dir = "$NERO_DIR/key-holder"
+kek_file = "$NERO_DIR/secrets/vault.kek"
+
+[[dataset]]
+name = "vault"
+journal_dir = "$NERO_DIR/vault/journal"
+metadata_dir = "$NERO_DIR/vault/metadata"
+data_dir = "$NERO_DIR/vault/data"
+root_uid = $(id -u)
+root_gid = $(id -g)
+mode = "object"
+key_holder = "disk"
+local_capacity_gib = 20
+
+[[export]]
+name = "vault"
+dataset = "vault"
+zones = ["local"]
+TOML
+
+./target/release/nerofs-server check --config "$NERO_DIR/nerofs.toml"
+# dataset "vault": object mode is experimental; keep another copy of the data
+# <path>: configuration is valid
+```
+
+`encryption` is `true` unless you switch it off. Choose `profile` now too, if you want names that are not
+case-sensitive. Restart the server (section 6). The first start creates the keys; the log must say
+`encrypted=true`:
+
+```text
+INFO nerofs_server::datasets: dataset opened dataset=vault id=... mode="object" encrypted=true s3="none" profile=Posix
+```
+
+Stop the server and make the first backup of the keys (section 13.4) **before** you store anything. Then
+start it again and mount `/vault` as in section 7. To move files from another dataset, mount both,
+copy, compare, and only then delete the old files. What the old dataset wrote to its disk was not
+encrypted and may still be on that disk.
+
+### 13.3 Add an S3 copy
+
+The bucket must exist. Its credentials need to get, put, delete and list objects, nothing more.
+Write them with an editor, so that they do not end up in the shell history:
+
+```sh
+(umask 077 && "${EDITOR:-vi}" "$NERO_DIR/secrets/offsite.s3")
+```
+
+```text
+access_key_id = <access key id>
+secret_access_key = <secret access key>
+```
+
+Add a store to `nerofs.toml`, and one line to the `[[dataset]]` table of `vault`:
+
+```toml
+[[s3]]
+name = "offsite"
+endpoint = "https://s3.example"
+bucket = "nerofs"
+credentials_file = "/home/you/nerofs-demo/secrets/offsite.s3"   # the full path
+
+# in the [[dataset]] table named "vault":
+s3 = "offsite"
+```
+
+Check the endpoint and bucket name before you start: the first start ties the dataset to them. Run `check`,
+restart, and store a file. Within about a minute the log says:
+
+```text
+INFO nerofs_server::maintenance: S3 copy is up to date dataset="vault" packs=... drained_lsn=...
+```
+
+The line appears only after an upload. The objects are under `packs/<dataset id>/` in the bucket. A
+warning with `task="S3 upload"` gives the reason of a failure; the server keeps trying.
+
+What the copy is:
+
+- A second copy of the pack files. Every chunk is verified before the upload; after it, the server
+  checks the size and the footer of the object, but does not read the whole object back.
+- Later than the write. A client gets its answer when the data is safe on the local disk. A
+  file written since the last upload is only local.
+- Not a way to save space. The local pack files stay, so `local_capacity_gib` must hold everything.
+- Encrypted before it leaves the server if the dataset is encrypted. The store still sees the dataset
+  id, the sizes and the times of the uploads. For a dataset with `encryption = false` the store holds
+  readable data, and the server refuses that unless you set `allow_unencrypted_s3 = true`.
+
+### 13.4 Back up the keys and the metadata
+
+Stop the server first: files copied from a running server do not fit together.
+
+```sh
+kill -TERM "$(cat "$NERO_DIR/server.pid")"
+tail --pid="$(cat "$NERO_DIR/server.pid")" -f /dev/null      # wait until it has ended
+
+(umask 077
+ # 1. what opens the data: keep this apart from the data
+ tar -C "$NERO_DIR" -cpf "$HOME/vault-keys.tar" secrets key-holder nerofs.toml
+ # 2. the dataset
+ tar -C "$NERO_DIR" -cpf "$HOME/vault-data.tar" vault)
+```
+
+- Move both archives off this machine, to different places. Whoever has both can read everything. The
+  first one also holds the S3 credentials.
+- `nerofs-backup` ([`OPERATIONS.md`](OPERATIONS.md)) cannot save these datasets for now, because it does not know
+  about the key holder and the store. It saves the others, names what it left out, and ends with an error every night,
+  so that nobody takes the backup for complete. `verify-copy` does check a restored one. It never contacts the
+  bucket, so it finds out whether `data_dir` alone holds everything.
+- `metadata_dir`, `journal_dir` and `data_dir` belong together. Always copy and restore all three from
+  the same moment.
+- Copy the key holder directory again after you create another encrypted dataset: that adds a key.
+- With an OpenBao key holder there is no root key file. Back up OpenBao itself, with what is needed to
+  unseal it.
+- Test the backup: unpack it to the same paths on a machine without network access to the bucket,
+  start the server and read some files. The original server must not see the test copy, and the test
+  copy must not reach the bucket.
+- **After a restore, set `gc_interval_secs = 0`** for the dataset before the first start, and remove it only when you have
+  checked the files. If the metadata is older than `data_dir` or the bucket, newer data looks unused, and garbage
+  collection would delete it.
+- An old `metadata_dir` may name objects that garbage collection has since deleted from the bucket. The
+  bucket does not replace the `data_dir` of an old backup.
+
+### 13.5 What I need to be able to read my data again
+
+All rows that apply, together:
+
+| I need | For | Without it |
+|---|---|---|
+| `metadata_dir` | every dataset | Lost. It holds the names, the lists of chunks and, when encrypted, the wrapped keys (`keystore/`). Only a native dataset still has its file contents, without names |
+| `metadata_dir/keystore/` | encrypted | Lost, even if everything else is there |
+| The root key file (`kek_file`) | encrypted, `local-file` holder | Lost. `keygen` makes a different key, not the old one |
+| The key holder directory (`dir`, file `weks.sealed`) | encrypted, `local-file` holder | Lost, even with the root key file |
+| The OpenBao server with the key `nerofs-wek-<dataset id>-1`, and a valid token | encrypted, `openbao` holder | Lost if the key is gone. A new token is enough if only the token is gone |
+| `journal_dir` from the same moment as `metadata_dir` | every dataset | The start is refused; the newest writes are gone |
+| `data_dir`; or, in object mode, the bucket of the current `metadata_dir` with valid credentials | every dataset | File contents are lost. With the bucket only, what was written since the last upload is lost |
+| `nerofs.toml` | every dataset | Can be written again; `mode`, `encryption`, `profile` and the `s3` target must be the same as before |
+
+If `data_dir` is lost and the bucket is complete, the server can read the files from the bucket. It refuses a
+missing or empty `data_dir` first, because the disk may only not be mounted. To confirm that the data is really
+gone, create `data_dir` if it is missing (owner `nerofs`, mode 700), copy `dataset-id` from `metadata_dir` to
+`.nerofs-dataset` in it, add a second line with the word `object` (same owner, mode 600), and restart the server.
+Files stay in the bucket and are read from there; copy them to a new dataset. An automatic test covers this with a
+simulated store, not with a real one.
+
+### 13.6 Out of space
+
+A write fails with `No space left on device` when the data would not fit in `local_capacity_gib`, or on the
+host file systems of `data_dir`, `journal_dir` and `metadata_dir`, where the server keeps up to 64 MiB
+free. Everything that was accepted stays safe, and the server can be stopped and started as usual.
+
+- Removing files always works. Cutting a file short may be refused when the dataset is full, because the
+  rest of the last chunk is stored again. Remove a file instead.
+- Overwriting needs room for the new data. Changes scattered over a large file use up to one chunk each
+  until garbage collection has removed the old ones.
+- Deleted files count until garbage collection has removed them, one to two hours later with the defaults.
+
+To get more room:
+
+1. Make sure the volume of `data_dir` is large enough, and enlarge it if not.
+2. Raise `local_capacity_gib` in `nerofs.toml`.
+3. Restart the server.
+
+Leave room for growth: choose a value well above what you plan to store. Garbage collection also needs some
+free space to rewrite packs.
+
+### 13.7 Limits you will notice
+
+- **Small random overwrites are slow.** A change of a few bytes rewrites whole chunks, about 256 KiB each,
+  or about 4 MiB with `chunking = "large"`. The old chunks use space until they are collected. Do not
+  put databases or virtual disks here.
+- **A file written in many small, scattered pieces gets expensive.** The server keeps the list of pieces of such a file in
+  memory, up to about 90 MB for one file, and reads it again at the next start. From 1,048,576 pieces on, the file takes no
+  more writes: that is 4 GiB in writes of 4 KiB. Copy the file to get a new one with few pieces. A change that is planned
+  joins small writes.
+- **Names are hidden, their lengths are not.** Someone who has the disk of an encrypted dataset sees the number of files,
+  their sizes, the lengths of names (rounded up to 32 bytes), of link targets and of extended attribute values.
+- **The start gets slower as data grows.** The server reads all pack files in `data_dir` at every start.
+- **Writes pause briefly during garbage collection.** Reads continue. Copying, uploads and deletions
+  in the store run beside the writers; only the final check of each group of packs stops them. Measured once, in a
+  cloud container with a release build, 64 MiB of rewritten data and a local disk: the longest write
+  took 36 ms, the typical one 0.3 ms. The check grows with the number of stored chunks, and larger datasets
+  have not been measured yet. Set `gc_interval_secs` higher to collect less often.
+- **Stopping can take longer.** The server may wait for one S3 request (up to `request_timeout_secs`,
+  30 seconds by default) and for the local part of a running garbage collection. Uploads that are not
+  done continue after the next start.
+- **A slow store can delay some work.** Local reads and writes do not wait for an upload. A read of data that
+  is only in the store waits for it, up to `request_timeout_secs` for each request, and so may
+  a change of a chunk that is only there.
+- **Damaged data is not repaired yet.** A damaged pack is not rewritten; the log names it. What is still
+  readable in it is uploaded, and a chunk that is damaged here but intact in the store is read from
+  there. Otherwise restore the files from another copy.
+- **A pack file whose own header, index or footer is damaged stops the start.** The message names the file. Restore the
+  dataset from another copy; a repair is planned.
+- **Keys are not rotated**, and nothing moves a dataset to another root key or key holder.
+- **Deleting a dataset has no command.** Remove its directories and the objects under
+  `packs/<dataset id>/` yourself. Destroying the keys as a way to erase data is not offered yet.
+
+| What you see | Cause and fix |
+|---|---|
+| `a secret must not be open to others (chmod 600, ...)` | Permissions of a secret file. `chmod 600` it. |
+| `kek_file does not open the sealed keys, or they are damaged` | The wrong root key file, or a damaged `weks.sealed`. Restore the pair from the backup. |
+| `the directory of a secret or CA file, here <dir>, must belong to root or the server's user ...` | A directory on the way to the file can be changed by others. Correct its owner or mode, or move the file. |
+| `WEK <dataset id>:1 not found` | The key holder directory is empty or belongs to other datasets. Restore it. |
+| `.../weks.sealed is missing, but dataset "..." has its keys there` | The disk of the key holder is not mounted, or `dir` names another directory. Mount it, or restore the key holder directory from the backup. |
+| `.../keystore.nfks is missing` | Restore `metadata_dir` from the backup. |
+| `the dataset has neither metadata nor a journal, but ... says that it was in use` | `metadata_dir` and `journal_dir` are empty, not mounted or restored only in part. Mount them, or restore all three directories from the same moment. |
+| `key directory <dir> is already in use` | Another server, or `switch-profile` while the server runs. |
+| `the dataset was created with mode = "native"; the mode cannot be changed` | Create a new dataset and copy the files. |
+| `` `s3` points to another store than the one that holds the dataset's copies `` | Endpoint, bucket or prefix changed. Put the old values back, or see "S3 target" in [`CONFIGURATION.md`](CONFIGURATION.md). |
+
+### 13.8 What was checked for this section
+
+On 2026-12-22, with a debug build and no client: `keygen`, `check` and `serve` with a configuration like
+the one above; the messages in the last table; stop, archive, restore to the same paths and start; and
+`switch-profile`, also while the server ran.
+
+**Not checked yet:** the lab VM, a mounted client on an object-mode dataset, a real S3 store or OpenBao
+server behind `nerofs-server`, the restore of real files, and every speed.

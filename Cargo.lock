@@ -1236,6 +1236,9 @@ version = "0.0.0"
 dependencies = [
  "nerofs-core",
  "rustix",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tempfile",
@@ -1267,12 +1270,15 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
 name = "nerofs-storage"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
+ "http-body",
  "io-uring",
  "libc",
  "nerofs-core",

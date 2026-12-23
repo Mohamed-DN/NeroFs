@@ -19,13 +19,13 @@ use super::remote::{
     ObjectMeta, PutOpts, PutReceipt, RemoteCaps, RemoteFault, RemoteHealth, RemoteStore, SimRemote,
 };
 use super::remote_object::{encode_remote_object, remote_object_key};
-use super::remote_tier::DrainedPack;
+use super::remote_tier::{DrainedPack, RemoteCatalog};
 use super::repair::{NoRepairSource, ReservedBytes};
 use super::salvage::salvage_scan;
 use super::scrub::{ScrubBudget, ScrubItem, ScrubVerdict};
 use super::testkit::{
-    CAPACITY, DS, all_live, bridge, bridge_to, drain_all, envelope, nothing_reserved, open_tier,
-    scrub_local, scrub_remote, seal_pack,
+    CAPACITY, DS, all_live, bridge, bridge_to, drain, drain_all, envelope, nothing_reserved,
+    open_tier, scrub_local, scrub_remote, seal_pack,
 };
 use super::tier::{ChunkSpan, LocalTier, PackBackend, SimObject, SimReadFault};
 
@@ -359,7 +359,7 @@ fn drain_gets_past_damage_only_if_nothing_live_is_lost() {
     let live = addresses(&all);
     let before = (packs.list_packs().unwrap(), tier.used_bytes().unwrap());
     for _ in 0..2 {
-        let out = br.drain_sealed_packs(&tier, DS, &live).unwrap();
+        let out = drain(&br, &tier, &live);
         assert_eq!(out.blocked, BTreeSet::from([all[0].0]));
         assert!(out.packs.iter().any(|p| p.pack_id == good));
         assert!(out.packs.iter().all(|p| p.pack_id != bad));
@@ -368,7 +368,7 @@ fn drain_gets_past_damage_only_if_nothing_live_is_lost() {
 
     // The damaged chunk is dead: its pack no longer blocks the rest, and is never uploaded.
     let live = addresses(&all[1..]);
-    let out = br.drain_sealed_packs(&tier, DS, &live).unwrap();
+    let out = drain(&br, &tier, &live);
     assert!(out.blocked.is_empty());
     assert!(out.packs.iter().all(|p| p.pack_id != bad));
     br.commit_catalog(out.packs).unwrap();
@@ -377,7 +377,7 @@ fn drain_gets_past_damage_only_if_nothing_live_is_lost() {
     }
     assert!(!br.catalog().contains_chunk(all[0].0).unwrap());
     assert!(scrub_remote(&br, true).is_empty());
-    let again = br.drain_sealed_packs(&tier, DS, &live).unwrap();
+    let again = drain(&br, &tier, &live);
     assert!(again.packs.is_empty());
     let after = (packs.list_packs().unwrap(), tier.used_bytes().unwrap());
     assert_eq!(after, before, "a drain adds nothing locally");
@@ -395,7 +395,7 @@ fn drain_never_acknowledges_a_quarantined_pack() {
     packs.corrupt_pack_byte(id, 0, 0x01).unwrap();
     let tier = open_tier(&packs);
     let br = bridge(&remote);
-    let out = br.drain_sealed_packs(&tier, DS, &live).unwrap();
+    let out = drain(&br, &tier, &live);
     assert_eq!(out.blocked, live);
     assert!(out.packs.is_empty());
     assert!(remote.all_object_versions().unwrap().is_empty());
@@ -403,7 +403,7 @@ fn drain_never_acknowledges_a_quarantined_pack() {
         .repair_local_pack(&tier, DS, id, &live, &all_live, &nothing_reserved)
         .unwrap();
     assert!(done.source_removable());
-    let out = br.drain_sealed_packs(&tier, DS, &live).unwrap();
+    let out = drain(&br, &tier, &live);
     assert_eq!(out.packs.len(), 1);
 }
 
@@ -415,13 +415,13 @@ fn drain_takes_another_id_when_the_object_is_foreign() {
     let old = open_tier(&SimObject::new());
     seal_pack(&old, &envelopes(&all[..2]));
     let live = addresses(&all[..2]);
-    br.drain_sealed_packs(&old, DS, &live).unwrap();
+    drain(&br, &old, &live);
     let foreign = remote.get_object(&remote_object_key(DS, 1)).unwrap();
 
     let tier = open_tier(&SimObject::new());
     seal_pack(&tier, &envelopes(&all[2..]));
     let live = addresses(&all[2..]);
-    let out = br.drain_sealed_packs(&tier, DS, &live).unwrap();
+    let out = drain(&br, &tier, &live);
     assert_eq!(out.packs.len(), 1);
     assert!(out.packs[0].pack_id > 1);
     assert_eq!(tier.pack_ids().unwrap(), vec![1]);
@@ -448,7 +448,7 @@ fn drain_copies_a_chunk_shared_by_two_damaged_packs_once() {
     damage_local(&packs, &tier, second, all[2].0);
 
     let br = bridge(&SimRemote::new());
-    let out = br.drain_sealed_packs(&tier, DS, &addresses(&all)).unwrap();
+    let out = drain(&br, &tier, &addresses(&all));
     assert_eq!(out.blocked, BTreeSet::from([all[0].0, all[2].0]));
     assert_eq!(out.packs.len(), 1);
     assert_eq!(out.packs[0].chunks.len(), 1);
@@ -468,7 +468,7 @@ fn drain_that_is_interrupted_returns_what_it_verified() {
     remote.queue_head_fault(RemoteFault::LostAck).unwrap();
     remote.queue_head_fault(RemoteFault::Timeout).unwrap();
     let br = bridge(&remote);
-    let out = br.drain_sealed_packs(&tier, DS, &live).unwrap();
+    let out = drain(&br, &tier, &live);
     assert_eq!(out.interrupted.unwrap().kind(), ErrorKind::Unavailable);
     assert_eq!(out.packs.len(), 1);
     assert_eq!(out.blocked, addresses(&all[1..]));
@@ -493,7 +493,7 @@ fn foreign_ids_are_skipped_and_never_use_up_the_id_space() {
             .unwrap();
     }
     let br = bridge(&remote);
-    let out = br.drain_sealed_packs(&tier, DS, &live).unwrap();
+    let out = drain(&br, &tier, &live);
     assert!(out.interrupted.is_none());
     assert_eq!(out.packs.len(), 1);
     assert_eq!(out.packs[0].pack_id, id + 200);
@@ -547,9 +547,9 @@ fn too_many_unseen_foreign_ids_are_an_outage_that_passes() {
             .unwrap();
     }
     let br = bridge_to(Arc::new(Unlisted(remote)));
-    let out = br.drain_sealed_packs(&tier, DS, &addresses(&all)).unwrap();
+    let out = drain(&br, &tier, &addresses(&all));
     assert_eq!(out.interrupted.unwrap().kind(), ErrorKind::Unavailable);
-    let out = br.drain_sealed_packs(&tier, DS, &addresses(&all)).unwrap();
+    let out = drain(&br, &tier, &addresses(&all));
     assert!(out.interrupted.is_none() && out.blocked.is_empty());
 }
 
@@ -845,4 +845,29 @@ fn a_repair_hold_does_not_count_as_a_reference() {
     let _carve = holds.pin_carve_chunks(BTreeSet::from([b]));
     assert_eq!(holds.snapshot_held_chunks(), BTreeSet::from([a, b]));
     assert_eq!(holds.snapshot_referenced_chunks(), BTreeSet::from([b]));
+}
+
+/// The catalog gets a pack again when its content was replaced.
+#[test]
+fn a_replaced_pack_leaves_no_old_places() {
+    let pack = |pack_id, n: u8| DrainedPack {
+        pack_id,
+        pack_len: 1000,
+        pack_hash: [n; 32],
+        etag: String::new(),
+        chunks: vec![(ChunkAddress::from_bytes([n; 32]), 100, 10)],
+    };
+    let catalog = RemoteCatalog::new();
+    catalog.insert(pack(5, 1)).unwrap();
+    catalog.insert(pack(5, 2)).unwrap();
+    let place = |n| {
+        catalog
+            .locate_chunk(ChunkAddress::from_bytes([n; 32]))
+            .unwrap()
+    };
+    assert!(place(1).is_none() && place(2).is_some());
+    // The older pack with the same chunk serves it again.
+    catalog.insert(pack(4, 2)).unwrap();
+    catalog.insert(pack(5, 1)).unwrap();
+    assert_eq!(place(2).map(|c| c.pack_id), Some(4));
 }

@@ -144,9 +144,10 @@ An export accepts only clients that connect from a port below 1024 (`require_res
 that by default. For clients that cannot, and for `all_squash`, which gives every client user the same
 identity, see the [export options](CONFIGURATION.md).
 
-**Not selectable from the server yet:** encryption, object mode and the S3 remote tier. They exist in
-the code, but no configuration key turns them on. This guide and `CONFIGURATION.md` will describe
-them when one does.
+**Experimental:** encryption, object mode and S3 copies are off unless you configure them
+([user guide, section 13](USER_GUIDE.md#13-encrypted-datasets-and-s3-copies-experimental)).
+`nerofs-backup` leaves out a dataset with any of those settings, because it does not know about the key
+holder and the store. It saves the others and then fails, so the alert about it stays. Back it up as described there.
 
 ## 5. Run the service
 
@@ -246,7 +247,7 @@ reason when one has become read-only, did not open at the start or cannot take n
 ### 5.6 When a dataset does not open or the server refuses to start
 
 The server does not guess when a dataset is damaged, incomplete or on the wrong disk: it leaves that
-dataset closed and serves the others. **The service then looks healthy to systemd**, so watch `/readyz`
+dataset closed and serves the others. The same goes for one whose key holder or S3 settings are refused. **The service then looks healthy to systemd**, so watch `/readyz`
 (section 5.5) or the log. `sudo nerofs status`, or `journalctl -u nerofs | grep 'dataset not opened'`, shows which one and why. With
 no dataset left to serve, the server does not start. Datasets are opened one after the other, before anything is
 served, so a disk that hangs without an error at that moment still holds up all of them. One that hangs later stops only its own
@@ -574,8 +575,8 @@ sudo rm -f /var/lib/nerofs-backup/status.json
 Old backups are not deleted. When the disk is full, the next backup is refused and the check fails a day later: delete old
 ones yourself, never the newest that passed. If one of your datasets was left out of that one, keep the newest that passed and holds it too.
 
-The tool refuses a dataset with configuration keys it does not know, because part of such a dataset
-could be somewhere it does not look.
+The tool leaves out a dataset with configuration keys it does not know, because part of such a dataset
+could be somewhere it does not look. It saves the other datasets, names the one it left out and fails.
 
 ## 7. Restore
 
@@ -595,6 +596,10 @@ On a new machine, install the package first and copy `nerofs.toml` from the back
 `/etc/nerofs/`, changing addresses if they are different. The dataset names must match those in the
 backup; the directories may be elsewhere. `--dataset NAME` restores one dataset, and `--owner USER`
 is for a server that does not run as `nerofs`.
+
+If one of your datasets is encrypted, in object mode or copied to S3, the backup does not hold it and the command above is refused. Do
+not move the whole `/var/lib/nerofs` away then: move only the directories of the datasets that you restore, and restore
+them one by one with `--dataset NAME`. A dataset whose directories are missing at the start of the server begins again as an empty one.
 
 Everything written after the backup is gone. Clients must mount the share again: `nerofs-backup restore` leaves
 out the file `nfs-handle-keys`, so the server refuses every file handle from before the restore, and a client that stayed

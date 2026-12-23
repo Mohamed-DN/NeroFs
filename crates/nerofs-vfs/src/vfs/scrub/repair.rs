@@ -290,7 +290,7 @@ where
             .lock()
             .map_err(|_| poisoned("drain"))?;
         let remote = self.inner.data.remote_bridge();
-        let _remote_ops = remote.as_ref().map(|r| r.lock_remote_ops()).transpose()?;
+        let _remote_ops = remote.as_ref().map(|r| r.lock_remote_ops());
         self.inner.failures.check_mutable()?;
         let data = self.inner.data.scrub_data();
         let done = match (unit, data) {
@@ -358,24 +358,29 @@ where
 
     fn repair_local(&self, data: &dyn ScrubData, pack_id: u64) -> Result<Verdict> {
         for _ in 0..MAX_ATTEMPTS {
-            let indexed = self
-                .inner
-                .data
-                .local_pack_summaries()?
-                .iter()
-                .any(|s| s.pack_id == pack_id);
-            if !indexed && !data.quarantined()?.iter().any(|q| q.pack_id == pack_id) {
+            let packs = self.inner.data.local_pack_summaries()?;
+            let indexed = packs.iter().find(|s| s.pack_id == pack_id);
+            let quarantined = data.quarantined()?.into_iter();
+            let Some(byte_len) = indexed.map(|s| s.byte_len).or_else(|| {
+                quarantined
+                    .filter(|q| q.pack_id == pack_id)
+                    .map(|q| q.byte_len)
+                    .next()
+            }) else {
                 return Ok(Verdict::Gone);
-            }
+            };
             let members = data.pack_addresses(pack_id, false)?;
             let _pin = self.pin(&members, pack_id);
             let (live, unknown) = self.references(data, None)?;
+            // The copy exists beside its source for a while, and accepted writes keep their room.
+            let room = self.hold_space(byte_len)?;
             let moved = data.repair_local(
                 pack_id,
                 &live,
                 &|asked| self.live_among(data, asked),
                 &|| self.reserved_bytes(data),
             )?;
+            drop(room);
             if !moved.unstable.is_empty() {
                 return Ok(Verdict::Deferred(ErrorKind::Io));
             }

@@ -8,24 +8,36 @@
 //! Uses `rustls` + `aws-lc-rs` (no OpenSSL) and exposes **no** TLS certificate-verification bypass
 //! flag (`TM-CR-08`).
 
-use std::collections::BTreeSet;
+use std::future::poll_fn;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use async_trait::async_trait;
+use http_body::{Body, Frame};
 use nerofs_core::{Error, ErrorKind, Result};
 use object_store::aws::AmazonS3Builder;
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse,
+    HttpResponseBody, HttpService, ReqwestConnector,
+};
 use object_store::path::Path as ObjectPath;
-use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use object_store::{
+    Certificate, ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload,
+    RetryConfig,
+};
+use tokio::sync::Semaphore;
+use tokio::sync::mpsc::UnboundedSender;
 
 use super::remote::{
     ObjectMeta, PutOpts, PutReceipt, RemoteCaps, RemoteHealth, RemoteStore, S3Config,
 };
 
 const MAX_IN_FLIGHT_REQUESTS: usize = 64;
-const MAX_LIST_PAGES: usize = 10_000;
 
 enum Cmd {
     Put {
@@ -79,52 +91,212 @@ impl<T> RemoteHandle<T> {
     }
 }
 
+/// The reason chain of `err`, itself first.
+fn chain<'a>(
+    err: &'a object_store::Error,
+) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
+    std::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |e| {
+        e.source()
+    })
+}
+
 fn map_os_err(op: &str, err: &object_store::Error) -> Error {
-    match err {
-        object_store::Error::NotFound { .. } => {
-            Error::new(ErrorKind::NotFound, format!("S3 {op}: object not found"))
-        }
+    if let Some((kind, why)) = answered(err) {
+        return Error::new(kind, format!("S3 {op}: {why}"));
+    }
+    let (kind, why) = match err {
+        object_store::Error::NotFound { .. } => (ErrorKind::NotFound, "object not found"),
         object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. } => {
-            Error::new(ErrorKind::AlreadyExists, format!("S3 {op}: already exists"))
+            (ErrorKind::AlreadyExists, "already exists")
         }
         object_store::Error::PermissionDenied { .. }
-        | object_store::Error::Unauthenticated { .. } => Error::new(
+        | object_store::Error::Unauthenticated { .. } => {
+            (ErrorKind::PermissionDenied, "access denied")
+        }
+        object_store::Error::InvalidPath { .. } => (ErrorKind::InvalidArgument, "invalid path"),
+        object_store::Error::NotSupported { .. } => {
+            (ErrorKind::Unsupported, "operation unsupported")
+        }
+        _ => unanswered(err),
+    };
+    Error::new(kind, format!("S3 {op}: {why}"))
+}
+
+/// S3 error codes whose meaning does not depend on the HTTP status.
+const CODES: [(&str, ErrorKind, &str); 10] = {
+    const DENIED: ErrorKind = ErrorKind::PermissionDenied;
+    const REFUSED: &str = "credentials refused";
+    [
+        ("ExpiredToken", DENIED, REFUSED),
+        ("InvalidToken", DENIED, REFUSED),
+        ("TokenRefreshRequired", DENIED, REFUSED),
+        ("InvalidAccessKeyId", DENIED, REFUSED),
+        ("SignatureDoesNotMatch", DENIED, REFUSED),
+        ("AuthorizationHeaderMalformed", DENIED, REFUSED),
+        (
+            "RequestTimeTooSkewed",
+            DENIED,
+            "the clock of this server is wrong",
+        ),
+        ("NoSuchBucket", DENIED, "the bucket does not exist"),
+        ("RequestTimeout", ErrorKind::Unavailable, "timed out"),
+        ("SlowDown", ErrorKind::Unavailable, "the store is busy"),
+    ]
+};
+
+/// Kind and description of what the store answered, if that says more than the variant of `err`. The
+/// text of the server is not repeated: it is data of the other side.
+fn answered(err: &object_store::Error) -> Option<(ErrorKind, String)> {
+    let answer = chain(err).find_map(|e| e.downcast_ref::<object_store::RetryError>())?;
+    let status = answer.status()?.as_u16();
+    let body = answer.body().unwrap_or_default();
+    let known = CODES
+        .iter()
+        .find(|(code, ..)| body.contains(&format!("<Code>{code}</Code>")));
+    if let Some((code, kind, why)) = known {
+        return Some((*kind, format!("{why} ({code})")));
+    }
+    match status {
+        // These have a variant of their own.
+        304 | 401 | 403 | 404 | 409 | 412 => None,
+        // 200: a server may answer so and report an error in the body.
+        200 | 408 | 429 | 500..=599 => Some((
+            ErrorKind::Unavailable,
+            format!("transient backend error (HTTP {status})"),
+        )),
+        300..=399 => Some((ErrorKind::Io, REDIRECTED.to_owned())),
+        _ => Some((ErrorKind::Io, format!("backend error (HTTP {status})"))),
+    }
+}
+
+const REDIRECTED: &str =
+    "the store sends the request elsewhere (check the endpoint, the region and path_style)";
+
+/// Kind and description of an error without an answer that can be used.
+fn unanswered(err: &object_store::Error) -> (ErrorKind, &'static str) {
+    if chain(err).any(|e| e.is::<TooLong>()) {
+        return (
+            ErrorKind::Corrupt,
+            "the store sent more bytes than expected",
+        );
+    }
+    // Only what is below the request: the text of the request itself has the names of host and bucket.
+    let request = chain(err).find(|e| e.is::<object_store::RetryError>());
+    let transport = chain(err).find(|e| e.is::<HttpError>());
+    let Some(first) = request.and_then(std::error::Error::source).or(transport) else {
+        return (ErrorKind::Io, "backend error");
+    };
+    let below = std::iter::successors(Some(first), |e| e.source());
+    let text: Vec<_> = below.map(|e| e.to_string().to_ascii_lowercase()).collect();
+    if text.iter().any(|t| t.contains("certificate")) {
+        // Waiting does not help, so this must not look like a store that is down.
+        return (
             ErrorKind::PermissionDenied,
-            format!("S3 {op}: access denied"),
-        ),
-        object_store::Error::InvalidPath { .. } => {
-            Error::new(ErrorKind::InvalidArgument, format!("S3 {op}: invalid path"))
+            "the certificate of the store is not accepted (check the endpoint and ca_file)",
+        );
+    }
+    if text.iter().any(|t| t.contains("redirect without location")) {
+        return (ErrorKind::Io, REDIRECTED);
+    }
+    (ErrorKind::Unavailable, "the store does not answer")
+}
+
+/// Most bytes of the answer to an upload or a deletion, and of an error.
+const MAX_ANSWER: u64 = 1 << 20;
+/// Most bytes of a page of a listing: 1000 keys.
+const MAX_LISTING: u64 = 16 << 20;
+/// Most bytes of an object that is read whole.
+const MAX_OBJECT: u64 = 1 << 30;
+
+/// An answer was longer than what was asked for.
+#[derive(Debug)]
+struct TooLong;
+
+impl std::fmt::Display for TooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the answer is too long")
+    }
+}
+
+impl std::error::Error for TooLong {}
+
+/// Builds the usual HTTP client, but with a limit on every answer. The length of an answer is up to the
+/// store, and must not decide how much memory this server uses. `object_store` collects errors and
+/// listings itself and first allocates what `Content-Length` says; if that fails, the process ends.
+#[derive(Debug)]
+struct CappedConnector;
+
+impl HttpConnector for CappedConnector {
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        let inner = ReqwestConnector::default().connect(options)?;
+        Ok(HttpClient::new(CappedService(inner)))
+    }
+}
+
+#[derive(Debug)]
+struct CappedService(HttpClient);
+
+#[async_trait]
+impl HttpService for CappedService {
+    async fn call(&self, req: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+        let expected = expected_len(&req);
+        let (parts, body) = self.0.execute(req).await?.into_parts();
+        let left = if parts.status.is_success() {
+            expected
+        } else {
+            MAX_ANSWER
+        };
+        let body = HttpResponseBody::new(CappedBody { body, left });
+        Ok(HttpResponse::from_parts(parts, body))
+    }
+}
+
+/// Most bytes that a successful answer to `req` can have.
+fn expected_len(req: &HttpRequest) -> u64 {
+    if req.method().as_str() != "GET" {
+        return MAX_ANSWER;
+    }
+    if req.uri().query().is_some_and(|q| q.contains("list-type=")) {
+        return MAX_LISTING;
+    }
+    let range = req.headers().get("range").and_then(|v| v.to_str().ok());
+    let range = range
+        .and_then(|v| v.strip_prefix("bytes="))
+        .and_then(|v| v.split_once('-'))
+        .and_then(|(from, to)| Some((from.parse::<u64>().ok()?, to.parse::<u64>().ok()?)));
+    range.map_or(MAX_OBJECT, |(from, to)| {
+        to.saturating_sub(from).saturating_add(1)
+    })
+}
+
+/// A body that ends with an error after `left` bytes. It has no size hint, so nobody allocates for bytes that
+/// did not come.
+struct CappedBody {
+    body: HttpResponseBody,
+    left: u64,
+}
+
+impl Body for CappedBody {
+    type Data = <HttpResponseBody as Body>::Data;
+    type Error = HttpError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, HttpError>>> {
+        let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
+        if let Some(Ok(frame)) = &frame {
+            let len = frame.data_ref().map_or(0, |d| d.len() as u64);
+            let Some(left) = self.left.checked_sub(len) else {
+                return Poll::Ready(Some(Err(HttpError::new(HttpErrorKind::Decode, TooLong))));
+            };
+            self.left = left;
         }
-        object_store::Error::NotSupported { .. } => Error::new(
-            ErrorKind::Unsupported,
-            format!("S3 {op}: operation unsupported"),
-        ),
-        object_store::Error::Generic { .. }
-        | object_store::Error::UnknownConfigurationKey { .. } => {
-            let msg = err.to_string();
-            let lower = msg.to_ascii_lowercase();
-            if lower.contains("timeout")
-                || lower.contains("timed out")
-                || lower.contains("connection")
-                || lower.contains("429")
-                || lower.contains("too many requests")
-                || lower.contains("500")
-                || lower.contains("502")
-                || lower.contains("503")
-                || lower.contains("504")
-                || lower.contains("service unavailable")
-                || lower.contains("slow down")
-                || lower.contains("network")
-            {
-                Error::new(
-                    ErrorKind::Unavailable,
-                    format!("S3 {op}: transient backend error"),
-                )
-            } else {
-                Error::new(ErrorKind::Io, format!("S3 {op}: backend error"))
-            }
-        }
-        _ => Error::new(ErrorKind::Io, format!("S3 {op}: backend error")),
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
     }
 }
 
@@ -156,7 +328,7 @@ fn strip_prefix(prefix: &str, full: &str) -> String {
 
 /// Production S3-compatible [`RemoteStore`] owning one private single-threaded tokio runtime.
 pub struct S3RemoteStore {
-    tx: Mutex<Option<SyncSender<Cmd>>>,
+    tx: Mutex<Option<UnboundedSender<Cmd>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     healthy: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
@@ -179,10 +351,22 @@ impl S3RemoteStore {
     /// if the client builder or private runtime thread fails to start.
     pub fn open(config: &S3Config) -> Result<Self> {
         config.validate()?;
-        let client_opts = ClientOptions::new()
+        let mut client_opts = ClientOptions::new()
             .with_timeout(config.request_timeout)
             .with_connect_timeout(config.request_timeout.min(Duration::from_secs(10)))
             .with_allow_http(config.allow_insecure_http_lab);
+        if let Some(pem) = &config.ca_pem {
+            let bad = || Error::new(ErrorKind::InvalidConfig, "S3 CA file is not a PEM bundle");
+            let certs = Certificate::from_pem_bundle(pem).map_err(|_| bad())?;
+            if certs.is_empty() {
+                return Err(bad());
+            }
+            // These and no others: a CA that the system trusts must not vouch for this store.
+            client_opts = client_opts.with_no_system_certificates(true);
+            for c in certs {
+                client_opts = client_opts.with_root_certificate(c);
+            }
+        }
         let mut builder = AmazonS3Builder::new()
             .with_bucket_name(&config.bucket)
             .with_region(&config.region)
@@ -191,7 +375,15 @@ impl S3RemoteStore {
             .with_secret_access_key(config.secret_access_key.expose_secret())
             .with_allow_http(config.allow_insecure_http_lab)
             .with_virtual_hosted_style_request(!config.force_path_style)
-            .with_client_options(client_opts);
+            .with_client_options(client_opts)
+            .with_http_connector(CappedConnector)
+            // Few, so that the reason of a failure comes back before the time of the request is over.
+            // The caller tries again later.
+            .with_retry(RetryConfig {
+                max_retries: 3,
+                retry_timeout: config.request_timeout / 2,
+                ..RetryConfig::default()
+            });
         if let Some(tok) = &config.session_token {
             builder = builder.with_token(tok.expose_secret());
         }
@@ -206,7 +398,7 @@ impl S3RemoteStore {
         let worker_healthy = Arc::clone(&healthy);
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
-        let (tx, rx) = mpsc::sync_channel::<Cmd>(MAX_IN_FLIGHT_REQUESTS);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
 
         let handle = std::thread::Builder::new()
             .name("nerofs-s3-rt".to_owned())
@@ -218,87 +410,27 @@ impl S3RemoteStore {
                     worker_healthy.store(false, Ordering::Release);
                     return;
                 };
+                let worker = Arc::new(Worker {
+                    store,
+                    prefix,
+                    timeout,
+                    healthy: worker_healthy,
+                });
+                // Requests run side by side: a read must not wait for an upload that hangs.
                 rt.block_on(async move {
-                    while let Ok(cmd) = rx.recv() {
+                    let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
+                    while let Some(cmd) = rx.recv().await {
+                        let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
+                            break;
+                        };
                         if worker_cancelled.load(Ordering::Acquire) {
                             break;
                         }
-                        match cmd {
-                            Cmd::Put {
-                                key,
-                                body,
-                                opts,
-                                reply,
-                            } => {
-                                let res =
-                                    handle_put(&*store, &prefix, &key, body, opts, timeout).await;
-                                worker_healthy.store(
-                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                                let _ = reply.send(res);
-                            }
-                            Cmd::GetRange {
-                                key,
-                                start,
-                                len,
-                                reply,
-                            } => {
-                                let res =
-                                    handle_get_range(&*store, &prefix, &key, start, len, timeout)
-                                        .await;
-                                worker_healthy.store(
-                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                                let _ = reply.send(res);
-                            }
-                            Cmd::Get { key, reply } => {
-                                let res = handle_get(&*store, &prefix, &key, timeout).await;
-                                worker_healthy.store(
-                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                                let _ = reply.send(res);
-                            }
-                            Cmd::Head { key, reply } => {
-                                let res = handle_head(&*store, &prefix, &key, timeout).await;
-                                worker_healthy.store(
-                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                                let _ = reply.send(res);
-                            }
-                            Cmd::Delete { key, reply } => {
-                                let res = handle_delete(&*store, &prefix, &key, timeout).await;
-                                worker_healthy.store(
-                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                                let _ = reply.send(res);
-                            }
-                            Cmd::List {
-                                prefix: list_prefix,
-                                after,
-                                limit,
-                                reply,
-                            } => {
-                                let res = handle_list(
-                                    &*store,
-                                    &prefix,
-                                    &list_prefix,
-                                    after.as_deref(),
-                                    limit,
-                                    timeout,
-                                )
-                                .await;
-                                worker_healthy.store(
-                                    !matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable),
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                                let _ = reply.send(res);
-                            }
-                        }
+                        let worker = Arc::clone(&worker);
+                        tokio::spawn(async move {
+                            worker.run(cmd).await;
+                            drop(slot);
+                        });
                     }
                 });
             })
@@ -359,6 +491,73 @@ impl Drop for S3RemoteStore {
         {
             let _ = h.join();
         }
+    }
+}
+
+/// What every request needs.
+struct Worker {
+    store: Arc<dyn ObjectStore>,
+    prefix: String,
+    timeout: Duration,
+    healthy: Arc<AtomicBool>,
+}
+
+impl Worker {
+    async fn run(&self, cmd: Cmd) {
+        let (store, prefix, timeout) = (&*self.store, self.prefix.as_str(), self.timeout);
+        match cmd {
+            Cmd::Put {
+                key,
+                body,
+                opts,
+                reply,
+            } => self.answer(
+                &reply,
+                handle_put(store, prefix, &key, body, opts, timeout).await,
+            ),
+            Cmd::GetRange {
+                key,
+                start,
+                len,
+                reply,
+            } => self.answer(
+                &reply,
+                handle_get_range(store, prefix, &key, start, len, timeout).await,
+            ),
+            Cmd::Get { key, reply } => {
+                self.answer(&reply, handle_get(store, prefix, &key, timeout).await);
+            }
+            Cmd::Head { key, reply } => {
+                self.answer(&reply, handle_head(store, prefix, &key, timeout).await);
+            }
+            Cmd::Delete { key, reply } => {
+                self.answer(&reply, handle_delete(store, prefix, &key, timeout).await);
+            }
+            Cmd::List {
+                prefix: list_prefix,
+                after,
+                limit,
+                reply,
+            } => self.answer(
+                &reply,
+                handle_list(
+                    store,
+                    prefix,
+                    &list_prefix,
+                    after.as_deref(),
+                    limit,
+                    timeout,
+                )
+                .await,
+            ),
+        }
+    }
+
+    fn answer<T>(&self, reply: &mpsc::SyncSender<Result<T>>, res: Result<T>) {
+        let offline = matches!(&res, Err(e) if e.kind() == ErrorKind::Unavailable);
+        self.healthy.store(!offline, Ordering::Release);
+        // The caller may have given up.
+        let _ = reply.send(res);
     }
 }
 
@@ -461,12 +660,12 @@ async fn handle_delete(
     timeout: Duration,
 ) -> Result<()> {
     let path = join_prefix(prefix, key)?;
-    match tokio::time::timeout(timeout, store.delete(&path))
+    let done = tokio::time::timeout(timeout, store.delete(&path))
         .await
-        .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 delete timed out"))?
-    {
-        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-        Err(e) => Err(map_os_err("delete", &e)),
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 delete timed out"))?;
+    match done.map_err(|e| map_os_err("delete", &e)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        done => done,
     }
 }
 
@@ -481,53 +680,42 @@ async fn handle_list(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let start_path = join_prefix(root_prefix, list_prefix)?;
-    let mut visited = BTreeSet::new();
-    let mut stack = vec![start_path];
-    let mut collected: Vec<ObjectMeta> = Vec::new();
-    let mut pages = 0usize;
-    while let Some(cur) = stack.pop() {
-        let cur_key = cur.as_ref().to_owned();
-        if !visited.insert(cur_key) {
-            continue;
-        }
-        pages += 1;
-        if pages > MAX_LIST_PAGES {
-            return Err(Error::new(
-                ErrorKind::Io,
-                "S3 list exceeded maximum page traversal limit",
-            ));
-        }
-        let res = tokio::time::timeout(timeout, store.list_with_delimiter(Some(&cur)))
-            .await
-            .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 list timed out"))?
-            .map_err(|e| map_os_err("list", &e))?;
-        for obj in res.objects {
-            let logical = strip_prefix(root_prefix, obj.location.as_ref());
-            if !logical.starts_with(list_prefix) {
+    let start = join_prefix(root_prefix, list_prefix)?;
+    let mut objects = match after {
+        Some(a) => store.list_with_offset(Some(&start), &join_prefix(root_prefix, a)?),
+        None => store.list(Some(&start)),
+    };
+    // Keys arrive in order, so the first `limit` are the page. The timeout covers the whole call:
+    // a store that ignores the offset or never ends the listing cannot hold the caller.
+    let page = async {
+        let mut out: Vec<ObjectMeta> = Vec::new();
+        while out.len() < limit {
+            let Some(next) = poll_fn(|cx| objects.as_mut().poll_next(cx)).await else {
+                break;
+            };
+            let obj = next.map_err(|e| map_os_err("list", &e))?;
+            let key = strip_prefix(root_prefix, obj.location.as_ref());
+            if !key.starts_with(list_prefix) || after.is_some_and(|a| key.as_str() <= a) {
                 continue;
             }
-            if let Some(a) = after
-                && logical.as_str() <= a
-            {
-                continue;
+            if out.last().is_some_and(|last| last.key >= key) {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    "S3 list: the store returned keys out of order",
+                ));
             }
-            collected.push(ObjectMeta {
-                key: logical,
+            out.push(ObjectMeta {
+                key,
                 size: obj.size,
                 etag: obj.e_tag.unwrap_or_default(),
                 version_id: obj.version,
             });
         }
-        collected.sort_by(|a, b| a.key.cmp(&b.key));
-        collected.truncate(limit);
-        for sub in res.common_prefixes {
-            if !visited.contains(sub.as_ref()) {
-                stack.push(sub);
-            }
-        }
-    }
-    Ok(collected)
+        Ok(out)
+    };
+    tokio::time::timeout(timeout, page)
+        .await
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "S3 list timed out"))?
 }
 
 impl RemoteStore for S3RemoteStore {
@@ -603,5 +791,197 @@ impl RemoteStore for S3RemoteStore {
         } else {
             RemoteHealth::Unavailable
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    use super::super::remote::RemoteSecret;
+    use super::*;
+
+    fn config(endpoint: String) -> S3Config {
+        S3Config {
+            endpoint,
+            bucket: "b".to_owned(),
+            region: "us-east-1".to_owned(),
+            prefix: String::new(),
+            access_key_id: RemoteSecret::new("id"),
+            secret_access_key: RemoteSecret::new("test"),
+            session_token: None,
+            allow_insecure_http_lab: true,
+            force_path_style: true,
+            request_timeout: Duration::from_secs(600),
+            ca_pem: None,
+        }
+    }
+
+    /// Answers each request with `answer`; then sends `b` until the client closes, if `endless`.
+    fn store_that_answers(answer: String, endless: bool) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, answer) = (stream.unwrap(), answer.clone());
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(stream.try_clone().unwrap());
+                    let (mut line, mut len) = (String::new(), 0);
+                    while lines.read_line(&mut line).unwrap_or(0) > 2 {
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(n) = lower.strip_prefix("content-length:") {
+                            len = n.trim().parse().unwrap();
+                        }
+                        line.clear();
+                    }
+                    lines.read_exact(&mut vec![0; len]).ok();
+                    stream.write_all(answer.as_bytes()).ok();
+                    // At most 64 MiB, so that a client that reads on fails the test and not the machine.
+                    let mut left = if endless { 1024 } else { 0 };
+                    while left > 0 && stream.write_all(&[b'b'; 64 << 10]).is_ok() {
+                        left -= 1;
+                    }
+                });
+            }
+        });
+        endpoint
+    }
+
+    const OBJECT: &str = "ETag: \"e\"\r\nLast-Modified: Tue, 22 Dec 2026 10:00:00 GMT\r\n\
+                          Content-Range: bytes 0-3/8\r\n";
+
+    /// The process must survive an answer of any length to any request. `object_store` allocates by
+    /// `Content-Length` before the bytes come, and ends the process if that fails.
+    #[test]
+    fn no_answer_is_read_beyond_what_was_asked_for() {
+        for status in ["200 OK", "206 Partial Content", "404 X", "500 X"] {
+            for length in ["Content-Length: 1000000000000", "Connection: close"] {
+                let head = format!("HTTP/1.1 {status}\r\n{OBJECT}{length}\r\n\r\n");
+                let endpoint = store_that_answers(head, true);
+                let store = S3RemoteStore::open(&config(endpoint)).unwrap();
+                let too_long = |e: Error| {
+                    assert_eq!(e.kind(), ErrorKind::Corrupt, "{status}, {length}: {e}");
+                };
+                if status.starts_with("200") {
+                    too_long(store.list_objects("p", None, 5).unwrap_err());
+                } else {
+                    // Without a length, 206 is refused for that.
+                    let e = store.get_range("k", 0, 4).unwrap_err();
+                    if !(status.starts_with("206") && length.starts_with("Conn")) {
+                        too_long(e);
+                    }
+                }
+                if !status.starts_with('2') {
+                    let put = store.put_object("k", b"x", PutOpts::default());
+                    too_long(put.unwrap_err());
+                    too_long(store.list_objects("p", None, 5).unwrap_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn answers_of_the_store_are_named_for_what_they_are() {
+        use ErrorKind::{AlreadyExists, Io, NotFound, PermissionDenied, Unavailable};
+        for (status, code, kind, says) in [
+            (403, "InvalidAccessKeyId", PermissionDenied, "credentials"),
+            (
+                403,
+                "SignatureDoesNotMatch",
+                PermissionDenied,
+                "credentials",
+            ),
+            (403, "RequestTimeTooSkewed", PermissionDenied, "clock"),
+            (403, "AccessDenied", PermissionDenied, "access denied"),
+            (400, "ExpiredToken", PermissionDenied, "credentials"),
+            (400, "RequestTimeout", Unavailable, "timed out"),
+            (400, "InvalidRequest", Io, "HTTP 400"),
+            (301, "PermanentRedirect", Io, "elsewhere"),
+            (404, "NoSuchBucket", PermissionDenied, "bucket"),
+            (404, "NoSuchKey", NotFound, "not found"),
+            (412, "PreconditionFailed", AlreadyExists, "exists"),
+            (503, "SlowDown", Unavailable, "busy"),
+            (502, "Certificate", Unavailable, "HTTP 502"),
+        ] {
+            let body = format!("<Error><Code>{code}</Code><Message>private</Message></Error>");
+            let len = body.len();
+            let endpoint = store_that_answers(
+                format!("HTTP/1.1 {status} X\r\nContent-Length: {len}\r\n\r\n{body}"),
+                false,
+            );
+            let mut config = config(endpoint);
+            config.request_timeout = Duration::from_secs(4);
+            let store = S3RemoteStore::open(&config).unwrap();
+            let e = store.put_object("k", b"x", PutOpts::default()).unwrap_err();
+            assert_eq!(e.kind(), kind, "{status} {code}: {e}");
+            assert!(e.to_string().contains(says), "{status} {code}: {e}");
+            assert!(!format!("{e:?}").contains("private"), "{e:?}");
+        }
+    }
+
+    /// The name of the bucket is part of the text of the error.
+    #[test]
+    fn an_outage_is_not_mistaken_for_a_bad_certificate() {
+        let mut config = config("http://127.0.0.1:1".to_owned());
+        config.bucket = "certificates".to_owned();
+        config.request_timeout = Duration::from_secs(2);
+        #[expect(clippy::disallowed_methods, reason = "it times a real connection")]
+        let start = std::time::Instant::now();
+        let store = S3RemoteStore::open(&config).unwrap();
+        let e = store.get_range("k", 0, 4).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unavailable, "{e}");
+        assert!(e.to_string().contains("does not answer"), "{e}");
+        // The reason comes back before the time of the request is over.
+        assert!(start.elapsed() < config.request_timeout, "{e}");
+    }
+
+    /// A store that never answers an upload and answers every range read with four bytes.
+    fn store_with_hanging_uploads() -> (String, mpsc::Receiver<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (seen, uploads) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (stream, seen) = (stream.unwrap(), seen.clone());
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(&stream);
+                    let mut request = String::new();
+                    lines.read_line(&mut request).unwrap();
+                    if request.starts_with("PUT") {
+                        seen.send(()).unwrap();
+                        // Keeps the connection open without an answer.
+                        std::io::copy(&mut lines, &mut std::io::sink()).ok();
+                        return;
+                    }
+                    let mut line = String::new();
+                    while lines.read_line(&mut line).unwrap() > 2 {
+                        line.clear();
+                    }
+                    (&stream)
+                        .write_all(
+                            b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\
+                              Content-Range: bytes 0-3/8\r\nETag: \"e\"\r\n\
+                              Last-Modified: Tue, 22 Dec 2026 10:00:00 GMT\r\n\
+                              Connection: close\r\n\r\ndata",
+                        )
+                        .unwrap();
+                });
+            }
+        });
+        (url, uploads)
+    }
+
+    #[test]
+    fn a_read_does_not_wait_for_an_upload_that_hangs() {
+        let (endpoint, uploads) = store_with_hanging_uploads();
+        let store = S3RemoteStore::open(&config(endpoint)).unwrap();
+        let _upload = store
+            .put_object_async("k", b"12345678", PutOpts::default())
+            .unwrap();
+        uploads.recv().unwrap();
+        assert_eq!(store.get_range("k", 0, 4).unwrap(), b"data");
+        // Dropping the store does not wait for the upload either.
+        drop(store);
     }
 }

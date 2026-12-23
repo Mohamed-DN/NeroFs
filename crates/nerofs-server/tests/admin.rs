@@ -1054,7 +1054,7 @@ fn a_limit_stops_a_writer_and_the_dataset_still_closes() {
     let stack = NfsStack::open(&config).unwrap();
     let mut channel = Channel::start(stack.admin_datasets());
     let user = Principal::new(1000, 1000, &[]).unwrap();
-    let vfs = Arc::clone(stack.dataset("main").unwrap().vfs());
+    let vfs = Arc::clone(stack.dataset("main").unwrap().vfs().unwrap());
     vfs.create(&user, InodeId::ROOT, b"a", 0o644).unwrap();
     let (_, job) = channel.call("PUT", "/v1/datasets/main/quota-accounting", ON);
     channel.finished("main", job["id"].as_str().unwrap());
@@ -1130,19 +1130,12 @@ fn the_view_shows_everything_and_changes_nothing() {
         ("DELETE", "/v1/overview", ""),
         ("HEAD", "/v1/status", ""),
     ] {
-        let mut stream = UnixStream::connect(&view).unwrap();
+        // In one piece: the refusal does not wait for the body, and the connection closes after it.
         let length = body.len();
-        write!(
-            stream,
+        let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\n\r\n{body}"
-        )
-        .unwrap();
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer).unwrap();
-        assert!(
-            answer.starts_with("HTTP/1.1 403"),
-            "{method} {path}: {answer}"
         );
+        assert_eq!(raw(&view, &request).0, 403, "{method} {path}");
     }
     assert!(server.audit("admin_started").is_empty());
 

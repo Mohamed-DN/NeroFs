@@ -19,7 +19,9 @@ use nerofs_core::time::ManualClock;
 use nerofs_journal::dir::{JournalDir, JournalFile};
 use nerofs_journal::sim::{CrashMode as DirCrash, SimDir};
 use nerofs_metadata::cow::MAX_PROTECTED_VALUE;
+use nerofs_metadata::engine::MAX_VALUE;
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
+use nerofs_metadata::manifest::{MANIFEST_PIECE, join_manifests, read_manifest};
 use nerofs_metadata::mem::MemEngine;
 use nerofs_metadata::schema::{
     PREFIX_MANIFEST, carved_key, checkpoint_key, decode_carved_lsn, decode_data_lsn,
@@ -28,6 +30,8 @@ use nerofs_metadata::schema::{
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::manifest::{Extent, ExtentKind, Manifest};
 use nerofs_storage::object::pack::{PACK_FOOTER_LEN, parse_pack_footer};
+use nerofs_storage::object::remote::SimRemote;
+use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig};
 use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectCrashMode};
 
 use super::{DATASET, dyn_clock, manual_options, model_state, run_vfs, vfs_state};
@@ -64,6 +68,7 @@ pub(super) struct ObjStack {
     pub(super) dir: SimDir,
     pub(super) pack_backend: SimObject,
     pub(super) clock: Arc<ManualClock>,
+    pub(super) remote: Option<SimRemote>,
     cap_bytes: u64,
     policy: ChunkPolicy,
 }
@@ -75,6 +80,7 @@ impl ObjStack {
             dir: SimDir::new(),
             pack_backend: SimObject::new(),
             clock: Arc::new(ManualClock::new(1_700_000_000_000_000_000)),
+            remote: None,
             cap_bytes,
             policy,
         }
@@ -171,7 +177,15 @@ impl ObjStack {
         crypto: Option<Arc<DatasetCrypto>>,
     ) -> Result<ObjectData<SimObject>, nerofs_core::Error> {
         let tier = LocalTier::open(self.pack_backend.clone(), DATASET, self.cap_bytes, 64 << 10)?;
-        Ok(ObjectData::new(tier, DATASET, crypto, self.policy, 1 << 30))
+        let data = ObjectData::new(tier, DATASET, crypto, self.policy, 1 << 30);
+        let Some(remote) = self.remote.clone() else {
+            return Ok(data);
+        };
+        Ok(data.with_remote(Arc::new(RemoteBridge::new(
+            Arc::new(remote),
+            dyn_clock(&self.clock),
+            RemoteTierConfig::default(),
+        ))))
     }
 
     pub(super) fn open_on(
@@ -826,12 +840,13 @@ fn object_encrypted_zero_plaintext_and_q230_fresh_salts() {
     v.close().unwrap();
 }
 
-/// A closed dataset with one file `many` whose manifest just fits one metadata value, as many small
+/// A closed dataset with one file `many` whose manifest just fits a row of `limit` bytes, as many small
 /// writes would leave it: `(file, step, size)`. Before each multiple of `step` in it there is a hole of
 /// one byte; a write there takes the manifest over the limit after a few.
 pub(super) fn manifest_at_the_limit(
     s: &ObjStack,
     crypto: Option<&Arc<DatasetCrypto>>,
+    limit: usize,
 ) -> (InodeId, u64, u64) {
     let (v, data) = s.open_with_data(crypto.cloned(), u64::MAX).unwrap();
     let f = v.create(&root(), ROOT, b"many", 0o644).unwrap().ino;
@@ -845,7 +860,7 @@ pub(super) fn manifest_at_the_limit(
     let chunk = m.extents[0];
     let step = 4097;
     let mut end = 4096;
-    for i in 1..=(MAX_PROTECTED_VALUE as u64 - 500) / 94 {
+    for i in 1..=(limit as u64 - 500) / 94 {
         m.extents.push(Extent {
             file_offset: end,
             plain_len: 1,
@@ -874,7 +889,7 @@ pub(super) fn manifest_at_the_limit(
             .with_rng(|rng| seal_meta_value(sub, ds, &key, &raw, rng))
             .unwrap();
     }
-    assert!(raw.len() <= MAX_PROTECTED_VALUE && raw.len() > MAX_PROTECTED_VALUE - 600);
+    assert!(raw.len() <= limit && raw.len() > limit - 600);
     let mut w = s.engine.write().unwrap();
     w.put(&key, &raw).unwrap();
     w.commit(Commit::Checkpoint).unwrap();
@@ -889,7 +904,7 @@ fn object_manifest_larger_than_one_metadata_value() {
         let crypto = encrypted.then(|| make_crypto(0x16));
         let mut s = ObjStack::new(64 << 20, ChunkPolicy::TestSmallFastCdc);
         let open = |s: &ObjStack| s.open_with_data(crypto.clone(), u64::MAX).unwrap();
-        let (f, step, end) = manifest_at_the_limit(&s, crypto.as_ref());
+        let (f, step, end) = manifest_at_the_limit(&s, crypto.as_ref(), MAX_PROTECTED_VALUE);
 
         // Each write turns a hole into a chunk.
         let fill = |v: &ObjVfs, holes: std::ops::Range<u64>| {
@@ -910,7 +925,7 @@ fn object_manifest_larger_than_one_metadata_value() {
             let (from, to) = (from.as_ref(), to.as_ref());
             let rows = s.engine.read().unwrap();
             let rows = rows
-                .range(from.map(Vec::as_slice), to.map(Vec::as_slice), 9)
+                .range(from.map(Vec::as_slice), to.map(Vec::as_slice), 99)
                 .unwrap();
             rows.iter().map(|(_, v)| v.len()).collect::<Vec<_>>()
         };
@@ -921,19 +936,56 @@ fn object_manifest_larger_than_one_metadata_value() {
         let (v, _) = open(&s);
         check(&v, 12);
         let sizes = rows(&s);
+        let last = sizes.len() - 1;
+        assert!(last > 0 && sizes[last] <= MANIFEST_PIECE, "{sizes:?}");
         assert!(
-            sizes.len() == 2 && sizes[0] == MAX_PROTECTED_VALUE,
+            sizes[..last].iter().all(|&n| n == MANIFEST_PIECE),
             "{sizes:?}"
         );
         fill(&v, 13..15);
         v.checkpoint().unwrap();
         v.close().unwrap();
-        let (v, _) = open(&s);
+        let (mut v, _) = open(&s);
         check(&v, 14);
+
+        // Pieces of the sizes used before are read, and all of them go with the next change.
+        for (n, size) in [(15, MAX_VALUE), (16, MAX_PROTECTED_VALUE)] {
+            v.close().unwrap();
+            let raw = read_manifest(&s.engine.read().unwrap(), f).unwrap();
+            let raw = raw.unwrap();
+            assert!(raw.len() > MAX_VALUE);
+            let mut w = s.engine.write().unwrap();
+            for at in (0..raw.len()).step_by(MANIFEST_PIECE) {
+                w.delete(&manifest_key(f, at as u64)).unwrap();
+            }
+            for (i, piece) in raw.chunks(size).enumerate() {
+                w.put(&manifest_key(f, (i * size) as u64), piece).unwrap();
+            }
+            w.commit(Commit::Checkpoint).unwrap();
+            assert_eq!(rows(&s), [size, raw.len() - size]);
+            v = open(&s).0;
+            check(&v, n - 1);
+            fill(&v, n..n + 1);
+            v.checkpoint().unwrap();
+            assert_eq!(rows(&s).len(), sizes.len());
+            v.close().unwrap();
+            v = open(&s).0;
+            check(&v, n);
+        }
+
+        // A piece in the middle is missed too, though the first and the last are there.
+        let id = InodeId::new(5).unwrap();
+        let piece = |at: usize| (manifest_key(id, at as u64), vec![0; 10]);
+        let whole = join_manifests(vec![piece(0), piece(10), piece(20)]).unwrap();
+        assert_eq!(whole, [(id, vec![0; 30])]);
+        for rows in [vec![piece(0), piece(20)], vec![piece(10)]] {
+            let e = join_manifests(rows).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Corrupt);
+        }
 
         // A lost piece is damage, never a shorter file.
         v.close().unwrap();
-        let second = manifest_key(f, MAX_PROTECTED_VALUE as u64);
+        let second = manifest_key(f, MANIFEST_PIECE as u64);
         let put = |value: Option<&[u8]>| {
             let mut w = s.engine.write().unwrap();
             match value {

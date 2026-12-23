@@ -51,6 +51,8 @@ struct HoldsState {
     open_unlinked: BTreeMap<InodeId, BTreeSet<ChunkAddress>>,
     carve_chunks: BTreeMap<u64, BTreeSet<ChunkAddress>>,
     drain_packs: BTreeMap<u64, BTreeSet<u64>>,
+    /// Chunks that carves pinned since a collection started, while it runs.
+    new_chunks: Option<BTreeSet<ChunkAddress>>,
     repairs: BTreeMap<u64, (BTreeSet<ChunkAddress>, BTreeSet<u64>)>,
 }
 
@@ -106,6 +108,9 @@ impl GcHolds {
             None
         } else {
             let mut s = self.lock();
+            if let Some(new) = &mut s.new_chunks {
+                new.extend(&chunks);
+            }
             let tok = s.alloc_token();
             s.carve_chunks.insert(tok, chunks);
             Some(tok)
@@ -113,6 +118,17 @@ impl GcHolds {
         CarveHoldGuard {
             holds: Arc::clone(self),
             token,
+        }
+    }
+
+    /// From now on holds every chunk that a carve pins, also after the carve, until the returned guard
+    /// is dropped. A collection needs it: such a chunk may have been dead when it looked, and be
+    /// referred to only by a snapshot when it deletes. One collection runs at a time.
+    #[must_use]
+    pub fn keep_new_chunks(self: &Arc<Self>) -> NewChunksGuard {
+        self.lock().new_chunks = Some(BTreeSet::new());
+        NewChunksGuard {
+            holds: Arc::clone(self),
         }
     }
 
@@ -168,7 +184,13 @@ impl GcHolds {
     fn held_chunks(&self, with_repairs: bool) -> BTreeSet<ChunkAddress> {
         let mut out = BTreeSet::new();
         let s = self.lock();
-        for set in s.open_unlinked.values().chain(s.carve_chunks.values()) {
+        let new = s.new_chunks.iter();
+        for set in s
+            .open_unlinked
+            .values()
+            .chain(s.carve_chunks.values())
+            .chain(new)
+        {
             out.extend(set.iter().copied());
         }
         for (set, _) in s.repairs.values().filter(|_| with_repairs) {
@@ -190,6 +212,18 @@ impl GcHolds {
             out.extend(set.iter().copied());
         }
         out
+    }
+}
+
+/// Ends [`GcHolds::keep_new_chunks`] on drop.
+#[derive(Debug)]
+pub struct NewChunksGuard {
+    holds: Arc<GcHolds>,
+}
+
+impl Drop for NewChunksGuard {
+    fn drop(&mut self) {
+        self.holds.lock().new_chunks = None;
     }
 }
 
@@ -319,6 +353,9 @@ pub struct ReconcileReport {
     pub missing_committed_packs: Vec<u64>,
     /// Unexpected keys under the dataset prefix (left untouched).
     pub unrecognized_keys: Vec<String>,
+    /// Pack ids that names in the listing carry, committed or not. Anyone who can write to the store
+    /// can choose them.
+    pub listed_pack_ids: Vec<u64>,
 }
 
 /// Summary returned by one `Vfs::run_gc` pass.
@@ -334,12 +371,19 @@ pub struct GcReport {
     pub compacted_source_packs_removed: usize,
     /// Number of committed remote packs removed after `Record::RemoteGc` committed.
     pub remote_packs_swept: usize,
+    /// Fragmented remote packs whose live chunks were moved to new ones.
+    pub remote_packs_compacted: usize,
+    /// Those of `reconcile_missing_remote_packs` that are not needed any more: their live chunks were
+    /// uploaded again, or there were none.
+    pub missing_remote_packs_replaced: usize,
     /// Number of orphan remote objects reclaimed after grace.
     pub remote_orphans_reclaimed: usize,
     /// Committed remote packs missing from the remote store (surfaced, never silently deleted).
     pub reconcile_missing_remote_packs: Vec<u64>,
     /// Unexpected keys observed under the dataset's remote prefix (left untouched).
     pub unrecognized_remote_keys: Vec<String>,
+    /// Local packs that were left as they are because a live chunk in them cannot be read.
+    pub unreadable_local_packs: Vec<u64>,
     /// Number of dead candidates retained because their grace period has not yet elapsed.
     pub retained_in_grace: usize,
 }

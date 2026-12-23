@@ -28,10 +28,12 @@ mod datasets;
 mod hardening;
 mod listen;
 mod logging;
+mod maintenance;
 mod metrics;
 mod neronet;
 mod nfs_stack;
 mod server;
+mod storage;
 mod verify_copy;
 
 pub use admin::{AdminChannel, shares};
@@ -40,7 +42,8 @@ pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
 };
 pub use datasets::{
-    AdminDataset, DATASET_ID_FILE, FailedDataset, OpenDataset, RealEngine, RealVfs, check_datasets,
+    AdminDataset, DATASET_ID_FILE, FailedDataset, ObjectVfs, OpenDataset, RealEngine, RealVfs,
+    check_datasets, semantic_profile,
 };
 pub use hardening::harden_process;
 pub use logging::{AUDIT_TARGET, level_filter, log_filter};
@@ -49,4 +52,5 @@ pub use nfs_stack::{NfsHandler, NfsStack};
 pub use server::{
     DRAIN_TIMEOUT, DrainReport, GateStats, Server, ServerOptions, ShutdownHandle, StatsSnapshot,
 };
+pub use storage::{StorageServices, generate_kek_file};
 pub use verify_copy::{VerifyReport, verify_copies};

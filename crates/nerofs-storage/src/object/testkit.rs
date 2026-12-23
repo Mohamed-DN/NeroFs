@@ -8,16 +8,16 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nerofs_core::Result;
 use nerofs_core::crypto::{
     AeadAlg, DomainKey, SealChunkParams, SecretKey, derive_domain_subkeys, seal_chunk,
 };
 use nerofs_core::id::{ChunkAddress, DatasetId, DomainId, KeyEpoch};
 use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::time::ManualClock;
+use nerofs_core::{Error, Result};
 
 use super::remote::{RemoteStore, SimRemote};
-use super::remote_tier::{RemoteBridge, RemoteTierConfig};
+use super::remote_tier::{DrainBacklog, DrainedPack, RemoteBridge, RemoteTierConfig};
 use super::scrub::{ScrubBudget, ScrubFinding, ScrubTier};
 use super::tier::{LocalTier, SimObject};
 
@@ -79,6 +79,7 @@ pub(super) fn bridge_to(store: Arc<dyn RemoteStore>) -> RemoteBridge {
             cache_bytes: 0,
             prefetch_chunks: 0,
             hydrate_local: false,
+            allow_plaintext: true,
             offline_threshold: 1,
             offline_cooldown: Duration::ZERO,
         },
@@ -96,6 +97,39 @@ pub(super) fn nothing_reserved() -> Result<u64> {
     Ok(0)
 }
 
+/// What a whole drain did.
+#[derive(Debug)]
+pub(super) struct Drained {
+    pub(super) packs: Vec<DrainedPack>,
+    /// Chunks left without a verified copy in the store.
+    pub(super) blocked: BTreeSet<ChunkAddress>,
+    pub(super) interrupted: Option<Error>,
+}
+
+/// Drains `live` in as many batches as it takes, without committing anything.
+pub(super) fn drain(
+    bridge: &RemoteBridge,
+    tier: &LocalTier<SimObject>,
+    live: &BTreeSet<ChunkAddress>,
+) -> Drained {
+    let mut backlog = DrainBacklog::new(live.clone());
+    let mut packs = Vec::new();
+    let mut interrupted = None;
+    loop {
+        let batch = bridge.drain_sealed_packs(tier, DS, &mut backlog).unwrap();
+        packs.extend(batch.packs);
+        interrupted = interrupted.or(batch.error);
+        if !batch.more {
+            break;
+        }
+    }
+    Drained {
+        packs,
+        blocked: backlog.missing().clone(),
+        interrupted,
+    }
+}
+
 /// Drains everything indexed in `tier` and commits it to the catalog.
 pub(super) fn drain_all(bridge: &RemoteBridge, tier: &LocalTier<SimObject>) {
     let live = tier
@@ -105,7 +139,7 @@ pub(super) fn drain_all(bridge: &RemoteBridge, tier: &LocalTier<SimObject>) {
         .flat_map(|s| s.chunks)
         .map(|(address, _)| address)
         .collect();
-    let done = bridge.drain_sealed_packs(tier, DS, &live).unwrap();
+    let done = drain(bridge, tier, &live);
     assert!(done.blocked.is_empty() && done.interrupted.is_none());
     bridge.commit_catalog(done.packs).unwrap();
 }

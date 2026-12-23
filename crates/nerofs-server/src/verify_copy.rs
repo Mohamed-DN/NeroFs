@@ -8,9 +8,16 @@
 //! dataset whose data directory is empty (a disk that was not mounted, an incomplete copy) opens
 //! without an error and fails only when a client reads. This walk finds that: it visits every
 //! directory entry and reads the last byte of every regular file, which fails when the data is
-//! missing or shorter than the metadata says. A directory with two entries, or inside itself, is damage too.
+//! missing or shorter than the metadata says. In object mode the pieces of one file can be in many
+//! packs, so every file is read whole; that also checks every byte. A directory with two entries, or
+//! inside itself, is damage too.
 //!
-//! It is not a scrub: it does not detect changed bytes, and an empty file has nothing to read.
+//! The S3 store of a dataset is not used, not even its credentials: a copy must not reach the bucket of
+//! the original, and `data_dir` alone has to hold everything. Data that only the store has is
+//! reported.
+//!
+//! In native mode it is not a scrub: it does not detect changed bytes. An empty file has nothing to
+//! read.
 //!
 //! **For copies only.** Opening a dataset replays its journal into whatever is at `data_dir` and then
 //! records the replayed writes as done. On a live dataset whose data disk is not mounted, that would
@@ -23,17 +30,24 @@ use nerofs_core::config::{Config, DatasetConfig};
 use nerofs_core::id::InodeId;
 use nerofs_core::principal::{AccessFlags, Principal};
 use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_journal::dir::FsDir;
 use nerofs_metadata::redb_engine;
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
-use nerofs_vfs::FileType;
+use nerofs_vfs::data::DataStore;
+use nerofs_vfs::{FileType, Vfs};
 
-use crate::datasets::{DATASET_ID_FILE, OpenDataset, RealVfs};
+use crate::datasets::{DATASET_ID_FILE, OpenDataset, RealEngine};
 use crate::hardening::dirty_files_per_dataset;
+use crate::storage::StorageServices;
 
 /// Most damaged paths listed per dataset; the rest are only counted.
 const MAX_LISTED: usize = 20;
 /// Directory entries read per page.
 const PAGE: u32 = 512;
+/// Bytes read at a time.
+const READ: u32 = 1 << 20;
+
+type RealStack<S> = Vfs<RealEngine, FsDir, S>;
 
 /// What [`verify_copies`] found in one dataset.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,24 +78,31 @@ pub fn verify_copies(config: &Config) -> Result<Vec<VerifyReport>> {
         ));
     }
     let backend: Arc<dyn IoBackend> = Arc::new(BlockingPool::new(BlockingPoolConfig::default())?);
+    let services = StorageServices::open_without_stores(config)?;
     let mut reports = Vec::new();
     for cfg in &config.datasets {
-        require_existing(cfg)?;
-        let dataset = OpenDataset::open(cfg, &backend, dirty_files_per_dataset(config))?;
+        let dataset =
+            OpenDataset::open_offline(cfg, &backend, &services, dirty_files_per_dataset(config))?;
         let mut report = VerifyReport {
             dataset: cfg.name.clone(),
             files: 0,
             damaged: 0,
             listed: Vec::new(),
         };
-        walk(dataset.vfs(), &mut report);
+        if let Some(vfs) = dataset.vfs() {
+            walk(vfs, read_last_byte, &mut report);
+        }
+        if let Some(vfs) = dataset.object_vfs() {
+            walk(vfs, read_all, &mut report);
+        }
         dataset.close()?;
         reports.push(report);
     }
     Ok(reports)
 }
 
-fn require_existing(cfg: &DatasetConfig) -> Result<()> {
+/// Refuses to open what an offline command would have to create first.
+pub(crate) fn require_existing(cfg: &DatasetConfig) -> Result<()> {
     let id = cfg.metadata_dir.join(DATASET_ID_FILE);
     let engine = cfg.metadata_dir.join(redb_engine::FILE_NAME);
     for path in [&cfg.journal_dir, &cfg.data_dir, &id, &engine] {
@@ -129,7 +150,11 @@ impl Level {
 /// Visits every directory once, depth first. A damaged dataset may name a directory twice or inside
 /// itself: that is damage, and the walk still ends. It holds the id of every directory, and of names
 /// only one page for each directory on the way down.
-fn walk(vfs: &RealVfs, report: &mut VerifyReport) {
+fn walk<S: DataStore + 'static>(
+    vfs: &RealStack<S>,
+    check: fn(&RealStack<S>, &Principal, InodeId) -> Result<()>,
+    report: &mut VerifyReport,
+) {
     let root = Principal::root();
     let mut seen = HashSet::from([InodeId::ROOT]);
     let mut path = String::new();
@@ -170,7 +195,7 @@ fn walk(vfs: &RealVfs, report: &mut VerifyReport) {
                 )),
                 FileType::Regular => {
                     report.files += 1;
-                    read_last_byte(vfs, &root, entry.ino)
+                    check(vfs, &root, entry.ino)
                 }
                 _ => Ok(()),
             };
@@ -188,17 +213,39 @@ fn push_name(path: &mut String, name: &[u8]) {
     path.push_str(&String::from_utf8_lossy(name));
 }
 
-fn read_last_byte(vfs: &RealVfs, root: &Principal, ino: InodeId) -> Result<()> {
+fn read_last_byte<S: DataStore + 'static>(
+    vfs: &RealStack<S>,
+    root: &Principal,
+    ino: InodeId,
+) -> Result<()> {
     let Some(last) = vfs.getattr(ino)?.size.checked_sub(1) else {
         return Ok(());
     };
     match vfs.read_with(root, ino, last, 1, AccessFlags::NONE)?.len() {
         1 => Ok(()),
-        _ => Err(Error::new(
-            ErrorKind::Corrupt,
-            "the data is shorter than the file",
-        )),
+        _ => Err(too_short()),
     }
+}
+
+fn read_all<S: DataStore + 'static>(
+    vfs: &RealStack<S>,
+    root: &Principal,
+    ino: InodeId,
+) -> Result<()> {
+    let size = vfs.getattr(ino)?.size;
+    let mut offset = 0u64;
+    while offset < size {
+        let got = vfs.read_with(root, ino, offset, READ, AccessFlags::NONE)?;
+        if got.is_empty() {
+            return Err(too_short());
+        }
+        offset = offset.saturating_add(got.len() as u64);
+    }
+    Ok(())
+}
+
+fn too_short() -> Error {
+    Error::new(ErrorKind::Corrupt, "the data is shorter than the file")
 }
 
 fn damaged(report: &mut VerifyReport, path: &str, e: &Error) {

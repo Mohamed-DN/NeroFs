@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
-//! Encoded file manifests in the rows `M ‖ ino ‖ offset`: one row, or for a very long manifest several
-//! pieces of [`MAX_PROTECTED_VALUE`] bytes and a rest, each at its offset in the encoded bytes.
+//! Encoded file manifests in the rows `M ‖ ino ‖ offset`: one row, or for a long manifest several
+//! pieces of [`MANIFEST_PIECE`] bytes and a rest, each at its offset in the encoded bytes. Pieces used to
+//! have [`MAX_PROTECTED_VALUE`] bytes, and those of a file stay so until its manifest changes.
 //!
 //! A checkpoint and a restore write all pieces of a file, changed or not. So the rows that a snapshot
 //! preserved of a manifest are all of it, and can be put together without any other row. The one exception:
@@ -18,6 +19,17 @@ use nerofs_core::{Error, ErrorKind, Result};
 use crate::cow::{MAX_PROTECTED_VALUE, for_each_preserved_or_damaged};
 use crate::engine::{Entry, ReadTxn};
 use crate::schema::{PREFIX_MANIFEST, manifest_range, parse_manifest_key};
+
+/// Bytes of a manifest in one row. The metadata engine stores a large row in one run of pages whose
+/// length is a power of two: [`MANIFEST_RUN`] for this and what else is in the page.
+pub const MANIFEST_PIECE: usize = MANIFEST_RUN - 2 * 4096;
+/// See [`MANIFEST_PIECE`].
+pub const MANIFEST_RUN: usize = 1 << 20;
+
+/// Whether a first row of `len` bytes may be a piece with others after it.
+pub(crate) const fn is_full_piece(len: usize) -> bool {
+    len == MANIFEST_PIECE || len == MAX_PROTECTED_VALUE
+}
 
 /// Rows fetched at once; a piece may have 16 MiB.
 const FETCH_ROWS: usize = 4;
@@ -172,7 +184,7 @@ where
                 f(epoch, Some(ino), Err(e))?;
                 Pieces::Damaged
             }
-            (None, Ok(Some(piece))) if offset == 0 && piece.len() == MAX_PROTECTED_VALUE => {
+            (None, Ok(Some(piece))) if offset == 0 && is_full_piece(piece.len()) => {
                 Pieces::Open(piece.to_vec())
             }
             (None, Ok(manifest)) if offset == 0 => {
@@ -212,7 +224,7 @@ mod tests {
     use crate::schema::manifest_key;
     use crate::snapshot::{SnapshotState, preserved_key};
 
-    const FULL: usize = MAX_PROTECTED_VALUE;
+    const FULL: usize = MANIFEST_PIECE;
 
     fn ino(n: u64) -> InodeId {
         InodeId::new(n).unwrap()
@@ -404,6 +416,37 @@ mod tests {
         assert_eq!(preserved(&w), old(2));
         assert!(w.cleanup(2, 9).unwrap().finished);
         assert_eq!(preserved(&w), old(1));
+    }
+
+    /// The snapshot has pieces of the old size, and the manifest is written anew in smaller ones.
+    #[test]
+    fn a_change_of_the_piece_size_keeps_manifests_whole() {
+        use SnapshotState::Live;
+        const OLD: usize = MAX_PROTECTED_VALUE;
+        let bytes = |b: u8| vec![b; OLD + 3];
+        let write = |w: &mut CowTxn<_>, all: &[u8], size: usize| {
+            for (n, piece) in all.chunks(size).enumerate() {
+                put(w, 5, n * size, piece);
+            }
+        };
+        let engine = MemEngine::new();
+        let mut w = CowTxn::new(engine.write().unwrap(), SnapshotSet::default());
+        write(&mut w, &bytes(1), OLD);
+        w.set_snapshots(set(&[(1, Live)]));
+        write(&mut w, &bytes(2), FULL);
+        w.delete(&manifest_key(ino(5), OLD as u64)).unwrap();
+        let old = (1, 5, Some((1, 1, OLD + 3)));
+        assert_eq!(preserved(&w), [old]);
+        assert_eq!(read_manifest(&w, ino(5)).unwrap(), Some(bytes(2)));
+
+        // Back, while a newer snapshot keeps the small pieces.
+        w.set_snapshots(set(&[(1, Live), (2, Live)]));
+        let mut cursor = RestoreCursor::default();
+        while cursor != RestoreCursor::Done {
+            cursor = restore_step(&mut w, 1, &cursor, 1).unwrap();
+        }
+        assert_eq!(preserved(&w), [old, (2, 5, Some((2, 2, OLD + 3)))]);
+        assert_eq!(read_manifest(&w, ino(5)).unwrap(), Some(bytes(1)));
     }
 
     /// One that cannot be read is reported, and those after it still come.

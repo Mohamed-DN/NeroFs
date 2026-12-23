@@ -197,11 +197,13 @@ impl AlertCode {
             Self::BackupIncomplete => (
                 "the newest backup could not save it",
                 "Keep the older backups, which hold it. This says why it was left out: \
-                 journalctl -u nerofs-backup",
+                 journalctl -u nerofs-backup. It cannot save a dataset that is encrypted, in object mode or \
+                 copied to S3: docs/USER_GUIDE.md, section 13.4",
             ),
             Self::BackupUnknown => (
                 "the server knows of no backup of it",
-                "Turn on the backup of every night: docs/OPERATIONS.md, section 6. If you save this dataset in \
+                "Turn on the backup of every night: docs/OPERATIONS.md, section 6. It cannot save a dataset that is \
+                 encrypted, in object mode or copied to S3: section 13.4 of docs/USER_GUIDE.md. If you save this dataset in \
                  another way, there is nothing to do.",
             ),
         }
