@@ -293,6 +293,7 @@ mod sim {
     use nerofs_core::{Error, ErrorKind, Result};
 
     use super::{ObjectMeta, PutOpts, PutReceipt, RemoteCaps, RemoteHealth, RemoteStore};
+    use crate::object::damage::RawDamage;
 
     /// Fault injection modes for [`SimRemote`] (`T-C5`, `TM-RP-02`).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,6 +430,22 @@ mod sim {
         pub fn queue_head_fault(&self, fault: RemoteFault) -> Result<()> {
             self.lock()?.head_faults.push_back(fault);
             Ok(())
+        }
+
+        /// Applies `damage` to the latest stored version of `key` without changing its ETag, and
+        /// returns whether it changed (`T-K1`).
+        ///
+        /// # Errors
+        ///
+        /// `NotFound` if key missing.
+        pub fn inject(&self, key: &str, damage: &RawDamage) -> Result<bool> {
+            let mut s = self.lock()?;
+            let ver = s
+                .objects
+                .get_mut(key)
+                .and_then(|v| v.last_mut())
+                .ok_or_else(|| Error::new(ErrorKind::NotFound, "sim remote key missing"))?;
+            Ok(damage.apply(&mut ver.bytes))
         }
 
         /// Flips bits inside the latest stored version of `key` (`T-K1`).

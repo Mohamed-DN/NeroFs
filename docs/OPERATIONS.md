@@ -268,6 +268,10 @@ To repair it:
    exception is `nfs-handle-keys`, section 7).
 3. Check that every disk of the dataset is mounted (section 5.2) and has free space (section 5.3). If one was
    not, mount it and go on with step 5.
+   If a disk had write errors and works again, check its file system before it is mounted again, or let the start of the
+   machine do it. For ext4 that is `sudo e2fsck -p /dev/...` on the unmounted disk. If it refuses with "needs_recovery flag
+   is clear, but journal has data", run `sudo e2fsck -f /dev/...` and answer yes to "Run journal anyway". A mount without
+   this check throws that journal away, and with it changes that the disk had already confirmed.
 4. If the disks are fine, move the journal, metadata and data directories of the dataset away **together** and
    restore a backup (section 7). Keep the old ones until you have what you need: files in the data directory
    may still be whole, although their names are lost.
@@ -454,6 +458,23 @@ converter.
   even if it seems to start. Go back by restoring the backup taken before the upgrade.
 
 The policy after the first release is not decided yet; it will be written here before that release.
+
+**Update if your data is on ext4 (fixed on 23 December 2026).** Builds made before commit `7f405d0` have a fault that
+needs three things together: files stored in native mode (the default), a data disk with ext4, and a write error on
+that disk followed by a restart of NeroFS. A part of a file written at that moment could then show what the disk held
+there before, such as a piece of a deleted file, to anybody who may read that file. We found it with a test that
+makes disks fail; we know of no case in use. XFS did not show it in the same test. We have not
+tested other file systems.
+
+- Stop the service cleanly, update, and start it again. Without a disk error in the past there is nothing else to
+  do. A clean stop matters because the journal of an older build does not hold what a full repair needs. The
+  restart in the steps below is a clean stop too.
+- If the data disk had write errors before the update, compare the files written around that time with a backup.
+  Updating does not correct files that are already wrong.
+- Do not go back to an older build with this dataset, which is not supported anyway (above). Restore the backup from
+  before the update instead. An older build may refuse the journal.
+- What remains: after such an error, a read can show old contents for a short time, until the error is noticed at the next
+  checkpoint (30 seconds by default) and the dataset stops.
 
 To upgrade:
 

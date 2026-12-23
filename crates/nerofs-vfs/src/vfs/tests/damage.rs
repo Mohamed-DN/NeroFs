@@ -1474,3 +1474,63 @@ fn a_damaged_cookie_row_refuses_the_operation_and_not_the_dataset() {
         }
     }
 }
+
+/// Without its manifest a file can only be removed. An edit is refused before it is logged, or it
+/// would stop the applier and then every reopen.
+#[test]
+fn a_file_without_its_manifest_refuses_edits_and_can_be_removed() {
+    for encrypted in [false, true] {
+        for edit in [Edit::Overwrite, Edit::Truncate, Edit::Punch] {
+            let ctx = format!("{edit:?}, encrypted={encrypted}");
+            let s = Stack::new(encrypted, false);
+            let v = s.open().unwrap();
+            let f = add_file(&v, b"file", 1, VICTIM_LEN);
+            v.close().unwrap();
+            let range = (
+                Bound::Included(&[PREFIX_MANIFEST][..]),
+                Bound::Excluded(&[PREFIX_MANIFEST + 1][..]),
+            );
+            let rows = s.engine.read().unwrap();
+            let rows = rows.range(range.0, range.1, usize::MAX).unwrap();
+            assert_eq!(rows.len(), 1, "{ctx}");
+            let mut w = s.engine.write().unwrap();
+            w.delete(&rows[0].0).unwrap();
+            w.commit(Commit::Checkpoint).unwrap();
+
+            let v = s.open().unwrap();
+            let refused = match edit {
+                Edit::Overwrite => v
+                    .write(&root(), f, 100, &[2; 50], Durability::LocalDurable)
+                    .map(drop),
+                Edit::Truncate => v
+                    .setattr(
+                        &root(),
+                        f,
+                        SetAttr {
+                            size: Some(400),
+                            ..SetAttr::default()
+                        },
+                    )
+                    .map(drop),
+                Edit::Punch => v.punch_hole(&root(), f, 100, 50).map(drop),
+            };
+            assert_eq!(refused.unwrap_err().kind(), ErrorKind::Corrupt, "{ctx}");
+            // A file whose creation is not applied yet has no data either, and must not be refused.
+            let good = v.create(&root(), ROOT, b"good", 0o644).unwrap().ino;
+            v.write(&root(), good, 0, &[3; 100], Durability::LocalDurable)
+                .unwrap();
+            flush(&v).unwrap();
+            drop(v);
+
+            let v = s.open().unwrap();
+            v.unlink(&root(), ROOT, b"file").unwrap();
+            flush(&v).unwrap();
+            assert!(v.failures().is_empty(), "{ctx}");
+            v.run_gc(&eager_gc()).unwrap();
+            v.close().unwrap();
+            let v = s.open().unwrap();
+            assert_eq!(v.read(&root(), good, 0, 100).unwrap(), [3; 100], "{ctx}");
+            v.close().unwrap();
+        }
+    }
+}
