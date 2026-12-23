@@ -421,7 +421,7 @@ fn a_spare_pack_stays_with_the_only_good_copy_of_a_revived_chunk() {
         .data
         .stage_compacted_local_pack(&packs, &live)
         .unwrap()
-        .copy
+        .compacted
         .unwrap();
     drop(v);
     s.crash(true, &mut SeededRng::new(1));

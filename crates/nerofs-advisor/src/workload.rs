@@ -16,7 +16,6 @@
 //! - `cached-mixed`: one write in 64 and the cache is kept, so the random threads run flat out
 //!   from memory. This is a CPU stress variant, used to show the CPU rules.
 
-use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -91,6 +90,8 @@ pub struct StoreWorkload {
 const MAX_REGION: u64 = 16 << 20;
 /// Smallest random file worth running.
 const MIN_REGION: u64 = 1 << 20;
+/// The file of the random reads and writes.
+const RANDOM_FILE: &str = "workload-random.dat";
 
 struct Counters {
     started: Instant,
@@ -198,10 +199,7 @@ fn prepare(dir: &ScratchDir) -> Result<u64> {
     if region < MIN_REGION || !dir.budget().try_reserve(region) {
         return Ok(0);
     }
-    let file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(dir.path().join("workload-random.dat"))?;
+    let file = dir.create_file(RANDOM_FILE)?;
     let mut rng = XorShift::new(0xDA7A);
     let mut chunk = vec![0u8; 1 << 20];
     for i in 0..(region / MIN_REGION) {
@@ -213,11 +211,7 @@ fn prepare(dir: &ScratchDir) -> Result<u64> {
 }
 
 fn journal_thread(dir: &ScratchDir, c: &Counters, stop: &AtomicBool) {
-    let Ok(file) = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(dir.path().join("workload-journal.log"))
-    else {
+    let Ok(file) = dir.create_file("workload-journal.log") else {
         return;
     };
     let mut block = vec![0u8; usize::try_from(BLOCK_BYTES).unwrap_or(4096)];
@@ -247,11 +241,7 @@ fn random_thread(
     c: &Counters,
     stop: &AtomicBool,
 ) {
-    let Ok(file) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(dir.path().join("workload-random.dat"))
-    else {
+    let Ok(file) = dir.open_file(RANDOM_FILE) else {
         return;
     };
     let blocks = region / BLOCK_BYTES;

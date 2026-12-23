@@ -21,9 +21,9 @@ use nerofs_core::config::{
     Config, LogConfig, LogFormat, MAX_CONFIG_BYTES, ProfileConfig, Protocol,
 };
 use nerofs_server::{
-    AdminChannel, DRAIN_TIMEOUT, HandlerRegistry, MetricsHandler, NfsStack, OpenDataset, Server,
-    ServerOptions, StorageServices, check_datasets, generate_kek_file, harden_process, log_filter,
-    semantic_profile, verify_copies,
+    AdminChannel, Alerts, DRAIN_TIMEOUT, HandlerRegistry, MetricsHandler, NfsStack, OpenDataset,
+    Server, ServerOptions, StorageServices, check_datasets, generate_kek_file, harden_process,
+    log_filter, semantic_profile, verify_copies,
 };
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 use nerofs_vfs::data_native::MAX_DIRTY_FILES;
@@ -232,6 +232,13 @@ async fn serve_async(config: Config) -> Result<(), String> {
     }
     stack.publish_ports(&server.local_addrs());
     metrics.publish_gate_stats(server.stats());
+    // systemd names the directory; started by hand, the list is not kept over a restart.
+    let state_dir = std::env::var_os("STATE_DIRECTORY").and_then(|v| Alerts::state_dir(&v));
+    let alerts = Alerts::start(&config, &stack, state_dir.as_deref())
+        .inspect_err(|e| tracing::error!(error = %e, "cannot watch for alerts"))
+        .ok();
+    // Without the thread the metrics say that nobody looks.
+    metrics.publish_alerts(alerts.as_ref().map(Alerts::open).unwrap_or_default());
     let handle = server.shutdown_handle();
     let stop = async move {
         signal.await;
@@ -244,6 +251,7 @@ async fn serve_async(config: Config) -> Result<(), String> {
     let (report, ()) = tokio::join!(server.run(), stop);
     // The handlers hold the datasets: release them, then close (journal sync, apply, checkpoint).
     drop(handlers);
+    drop(alerts);
     let closed = stack.close();
     tracing::info!(aborted = report.aborted, "nerofs-server stopped");
     closed.map_err(|e| format!("shutdown: {e}"))

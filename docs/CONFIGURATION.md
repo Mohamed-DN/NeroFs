@@ -106,7 +106,7 @@ A prefix needs its length, must have no host bits set (`192.0.2.5/24` is an erro
 suggests `192.0.2.0/24`), may not carry an IPv6 zone id, and may not be an IPv4-mapped IPv6
 network (write the IPv4 network). The same network twice in one zone is accepted; the same network
 (equal prefix length) in two different zones is refused as ambiguous. A trusted zone may not contain
-a `/0` prefix, or any prefix that overlaps the link-local ranges `fe80::/10` and `169.254.0.0/16` (self-assigned addresses; the arrival interface is not part of the match, so on a host with several networks any on-link neighbour could join). An untrusted zone may list them.
+a `/0` prefix, or any prefix that overlaps the link-local ranges `fe80::/10` and `169.254.0.0/16` (self-assigned addresses; the arrival interface is not part of the match, so on a host with several networks any on-link neighbour could join), and all trusted zones together may not contain half of the IPv4 or of the IPv6 addresses or more. An untrusted zone may list them.
 
 ### `[[listener]]` (repeatable, at most 32)
 
@@ -117,11 +117,13 @@ a `/0` prefix, or any prefix that overlaps the link-local ranges `fe80::/10` and
 | `address` | IP address | required | Address to bind. There is no default: `0.0.0.0` and `::` are explicit choices (every peer is classified on every address) |
 | `port` | integer 0-65535 | required | TCP port; `0` lets the OS choose (logged) |
 | `zones` | array of zone names | required | 1 to 64 zones whose peers may connect; every name must be a `[[zone]]`; every protocol so far needs every named zone to be `trusted` |
-| `max_connections` | integer ≥ 1 | `256` | Most simultaneous connections on this listener |
+| `max_connections` | integer 1-65536 | `256` | Most simultaneous connections on this listener |
 | `max_connections_per_peer` | integer ≥ 1, ≤ `max_connections` | `16` | Most simultaneous connections from one peer address on this listener |
 | `pre_auth_idle_timeout_secs` | integer 1-3600 | `30` | A connection that stays silent this long, or that a peer stops reading from, before its protocol has authenticated it is closed; once it fires, the connection stays failed |
 
-Two listeners may not use the same address and non-zero port. Only connections that passed the gate
+Two listeners may not use the same address and non-zero port, nor may one use `0.0.0.0` (or `::`) and the other an address of that
+family with the same port. `::` together with an IPv4 address is not refused by `check`: whether the system allows it
+depends on `net.ipv6.bindv6only`, and if it does not, the start fails. Only connections that passed the gate
 count against the limits, so a denied peer never uses a slot. The three limits are starting values
 (`(tune)`, `MINI-BETA.md` T-L6). The idle timeout stops silent connections and peers that stop reading (reads and writes are both timed until the protocol marks the connection authenticated; the protocol must keep its own write deadline afterwards); a client that sends one
 byte per interval is bounded by the protocol parser's own request limits (MB-2).
@@ -149,8 +151,8 @@ machine prefer a tunnel or a local agent to `allow_remote = true`.
 A dataset turns read-only when its journal, data directory or metadata engine fails or an internal check does,
 and stays so until the server restarts (`read_only_format` is different: the dataset needs a newer
 server). The failure shows here as soon as the server itself has noticed it. The endpoint does no disk I/O of its
-own, so it cannot report a disk that broke while nothing uses it, nor one that hangs without returning an
-error; a sign of the latter is `last_lsn` staying above a `durable_lsn` that no longer moves. While
+own, so it cannot report a disk that broke while nothing uses it. A disk that hangs without returning an error
+does not make the dataset read-only; `nerofs_alert_open` shows it as `disk-hangs` once something has waited for two minutes. While
 the server stops, new connections are refused. A dataset that
 does not open at the start is not served, while the others are ([what to do](OPERATIONS.md)): it shows here as `not open`
 until a restart opens it, and the log gives its name and the reason. If no dataset opens the server does not start,
@@ -160,6 +162,8 @@ so then nothing answers: alert on that too.
 |---|---|---|
 | `nerofs_dataset_writable` | `dataset` | 1 while the dataset accepts writes, else 0. **Alert on 0** |
 | `nerofs_datasets_not_open` | | Datasets that did not open at the start, also those whose id cannot be read. **Alert above 0** |
+| `nerofs_alert_open` | `dataset`, `code`, `severity` | 1 for each thing that needs you now, absent when it is over: the codes below. **Alert on any** |
+| `nerofs_alert_last_look_timestamp_seconds` | | When the server last looked for alerts, 0 if never. **Alert when it is older than 5 minutes**: then an empty list means nothing |
 | `nerofs_dataset_failure` | `dataset`, `cause` | 1 for each cause: `journal`, `data_plane`, `engine`, `precondition`, `read_only_format` |
 | `nerofs_dataset_refuses_new_files` | `dataset` | 1 while nothing new can be created, because the data directory holds files that the metadata does not know and a new file would replace one ([what to do](OPERATIONS.md)). Noticed at the first new entry that needs a new block of ids. **Alert above 0** |
 | `nerofs_dataset_journal_last_lsn`, `nerofs_dataset_journal_durable_lsn` | `dataset` | Last journal record, and the last one known to be on stable storage |
@@ -182,9 +186,30 @@ release. A Prometheus rule for the cases that matter (use your own job name):
   expr: nerofs_datasets_not_open > 0
 - alert: NeroFSRefusesNewFiles
   expr: nerofs_dataset_refuses_new_files > 0
+- alert: NeroFSNeedsYou
+  expr: nerofs_alert_open > 0
+- alert: NeroFSNobodyLooks
+  expr: time() - nerofs_alert_last_look_timestamp_seconds > 300
+  for: 1m
 - alert: NeroFSDown
   expr: up{job="nerofs"} == 0
 ```
+
+The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is over`) with the name of the dataset.
+
+| Code | Meaning |
+|---|---|
+| `dataset-closed` | It did not open at the start while another one did; if none opens, the server does not start ([what to do](OPERATIONS.md)) |
+| `dataset-read-only` | Its journal, data or metadata failed; `nerofs_dataset_failure` says which |
+| `dataset-newer-format` | Only a newer server can change it |
+| `new-files-refused` | As `nerofs_dataset_refuses_new_files` |
+| `disk-hangs` | Writing or a question about free space has waited two minutes for a disk, which hangs or is extremely slow. A hanging read alone is not noticed |
+| `disk-full` | A disk of the dataset has less than 2 % or 1 GiB free, whichever is less, or room for less than 1 % of its files, or so little of either that the server is about to refuse writes |
+| `disk-low` | Less than 10 % or 20 GiB, whichever is less; not shown while `disk-full` is |
+
+The list is looked at every 15 seconds. The space alerts and `disk-hangs` stay for 5 minutes after the trouble is over, so that a disk
+around the limit does not report again and again. Under systemd the open alerts are kept in `/var/lib/nerofs/state/alerts.json`
+(with the names of the datasets, mode 600), so a restart does not report them as new. That file can be deleted at any time.
 
 ### `[[dataset]]` (repeatable, at most 64)
 
@@ -194,8 +219,8 @@ release. A Prometheus rule for the cases that matter (use your own job name):
 | `journal_dir` | absolute path | required | Journal directory (`DEPLOYMENT_ARCHITECTURE.md` §2.1) |
 | `metadata_dir` | absolute path | required | Metadata directory |
 | `data_dir` | absolute path | required | Data directory |
-| `root_uid` | integer ≥ 0 | `0` | Owner uid applied once when the dataset is created; ignored afterwards (warned on mismatch, R-MB2-45) |
-| `root_gid` | integer ≥ 0 | `0` | Owner gid applied once when the dataset is created; ignored afterwards (warned on mismatch, R-MB2-45) |
+| `root_uid` | integer 0-4294967294 | `0` | Owner uid applied once when the dataset is created; ignored afterwards (warned on mismatch, R-MB2-45) |
+| `root_gid` | integer 0-4294967294 | `0` | Owner gid applied once when the dataset is created; ignored afterwards (warned on mismatch, R-MB2-45) |
 | `root_mode` | octal string | `"0755"` | 3 or 4 octal digits (permission bits only, `0000`–`0777`) applied once when the dataset is created; ignored afterwards (R-MB2-45) |
 | `profile` | `posix`, `windows`, `mixed` | `posix` | File name rules ("Changing the profile" below). Applies to both modes. Changed later only with `switch-profile`; a value that does not match the dataset stops the start |
 | `mode` | `native`, `object` | `native` | How file data is stored. `native`: one host file per file. `object`: verified chunks in pack files, needed for encryption and S3 (**Experimental**). Fixed when the dataset is created |
@@ -422,6 +447,13 @@ only path it can use, and a sub-directory mount is refused.
 | `require_reserved_port` | boolean | `true` | Refuse mounts and requests from source ports of 1024 and above. On a client only root can use a lower port, so an ordinary user there cannot open a connection of their own and claim another uid. Linux mounts use a reserved port by default, macOS with `resvport`. Set it to `false` only for clients that cannot, such as user-space clients or clients behind a NAT that changes ports |
 | `anon_uid` | integer 1 or more | `65534` | uid of the anonymous principal (AUTH_NULL, squashed root); 0 is refused: the anonymous principal is never root |
 | `anon_gid` | integer 1 or more | `65534` | gid of the anonymous principal; 0 is refused |
+
+The export's `path` must exist when a client mounts it; otherwise the mount is refused. `check` can only tell for a dataset that does
+not exist yet: it then prints a note for every path but `/`. It does not open existing datasets.
+
+An export limits where clients can go by name, not what a handle is good for. **Moving a directory out of an export does not take it
+away from clients that had it open**: they keep using it, and what is added to it later, with the rights of their uid. To
+take access away, change owner or permissions of the files, or rename the export and restart, which makes all its handles stale.
 
 `protocol = "rpcbind"` (a `[[listener]]` protocol, trusted zones only) serves a minimal rpcbind
 (v2 GETPORT, v3 and v4 GETADDR) that tells a client the port of the `nfs` listener bound to its zone;

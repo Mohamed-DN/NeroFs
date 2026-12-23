@@ -16,6 +16,8 @@ test-util = ["nerofs-core/test-util"]
 [dependencies]
 # Internal edges follow ARCHITECTURE.md §6 and are added when code first uses them.
 nerofs-core = { path = "../nerofs-core" }
+# Running segment digests for scrub (WP-2.5b §6.3). Same requirement as nerofs-core.
+blake3 = "1.8.3"
 # Pre-1.0 crates are pinned with `=` (RUST_TECHNOLOGY_EVALUATION.md).
 crc32c = "=0.6.9"
 

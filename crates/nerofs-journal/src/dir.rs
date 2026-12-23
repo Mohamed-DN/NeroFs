@@ -17,6 +17,30 @@
 use nerofs_core::Result;
 use nerofs_core::space::HostRoom;
 
+/// Where the bytes of a [`JournalDir::read_medium`] came from, weakest first. A report must state
+/// it: only the last two say something about the medium (WP-2.5b §6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReadSource {
+    /// An ordinary read; the page cache may have answered it.
+    PageCache,
+    /// The range was dropped from the page cache first. This is advice: the kernel keeps dirty
+    /// pages, and pages in use elsewhere. The drive's own cache is out of reach.
+    CacheDropAdvised,
+    /// The medium itself (the simulator).
+    Medium,
+}
+
+/// Bytes read for verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediumRead {
+    /// The bytes at the requested offset; shorter than asked only where the file ends.
+    pub bytes: Vec<u8>,
+    /// Size of the file at the time of the read.
+    pub file_len: u64,
+    /// How the read was served.
+    pub source: ReadSource,
+}
+
 /// A directory holding one journal's segment files.
 pub trait JournalDir: Send + Sync {
     /// File handle type.
@@ -56,6 +80,25 @@ pub trait JournalDir: Send + Sync {
     ///
     /// I/O errors.
     fn sync_dir(&self) -> Result<()>;
+
+    /// Reads up to `len` bytes of `name` at `offset` for verification, past the page cache where
+    /// the backend can. The default is an ordinary read of the whole file.
+    ///
+    /// # Errors
+    ///
+    /// [`nerofs_core::ErrorKind::NotFound`] when the name is missing,
+    /// [`nerofs_core::ErrorKind::Io`] when the medium cannot be read; any other kind means that
+    /// nothing was learned about the medium.
+    fn read_medium(&self, name: &str, offset: u64, len: usize) -> Result<MediumRead> {
+        let all = self.open(name)?.read_all()?;
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(all.len());
+        let end = start.saturating_add(len).min(all.len());
+        Ok(MediumRead {
+            bytes: all.get(start..end).unwrap_or_default().to_vec(),
+            file_len: u64::try_from(all.len()).unwrap_or(u64::MAX),
+            source: ReadSource::PageCache,
+        })
+    }
 
     /// Room on the host file system under the directory; `None` if there is no host.
     ///
@@ -148,12 +191,52 @@ mod fs {
 
     use nerofs_core::{Error, ErrorKind, Result};
 
-    use super::{JournalDir, JournalFile, SyncHandle};
+    use super::{JournalDir, JournalFile, MediumRead, ReadSource, SyncHandle};
+
+    /// `EIO`, the same number on every Unix.
+    const EIO: i32 = 5;
+    /// Cache drops are widened to this, the largest page size of the supported machines: the
+    /// kernel keeps pages that a range covers only partly.
+    #[cfg(target_os = "linux")]
+    const DROP_ALIGN: u64 = 64 * 1024;
     #[cfg(target_os = "linux")]
     use nerofs_core::space::HostRoom;
 
     fn io(context: &str, path: &Path, e: std::io::Error) -> Error {
         Error::new(ErrorKind::Io, format!("{context} {}", path.display())).with_source(e)
+    }
+
+    /// An error of a verification read: only a missing name and `EIO` say something about the
+    /// segment. The rest (`EMFILE`, a file that shrank during the read) does not.
+    fn medium_error(context: &str, path: &Path, e: std::io::Error) -> Error {
+        let kind = if e.kind() == std::io::ErrorKind::NotFound {
+            ErrorKind::NotFound
+        } else if e.raw_os_error() == Some(EIO) {
+            ErrorKind::Io
+        } else {
+            ErrorKind::Unavailable
+        };
+        Error::new(kind, format!("{context} {}", path.display())).with_source(e)
+    }
+
+    /// Asks the kernel to drop `[offset, offset + len)` of `file` from the page cache.
+    #[cfg(target_os = "linux")]
+    fn drop_cached(file: &File, offset: u64, len: u64) -> ReadSource {
+        let start = offset - offset % DROP_ALIGN;
+        let end = offset
+            .saturating_add(len)
+            .checked_next_multiple_of(DROP_ALIGN)
+            .unwrap_or(u64::MAX);
+        let range = std::num::NonZeroU64::new(end - start);
+        match rustix::fs::fadvise(file, start, range, rustix::fs::Advice::DontNeed) {
+            Ok(()) => ReadSource::CacheDropAdvised,
+            Err(_) => ReadSource::PageCache,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn drop_cached(_file: &File, _offset: u64, _len: u64) -> ReadSource {
+        ReadSource::PageCache
     }
 
     // R-1.8-5: a sync is issued once and its error is final. std's `File::sync_data` and
@@ -302,6 +385,29 @@ mod fs {
                 .map_err(|e| io("cannot sync directory", &self.root, e))
         }
 
+        /// Uses a read-only descriptor of its own. It never syncs, so it cannot consume a
+        /// writeback error that a journal descriptor must see (R-1.8-5).
+        fn read_medium(&self, name: &str, offset: u64, len: usize) -> Result<MediumRead> {
+            let path = self.path(name)?;
+            let file = File::open(&path).map_err(|e| medium_error("cannot open", &path, e))?;
+            let file_len = file
+                .metadata()
+                .map_err(|e| medium_error("cannot stat", &path, e))?
+                .len();
+            let want = usize::try_from(file_len.saturating_sub(offset))
+                .unwrap_or(usize::MAX)
+                .min(len);
+            let source = drop_cached(&file, offset, u64::try_from(want).unwrap_or(u64::MAX));
+            let mut bytes = vec![0u8; want];
+            file.read_exact_at(&mut bytes, offset)
+                .map_err(|e| medium_error("cannot read", &path, e))?;
+            Ok(MediumRead {
+                bytes,
+                file_len,
+                source,
+            })
+        }
+
         #[cfg(target_os = "linux")]
         fn host_room(&self) -> Result<Option<HostRoom>> {
             use std::os::unix::fs::MetadataExt;
@@ -396,8 +502,30 @@ mod fs {
 
     #[cfg(test)]
     mod tests {
-        use super::super::{JournalDir, JournalFile};
+        use super::super::{JournalDir, JournalFile, ReadSource};
         use super::FsDir;
+        use nerofs_core::ErrorKind;
+
+        #[test]
+        fn read_medium_returns_ranges_and_classifies_errors() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = FsDir::new(tmp.path()).unwrap();
+            let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+            let mut f = dir.create_new("a").unwrap();
+            f.write_at(0, &body).unwrap();
+            f.sync_data().unwrap();
+            let r = dir.read_medium("a", 70_000, 5000).unwrap();
+            assert_eq!(r.bytes, body[70_000..75_000]);
+            assert_eq!(r.file_len, 200_000);
+            if cfg!(target_os = "linux") {
+                assert_eq!(r.source, ReadSource::CacheDropAdvised);
+            }
+            let r = dir.read_medium("a", 199_990, 5000).unwrap();
+            assert_eq!(r.bytes, body[199_990..]);
+            assert!(dir.read_medium("a", 300_000, 1).unwrap().bytes.is_empty());
+            let e = dir.read_medium("b", 0, 1).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+        }
 
         #[test]
         fn create_write_read_truncate_remove() {

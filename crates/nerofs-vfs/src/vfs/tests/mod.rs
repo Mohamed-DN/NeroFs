@@ -23,6 +23,7 @@ mod damage;
 mod gc;
 mod large_manifests;
 mod mb3;
+mod metadata_damage;
 mod new_blocks;
 mod object;
 mod object_crash;
@@ -31,6 +32,7 @@ mod prop;
 mod real;
 mod remote;
 mod schedule;
+mod scrub;
 mod sim_keys;
 mod tiers;
 mod unit;
@@ -247,11 +249,12 @@ pub(super) fn acks_durably(call: &Call, outcome: &Outcome) -> bool {
         | Op::CreateExcl { .. }
         | Op::Symlink { .. }
         | Op::Link { .. }
-        | Op::Setattr { .. }
         | Op::Unlink { .. }
         | Op::Rmdir { .. }
         | Op::Rename { .. }
         | Op::Sync => true,
+        // Setting nothing changes nothing, so it syncs nothing.
+        Op::Setattr { set, .. } => *set != crate::model::SetAttr::default(),
         Op::Write { class, .. } => *class == nerofs_core::durability::Durability::LocalDurable,
         Op::Lookup { .. }
         | Op::Getattr { .. }

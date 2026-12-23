@@ -591,3 +591,196 @@ fn multi_pack_partial_drain_failure_never_drops_first_pack() {
     assert_eq!(v2.read(&root(), f2, 0, d2.len() as u32).unwrap(), d2);
     v2.close().unwrap();
 }
+
+/// An empty write that asks for `remote-durable` drains what came before it, and does not claim the
+/// class when the drain fails.
+#[test]
+fn an_empty_remote_durable_write_drains_first() {
+    let s = RemoteStack::new(1 << 20, RemoteTierConfig::default());
+    let (v, _bridge, _data) = s.open_with_bridge(None).unwrap();
+    let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
+    let remote_durable = || v.write(&root(), f, 0, b"", Durability::RemoteDurable);
+    for data in [&[0x11; 5000][..], &[0x22; 5000]] {
+        v.write(&root(), f, 0, data, Durability::Volatile).unwrap();
+        let wrote = v.last_lsn();
+        assert!(v.drained_lsn().unwrap() < wrote);
+        let reply = remote_durable().unwrap();
+        assert_eq!(
+            (reply.written, reply.durability),
+            (0, Durability::RemoteDurable)
+        );
+        assert!(v.drained_lsn().unwrap() >= wrote);
+    }
+    v.write(&root(), f, 0, &[0x33; 5000], Durability::Volatile)
+        .unwrap();
+    let wrote = v.last_lsn();
+    for _ in 0..64 {
+        s.remote.queue_put_fault(RemoteFault::Timeout).unwrap();
+    }
+    assert!(remote_durable().is_err());
+    assert!(v.drained_lsn().unwrap() < wrote);
+}
+
+fn instant_retry() -> RemoteTierConfig {
+    RemoteTierConfig {
+        cache_bytes: 0,
+        offline_cooldown: Duration::ZERO,
+        ..RemoteTierConfig::default()
+    }
+}
+
+/// Writes `len` pseudo-random bytes into a new file and seals them.
+fn add_noise(v: &RemoteVfs, name: &[u8], seed: u64, len: usize) -> (InodeId, Vec<u8>) {
+    let f = v.create(&root(), ROOT, name, 0o644).unwrap().ino;
+    let mut data = vec![0u8; len];
+    SeededRng::new(seed).fill_bytes(&mut data).unwrap();
+    v.write(&root(), f, 0, &data, Durability::LocalDurable)
+        .unwrap();
+    seal(v);
+    (f, data)
+}
+
+fn seal(v: &RemoteVfs) {
+    v.sync().unwrap();
+    v.apply_pending().unwrap();
+    v.checkpoint().unwrap();
+}
+
+/// Objects under the `count` ids that the next packs would get, as crashed uploads leave them.
+fn occupy_next_ids(s: &RemoteStack, count: u64) {
+    let last = s.pack_backend.list_packs().unwrap().pop().unwrap();
+    for id in last + 1..=last + count {
+        let put = PutOpts {
+            if_not_exists: true,
+        };
+        s.remote
+            .put_object(&remote_object_key(DATASET, id), b"left over", put)
+            .unwrap();
+    }
+}
+
+fn eager_gc() -> GcPolicy {
+    GcPolicy {
+        grace_period: Duration::ZERO,
+        ..GcPolicy::default()
+    }
+}
+
+/// Finding N-2: what a drain verified before an outage is recorded, durably and before it is used,
+/// but `W` does not move.
+#[test]
+fn drain_that_is_interrupted_records_what_it_uploaded() {
+    let mut s = RemoteStack::new(16 << 20, instant_retry());
+    let (v, bridge, _d) = s.open_with_bridge(None).unwrap();
+    let files: Vec<_> = (0..3u64)
+        .map(|i| add_noise(&v, format!("f{i}").as_bytes(), i, 900))
+        .collect();
+    let before = v.drained_lsn().unwrap();
+    // Only the HEAD of the second pack fails; a HEAD ignores faults meant for other calls.
+    s.remote.queue_head_fault(RemoteFault::LostAck).unwrap();
+    s.remote.queue_head_fault(RemoteFault::Timeout).unwrap();
+    assert_eq!(v.drain_remote().unwrap_err().kind(), ErrorKind::Unavailable);
+    let recorded = bridge.catalog().pack_ids().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(v.drained_lsn().unwrap(), before, "W must not move");
+    assert!(v.failures().is_empty());
+    drop(v);
+
+    s.crash_power_loss();
+    let (v, bridge, _d) = s.open_with_bridge(None).unwrap();
+    assert_eq!(bridge.catalog().pack_ids().unwrap(), recorded, "durable");
+    assert_eq!(v.drained_lsn().unwrap(), before);
+    assert!(v.drain_remote().unwrap() > before);
+    drop(v);
+    s.wipe_local_packs();
+    let (v, _b, _d) = s.open_with_bridge(None).unwrap();
+    for (f, want) in files {
+        assert_eq!(v.read(&root(), f, 0, 900).unwrap(), want);
+    }
+    v.close().unwrap();
+}
+
+/// Finding N-1: the id of the compacted pack is taken by an object the catalog does not know.
+#[test]
+fn compaction_takes_a_free_id_and_gc_reclaims_the_orphans() {
+    let s = RemoteStack::new(16 << 20, instant_retry());
+    let (v, _bridge, _d) = s.open_with_bridge(None).unwrap();
+    let a = v.create(&root(), ROOT, b"a", 0o644).unwrap().ino;
+    v.write(&root(), a, 0, &[7; 900], Durability::LocalDurable)
+        .unwrap();
+    add_noise(&v, b"b", 2, 6000);
+    v.drain_remote().unwrap();
+    v.unlink(&root(), ROOT, b"b").unwrap();
+    seal(&v);
+    occupy_next_ids(&s, 9);
+
+    let report = v.run_gc(&eager_gc()).unwrap();
+    assert_eq!(report.compacted_source_packs_removed, 1);
+    assert_eq!(report.remote_orphans_reclaimed, 9);
+    assert_eq!(s.pack_backend.list_packs().unwrap().len(), 1);
+    assert_eq!(s.remote.list_objects("", None, 100).unwrap().len(), 1);
+    s.wipe_local_packs();
+    drop(v);
+    let (v, _b, _d) = s.open_with_bridge(None).unwrap();
+    assert_eq!(v.read(&root(), a, 0, 900).unwrap(), [7; 900]);
+    v.close().unwrap();
+}
+
+/// Finding N-1, second half.
+#[test]
+fn failed_compaction_does_not_stop_orphan_reclaim() {
+    let s = RemoteStack::new(16 << 20, instant_retry());
+    let (v, bridge, _d) = s.open_with_bridge(None).unwrap();
+    let a = v.create(&root(), ROOT, b"a", 0o644).unwrap().ino;
+    v.write(&root(), a, 0, &[7; 900], Durability::LocalDurable)
+        .unwrap();
+    add_noise(&v, b"b", 2, 6000);
+    v.drain_remote().unwrap();
+    v.unlink(&root(), ROOT, b"b").unwrap();
+    seal(&v);
+    let packs = s.pack_backend.list_packs().unwrap();
+    occupy_next_ids(&s, 20);
+    s.remote
+        .delete_raw(&remote_object_key(DATASET, packs[0] + 1))
+        .unwrap();
+    s.remote.queue_put_fault(RemoteFault::Timeout).unwrap();
+
+    assert_eq!(
+        v.run_gc(&eager_gc()).unwrap_err().kind(),
+        ErrorKind::Unavailable,
+        "the failure is still reported"
+    );
+    let local = s.pack_backend.list_packs().unwrap();
+    assert!(
+        local.len() == 1 && local != packs,
+        "the local compaction does not need the store"
+    );
+    assert!(bridge.catalog().contains_pack(packs[0]).unwrap());
+    assert_eq!(s.remote.list_objects("", None, 100).unwrap().len(), 1);
+    assert!(v.failures().is_empty());
+    assert_eq!(v.read(&root(), a, 0, 900).unwrap(), [7; 900]);
+    v.run_gc(&eager_gc()).unwrap();
+    assert!(!bridge.catalog().contains_pack(packs[0]).unwrap());
+    assert_eq!(s.remote.list_objects("", None, 100).unwrap().len(), 1);
+    v.close().unwrap();
+}
+
+/// Finding N-5: an upload whose answer was lost rots before the drain is tried again.
+#[test]
+fn retried_upload_checks_the_whole_object_that_is_there() {
+    let s = RemoteStack::new(16 << 20, instant_retry());
+    let (v, _bridge, _d) = s.open_with_bridge(None).unwrap();
+    let (f, want) = add_noise(&v, b"f", 1, 900);
+    s.remote.queue_put_fault(RemoteFault::LostAck).unwrap();
+    assert_eq!(v.drain_remote().unwrap_err().kind(), ErrorKind::Unavailable);
+    let pack = s.pack_backend.list_packs().unwrap()[0];
+    s.remote
+        .corrupt_current_byte(&remote_object_key(DATASET, pack), 200, 1)
+        .unwrap();
+    v.drain_remote().unwrap();
+    drop(v);
+    s.wipe_local_packs();
+    let (v, _b, _d) = s.open_with_bridge(None).unwrap();
+    assert_eq!(v.read(&root(), f, 0, 900).unwrap(), want);
+    v.close().unwrap();
+}

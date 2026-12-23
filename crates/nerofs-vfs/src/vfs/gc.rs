@@ -27,7 +27,7 @@ use nerofs_storage::object::remote_object::remote_object_key;
 use nerofs_storage::object::remote_tier::RemoteBridge;
 use nerofs_storage::object::tier::LocalPackSummary;
 
-use super::{Alloc, Vfs};
+use super::{Change, Vfs};
 use crate::data::DataStore;
 use crate::record::{MAX_REMOTE_GC_REMOVED, Record, RemoteGc};
 
@@ -173,9 +173,9 @@ where
         out: &mut BTreeSet<ChunkAddress>,
     ) -> Result<Option<Error>> {
         let mut damaged = None;
-        for_each_preserved_manifest(r, |_, manifest| {
+        for_each_preserved_manifest(r, |_, ino, manifest| {
             let add = || -> Result<()> {
-                if let (ino, Some(manifest)) = manifest? {
+                if let (Some(ino), Some(manifest)) = (ino, manifest?) {
                     out.extend(self.inner.data.manifest_chunk_addresses(ino, manifest)?);
                 }
                 Ok(())
@@ -193,10 +193,10 @@ where
 
     /// Commits every write into manifests and returns with `mutation` held, so nothing changes
     /// until the guard is dropped (G2 Critical #1). Most of the work happens before the lock.
-    pub(super) fn quiesce(&self) -> Result<MutexGuard<'_, Alloc>> {
+    pub(super) fn quiesce(&self) -> Result<Change<'_>> {
         self.sync()?;
         self.run_checkpoint(true)?;
-        let guard = self.begin()?;
+        let guard = self.begin_long()?;
         self.inner.failures.check_mutable()?;
         self.sync()?;
         self.run_checkpoint(true)?;
@@ -325,8 +325,10 @@ where
         let room = self.hold_space(group.live_bytes)?;
         let sources: Vec<u64> = group.sources.iter().map(|(s, _)| s.pack_id).collect();
         let staged = data.stage_compacted_local_pack(&sources, mark_set)?;
-        report.unreadable_local_packs.extend(staged.unreadable);
-        let Some(compacted) = staged.copy else {
+        report
+            .unreadable_local_packs
+            .extend(staged.skipped.iter().map(|s| s.pack_id));
+        let Some(compacted) = staged.compacted else {
             return Ok(());
         };
         drop(room);
@@ -737,7 +739,7 @@ where
         first
     }
 
-    fn commit_remote_gc(&self, lock: &MutexGuard<'_, Alloc>, gc: RemoteGc) -> Result<()> {
+    pub(super) fn commit_remote_gc(&self, lock: &Change<'_>, gc: RemoteGc) -> Result<()> {
         self.log(lock, Record::RemoteGc(gc))?;
         self.make_durable()?;
         self.run_checkpoint(true)

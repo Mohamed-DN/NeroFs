@@ -18,8 +18,12 @@ use nerofs_core::config::Config;
 use nerofs_core::durability::Durability;
 use nerofs_core::id::InodeId;
 use nerofs_core::principal::Principal;
+use nerofs_metadata::engine::{Commit, MetadataEngine, WriteTxn};
+use nerofs_metadata::redb_engine;
+use nerofs_metadata::schema::{CookieEntry, cookie_key};
 use nerofs_server::{OpenDataset, StorageServices, verify_copies};
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
+use nerofs_vfs::FileType;
 
 fn config_text(root: &Path) -> String {
     let r = root.display();
@@ -114,6 +118,56 @@ fn missing_and_short_data_files_are_named() {
     assert!(reports[0].listed.iter().all(|l| l.contains("/dir/file")));
     let out = run(t.path());
     assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
+/// Damage in the metadata: `dir/sub` is empty, then it gets an entry for the root, for `dir` and for
+/// itself, and the root one for `dir/sub`.
+#[test]
+fn a_directory_inside_itself_or_with_two_entries_is_damage_and_the_check_ends() {
+    let t = tempfile::tempdir().unwrap();
+    let config = dataset(t.path());
+    let backend: Arc<dyn IoBackend> =
+        Arc::new(BlockingPool::new(BlockingPoolConfig::default()).unwrap());
+    let services = StorageServices::open(&config).unwrap();
+    let d = OpenDataset::open(&config.datasets[0], &backend, &services, 64).unwrap();
+    let p = Principal::root();
+    let dir = d
+        .vfs()
+        .unwrap()
+        .lookup(&p, InodeId::ROOT, b"dir")
+        .unwrap()
+        .ino;
+    let sub = d.vfs().unwrap().mkdir(&p, dir, b"sub", 0o755).unwrap().ino;
+    let last = d
+        .vfs()
+        .unwrap()
+        .mkdir(&p, dir, b"visited", 0o755)
+        .unwrap()
+        .ino;
+    d.vfs().unwrap().create(&p, last, b"file", 0o644).unwrap();
+    d.close().unwrap();
+    let engine = redb_engine::open(&t.path().join("m")).unwrap();
+    let mut w = engine.write().unwrap();
+    for (parent, child, cookie, name) in [
+        (sub, InodeId::ROOT, 1000, "root"),
+        (sub, dir, 1001, "up"),
+        (sub, sub, 1002, "self"),
+        (InodeId::ROOT, sub, 1003, "twice"),
+    ] {
+        let entry = CookieEntry {
+            child,
+            file_type: FileType::Directory,
+            name: name.as_bytes().to_vec(),
+        };
+        w.put(&cookie_key(parent, cookie), &entry.encode()).unwrap();
+    }
+    w.commit(Commit::Checkpoint).unwrap();
+    drop(engine);
+
+    let report = verify_copies(&config).unwrap().remove(0);
+    assert_eq!(report.damaged, 4, "{:?}", report.listed);
+    assert!(report.listed.iter().all(|l| l.contains("inside itself")));
+    assert_eq!(report.files, 602, "everything else is still checked");
 }
 
 #[test]

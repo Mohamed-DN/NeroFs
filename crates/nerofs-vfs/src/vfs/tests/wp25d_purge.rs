@@ -393,6 +393,8 @@ fn a_failed_purge_is_not_recorded() {
     let progress = v.advance_erases().unwrap();
     assert_eq!(progress.failed, []);
     assert_eq!(state_of(&v, domain), DomainState::Purged);
+    // An engine that falls back to its older commit cannot bring the rows back behind the record.
+    assert!(!v.inner.lock_applier().unwrap().cleanup_unprotected);
     assert_nothing_left(&s, &v, &[domain]);
     v.close().unwrap();
     s.open().close().unwrap();

@@ -4,7 +4,6 @@
 
 //! Built-in benchmarks: `bench.fsync` (the journal's write pattern) and `bench.checksum`.
 
-use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
 use std::time::Instant;
 
@@ -134,11 +133,8 @@ pub fn summarise(store: &str, latencies_ns: &[u64], elapsed_secs: f64) -> FsyncR
 /// [`ErrorKind::Io`] when a write or sync fails; [`ErrorKind::InvalidArgument`] when the budget
 /// allows fewer than 10 operations (a percentile of fewer is meaningless).
 pub fn fsync_bench(dir: &ScratchDir, iterations: u32) -> Result<FsyncResult> {
-    let path = dir.path().join("fsync.bench");
-    let file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&path)?;
+    let name = "fsync.bench";
+    let file = dir.create_file(name)?;
     let mut block = vec![0u8; usize::try_from(BLOCK_BYTES).unwrap_or(4096)];
     XorShift::new(0x5EED).fill(&mut block);
     let mut latencies = Vec::with_capacity(iterations as usize);
@@ -154,7 +150,7 @@ pub fn fsync_bench(dir: &ScratchDir, iterations: u32) -> Result<FsyncResult> {
     }
     let elapsed = started.elapsed().as_secs_f64();
     drop(file);
-    std::fs::remove_file(&path)?;
+    dir.remove_file(name)?;
     if latencies.len() < 10 {
         return Err(Error::new(
             ErrorKind::InvalidArgument,

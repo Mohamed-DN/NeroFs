@@ -198,17 +198,17 @@ where
         let left = w.snapshots().clone();
         w.set_applied_lsn(st.applied)?;
         w.commit(mode)?;
-        Ok(Some((left, mode == Commit::Lazy)))
+        Ok(Some(left))
     };
     for id in deleted {
         let done = step(id).inspect_err(|e| inner.fail(FailureCause::Engine, e))?;
-        if let Some((left, lazy)) = done {
+        if let Some(left) = done {
             let more = left
                 .epochs()
                 .iter()
                 .any(|e| e.state == SnapshotState::Deleting);
             inner.set_snapshots(st, left)?;
-            st.cleanup_uncommitted = lazy;
+            st.cleanup_unprotected = true;
             return Ok(more);
         }
     }
@@ -448,7 +448,7 @@ where
         keep_until: Option<Timestamp>,
     ) -> Result<SnapshotRecord> {
         self.require_snapshots()?;
-        let lock = self.begin()?;
+        let lock = self.begin_long()?;
         // The create record must be the first one after a checkpoint, so that replay applies it to
         // exactly this state (§3).
         self.sync()?;
@@ -525,7 +525,7 @@ where
     /// `ReadOnly`; `NotFound`, `Stale` (already deleted); `NotPermitted` while it has a hold.
     pub fn delete_snapshot(&self, id: u64) -> Result<()> {
         self.require_snapshots()?;
-        let lock = self.begin()?;
+        let lock = self.begin_long()?;
         let crypto = self.inner.crypto.as_deref();
         let stored = live_snapshot(&self.inner.engine.read()?, id, crypto)?;
         if stored.hold_mode != HoldMode::None {
@@ -571,7 +571,7 @@ where
                 "the snapshot has too many erase domains to seal",
             ));
         }
-        let lock = self.begin()?;
+        let lock = self.begin_long()?;
         let mut rec = live_snapshot(&self.inner.engine.read()?, id, crypto)?;
         if rec.sealed.is_some() {
             return Ok(rec);
@@ -619,8 +619,11 @@ where
             .transpose()?;
         let chunks = ChunkIndex::new(data)?;
         let mut damaged_files = Vec::new();
-        // A purge under way may have taken a part of an erased file, which nobody can read anyway.
-        let is_unreadable = |d: Option<DomainId>| d.map_or(Ok(false), |d| is_erased(crypto, d));
+        // Repair, GC and a purge drop chunks that nobody can read any more.
+        let is_unreadable = |d: Option<DomainId>| match (crypto, d) {
+            (Some(c), Some(d)) => c.is_domain_sealed(d),
+            _ => Ok(false),
+        };
         for_each_manifest(&view, |ino, manifest| {
             let domain = get_inode_row(&view, ino, crypto)?.map(|i| i.domain_id);
             if is_unreadable(domain)? {
@@ -738,8 +741,10 @@ where
         // previous row of the same file, up to its own.
         let mut previous: BTreeMap<InodeId, u64> = BTreeMap::new();
         let mut chunks: BTreeMap<ChunkAddress, SeenBy> = BTreeMap::new();
-        for_each_preserved_manifest(&r, |epoch, manifest| {
-            let (ino, manifest) = manifest?;
+        for_each_preserved_manifest(&r, |epoch, ino, manifest| {
+            let (manifest, Some(ino)) = (manifest?, ino) else {
+                return Ok(());
+            };
             let after = previous.insert(ino, epoch).unwrap_or(0);
             let Some(manifest) = manifest else {
                 return Ok(());
@@ -789,14 +794,16 @@ where
             if cleanup_once(&self.inner, &mut st)? {
                 continue;
             }
-            if st.cleanup_uncommitted {
+            if st.cleanup_unprotected {
                 let commit = || {
                     let mut w = self.inner.engine.write()?;
                     w.set_applied_lsn(st.applied)?;
-                    w.commit(Commit::Checkpoint)
+                    w.commit(Commit::Checkpoint)?;
+                    // An engine that falls back to its older commit must not bring the rows back.
+                    self.inner.engine.protect_checkpoint()
                 };
                 commit().inspect_err(|e| self.inner.fail(FailureCause::Engine, e))?;
-                st.cleanup_uncommitted = false;
+                st.cleanup_unprotected = false;
             }
             return Ok(());
         }

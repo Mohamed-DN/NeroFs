@@ -164,6 +164,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "pack_salvage"
+path = "fuzz_targets/pack_salvage.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "snapshot_record"
 path = "fuzz_targets/snapshot_record.rs"
 test = false
@@ -187,6 +194,13 @@ bench = false
 [[bin]]
 name = "erase_record"
 path = "fuzz_targets/erase_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scrub_record"
+path = "fuzz_targets/scrub_record.rs"
 test = false
 doc = false
 bench = false

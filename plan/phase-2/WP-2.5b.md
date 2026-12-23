@@ -8,7 +8,9 @@
 - Absorbs: `B-P2-02`, `B-P2-06`, `B-P2-11`, `B-P2-12`, `I-02` (first part)
 - Rules bound here: `INV-1`, `INV-2`, `INV-3`, `INV-5`, `INV-6`, `INV-8`, `PC-63`, `R-1.3-9`,
   `R-1.8-5`, `TM-RP-02`; thresholds `T-K1`, `T-K2`, `T-K3` (`T-C1`, `T-F1`, `T-B5` also apply)
-- Status: planning brief. Code references are to `main` at `2b89d8f`.
+- Status: on `main` as a library (`ac593a0`), reviewed (`reports/reviews/wp-2.5b-g2.md`), lab run passed
+  (`reports/e2-corruption.md`). Open: D1, and starting scrub from the server (`../phase-3/WP-3-SCRUB.md`).
+  The brief below is as planned; code references are to `main` at `2b89d8f`.
 
 Statements about current behaviour in §2 come from **reading the code**. Nothing was built or run
 for this brief. Each finding gets a failing regression test before its fix (§11, step 0).
@@ -151,7 +153,9 @@ bad and the remote is unreachable, return `Unavailable`: the data may still be f
 ### 5.4 Degraded open
 
 - A bad pack is quarantined and salvaged in the background, and its chunks are served from the remote.
-- A bad manifest or `O` row affects only its own file or pack.
+- A bad or missing manifest or `O` row affects only its own file or pack. Journal records that change such
+  a file are given up with an error in the log, and its stored manifest is dropped, so that content from
+  before those changes cannot come back. The file reads as `Corrupt` until it is removed.
 - Sweeping and compaction remain suspended while an undecodable manifest exists.
 - `object_tk1_corruption_injection_smoke` asserts today's fail-on-open behaviour and must be
   updated to assert the new outcome, not removed.
@@ -176,7 +180,7 @@ bad and the remote is unreachable, return `Unavailable`: the data may still be f
 | Local pack | Header, index, footer, then BLAKE3 of every envelope | No |
 | Remote object, shallow | Listing against catalog, HEAD, size, ETag, footer | No |
 | Remote object, deep | Full GET, `verify_remote_object_bytes`, BLAKE3 of every envelope | No |
-| Manifest | Decode, coverage, Merkle root, every address present in some tier | No on plain datasets; the `NFMV` wrapper needs the metadata key |
+| Manifest | Decode, coverage, Merkle root, every address present in some tier; every regular file has one | No on plain datasets; the `NFMV` wrapper needs the metadata key |
 | Journal | Length, LSN sequence, CRC, and a running digest kept in memory since append | No |
 | Metadata | §7 | No |
 
@@ -261,8 +265,9 @@ after an unclean shutdown or when the last one is older than a set age.
   leaves an orphan for `reconcile`; a crash after it leaves only the old object to delete.
 - **Slices** commit with the manifest and cursor `V` in the checkpoint transaction.
 - **No new journal record kind.** Repair does not change user-visible state, and repeating it is safe.
-- **Erase (WP-2.5d):** repair compares the domain state before publication and drops the result if
-  the domain has been erased.
+- **Erase (WP-2.5d):** chunks of sealed and erased domains are not live for repair and drain, so no new
+  copy is made. A domain sealed while a repair runs may keep one more copy; the purge must take
+  `drain_lock`, enumerate packs itself, and delete manifests by the domain of the inode.
 
 ## 9. Library API
 
@@ -304,11 +309,17 @@ no second copy, and both copies damaged on different chunks. Detection is measur
 scrub and ordinary read. Remote cases must drive a **deep** scrub.
 
 **Journal limits.** In a running process all six kinds are detectable, because length and digest are
-in memory. At rest, two cases cannot be told apart from normal events with the current format:
+in memory. At rest, one case cannot be told apart from a normal event in journal format 3, and a
+second one remains in segments that an older version left behind:
 
-- After an unclean shutdown, truncation at a record boundary, or damage to the last batch that no
-  later record witnesses, looks exactly like a torn tail.
-- On an **unencrypted** journal, a record from another dataset with the same LSN and a valid CRC.
+- **Unwitnessed tail.** After an unclean shutdown, truncation at a record boundary, or damage to the
+  last batch that no later record witnesses, looks exactly like a torn tail. This includes a record
+  from another segment or another dataset in that batch: the CRC covers the random tag of the
+  segment, so the record is invalid there, like any damaged one. With a later witness, below the
+  LSN known to be durable, or in a sealed segment it is detected.
+- **Format 2 segments only** (no tag; they stay until retired): on an **unencrypted** journal, a
+  record from another dataset with the same LSN and a valid CRC. No format 3 segment has this case.
+  A lone empty format 2 segment above LSN 1 takes one record before new segments get a tag.
 
 Provisional decision D1 (§13) counts them separately from the percentage. They are always listed by number and seed.
 
@@ -386,13 +397,14 @@ F1 and F2 are the most serious. If this package is delayed, steps 2 and 3 can sh
 
 | # | Question | Recommendation | Status |
 |---|---|---|---|
-| D1 | How do the two at-rest journal cases of §10.1 count towards "100 % detected"? | Exclude them from the percentage and report them separately. The alternative for the tail is a durable watermark, at the price of an extra sync for each acknowledged batch. The dataset case would need a journal format change. | **Provisional, 2026-12-22**: recommendation adopted for planning; not an owner decision (see below) |
+| D1 | How do the at-rest journal cases of §10.1 count towards "100 % detected"? | Exclude them from the percentage and report them separately. The alternative for the tail is a durable watermark, at the price of an extra sync for each acknowledged batch. The dataset case is solved by the segment tag of journal format 3 and remains only in format 2 segments. | **Provisional, 2026-12-22**: recommendation adopted for planning; not an owner decision (see below) |
 | D2 | Check metadata integrity at every open? | Yes, subject to `T-B5` measured in WP-2.6 | Default |
 | D3 | Automatic repair? | On, with the circuit breaker of rule 7 | Default |
 | D4 | Remote deep scrub cadence? It downloads every object once per cycle, which some providers charge for. | 90 days, configurable, can be disabled | Default |
 
 **Effect of provisional D1 on `T-K1`.** The approved threshold says that 100 % of injected corruptions
-are detected. Under D1 the two at-rest journal cases of §10.1 leave both the numerator and the
+are detected. Under D1 the at-rest journal cases of §10.1 (the unwitnessed tail, and the record of
+another dataset in a format 2 segment) leave both the numerator and the
 denominator, so "100 %" covers all other cases, and the 10 000 journal cases are counted without
 them. `reports/e2-corruption.md` states this next to the percentage and lists the excluded cases by
 count and seed. The owner has not approved this reading and can change it. Confirm it with the owner
@@ -403,7 +415,8 @@ before implementation starts, and record the answer in `DECISIONS.md` through th
 - **WP-2.5c (snapshots):** snapshot manifests may contain kind-2 slices, and their addresses must be held.
   Share the "every manifest source" function. The fail-open of `GcHolds` on a poisoned mutex is
   fixed there; whichever package lands first carries the fix, since repair depends on it.
-- **WP-2.5a (quotas):** no effect. Slices keep logical size unchanged.
+- **WP-2.5a (quotas):** slices keep logical size unchanged. The metadata file is compacted through the
+  checked backend. Chunks of acknowledged writes ignore the tier limit; those of a repair do not.
 - **WP-2.5d (erase):** a kind-2 slice refers to a chunk that must also become unreadable on erase.
 - **Fixed elsewhere:** a manifest above `MAX_VALUE` (16 MiB, about 207 000 chunk extents) could not be
   stored, and the checkpoint failed the dataset. It is now stored in pieces, `M ‖ ino ‖ offset`: see

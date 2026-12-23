@@ -27,7 +27,7 @@ use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::schema::{
     CREATE_VERIFIER_LEN, FileType, InodeRecord, MAX_SYMLINK_TARGET, Mode, NameUse, RemotePackMeta,
-    SmbNameCheck, is_smb_representable, validate_name,
+    SmbNameCheck, inode_key, is_smb_representable, validate_name,
 };
 
 use nerofs_storage::object::remote_tier::DrainBacklog;
@@ -41,7 +41,7 @@ use super::overlay::{
 use super::read::Reader;
 use super::recovery::check_ids_unused;
 use super::{
-    Alloc, ApplierMode, Attr, CHANGE_BITS, DirPage, FailureCause, ID_BLOCK, Limits,
+    Alloc, ApplierMode, Attr, CHANGE_BITS, Change, DirPage, FailureCause, ID_BLOCK, Limits,
     MAX_PARENT_STEPS, MAX_READDIR, PathConf, SetAttr, SetTime, StatFs, Vfs, WriteReply,
     XattrBridge, perm, poisoned,
 };
@@ -588,7 +588,15 @@ where
     /// lock. The failure state and the overlay bound are checked again under the lock (Minor-1,
     /// Minor-4), so a mutation never logs after a failure and the bound is exceeded by at most
     /// the records of one mutation (an ALLOC and its CREATE).
-    pub(super) fn begin(&self) -> Result<MutexGuard<'_, Alloc>> {
+    pub(super) fn begin(&self) -> Result<Change<'_>> {
+        let mut change = self.begin_long()?;
+        change._work = Some(self.inner.changing.begin());
+        Ok(change)
+    }
+
+    /// As [`Self::begin`], for calls that may hold the lock for minutes on a healthy disk because they
+    /// apply and checkpoint everything or read the whole dataset.
+    pub(super) fn begin_long(&self) -> Result<Change<'_>> {
         let max = self.inner.options.max_pending_bytes;
         loop {
             self.inner.failures.check_mutable()?;
@@ -596,7 +604,10 @@ where
             let lock = self.lock_mutation()?;
             self.inner.failures.check_mutable()?;
             if !room || self.inner.pending_bytes.load(Ordering::SeqCst) <= max {
-                return Ok(lock);
+                return Ok(Change {
+                    _work: None,
+                    alloc: lock,
+                });
             }
         }
     }
@@ -645,13 +656,13 @@ where
     }
 
     /// The LSN of the next record, which only the holder of the mutation lock can append.
-    pub(super) fn next_lsn(&self, _lock: &MutexGuard<'_, Alloc>) -> Lsn {
+    pub(super) fn next_lsn(&self, _lock: &Change<'_>) -> Lsn {
         Lsn::new(self.inner.last_lsn.load(Ordering::SeqCst).saturating_add(1))
     }
 
     /// Appends `record` (`volatile`) and inserts it into the overlay. The caller holds the
     /// mutation lock (`lock`), so LSN order and overlay order are the same.
-    pub(super) fn log(&self, lock: &MutexGuard<'_, Alloc>, record: Record) -> Result<Lsn> {
+    pub(super) fn log(&self, lock: &Change<'_>, record: Record) -> Result<Lsn> {
         // The dataset may have failed during validation (a poisoned overlay, C1-20).
         self.inner.failures.check_mutable()?;
         let crypto = self.inner.crypto.as_deref();
@@ -660,22 +671,41 @@ where
         let next = self.next_lsn(lock);
         // A record that cannot be applied must never reach the journal: replay would refuse it on
         // every open. Damaged metadata can get past the checks of an operation, which read only what
-        // they need. Data writes are left out, because all their checks read the same inode.
+        // they need. Data writes are left out: their only check on metadata reads the inode again.
         if !matches!(record, Record::Write { .. }) {
             self.with_view(|v| check_operation(v, &record, next, crypto))?;
+        }
+        // The same for the object data: a file whose manifest is lost can only be removed.
+        if let Some(chunks) = self.inner.data.scrub_data() {
+            for op in data_ops(&record) {
+                if matches!(op, DataOp::Create(..)) {
+                    continue;
+                }
+                let id = op.id();
+                // The applier creates the data before it commits the inode, so the order of these
+                // two reads tells a lost manifest from a file that is not applied yet.
+                if self.inner.engine.read()?.get(&inode_key(id))?.is_some() {
+                    chunks.note_missing_manifest(id)?;
+                }
+                if !matches!(op, DataOp::Remove(_)) {
+                    chunks.check_edit(id)?;
+                }
+            }
         }
         // The refusals for a quota and for space come before the append: nothing is logged and nothing
         // changes.
         let record = self.count_against_quota(record)?;
         let (kind, payload) = record::encode(&record, next, crypto)?;
+        let kvs = Arc::new(record_kvs(&record, crypto, self.profile().uses_casefold())?);
         let bytes = charged(&record, payload.len());
-        let kvs = record_kvs(&record, crypto, self.profile().uses_casefold())?;
         self.admit_space(&record, bytes, &kvs)?;
-        let lsn = match self
+        let appending = self.inner.appending.begin();
+        let appended = self
             .inner
             .journal
-            .append_at(next, kind, &payload, Durability::Volatile)
-        {
+            .append_at(next, kind, &payload, Durability::Volatile);
+        drop(appending);
+        let lsn = match appended {
             Ok(lsn) => lsn,
             Err(e) => {
                 self.inner.fail(FailureCause::Journal, &e);
@@ -692,7 +722,7 @@ where
         let pending = Pending {
             lsn,
             record: Arc::new(record),
-            kvs: Arc::new(kvs),
+            kvs,
             bytes,
             logged: self.inner.clock.monotonic(),
         };
@@ -729,7 +759,7 @@ where
     }
 
     /// The next inode id; appends and syncs an ALLOC first when the block is used up (§3.4).
-    pub(super) fn alloc_id(&self, lock: &mut MutexGuard<'_, Alloc>) -> Result<InodeId> {
+    pub(super) fn alloc_id(&self, lock: &mut Change<'_>) -> Result<InodeId> {
         if lock.next >= lock.limit {
             let limit = lock
                 .limit
@@ -761,7 +791,7 @@ where
     /// must not use up ids, each block of which costs a synced ALLOC record.
     pub(super) fn log_creation(
         &self,
-        lock: &mut MutexGuard<'_, Alloc>,
+        lock: &mut Change<'_>,
         entry: NewEntry,
         parent_acl: Option<&Acl>,
     ) -> Result<Lsn> {
@@ -784,9 +814,9 @@ where
         let ov = self.overlay_read()?;
         let v = View {
             overlay: &ov,
-            snap: self.inner.engine.read()?,
+            snap: self.inner.snapshot()?,
         };
-        f(&v)
+        self.inner.checked(f(&v))
     }
 
     /// The inode `ino` and its ACL from one view; `Stale` when it does not exist.
@@ -1021,11 +1051,12 @@ where
                 ),
             };
             let is_dir = file_type == FileType::Directory;
+            let (gid, mode) = perm::group_of_new(p, &parent, file_type, mode)?;
             let child = InodeRecord {
                 file_type,
                 mode,
                 uid: p.uid(),
-                gid: p.gid(),
+                gid,
                 size,
                 nlink: if is_dir { 2 } else { 1 },
                 generation: Generation::INITIAL,
@@ -1192,12 +1223,15 @@ where
         let ov = self.overlay_read()?;
         let v = View {
             overlay: &ov,
-            snap: self.inner.engine.read()?,
+            snap: self.inner.snapshot()?,
         };
         let crypto = self.inner.crypto.as_deref();
-        let inode = live_inode(&v, ino, crypto)?.ok_or_else(|| stale(ino))?;
+        let inode = self
+            .inner
+            .checked(live_inode(&v, ino, crypto))?
+            .ok_or_else(|| stale(ino))?;
         check_data_file(&inode, "read")?;
-        let acl = get_acl(&v, ino, crypto)?;
+        let acl = self.inner.checked(get_acl(&v, ino, crypto))?;
         perm::require_read(p, &inode, acl.as_ref(), flags, "read permission denied")?;
         let len = usize::try_from(len).unwrap_or(usize::MAX);
         if len > MAX_IO {
@@ -1301,7 +1335,7 @@ where
 
     /// `write(p, ino, offset, data, class)` with `class` volatile (NFS UNSTABLE) or
     /// `local-durable`. A write of zero bytes logs nothing (with `local-durable`, earlier records
-    /// are synced first, §6). A write by a caller other than uid 0 clears the set-user-id and
+    /// are synced first, §6, and with `remote-durable` they are drained as well). A write by a caller other than uid 0 clears the set-user-id and
     /// set-group-id bits of the file.
     ///
     /// # Errors
@@ -1433,15 +1467,14 @@ where
                 self.make_durable()?;
             }
             Durability::RemoteDurable => {
-                if written > 0 {
-                    self.make_durable()?;
-                    let drained = self.drain_remote()?;
-                    if drained < write_lsn {
-                        return Err(Error::new(
-                            ErrorKind::Unavailable,
-                            "remote drain did not reach the acknowledged write LSN",
-                        ));
-                    }
+                // An empty write too: the reply claims the class for all that came before it.
+                self.make_durable()?;
+                let drained = self.drain_remote()?;
+                if drained < write_lsn {
+                    return Err(Error::new(
+                        ErrorKind::Unavailable,
+                        "remote drain did not reach the acknowledged write LSN",
+                    ));
                 }
             }
             Durability::ReplicatedDurable => {}
@@ -1453,7 +1486,8 @@ where
     }
 
     /// `setattr(p, ino, set)`: size (truncate or extend with zeros), mode, owner, group, atime,
-    /// mtime; acknowledged `local-durable`. Setting no field logs nothing. The rules are
+    /// mtime; acknowledged `local-durable`. Setting no field logs nothing and syncs nothing: it is
+    /// a `getattr` that a failed dataset refuses. The rules are
     /// R-MB3-11: `_POSIX_CHOWN_RESTRICTED`, and a caller other than uid 0 clears the set-id
     /// bits on a size or owner change and the set-group-id bit of a mode it sets when the file's
     /// group is not one of its own.
@@ -1596,7 +1630,10 @@ where
                 self.attr(ino, &image)
             }
         };
-        self.make_durable()?;
+        // R-MB3-32: a call that changed nothing has nothing to make durable.
+        if set != SetAttr::default() {
+            self.make_durable()?;
+        }
         Ok(attr)
     }
 
@@ -2285,24 +2322,20 @@ where
         }
     }
 
-    /// Chunks of the live files and of everything snapshots preserved. `W` covers both.
+    /// Chunks of the live files and of everything snapshots preserved. `W` covers both. Those of sealed
+    /// and erased domains are left out: nobody may read them, so they are not copied again.
     ///
-    /// An unreadable preserved row leaves the set incomplete and is returned next to it: it holds
-    /// `W` back, not the uploads.
+    /// A damaged manifest leaves the set incomplete and is returned next to it: it holds `W` back, not
+    /// the uploads.
     pub(super) fn chunks_in_use(&self) -> Result<(BTreeSet<ChunkAddress>, Option<Error>)> {
-        let (mut in_use, r) = {
-            // A checkpoint takes a chunk out of the live set first and adds the `H` row that keeps it
-            // for a snapshot later. None runs while the applier is locked, so no chunk is missed.
-            let _applier = self.inner.lock_applier()?;
-            (
-                self.inner.data.live_chunk_addresses()?,
-                self.inner.engine.read()?,
-            )
-        };
-        match self.add_preserved_chunks(&r, &mut in_use) {
-            Err(e) if e.kind() != ErrorKind::Corrupt => Err(e),
-            Err(e) => Ok((in_use, Some(e))),
-            Ok(unread) => Ok((in_use, unread)),
+        match self.inner.data.scrub_data() {
+            Some(data) => {
+                // First: what is read again meanwhile is in the set.
+                let unread = data.check_references_known().err();
+                let (in_use, unknown) = self.named_chunks(data, None)?;
+                Ok((in_use, unread.or(unknown)))
+            }
+            None => Ok((self.inner.data.live_chunk_addresses()?, None)),
         }
     }
 }

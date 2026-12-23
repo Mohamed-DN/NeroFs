@@ -243,7 +243,9 @@ impl MountProgram {
         let components = export.components.clone();
         let resolved = self
             .blocking
-            .run_for(&ctx.conn, move || dataset.resolve(&components))
+            .run_for(&ctx.conn, &export.dataset, move || {
+                dataset.resolve(&components)
+            })
             .await;
         let node = match resolved {
             Ok(Ok(r)) if r.is_dir => r.node,
@@ -260,8 +262,14 @@ impl MountProgram {
                 self.audit_mount(ctx, path, false, reason, Some(&who));
                 return status_only(code);
             }
-            Err(_) => {
-                self.audit_mount(ctx, path, false, "blocking_pool_failed", Some(&who));
+            Err(e) => {
+                // MOUNT has no "try again later" (RFC 1813 appendix I).
+                let reason = if e.kind() == ErrorKind::Unavailable {
+                    "dataset_busy"
+                } else {
+                    "blocking_pool_failed"
+                };
+                self.audit_mount(ctx, path, false, reason, Some(&who));
                 return status_only(stat::SERVERFAULT);
             }
         };

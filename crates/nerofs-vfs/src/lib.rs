@@ -16,6 +16,7 @@ pub mod data;
 #[cfg(target_os = "linux")]
 pub mod data_native;
 pub mod data_object;
+pub mod data_scrub;
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod model;

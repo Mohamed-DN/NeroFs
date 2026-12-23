@@ -312,6 +312,7 @@ flowchart BT
   vfs[nerofs-vfs<br/>operations · profiles · ACLs · state manager]
   sec[nerofs-security<br/>authn · policy · audit · network gate]
   nfs[nerofs-nfs<br/>RPC · NFSv3 · NLM · NFSv4.x]
+  advisor[nerofs-advisor<br/>rules · findings]
   api[nerofs-api<br/>REST · OpenAPI · control plane]
   server[nerofs-server<br/>composition root]
   journal --> core
@@ -322,6 +323,7 @@ flowchart BT
   vfs --> meta
   vfs --> storage
   sec --> core
+  advisor --> core
   nfs --> vfs
   nfs --> sec
   api --> vfs
@@ -329,6 +331,9 @@ flowchart BT
   server --> nfs
   server --> api
 ```
+
+The arrows are the dependencies that `scripts/check-crate-graph.sh` allows. Not every one is in use: `nerofs-nfs` does
+not depend on `nerofs-security` today, because the server runs the network gate before it hands over a connection.
 
 Later crates: `nerofs-smb` (Phase 3), `nerofs-s3`, `nerofs-webdav`, `nerofs-sftp` (Phase 5),
 `nerofs-replication` (Phase 6), plus apps (`cli`, desktop `agent`, `web`, iOS in Swift, Android in Kotlin).

@@ -7,8 +7,7 @@
 - Rules bound here: `ADR-0014` D1, D2, D6 to D9 and acceptance criteria 2 and 3; `Q2-03` to `Q2-06`,
   `Q2-08`, `Q2-09`; `R2-01`; `INV-7`, `INV-8`; `T-O1`, `T-O7`, `T-C4`, `T-B7`
 - Status: all steps of §8 are merged (pull requests 11, 16, 31 and 40; `main` = `42fcfc5`), reviewed, and passed the lab.
-  Still owed: ten minutes of fuzzing for each of the three decoders of §7.9 on the lab VM (T-F1), and the time of a roll with
-  4 096 domains there (T-B7, measured by WP-2.6). No key in the configuration and no command offers an erase yet.
+  The time of a roll with 4 096 domains on the lab VM (T-B7) is measured by WP-2.6. No key in the configuration and no command offers an erase yet.
   Findings F1 to F9 describe `main` = `2b89d8f`; part A is based on `a3524e2` (with WP-2.4c). `UNVERIFIED` marks what was not checked.
 
 ## 1. Goal

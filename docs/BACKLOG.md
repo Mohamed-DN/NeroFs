@@ -265,8 +265,11 @@ write in Phase 1; each has the step that owns it. "Finding" is the G6 finding id
 | B-P2-12 | redb commits sync through std (`File::sync_data`), which retries on `EINTR`; make the metadata engine's fsync single-shot (upstream option, a wrapped storage backend, or a ruling that the fail-stop engine plus journal replay bounds the effect) | R-1.8-5 covers the pool and the journal only | G6 code-wave review | 2.5 |
 | B-P2-13 | The data plane's maximum-file-size probe allocates real space on file systems without sparse files (vfat, exfat) | ext4/xfs are the Phase 1 targets (R-P-2) | G6 code-wave review M-2 | 2.1 |
 | B-P2-14 | Default size of the blocking I/O pool (4 threads): 16 threads doubled QD32 random reads but lost 26 % on QD1 buffered writes in the A8 run | a tuning value, measured on the Phase 2 workload rather than a micro-benchmark (ADR-0013) | A8 benchmark, ADR-0013 | 2.6 |
+| B-P2-15 | Scattered writes into a sparse file of the native store walk the whole list of pending operations of that file, under the mutation lock | slow only with many pending writes to one sparse file | review of `7f405d0` | 2.6 |
+| B-P2-16 | A data disk that fails while nothing waits to be written does not mark the dataset as failed: operations get I/O errors, but health checks stay green until the next write | nothing is acknowledged wrongly; the owner learns of it late | T-K3 (WP-2.5b) | 2.6 |
 | B-P3-01 | A "file too large" error kind (NFS3ERR_FBIG); until then the VFS answers `InvalidArgument` for a write end or size above the data plane's limit (R-1.8-6) | the NFS protocol layer is Phase 3 | VF-1 | 3.1 |
 | B-P3-02 | VFS-level write epoch ("unstable data may have been lost") for PC-72 | needs the NFS write verifier of Phase 3 | VF-6 | 3.1 |
+| B-P3-03 | Subtree check for NFS handles: a handle works only while its inode is below the root of its export. Today a directory moved out of an export stays usable for clients that hold a handle (R-MB2-20, `THREAT_MODEL.md` TM-AC-03) | A walk to the export root on every call costs reads, and a file with several hard links has no single parent; needs a design and a measurement | review 2026-12-23, N3 | 3.1 |
 
 ## Round 2 ideas (R2-01…R2-12) — verification results
 

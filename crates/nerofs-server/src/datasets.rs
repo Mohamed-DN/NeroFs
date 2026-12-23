@@ -567,7 +567,9 @@ fn resolve(dir: &Path) -> Result<PathBuf> {
 
 /// Checks every dataset's directories and (when present) its `dataset-id` and `nfs-handle-keys`
 /// files with the same rules `serve` enforces, without creating or modifying anything (R-MB2-47).
-/// The missing directories of a new dataset are reported as `"will be created"` notes, not errors.
+/// The missing directories of a new dataset are reported as `"will be created"` notes, not errors, and
+/// so are its exports below `/`. Whether an existing dataset has the directory of an export is not
+/// checked: that needs the dataset open.
 ///
 /// # Errors
 ///
@@ -617,6 +619,17 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
         let id = read_dataset_id(&d.metadata_dir.join(DATASET_ID_FILE))
             .map_err(|e| with_dataset(&d.name, e))?;
         check_data_owner(d, id).map_err(|e| with_dataset(&d.name, e))?;
+        if id.is_none() {
+            // A new dataset (`check_data_owner` refused the other cases) starts empty.
+            for e in &config.exports {
+                if e.dataset == d.name && e.path.split('/').any(|part| !part.is_empty()) {
+                    notes.push(format!(
+                        "export \"{}\": {} does not exist in the new dataset \"{}\": mounts are refused until it is made, through an export of \"/\"",
+                        e.name, e.path, d.name
+                    ));
+                }
+            }
+        }
         if matches!(
             std::fs::symlink_metadata(&d.metadata_dir),
             Ok(md) if md.file_type().is_dir()
@@ -1167,6 +1180,7 @@ impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
         Some(DatasetSample {
             failures: vfs.failures(),
             refuses_new_files: vfs.refuses_new_files(),
+            disk_work: vfs.disk_work(),
             last_lsn: vfs.last_lsn().get(),
             durable_lsn: vfs.durable_lsn().get(),
             checkpoints: stats.checkpoints,

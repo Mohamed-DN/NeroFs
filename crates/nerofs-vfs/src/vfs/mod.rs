@@ -35,6 +35,10 @@
 //! mutations return [`ErrorKind::ReadOnly`], metadata reads are served, and data reads return
 //! [`ErrorKind::Io`] unless only the journal failed. An unknown `ro_compat` feature bit opens the
 //! dataset read-only.
+//!
+//! Damage in the metadata file (WP-2.5b §4.1) is an engine failure: the engine writes nothing more,
+//! so the file keeps its bytes, and the next open checks it, falls back to an older commit if that
+//! one is intact, and replays the journal.
 
 mod acl;
 mod admit;
@@ -54,11 +58,13 @@ mod read;
 mod recovery;
 mod restore;
 mod schedule;
+pub mod scrub;
 mod snapshot;
 #[cfg(test)]
 mod tests;
 
 use std::collections::BTreeSet;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
@@ -536,8 +542,8 @@ struct ApplierState {
     last_checkpoint: MonoInstant,
     /// The snapshots stored in the engine (`WP-2.5c`).
     snapshots: SnapshotSet,
-    /// Cleanup of a deleted snapshot was committed lazily and may still be lost.
-    cleanup_uncommitted: bool,
+    /// Steps of a cleanup were committed that an engine which falls back to its older commit would lose.
+    cleanup_unprotected: bool,
     /// With these snapshots every row that is left to clean up is too large for the room there is.
     cleanup_waits: Option<SnapshotSet>,
     /// A purge of erased domains is under way: no row may move between snapshots (`WP-2.5d`).
@@ -599,6 +605,10 @@ struct Inner<E, D: JournalDir, S> {
     last_change: AtomicU64,
     /// The last attempt to reserve inode ids was refused: nothing new can be created.
     ids_refused: AtomicBool,
+    /// What the applier does on the disks, a change under the mutation lock, and the append to the journal.
+    applying: DiskWork,
+    changing: DiskWork,
+    appending: DiskWork,
     /// One run of a snapshot schedule at a time. Taken before every other lock.
     schedule_lock: Mutex<()>,
     failures: Failures,
@@ -622,6 +632,8 @@ struct Inner<E, D: JournalDir, S> {
     checkpoints: AtomicU64,
     /// Journal segments retired since open.
     retired_segments: AtomicU64,
+    /// Cursors, findings and pacing of scrub and repair (leaf lock, WP-2.5b).
+    scrub: scrub::ScrubRuntime<D>,
     /// Unified per-dataset state manager (leaf lock below every VFS lock, WP-2.3).
     state: StateManager,
 }
@@ -633,6 +645,71 @@ pub struct VfsStats {
     pub checkpoints: u64,
     /// Journal segments retired by those checkpoints.
     pub retired_segments: u64,
+}
+
+/// Work on a disk that others can look at without waiting for it. One thread at a time does it.
+#[derive(Debug, Default)]
+struct DiskWork {
+    running: AtomicBool,
+    done: AtomicU64,
+}
+
+impl DiskWork {
+    fn begin(&self) -> Working<'_> {
+        self.running.store(true, Ordering::Relaxed);
+        Working(self)
+    }
+
+    /// Part of the work is done.
+    fn progress(&self) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Runs `f`, which may take long without anything being wrong, or is watched elsewhere.
+    fn unwatched<T>(&self, f: impl FnOnce() -> T) -> T {
+        let running = self.running.swap(false, Ordering::Relaxed);
+        let result = f();
+        self.progress();
+        self.running.store(running, Ordering::Relaxed);
+        result
+    }
+
+    /// The number of parts done so far while the work runs, else `None`.
+    fn piece(&self) -> Option<u64> {
+        let running = self.running.load(Ordering::Relaxed);
+        running.then(|| self.done.load(Ordering::Relaxed))
+    }
+}
+
+#[derive(Debug)]
+struct Working<'a>(&'a DiskWork);
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        self.0.progress();
+        self.0.running.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The mutation lock, and the sign that a change is under way.
+#[derive(Debug)]
+struct Change<'a> {
+    /// Ends before the lock does, or it would end the sign of the next change.
+    _work: Option<Working<'a>>,
+    alloc: MutexGuard<'a, Alloc>,
+}
+
+impl Deref for Change<'_> {
+    type Target = Alloc;
+    fn deref(&self) -> &Alloc {
+        &self.alloc
+    }
+}
+
+impl DerefMut for Change<'_> {
+    fn deref_mut(&mut self) -> &mut Alloc {
+        &mut self.alloc
+    }
 }
 
 fn poisoned(what: &str) -> Error {
@@ -665,6 +742,28 @@ where
         self.control.lock().map_err(|_| poisoned("applier control"))
     }
 
+    /// The metadata snapshot of a call. An engine that found damage refuses every snapshot, and
+    /// that fails the dataset: health must not report it as writable.
+    fn snapshot(&self) -> Result<E::Read<'_>> {
+        self.engine.read().inspect_err(|e| {
+            if e.kind() == ErrorKind::Corrupt {
+                self.fail(FailureCause::Engine, e);
+            }
+        })
+    }
+
+    /// Passes on the result of reads from a snapshot. `Corrupt` may be one bad record, which fails
+    /// only this call, or damage that stopped the engine, which fails the dataset.
+    fn checked<T>(&self, result: Result<T>) -> Result<T> {
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::Corrupt)
+        {
+            let _ = self.snapshot();
+        }
+        result
+    }
+
     /// Wakes the applier thread.
     fn kick(&self) {
         if let Ok(mut c) = self.control.lock() {
@@ -675,6 +774,11 @@ where
 
     fn fail(&self, cause: FailureCause, err: &Error) {
         self.failures.set(cause, err);
+        // Damaged metadata: the file stays as it is. Closing it cleanly would overwrite the older
+        // commit, which may be the intact one.
+        if cause == FailureCause::Engine && err.kind() == ErrorKind::Corrupt {
+            self.engine.stop_writes();
+        }
         // Waiters for the overlay to drain must see the failure instead of waiting forever.
         self.drained.notify_all();
         self.served.notify_all();
@@ -742,6 +846,20 @@ where
     #[must_use]
     pub fn failures(&self) -> Vec<FailureCause> {
         self.inner.failures.causes()
+    }
+
+    /// The disk work that runs now: a batch or checkpoint of the applier, a change that holds back all
+    /// others, and an append to the journal. Each is a number that moves with every part done, so one
+    /// that stays the same for long means a disk that does not answer. Work that takes long by its nature,
+    /// such as a recount of the quotas, is left out. Takes no lock and reads no disk.
+    #[must_use]
+    pub fn disk_work(&self) -> [Option<u64>; 3] {
+        let applying = self.inner.applying.piece();
+        [
+            applying.map(|n| n.wrapping_add(self.inner.data.files_synced())),
+            self.inner.changing.piece(),
+            self.inner.appending.piece(),
+        ]
     }
 
     /// Whether nothing new can be created although the dataset accepts writes: data files exist that

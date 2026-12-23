@@ -105,6 +105,9 @@ impl LockEntry {
 pub(crate) struct LockTable {
     by_inode: BTreeMap<InodeId, Vec<LockEntry>>,
     total: usize,
+    /// No lock expires before this instant (a lower bound: the lock that set it may be gone);
+    /// `None` when no lock has a timeout. It spares every operation a scan of the table.
+    next_expiry: Option<MonoInstant>,
 }
 
 impl LockTable {
@@ -114,13 +117,19 @@ impl LockTable {
 
     /// Removes expired WebDAV/timed locks (`PC-36`).
     pub(super) fn expire(&mut self, now: MonoInstant) {
+        if self.next_expiry.is_none_or(|next| now < next) {
+            return;
+        }
         let mut removed = 0usize;
+        let mut next: Option<MonoInstant> = None;
         self.by_inode.retain(|_, list| {
             let before = list.len();
             list.retain(|e| e.expires_at.is_none_or(|exp| now < exp));
             removed += before - list.len();
+            next = list.iter().filter_map(|e| e.expires_at).chain(next).min();
             !list.is_empty()
         });
+        self.next_expiry = next;
         self.total = self.total.saturating_sub(removed);
     }
 
@@ -213,6 +222,16 @@ impl LockTable {
                 conflict.to_string(),
             ));
         }
+        if class == LockClass::SmbRange
+            && mode == LockMode::Exclusive
+            && self.open_holds_overlap(inode, open_id, eff_range)
+        {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "the same open already holds an overlapping lock",
+            ));
+        }
+        self.next_expiry = self.next_expiry.into_iter().chain(expires_at).min();
         if class == LockClass::PosixRange {
             self.insert_posix_coalesced(inode, owner, eff_range, mode, expires_at, max_locks)
         } else {
@@ -235,9 +254,27 @@ impl LockTable {
         }
     }
 
+    /// Whether `open_id` holds an SMB lock that overlaps `range`. Such a lock does not block the
+    /// I/O of its own open, but it refuses a further exclusive lock (MS-FSA 2.1.4.10: overlapping
+    /// exclusive locks are not allowed even by the same owner, and a shared lock blocks every
+    /// exclusive request). Shared locks of one open stack, one unlock for each.
+    fn open_holds_overlap(
+        &self,
+        inode: InodeId,
+        open_id: Option<OpenId>,
+        range: ByteRange,
+    ) -> bool {
+        self.by_inode.get(&inode).is_some_and(|list| {
+            list.iter().any(|e| {
+                e.class == LockClass::SmbRange && e.open_id == open_id && e.range.overlaps(range)
+            })
+        })
+    }
+
     /// Releases a lock according to its class semantics (`PC-30`).
     ///
-    /// - `SmbRange` and `WebDavWholeFile`: exact-range match required (else `NotFound`).
+    /// - `SmbRange` and `WebDavWholeFile`: exact-range match required (else `NotFound`). One lock
+    ///   goes per call, an exclusive one before a shared one (MS-FSA, unlock of a byte range).
     /// - `PosixRange`: removes/splits any overlapping portion owned by `owner`.
     #[allow(
         clippy::too_many_arguments,
@@ -262,12 +299,16 @@ impl LockTable {
                 } else {
                     range
                 };
-                let pos = list.iter().position(|e| {
+                let matches = |e: &LockEntry| {
                     e.class == class
                         && e.owner == *owner
                         && e.open_id == open_id
                         && e.range == eff_range
-                });
+                };
+                let pos = list
+                    .iter()
+                    .position(|e| matches(e) && e.mode == LockMode::Exclusive)
+                    .or_else(|| list.iter().position(matches));
                 match pos {
                     Some(i) => {
                         list.swap_remove(i);

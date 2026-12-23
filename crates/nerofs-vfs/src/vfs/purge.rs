@@ -150,7 +150,7 @@ where
                 self.remove_found(purge, domains, crypto)?;
             }
             // What an earlier call has removed before it failed counts too.
-            let _lock = self.begin()?;
+            let _lock = self.begin_long()?;
             let files = std::mem::take(&mut self.inner.lock_applier()?.purged_files);
             self.inner.data.forget(&files)?;
             if let Some(holds) = self.inner.data.gc_holds() {
@@ -159,8 +159,10 @@ where
                     .for_each(|ino| holds.remove_open_unlinked(*ino));
             }
         }
-        // Of snapshots deleted meanwhile.
-        self.inner.kick();
+        // The record of the purge must not outlive its rows: an engine that falls back to its older
+        // commit would bring them back, and nothing would look for them again. It also cleans up
+        // snapshots deleted meanwhile.
+        self.finish_snapshot_cleanup()?;
         if let Some(first) = unreadable.first() {
             return Err(corrupt(format!(
                 "everything readable of the erased data was removed, but {} damaged inode row(s) may \
@@ -230,7 +232,7 @@ where
             return Ok(purge);
         }
         // Rows without an inode row: only in this state are they sure to be left over.
-        let _lock = self.begin()?;
+        let _lock = self.begin_long()?;
         self.make_durable()?;
         self.run_checkpoint(true)?;
         find(true)?.ok_or_else(|| corrupt("the purge did not look for stray rows"))
@@ -249,7 +251,7 @@ where
         loop {
             // With the mutation lock, garbage collection never sees rows that a crash brings back as
             // gone. It is free again after each step.
-            let _lock = self.begin()?;
+            let _lock = self.begin_long()?;
             let mut st = self.inner.lock_applier()?;
             debug_assert!(
                 st.purging,
@@ -267,8 +269,8 @@ where
             let mode = if done { Commit::Checkpoint } else { mode };
             w.commit(mode)
                 .inspect_err(|e| self.inner.fail(FailureCause::Engine, e))?;
-            // A commit that `finish_snapshot_cleanup` has to make durable before anything relies on it.
-            st.cleanup_uncommitted = mode == Commit::Lazy;
+            // `finish_snapshot_cleanup` has to protect it before anything relies on it.
+            st.cleanup_unprotected = true;
             if done {
                 return Ok(());
             }

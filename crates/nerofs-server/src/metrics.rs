@@ -23,7 +23,7 @@
 //! - One request per connection, a bounded header buffer and one deadline for the whole exchange.
 //! - A scrape reads atomics only: it takes no lock of the data path and does no disk I/O.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt;
 use std::net::IpAddr;
@@ -47,6 +47,7 @@ use prometheus_client::metrics::MetricType;
 use prometheus_client::metrics::counter::ConstCounter;
 use prometheus_client::metrics::gauge::ConstGauge;
 
+use crate::alerts::OpenAlerts;
 use crate::conn::{AcceptedConnection, HandlerFuture, ProtocolHandler};
 use crate::server::GateStats;
 
@@ -67,6 +68,8 @@ pub struct DatasetSample {
     pub failures: Vec<FailureCause>,
     /// Nothing new can be created, although existing files can be changed.
     pub refuses_new_files: bool,
+    /// Work on the disks that runs now, see `Vfs::disk_work`.
+    pub disk_work: [Option<u64>; 3],
     /// LSN of the last record appended to the journal.
     pub last_lsn: u64,
     /// Highest LSN known to be durable.
@@ -111,6 +114,7 @@ struct State {
     /// The datasets that did not open at the start, with their id where it is known.
     not_open: Vec<Option<DatasetId>>,
     gate: OnceLock<Arc<GateStats>>,
+    alerts: OnceLock<OpenAlerts>,
 }
 
 /// Serves `/healthz`, `/readyz` and `/metrics` (clones share their state).
@@ -138,6 +142,7 @@ impl MetricsHandler {
             sources,
             not_open,
             gate: OnceLock::new(),
+            alerts: OnceLock::new(),
         });
         let mut metrics = Metrics::new();
         metrics
@@ -161,6 +166,11 @@ impl MetricsHandler {
     /// call wins; until then the connection metrics are absent.
     pub fn publish_gate_stats(&self, stats: Arc<GateStats>) {
         let _ = self.state.gate.set(stats);
+    }
+
+    /// Gives the handler the open alerts. The first call wins; until then their metric is absent.
+    pub fn publish_alerts(&self, alerts: OpenAlerts) {
+        let _ = self.state.alerts.set(alerts);
     }
 
     fn respond<B>(&self, request: &Request<B>, stopping: bool) -> Response<Full<Bytes>> {
@@ -390,6 +400,9 @@ impl Collector for ServerCollector {
             MetricType::Gauge,
         )?;
         ConstGauge::new(self.0.not_open.len() as u64).encode(family)?;
+        if let Some(alerts) = self.0.alerts.get() {
+            encode_alerts(&mut encoder, alerts)?;
+        }
         match self.0.gate.get() {
             Some(gate) => encode_gate(&mut encoder, gate),
             None => Ok(()),
@@ -443,6 +456,42 @@ fn encode_datasets(
     Ok(())
 }
 
+/// One sample for each open alert, and none when all is well. By id like every other metric.
+fn encode_alerts(encoder: &mut DescriptorEncoder<'_>, alerts: &OpenAlerts) -> fmt::Result {
+    let mut family = encoder.encode_descriptor(
+        "alert_open",
+        "1 for each thing that needs the owner now; absent when it is over",
+        None,
+        MetricType::Gauge,
+    )?;
+    // Two datasets can have the same id (a copy) or none that can be read: one sample for both.
+    let open: BTreeSet<_> = alerts
+        .get()
+        .iter()
+        .map(|a| {
+            let id = a
+                .dataset_id
+                .map_or_else(|| "unknown".to_owned(), |id| id.to_string());
+            (a.code, id)
+        })
+        .collect();
+    for (code, id) in &open {
+        let labels = [
+            ("dataset", id.as_str()),
+            ("code", code.as_str()),
+            ("severity", code.severity().as_str()),
+        ];
+        sample(&mut family, &labels, &ConstGauge::new(1_i64))?;
+    }
+    let family = encoder.encode_descriptor(
+        "alert_last_look_timestamp_seconds",
+        "When the server last looked for alerts; 0 if never. An old time means that nobody looks",
+        None,
+        MetricType::Gauge,
+    )?;
+    ConstGauge::new(alerts.last_look()).encode(family)
+}
+
 fn encode_gate(encoder: &mut DescriptorEncoder<'_>, gate: &GateStats) -> fmt::Result {
     let stats = gate.snapshot();
     for (name, help, value) in [
@@ -485,6 +534,8 @@ fn encode_gate(encoder: &mut DescriptorEncoder<'_>, gate: &GateStats) -> fmt::Re
 mod tests {
     use hyper::{Method, Request, StatusCode};
 
+    use crate::alerts::{Alert, AlertCode, OpenAlerts};
+
     use super::{
         ALL_CAUSES, Arc, DatasetId, DatasetSample, FailureCause, HealthSource, MetricsHandler,
         cause_label,
@@ -523,6 +574,38 @@ mod tests {
             r = r.header("host", *host);
         }
         h.respond(&r.body(()).unwrap(), false).status()
+    }
+
+    #[test]
+    fn the_metrics_say_whether_anybody_looks_for_alerts() {
+        let h = handler(vec![Some(DatasetSample::default())]);
+        let text = || h.metrics.encode().unwrap();
+        assert!(!text().contains("alert"));
+        let open = OpenAlerts::default();
+        h.publish_alerts(open.clone());
+        assert!(text().contains("nerofs_alert_last_look_timestamp_seconds 0"));
+        assert!(!text().contains("nerofs_alert_open{"));
+        // A dataset is shown by its id, and one without an id has none to show; never by its name.
+        let alert = |code, dataset_id| Alert {
+            code,
+            dataset: "secret".into(),
+            dataset_id,
+            since: 5,
+        };
+        let id = DatasetId::from_bytes([7; 16]);
+        let alerts = vec![
+            alert(AlertCode::DiskLow, Some(id)),
+            alert(AlertCode::DatasetClosed, None),
+        ];
+        open.set(alerts, 1234);
+        let text = text();
+        let low = format!(
+            "nerofs_alert_open{{dataset=\"{id}\",code=\"disk-low\",severity=\"warning\"}} 1"
+        );
+        assert!(text.contains(&low), "{text}");
+        assert!(text.contains("code=\"dataset-closed\",severity=\"urgent\"} 1"));
+        assert!(text.contains("nerofs_alert_last_look_timestamp_seconds 1234"));
+        assert!(!text.contains("secret"));
     }
 
     #[test]

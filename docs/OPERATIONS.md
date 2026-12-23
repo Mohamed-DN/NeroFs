@@ -250,7 +250,9 @@ The server does not guess when a dataset is damaged, incomplete or on the wrong 
 dataset closed and serves the others. The same goes for one whose key holder or S3 settings are refused. **The service then looks healthy to systemd**, so watch `/readyz`
 (section 5.5) or the log. `sudo nerofs status`, or `journalctl -u nerofs | grep 'dataset not opened'`, shows which one and why. With
 no dataset left to serve, the server does not start. Datasets are opened one after the other, before anything is
-served, so a disk that hangs without an error still holds up all of them.
+served, so a disk that hangs without an error at that moment still holds up all of them. One that hangs later stops only its own
+dataset: programs that use it wait, the others go on. Requests that have started on it are never given up, so once the disk
+answers again they finish and nothing needs a restart.
 
 While a dataset is closed, its exports cannot be mounted. Clients that had one mounted wait, as they do while the
 server is down, and keep what they have not written yet. They carry on by themselves once the dataset is
@@ -269,6 +271,10 @@ To repair it:
    exception is `nfs-handle-keys`, section 7).
 3. Check that every disk of the dataset is mounted (section 5.2) and has free space (section 5.3). If one was
    not, mount it and go on with step 5.
+   If a disk had write errors and works again, check its file system before it is mounted again, or let the start of the
+   machine do it. For ext4 that is `sudo e2fsck -p /dev/...` on the unmounted disk. If it refuses with "needs_recovery flag
+   is clear, but journal has data", run `sudo e2fsck -f /dev/...` and answer yes to "Run journal anyway". A mount without
+   this check throws that journal away, and with it changes that the disk had already confirmed.
 4. If the disks are fine, move the journal, metadata and data directories of the dataset away **together** and
    restore a backup (section 7). Keep the old ones until you have what you need: files in the data directory
    may still be whole, although their names are lost.
@@ -368,6 +374,19 @@ Every backup is complete, not incremental, and the tool never deletes old ones. 
 all your files unencrypted and the keys that sign NFS handles; it is readable by root only. Keep it
 that way where you copy it.
 
+**The checksums in a backup find damage, not a forgery.** They are stored next to the archives, so whoever can change
+the backup can change them too. A drill that passed does not say who made the backup either. `create` therefore
+prints the SHA-256 of the manifest, and the manifest has the checksums of everything else. Note it somewhere the backup disk
+does not reach, such as a password manager or another machine (the nightly backup writes it to `journalctl -u nerofs-backup`,
+which is only on this one), and give it back when the backup comes from a disk or a machine that others can write to:
+
+```sh
+sudo nerofs-backup restore --from /mnt/backup/nerofs-20260101T020000Z --manifest-sha256 SUM
+```
+
+`verify`, `drill` and `restore` then refuse a backup that is not the one you noted. Without a noted checksum, restore only
+backups from a place that nobody else can change.
+
 A backup counts only once it has been restored. This does it without touching the live dataset:
 
 ```sh
@@ -375,12 +394,20 @@ sudo nerofs-backup drill --from /mnt/backup/nerofs-20260101T020000Z --workdir /m
 ```
 
 The drill checks all checksums, restores into a temporary directory below `--workdir` (which needs
-room for a full copy and must be reachable by the user `nerofs`; without the option it is `/var/tmp`), opens every dataset there, checks
+room for a full copy and must be reachable by the user `nerofs`; without the option it is `/var/tmp`; a directory that this user can change is refused), opens every dataset there, checks
 that every file still has its data to the end, and removes the copy. **Never delete older backups
 before the newest one has passed its drill:** `create` copies a dataset as it is, also one that has
 already lost files, for example because the data disk was not mounted. The drill cannot find bytes
 that changed on the disk before the backup; NeroFS does not checksum file contents in this mode.
-`nerofs-backup verify --from ...` checks only the checksums of the copy.
+`nerofs-backup verify --from ...` checks only the checksums and the contents list of the copy: it says that the
+copy is unchanged, the drill says that it is complete.
+
+`verify`, `drill` and `restore` look at every entry of the archives before they unpack anything. They take only what a dataset
+consists of, regular files and directories with paths inside the dataset (and a second name for such a file, which a killed first start leaves
+behind), and refuse symbolic links, devices, pipes and set-user-ID files. `create` leaves out a dataset with such a file in its
+directories, names the file and fails: move it away. They also refuse an archive that would need more than 2 GiB of memory to
+read, and check the free space for its files before they write. `restore` makes missing directories as the user `nerofs`, so that
+user must be able to write in the directory above, unless only root can. A drill also fails when a dataset in the saved configuration is not in the backup.
 
 A drill that passes is noted in the backup. `create --drill` runs it at once, after the service has started again.
 `nerofs-backup status --in /mnt/backup` lists the backups and fails when the newest one, or the newest one that passed its
@@ -455,6 +482,23 @@ converter.
   even if it seems to start. Go back by restoring the backup taken before the upgrade.
 
 The policy after the first release is not decided yet; it will be written here before that release.
+
+**Update if your data is on ext4 (fixed on 23 December 2026).** Builds made before commit `7f405d0` have a fault that
+needs three things together: files stored in native mode (the default), a data disk with ext4, and a write error on
+that disk followed by a restart of NeroFS. A part of a file written at that moment could then show what the disk held
+there before, such as a piece of a deleted file, to anybody who may read that file. We found it with a test that
+makes disks fail; we know of no case in use. XFS did not show it in the same test. We have not
+tested other file systems.
+
+- Stop the service cleanly, update, and start it again. Without a disk error in the past there is nothing else to
+  do. A clean stop matters because the journal of an older build does not hold what a full repair needs. The
+  restart in the steps below is a clean stop too.
+- If the data disk had write errors before the update, compare the files written around that time with a backup.
+  Updating does not correct files that are already wrong.
+- Do not go back to an older build with this dataset, which is not supported anyway (above). Restore the backup from
+  before the update instead. An older build may refuse the journal.
+- What remains: after such an error, a read can show old contents for a short time, until the error is noticed at the next
+  checkpoint (30 seconds by default) and the dataset stops.
 
 To upgrade:
 

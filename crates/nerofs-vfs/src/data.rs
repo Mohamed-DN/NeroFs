@@ -72,9 +72,10 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::RemotePackMeta;
 use nerofs_storage::object::gc::GcHolds;
 use nerofs_storage::object::remote_tier::{DrainBacklog, DrainBatch, RemoteBridge};
-use nerofs_storage::object::tier::{Compaction, LocalPackSummary};
+use nerofs_storage::object::tier::{CompactionOutcome, LocalPackSummary};
 
 use crate::crypto::DatasetCrypto;
+use crate::data_scrub::ScrubData;
 
 #[cfg(any(test, feature = "test-util"))]
 pub use sim::{CrashMode, SimData};
@@ -98,6 +99,17 @@ pub enum ApplyMode {
 ///
 /// `Corrupt` and `InvalidArgument` do not set the sticky failed flag; every other error from a
 /// mutation does, and the VFS fails the dataset on any data-plane error.
+///
+/// # Who may call what at the same time
+///
+/// The edits ([`create_empty`](Self::create_empty), [`write_at`](Self::write_at),
+/// [`truncate`](Self::truncate), [`remove`](Self::remove), [`punch_hole`](Self::punch_hole)),
+/// [`sync_dirty`](Self::sync_dirty) and [`take_manifest_updates`](Self::take_manifest_updates) have
+/// one caller at a time: the VFS calls them under its applier lock, or in recovery before anything
+/// else runs. A store need not order an edit against a `sync_dirty` that runs at the same time: such
+/// an edit may be missed by that sync and by the next one, so a new caller must take the applier
+/// lock too. Reads may run at any time, next to all of these. [`forget`](Self::forget) runs next to
+/// them as well, but only for files without edits that wait for a sync.
 pub trait DataStore: Send + Sync {
     /// The largest file size, and the largest write end, this store takes (R-1.8-6). The VFS
     /// refuses a larger size or write end with `InvalidArgument` before it logs anything, because a
@@ -160,6 +172,11 @@ pub trait DataStore: Send + Sync {
     ///
     /// `ReadOnly` if the store has failed; `Io` (and the store fails) if the sync fails.
     fn sync_dirty(&self) -> Result<()>;
+
+    /// How many files `sync_dirty` has synced since the start: a long call moves it. Must not wait.
+    fn files_synced(&self) -> u64 {
+        0
+    }
 
     /// Space of the host file system under the store, for `statfs` (R-MB3-16).
     ///
@@ -383,7 +400,8 @@ pub trait DataStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Lock poison errors.
+    /// `Corrupt` while a manifest or a remote catalog row cannot be decoded, because what it refers
+    /// to would look dead (WP-2.5b rule 8); lock poison errors.
     fn live_chunk_addresses(&self) -> Result<BTreeSet<ChunkAddress>> {
         Ok(BTreeSet::new())
     }
@@ -393,9 +411,14 @@ pub trait DataStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Lock poison errors.
+    /// As [`DataStore::live_chunk_addresses`].
     fn live_among(&self, _addrs: &BTreeSet<ChunkAddress>) -> Result<BTreeSet<ChunkAddress>> {
         Ok(BTreeSet::new())
+    }
+
+    /// Scrub and repair, or `None` for a store that keeps no checksums to compare (WP-2.5b).
+    fn scrub_data(&self) -> Option<&dyn ScrubData> {
+        None
     }
 
     /// Returns sealed local pack summaries for GC mark-and-sweep and compaction (`WP-2.2b`).
@@ -416,8 +439,8 @@ pub trait DataStore: Send + Sync {
         &self,
         _source_pack_ids: &[u64],
         _live_chunks: &BTreeSet<ChunkAddress>,
-    ) -> Result<Compaction> {
-        Ok(Compaction::default())
+    ) -> Result<CompactionOutcome> {
+        Ok(CompactionOutcome::default())
     }
 
     /// Uploads verified copies of some of `chunks`, from any tier, as one new remote pack. `choose` is
@@ -1107,6 +1130,15 @@ mod sim {
             s.fail_write_in = Some(n);
             s.partial_len = Some(prefix);
             Ok(())
+        }
+
+        /// A disk that does not answer: every call waits until the returned guard is dropped.
+        ///
+        /// # Errors
+        ///
+        /// Only if the simulator's lock is poisoned.
+        pub fn hang(&self) -> Result<impl Drop + '_> {
+            self.lock()
         }
 
         /// Number of successful `sync_dirty` calls so far.

@@ -85,12 +85,12 @@ TEXT
 [$user-deleted]
     path = $base/deleted/$user
     valid users = $user
-    read only = no
+    # Only for copying out. Whoever takes this for the ordinary folder would lose what they delete here.
+    read only = yes
+    preexec = timeout 10 $conf/nerosmb-deleted names $user
     guest ok = no
     browseable = no
     force user = nerosmb
-    create mask = 0600
-    directory mask = 0700
     follow symlinks = no
     wide links = no
     posix locking = no
@@ -406,8 +406,18 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) != 0)
 PY
 }
 
+# True if an update replaced a program or library that the running Samba still uses.
+runs_old_samba() {
+    local pid
+    pid="$(systemctl show -p MainPID --value nerosmb.service)"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && grep -q ' /usr/.* (deleted)$' "/proc/$pid/maps" 2>/dev/null
+}
+
 cmd_status() {
     systemctl --no-pager --lines=0 status nerofs.service "$mount_unit" nerosmb-files.service nerosmb.service || true
+    if runs_old_samba; then
+        echo; echo "AN UPDATE IS INSTALLED BUT NOT IN USE. Samba needs a restart: systemctl restart nerosmb"
+    fi
     echo; echo "Users:"
     passdb --list | cut -d: -f1 | sed 's/^/  /'
     echo; echo "Days that deleted files are kept: $(cat "$conf/keep-deleted" 2>/dev/null || echo off)"

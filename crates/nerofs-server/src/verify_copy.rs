@@ -9,7 +9,8 @@
 //! without an error and fails only when a client reads. This walk finds that: it visits every
 //! directory entry and reads the last byte of every regular file, which fails when the data is
 //! missing or shorter than the metadata says. In object mode the pieces of one file can be in many
-//! packs, so every file is read whole; that also checks every byte.
+//! packs, so every file is read whole; that also checks every byte. A directory with two entries, or
+//! inside itself, is damage too.
 //!
 //! The S3 store of a dataset is not used, not even its credentials: a copy must not reach the bucket of
 //! the original, and `data_dir` alone has to hold everything. Data that only the store has is
@@ -22,6 +23,7 @@
 //! records the replayed writes as done. On a live dataset whose data disk is not mounted, that would
 //! lose the last acknowledged writes. A configuration that serves something is therefore refused.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use nerofs_core::config::{Config, DatasetConfig};
@@ -119,43 +121,96 @@ pub(crate) fn require_existing(cfg: &DatasetConfig) -> Result<()> {
     Ok(())
 }
 
+/// A directory on the way down from the root.
+struct Level {
+    dir: InodeId,
+    /// Length of its path in the walk's path buffer.
+    path_len: usize,
+    cookie: u64,
+    verifier: u64,
+    /// Whether the last page has been read.
+    end: bool,
+    /// Subdirectories of the current page that are still to visit.
+    subdirs: Vec<(InodeId, Vec<u8>)>,
+}
+
+impl Level {
+    fn new(dir: InodeId, path_len: usize) -> Self {
+        Self {
+            dir,
+            path_len,
+            cookie: 0,
+            verifier: 0,
+            end: false,
+            subdirs: Vec::new(),
+        }
+    }
+}
+
+/// Visits every directory once, depth first. A damaged dataset may name a directory twice or inside
+/// itself: that is damage, and the walk still ends. It holds the id of every directory, and of names
+/// only one page for each directory on the way down.
 fn walk<S: DataStore + 'static>(
     vfs: &RealStack<S>,
     check: fn(&RealStack<S>, &Principal, InodeId) -> Result<()>,
     report: &mut VerifyReport,
 ) {
     let root = Principal::root();
-    let mut todo = vec![(InodeId::ROOT, String::new())];
-    while let Some((dir, path)) = todo.pop() {
-        let (mut cookie, mut verifier) = (0, 0);
-        loop {
-            let page = match vfs.readdir(&root, dir, cookie, verifier, PAGE) {
-                Ok(page) => page,
-                Err(e) => {
-                    damaged(report, &format!("{path}/"), &e);
-                    break;
-                }
-            };
-            for entry in &page.entries {
-                let child = format!("{path}/{}", String::from_utf8_lossy(&entry.name));
-                match entry.file_type {
-                    FileType::Directory => todo.push((entry.ino, child)),
-                    FileType::Regular => {
-                        report.files += 1;
-                        if let Err(e) = check(vfs, &root, entry.ino) {
-                            damaged(report, &child, &e);
-                        }
-                    }
-                    _ => {}
-                }
+    let mut seen = HashSet::from([InodeId::ROOT]);
+    let mut path = String::new();
+    let mut levels = vec![Level::new(InodeId::ROOT, 0)];
+    while let Some(level) = levels.last_mut() {
+        path.truncate(level.path_len);
+        if let Some((dir, name)) = level.subdirs.pop() {
+            push_name(&mut path, &name);
+            levels.push(Level::new(dir, path.len()));
+            continue;
+        }
+        if level.end {
+            levels.pop();
+            continue;
+        }
+        let page = match vfs.readdir(&root, level.dir, level.cookie, level.verifier, PAGE) {
+            Ok(page) => page,
+            Err(e) => {
+                damaged(report, &format!("{path}/"), &e);
+                levels.pop();
+                continue;
             }
-            verifier = page.verifier;
-            match page.entries.last() {
-                Some(last) if !page.eof => cookie = last.cookie,
-                _ => break,
+        };
+        level.verifier = page.verifier;
+        match page.entries.last() {
+            Some(last) if !page.eof => level.cookie = last.cookie,
+            _ => level.end = true,
+        }
+        for entry in page.entries {
+            let result = match entry.file_type {
+                FileType::Directory if seen.insert(entry.ino) => {
+                    level.subdirs.push((entry.ino, entry.name));
+                    continue;
+                }
+                FileType::Directory => Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "the directory has more than one entry, or is inside itself",
+                )),
+                FileType::Regular => {
+                    report.files += 1;
+                    check(vfs, &root, entry.ino)
+                }
+                _ => Ok(()),
+            };
+            if let Err(e) = result {
+                path.truncate(level.path_len);
+                push_name(&mut path, &entry.name);
+                damaged(report, &path, &e);
             }
         }
     }
+}
+
+fn push_name(path: &mut String, name: &[u8]) {
+    path.push('/');
+    path.push_str(&String::from_utf8_lossy(name));
 }
 
 fn read_last_byte<S: DataStore + 'static>(

@@ -39,7 +39,7 @@ use super::overlay::{
 };
 use super::recovery::log_at_open;
 use super::snapshot::require_no_hold;
-use super::{Vfs, poisoned};
+use super::{FailureCause, Vfs, poisoned};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
 use crate::record::{self, EraseSeal, EraseStep, Record, Removal, SetDomain, domain_entry_effects};
@@ -822,6 +822,12 @@ where
                 return Err(corrupt("a checkpoint does not cover the seal of an erase"));
             }
         }
+        // Another thread may have committed that checkpoint and not protected it yet. Without that, a
+        // metadata engine that loses its newest commit would replay from before the seal.
+        self.inner
+            .engine
+            .protect_checkpoint()
+            .inspect_err(|e| self.inner.fail(FailureCause::Engine, e))?;
         store
             .lock_for_change()?
             .delete_domain_keys(&job.domains, job.seal_lsn, self.now_ns())?;
@@ -883,7 +889,12 @@ where
             let job = seal.step.job.clone();
             self.log(&lock, Record::Erase(seal))?;
             // Before the lock goes, so that no later record can reach these domains.
-            crypto.seal_domains(&job.domains)?;
+            // The seal is in the journal by now, so a failure must close the dataset: a client could
+            // still read what the job list shows as sealed. The next start seals from the journal.
+            crypto.seal_domains(&job.domains).inspect_err(|e| {
+                crypto.bar_all();
+                self.inner.fail(FailureCause::Precondition, e);
+            })?;
             job
         };
         // Every operation holds the overlay while it uses a key. One that found a domain still open

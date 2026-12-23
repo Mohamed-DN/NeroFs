@@ -14,26 +14,45 @@
 //! - [`remote`]: `RemoteStore` trait, `S3Config`/`RemoteSecret`, and `SimRemote` (`T-C5`).
 //! - [`cache`]: bounded deterministic `ChunkReadCache` with sequential prefetch tracking.
 //! - [`remote_tier`]: `HealthGate` offline mode, `RemoteCatalog`, and `RemoteBridge` (`INV-5`).
+//! - `damage` (feature `test-util`): the `T-K1` damage kinds applied to simulated packs and objects.
+//! - [`repair`], [`salvage`], [`remote_repair`]: restaging verified chunks out of damaged packs, on
+//!   either tier, into new ones (WP-2.5b).
+//! - [`scrub`]: resumable scrub steps over both tiers (WP-2.5b).
 //! - [`gc`]: GC policy, monotonic grace-period tracker (`T-O6`), hold registry, and reports.
 
 pub mod cache;
 pub mod cdc;
+#[cfg(any(test, feature = "test-util"))]
+pub mod damage;
 pub mod gc;
 pub mod manifest;
 pub mod pack;
 pub mod remote;
 pub mod remote_object;
+pub mod remote_repair;
 pub mod remote_tier;
+pub mod repair;
 #[cfg(feature = "s3")]
 pub mod s3;
+pub mod salvage;
+pub mod scrub;
 pub mod tier;
+
+#[cfg(test)]
+mod repair_tests;
+#[cfg(test)]
+mod testkit;
+#[cfg(test)]
+mod tk1_tests;
 
 pub use cache::{CacheStats, ChunkReadCache};
 pub use cdc::{ChunkPolicy, FastCdc};
+#[cfg(any(test, feature = "test-util"))]
+pub use damage::{DAMAGE_BLOCK, RawDamage};
 pub use gc::{
     CarveHoldGuard, DEFAULT_COMPACTION_DEAD_RATIO_PCT, DEFAULT_GC_GRACE,
     DEFAULT_MAX_ORPHAN_RECLAIM_PER_PASS, DrainHoldGuard, GcCandidate, GcHolds, GcPolicy, GcReport,
-    GcTracker, OrphanObject, PurgeReport, ReconcileReport,
+    GcTracker, OrphanObject, PurgeReport, ReconcileReport, RepairHoldGuard,
 };
 pub use manifest::{
     ChunkRef, Extent, ExtentKind, FLAG_HAS_SLICES, HASH_ALG_BLAKE3, MANIFEST_HEADER_LEN,
@@ -54,12 +73,24 @@ pub use remote_object::{
     RemoteObjectFooter, encode_remote_object, encode_remote_object_with_index, parse_remote_footer,
     parse_remote_object_key, remote_dataset_prefix, remote_object_key, verify_remote_object_bytes,
 };
+pub use remote_repair::{RemoteRepair, RemoteRepairSource};
 pub use remote_tier::{
-    DEFAULT_OFFLINE_COOLDOWN, DrainedPack, HealthGate, RemoteBridge, RemoteCatalog,
-    RemoteChunkEntry, RemoteTierConfig,
+    DEFAULT_OFFLINE_COOLDOWN, DrainedPack, HealthGate, MAX_PACK_CHUNKS, RemoteBridge,
+    RemoteCatalog, RemoteChunkEntry, RemoteTierConfig,
+};
+pub use repair::{
+    LiveNow, NoRepairSource, PackEvacuation, RepairSource, RepairedPack, ReservedBytes,
 };
 #[cfg(feature = "s3")]
 pub use s3::S3RemoteStore;
-pub use tier::{CompactedLocalPack, FsPackBackend, LocalPackSummary, LocalTier, PackBackend};
+pub use salvage::{SalvageScan, salvage_scan};
+pub use scrub::{
+    DEFAULT_SCRUB_STEP_BYTES, DEFAULT_SCRUB_STEP_OBJECTS, ScrubBudget, ScrubCursor, ScrubFinding,
+    ScrubItem, ScrubStep, ScrubTier, ScrubVerdict,
+};
+pub use tier::{
+    CompactedLocalPack, CompactionOutcome, FsPackBackend, LocalPackSummary, LocalTier, PackBackend,
+    QuarantinedPack, ReadPath, SkippedPack,
+};
 #[cfg(any(test, feature = "test-util"))]
-pub use tier::{SimObject, SimObjectCrashMode};
+pub use tier::{SimObject, SimObjectCrashMode, SimReadFault};

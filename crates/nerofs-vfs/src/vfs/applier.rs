@@ -56,6 +56,7 @@ where
     {
         return Ok(0);
     }
+    let _work = inner.applying.begin();
     if !f.has(FailureCause::Journal)
         && needs_sync(inner, force_sync)?
         && let Err(e) = inner.journal.sync()
@@ -120,7 +121,7 @@ where
     D: JournalDir,
     S: DataStore,
 {
-    if inner.failures.any() || st.applied == st.checkpoint {
+    if inner.failures.any() || (st.applied == st.checkpoint && !inner.scrub.is_dirty()) {
         return;
     }
     let elapsed = inner
@@ -130,6 +131,7 @@ where
     if st.bytes_since_checkpoint >= inner.options.checkpoint_bytes
         || elapsed >= inner.options.checkpoint_interval
     {
+        let _work = inner.applying.begin();
         // The error is already recorded as a failure cause of the dataset.
         let _ = checkpoint(inner, st);
     }
@@ -173,6 +175,7 @@ where
         // One bounded step per batch: records never wait long behind the cleanup, and a constant
         // stream of them does not keep it from ending.
         if !inner.failures.any() {
+            let _work = inner.applying.begin();
             cleanup_once(inner, &mut st)?;
         }
         if n == 0 || st.applied >= target {
@@ -196,6 +199,7 @@ where
     let mut st = inner.lock_applier()?;
     let target = newest_pending(inner, &st)?;
     while step(inner, &mut st, force_sync)? > 0 && st.applied < target {}
+    let _work = inner.applying.begin();
     checkpoint(inner, &mut st)
 }
 

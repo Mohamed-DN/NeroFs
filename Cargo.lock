@@ -971,6 +971,7 @@ dependencies = [
 name = "nerofs-journal"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "crc32c",
  "nerofs-core",
  "rustix",
@@ -981,6 +982,7 @@ dependencies = [
 name = "nerofs-metadata"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "icu_casemap",
  "icu_normalizer",
  "nerofs-core",

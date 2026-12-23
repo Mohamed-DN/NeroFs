@@ -61,6 +61,9 @@ pub const UNKNOWN_ZONE: &str = "unknown";
 
 /// Default `max_connections` of a listener (`MINI-BETA.md` T-L6).
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 256;
+/// Most `max_connections` of a listener: every connection is an open file, and the packaged service has
+/// this many (`LimitNOFILE`).
+pub const MAX_CONNECTIONS_LIMIT: u32 = 65_536;
 /// Default `max_connections_per_peer` of a listener (T-L6).
 pub const DEFAULT_MAX_CONNECTIONS_PER_PEER: u32 = 16;
 /// Default `pre_auth_idle_timeout_secs` of a listener (T-L6).
@@ -1062,6 +1065,7 @@ fn validate_zones(zones: &[ZoneConfig]) -> Result<(), ConfigError> {
     let mut seen = BTreeSet::new();
     // (family is v4, network address, prefix length) -> the zone that owns it.
     let mut owner: BTreeMap<(bool, IpAddr, u8), &str> = BTreeMap::new();
+    let mut trusted: BTreeMap<(bool, IpAddr, u8), &Cidr> = BTreeMap::new();
     for zone in zones {
         check_name("zone", &zone.name)?;
         if zone.name == UNKNOWN_ZONE {
@@ -1106,6 +1110,29 @@ fn validate_zones(zones: &[ZoneConfig]) -> Result<(), ConfigError> {
                     zone.name
                 )));
             }
+            if zone.trusted {
+                trusted.insert(key, cidr);
+            }
+        }
+    }
+    // The check for /0 above, for the same thing written as several prefixes. A prefix sorts right
+    // before those inside it, and two prefixes never overlap in part.
+    for v4 in [true, false] {
+        let (mut last, mut sum) = (None::<&Cidr>, 0u128);
+        for (_, cidr) in trusted.iter().filter(|(key, _)| key.0 == v4) {
+            if last.is_some_and(|l| l.contains(cidr.addr())) {
+                continue;
+            }
+            last = Some(cidr);
+            let bits = if v4 { 32 } else { 128 };
+            let size = 1u128.checked_shl(bits - u32::from(cidr.prefix_len()));
+            sum = sum.saturating_add(size.unwrap_or(u128::MAX));
+        }
+        if sum >= 1 << if v4 { 31 } else { 127 } {
+            return Err(ConfigError::new(format!(
+                "the trusted zones together contain half of all {} addresses or more; trust specific networks instead",
+                if v4 { "IPv4" } else { "IPv6" }
+            )));
         }
     }
     Ok(())
@@ -1117,7 +1144,7 @@ fn validate_listeners(
 ) -> Result<(), ConfigError> {
     check_count("listener", listeners.len(), MAX_LISTENERS)?;
     let mut names = BTreeSet::new();
-    let mut sockets = BTreeSet::new();
+    let mut sockets: Vec<&ListenerConfig> = Vec::new();
     for l in listeners {
         check_name("listener", &l.name)?;
         if !names.insert(l.name.as_str()) {
@@ -1160,6 +1187,12 @@ fn validate_listeners(
                 l.name
             )));
         }
+        if l.max_connections > MAX_CONNECTIONS_LIMIT {
+            return Err(ConfigError::new(format!(
+                "listener \"{}\": max_connections must be at most {MAX_CONNECTIONS_LIMIT}",
+                l.name
+            )));
+        }
         if l.max_connections_per_peer > l.max_connections {
             return Err(ConfigError::new(format!(
                 "listener \"{}\": max_connections_per_peer ({}) is larger than max_connections ({})",
@@ -1174,11 +1207,17 @@ fn validate_listeners(
                 l.name
             )));
         }
-        if l.port != 0 && !sockets.insert((l.address, l.port)) {
-            return Err(ConfigError::new(format!(
-                "listener \"{}\": {}:{} is already used by another listener",
-                l.name, l.address, l.port
-            )));
+        if l.port != 0 {
+            if let Some(other) = sockets
+                .iter()
+                .find(|o| o.port == l.port && same_socket(o.address, l.address))
+            {
+                return Err(ConfigError::new(format!(
+                    "listener \"{}\": {}:{} is already used by another listener, \"{}\" on {}",
+                    l.name, l.address, l.port, other.name, other.address
+                )));
+            }
+            sockets.push(l);
         }
     }
     Ok(())
@@ -1215,6 +1254,14 @@ fn check_metrics_address(l: &ListenerConfig) -> Result<(), ConfigError> {
 /// Whether `a` and `b` are the same directory or one is inside the other (lexical, by component).
 fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
+}
+
+/// Whether the system refuses to listen on both addresses with one port: equal ones, or one of them is
+/// every address of the family. `::` with an IPv4 address is not refused here, because it depends on a
+/// system setting (`net.ipv6.bindv6only`).
+fn same_socket(a: IpAddr, b: IpAddr) -> bool {
+    let (a, b) = (canonical(a), canonical(b));
+    a == b || (a.is_ipv4() == b.is_ipv4() && (a.is_unspecified() || b.is_unspecified()))
 }
 
 fn validate_datasets(datasets: &[DatasetConfig]) -> Result<(), ConfigError> {
@@ -1256,6 +1303,12 @@ fn validate_datasets(datasets: &[DatasetConfig]) -> Result<(), ConfigError> {
                 )));
             }
             dirs.push((label, dir));
+        }
+        if d.root_uid == u32::MAX || d.root_gid == u32::MAX {
+            return Err(ConfigError::new(format!(
+                "dataset \"{}\": root_uid and root_gid must not be 4294967295 (it means \"no id\")",
+                d.name
+            )));
         }
         parse_root_mode(&d.root_mode)
             .map_err(|e| ConfigError::new(format!("dataset \"{}\": {}", d.name, e.message())))?;
@@ -2664,5 +2717,104 @@ cidrs = [\"{cidr}\"]
         let old = "config_version = 1\n[admin]\nsocket = \"/a\"";
         let e = Config::from_toml_str(old).unwrap_err();
         assert!(e.message().contains("need config_version = 2"), "{e}");
+    }
+
+    const DIRS: &str = "journal_dir = \"/j\"\nmetadata_dir = \"/m\"\ndata_dir = \"/d\"\n";
+
+    fn verdict(body: &str) -> Result<(), String> {
+        Config::from_toml_str(&format!("config_version = 2\n{body}"))
+            .map(|_| ())
+            .map_err(|e| e.message().to_owned())
+    }
+
+    fn trusted_zone(name: &str, cidrs: &[&str]) -> String {
+        format!("[[zone]]\nname = \"{name}\"\ntrusted = true\ncidrs = {cidrs:?}\n")
+    }
+
+    #[test]
+    fn trusted_zones_may_not_cover_half_of_the_addresses_together() {
+        let refused = |zones: &str| {
+            let e = verdict(zones).unwrap_err();
+            assert!(e.contains("half of all"), "{e}");
+        };
+        refused(&trusted_zone("z", &["0.0.0.0/1"]));
+        refused(&trusted_zone("z", &["8000::/2", "::/2"]));
+        // Every IPv4 address but the link-local range.
+        let base = u32::from(std::net::Ipv4Addr::new(169, 254, 0, 0));
+        let rest: Vec<String> = (1..=16u32)
+            .map(|len| {
+                let bit = 1u32 << (32 - len);
+                let net = (base ^ bit) & !(bit - 1);
+                format!("{}/{len}", std::net::Ipv4Addr::from(net))
+            })
+            .collect();
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        refused(&trusted_zone("z", &rest));
+        // Spread over two zones.
+        let a = trusted_zone("a", &["0.0.0.0/2"]);
+        refused(&format!("{a}{}", trusted_zone("b", &["64.0.0.0/2"])));
+
+        // A network inside another one does not count twice, and an untrusted zone does not count.
+        let nested = ["0.0.0.0/2", "0.0.0.0/3", "32.0.0.0/3", "32.0.0.0/32"];
+        verdict(&trusted_zone("z", &nested)).unwrap();
+        let open = "[[zone]]\nname = \"o\"\ncidrs = [\"0.0.0.0/0\", \"::/0\"]\n";
+        let private = [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "fd00::/8",
+            "2000::/3",
+        ];
+        verdict(&format!("{open}{}", trusted_zone("z", &private))).unwrap();
+    }
+
+    #[test]
+    fn listeners_that_cannot_both_be_bound_are_refused() {
+        let pair = |a: &str, b: &str, second_port: u16| {
+            let mut body = trusted_zone("z", &["192.0.2.0/24"]);
+            for (name, address, port) in [("a", a, 2049), ("b", b, second_port)] {
+                body.push_str(&format!(
+                    "[[listener]]\nname = \"{name}\"\nprotocol = \"nfs\"\naddress = \"{address}\"\nport = {port}\nzones = [\"z\"]\n"
+                ));
+            }
+            verdict(&body)
+        };
+        for (a, b) in [
+            ("0.0.0.0", "192.0.2.1"),
+            ("192.0.2.1", "0.0.0.0"),
+            ("::", "2001:db8::1"),
+            ("::ffff:192.0.2.1", "192.0.2.1"),
+        ] {
+            let e = pair(a, b, 2049).unwrap_err();
+            assert!(e.contains("already used by another listener"), "{e}");
+            pair(a, b, 2050).unwrap();
+        }
+        pair("192.0.2.1", "192.0.2.2", 2049).unwrap();
+        // Depends on net.ipv6.bindv6only.
+        pair("0.0.0.0", "::", 2049).unwrap();
+    }
+
+    #[test]
+    fn a_listener_has_at_most_as_many_connections_as_the_service_has_files() {
+        let with = |n: u32| {
+            verdict(&format!(
+                "{}[[listener]]\nname = \"a\"\nprotocol = \"nfs\"\naddress = \"192.0.2.1\"\nport = 2049\nzones = [\"z\"]\nmax_connections = {n}\n",
+                trusted_zone("z", &["192.0.2.0/24"])
+            ))
+        };
+        with(65_536).unwrap();
+        for n in [65_537, u32::MAX] {
+            assert!(with(n).unwrap_err().contains("at most 65536"));
+        }
+    }
+
+    #[test]
+    fn the_owner_of_a_new_dataset_is_a_real_id() {
+        for key in ["root_uid", "root_gid"] {
+            let with =
+                |id: u32| verdict(&format!("[[dataset]]\nname = \"a\"\n{key} = {id}\n{DIRS}"));
+            assert!(with(u32::MAX).unwrap_err().contains("no id"));
+            with(u32::MAX - 1).unwrap();
+        }
     }
 }

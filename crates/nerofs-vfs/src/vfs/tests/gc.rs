@@ -1741,7 +1741,7 @@ fn a_copy_left_by_a_crash_during_compaction_is_removed() {
     let live = data.live_chunk_addresses().unwrap();
     data.stage_compacted_local_pack(&packs, &live)
         .unwrap()
-        .copy
+        .compacted
         .unwrap();
     drop(vfs);
     let (vfs, _, data) = stack.crash_and_reopen(1, None).unwrap();
