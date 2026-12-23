@@ -91,6 +91,7 @@ use super::overlay::{
     unreadable_leftovers,
 };
 use super::restore::finish_restore;
+use super::schedule::Paces;
 use super::scrub::ScrubRuntime;
 use super::snapshot::{load_snapshot_set, read_snapshot_global};
 use super::{
@@ -1484,14 +1485,14 @@ where
             overlay: RwLock::new(Overlay::default()),
             pending_bytes: AtomicU64::new(0),
             last_lsn: AtomicU64::new(last.get()),
-            last_change: AtomicU64::new(last.get()),
+            last_change: AtomicU64::new(0),
             ids_refused: AtomicBool::new(false),
             applying: DiskWork::default(),
             changing: DiskWork::default(),
             appending: DiskWork::default(),
             read_errors: AtomicU64::new(0),
             no_good_read: AtomicBool::new(true),
-            schedule_lock: Mutex::new(()),
+            schedule_lock: Mutex::new(Paces::new(clock.monotonic())),
             failures: Failures::default(),
             applier: Mutex::new(ApplierState {
                 applied: last,
@@ -1674,14 +1675,14 @@ where
             overlay: RwLock::new(overlay),
             pending_bytes: AtomicU64::new(pending),
             last_lsn: AtomicU64::new(last.get()),
-            last_change: AtomicU64::new(last.get()),
+            last_change: AtomicU64::new(0),
             ids_refused: AtomicBool::new(false),
             applying: DiskWork::default(),
             changing: DiskWork::default(),
             appending: DiskWork::default(),
             read_errors: AtomicU64::new(0),
             no_good_read: AtomicBool::new(true),
-            schedule_lock: Mutex::new(()),
+            schedule_lock: Mutex::new(Paces::new(clock.monotonic())),
             failures,
             applier: Mutex::new(ApplierState {
                 applied: start.applied,
@@ -1711,7 +1712,6 @@ where
         };
         let vfs = Self::start(inner)?;
         vfs.inner.last_lsn.store(last.get(), Ordering::SeqCst);
-        vfs.inner.last_change.store(last.get(), Ordering::SeqCst);
         Ok(vfs)
     }
 }
