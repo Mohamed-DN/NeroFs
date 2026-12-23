@@ -54,6 +54,10 @@ const MAX_FORM: usize = 8 * 1024;
 /// Requests through the public door at one time; the others wait. They have seats of their own, so nobody on
 /// the internet takes those of home.
 const MAX_PUBLIC: usize = 64;
+/// Those of one visitor, or of one /64.
+const MAX_VISITOR: usize = 16;
+/// The public name is asked for only over TLS, for a year from the last visit.
+const ONLY_TLS: HeaderValue = HeaderValue::from_static("max-age=31536000");
 /// Nobody keeps a page, and nobody on the way changes it.
 const PRIVATE: &str = "no-store, no-transform";
 /// In it Cloudflare writes who visits. A visitor cannot: it is replaced on the way.
@@ -75,6 +79,8 @@ pub struct Site {
     config: Config,
     door: Arc<Door>,
     source: Source,
+    /// The requests of each visitor from the internet.
+    visitors: Counts,
 }
 
 /// Through which door a request comes.
@@ -92,8 +98,6 @@ struct Visit {
     host: String,
     moment: Moment,
     token: Option<String>,
-    /// Whether it comes from the internet.
-    public: bool,
 }
 
 fn reply(
@@ -303,6 +307,7 @@ impl Visit {
                 return (StatusCode::TOO_MANY_REQUESTS, text);
             }
             Denied::Busy => (StatusCode::SERVICE_UNAVAILABLE, w.t("Troppi accessi insieme. Riprova tra poco.", "Too many sign-ins at once. Try again soon.")),
+            Denied::OnlyHome => (StatusCode::FORBIDDEN, w.t("Da internet questo accesso è chiuso: troppi codici sbagliati con la password giusta. Entra una volta da casa e si riapre. Se non eri tu, qualcuno conosce la tua password.", "From the internet this account is closed: too many wrong codes with the right password. Sign in once at home to open it again. If it was not you, somebody knows your password.")),
             Denied::NotAllowed => (StatusCode::FORBIDDEN, w.t("Solo un proprietario può farlo.", "Only an owner can do this.")),
             Denied::NoInvitation => (StatusCode::FORBIDDEN, w.t("Questo invito non vale: è già stato usato, è scaduto o il codice è sbagliato.", "This invitation does not work: it was used, it is too old, or the code is wrong.")),
             Denied::Password => (StatusCode::BAD_REQUEST, w.t("La password deve avere almeno 12 caratteri.", "The password needs at least 12 characters.")),
@@ -330,8 +335,8 @@ impl Visit {
         )
     }
 
-    /// What gives somebody new rights is done at home: whoever stole a session on the way cannot use it to
-    /// stay.
+    /// Who may come in is decided at home: whoever stole a session on the way cannot use it to stay, or to put
+    /// the others out.
     fn only_home(&self) -> Reply {
         let w = &self.words;
         page(
@@ -339,7 +344,7 @@ impl Visit {
             forms::message(
                 w,
                 w.t("Solo da casa", "Only at home"),
-                w.t("Inviti e ruoli si danno da casa o con NeroNet, non da internet.", "Invitations and roles are given at home or through NeroNet, not from the internet."),
+                w.t("Chi può entrare si decide da casa o con NeroNet, non da internet. Da qui puoi chiudere gli accessi aperti di una persona.", "Who may come in is decided at home or through NeroNet, not from the internet. From here you can end the sessions of a person."),
                 Some(("/", w.t("Torna all'inizio", "Back to the start"))),
             ),
         )
@@ -398,6 +403,7 @@ impl Site {
             config,
             door: Arc::new(door),
             source,
+            visitors: Counts::default(),
         }
     }
 
@@ -413,6 +419,19 @@ impl Site {
 
     /// Answers one request.
     pub async fn answer<B>(&self, arrival: Arrival, request: Request<B>) -> Reply
+    where
+        B: Body<Data = Bytes> + Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let mut r = self.answered(arrival, request).await;
+        if matches!(arrival, Arrival::Public) {
+            r.headers_mut()
+                .insert(header::STRICT_TRANSPORT_SECURITY, ONLY_TLS);
+        }
+        r
+    }
+
+    async fn answered<B>(&self, arrival: Arrival, request: Request<B>) -> Reply
     where
         B: Body<Data = Bytes> + Send,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -448,8 +467,20 @@ impl Site {
                 "A tunnel must lead to the socket of [public] in console.toml and say who visits.\n",
             );
         };
+        let public = matches!(arrival, Arrival::Public);
+        // Until this request is answered.
+        let _seat = if public {
+            let Some(seat) = Seat::take(&self.visitors, from, [MAX_VISITOR; 2]) else {
+                return plain(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many requests at once.\n",
+                );
+            };
+            Some(seat)
+        } else {
+            None
+        };
         let visit = Visit {
-            public: matches!(arrival, Arrival::Public),
             words: Words {
                 lang: language(&head.headers, self.config.language),
                 zone: self.config.zone.clone(),
@@ -458,6 +489,7 @@ impl Site {
             host: host.to_owned(),
             moment: Moment {
                 from,
+                public,
                 now: Timestamp::now().as_second(),
                 tick: Instant::now(),
             },
@@ -504,8 +536,8 @@ impl Site {
     }
 
     async fn who(&self, v: &Visit, active: bool) -> Option<Who> {
-        let (door, token, tick) = (Arc::clone(&self.door), v.token.clone()?, v.moment.tick);
-        apart(move || Ok(door.who(&token, active, tick)))
+        let (door, token, m) = (Arc::clone(&self.door), v.token.clone()?, v.moment);
+        apart(move || Ok(door.who(&token, active, &m)))
             .await
             .ok()
             .flatten()
@@ -513,14 +545,14 @@ impl Site {
 
     /// From the internet it says nothing about how to begin.
     fn sign_in(&self, v: &Visit, trouble: Option<&str>) -> Html {
-        let new = !v.public && self.door.is_new();
+        let new = !v.moment.public && self.door.is_new();
         forms::sign_in(&v.words, self.server(), new, trouble)
     }
 
     async fn show(&self, v: &Visit, path: &str, query: &str) -> Reply {
         let w = &v.words;
         match path {
-            "/welcome" | "/people/invite" if v.public => return v.only_home(),
+            "/welcome" | "/people/invite" if v.moment.public => return v.only_home(),
             "/sign-in" => return page(StatusCode::OK, self.sign_in(v, None)),
             "/welcome" => return page(StatusCode::OK, forms::welcome(w, self.server(), None)),
             _ => {}
@@ -636,10 +668,10 @@ impl Site {
 
     async fn act(&self, v: &Visit, path: &str, form: Form) -> Reply {
         let (w, m, door) = (&v.words, v.moment, Arc::clone(&self.door));
-        if v.public
+        if v.moment.public
             && matches!(
                 path,
-                "/welcome" | "/join" | "/people/invite" | "/people/role"
+                "/welcome" | "/join" | "/people/invite" | "/people/role" | "/people/remove"
             )
         {
             return v.only_home();
@@ -810,25 +842,24 @@ fn news(v: &View) -> String {
 /// How many connections each address has, and with `true` each /64.
 type Counts = Arc<Mutex<HashMap<(IpAddr, bool), usize>>>;
 
-/// One connection of an address, for as long as it lasts.
+/// One connection or request of an address, for as long as it lasts.
 struct Seat(Counts, IpAddr);
 
 impl Seat {
-    /// One device can take many addresses of its /64, so that has a limit too, with room for the other devices.
-    fn limits(ip: IpAddr) -> [((IpAddr, bool), usize); 2] {
-        [
-            ((ip, false), MAX_FROM_ONE),
-            ((place(ip), true), MAX_FROM_NETWORK),
-        ]
+    /// One device can take many addresses of its /64, so that has a limit too.
+    const fn keys(ip: IpAddr, network: IpAddr) -> [(IpAddr, bool); 2] {
+        [(ip, false), (network, true)]
     }
 
-    fn take(counts: &Counts, ip: IpAddr) -> Option<Self> {
+    /// `most`: of the address and of its /64.
+    fn take(counts: &Counts, ip: IpAddr, most: [usize; 2]) -> Option<Self> {
+        let keys = Self::keys(ip, place(ip));
         let mut all = counts.lock().unwrap_or_else(PoisonError::into_inner);
-        let full = |(key, most)| all.get(&key).is_some_and(|n| *n >= most);
-        if Self::limits(ip).into_iter().any(full) {
+        let full = |(key, most)| all.get(key).is_some_and(|n| *n >= most);
+        if keys.iter().zip(most).any(full) {
             return None;
         }
-        for (key, _) in Self::limits(ip) {
+        for key in keys {
             *all.entry(key).or_insert(0) += 1;
         }
         Some(Self(Arc::clone(counts), ip))
@@ -838,7 +869,7 @@ impl Seat {
 impl Drop for Seat {
     fn drop(&mut self) {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        for (key, _) in Self::limits(self.1) {
+        for key in Self::keys(self.1, place(self.1)) {
             if let Some(n) = all.get_mut(&key) {
                 *n -= 1;
                 if *n == 0 {
@@ -884,7 +915,7 @@ pub async fn serve(
         }
         let (Ok(permit), Some(seat)) = (
             Arc::clone(&free).try_acquire_owned(),
-            Seat::take(&counts, ip),
+            Seat::take(&counts, ip, [MAX_FROM_ONE, MAX_FROM_NETWORK]),
         ) else {
             continue;
         };

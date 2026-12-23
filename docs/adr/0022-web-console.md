@@ -50,9 +50,16 @@ The owner wants the page on a name on the internet too. `[public]` opens a secon
   could send that header. The socket is in a directory that only the group `nerofs-public` can enter, and the tunnel is its only member.
 - **Each door has its names.** The port at home refuses the public name, and every request that carries the header of the tunnel, so a tunnel to the wrong door fails instead of
   making all visitors one address. The public door refuses a request without exactly one address.
+  One mistake cannot be seen: a tunnel that leads raw connections (`tcp://`, or a private network) to the port at home carries no header and looks like a visitor there.
 - **Cloudflare Access comes first.** `cloudflared` checks its token (`access.required`), and refuses if it is missing. The page does not check it again: it would need the internet and keys that change.
   It keeps its own password and one-time code behind it.
-- **From outside nobody gets new rights.** Invitations, joining and roles are refused there. Looking, signing out, ending sessions and removing somebody work.
+- **Who may come in is not decided from outside.** Invitations, joining, roles and removing somebody are refused there. Looking, signing out, ending sessions and taking back an invitation work.
+- **A session works only at the door where it began.** What is stolen on the way is worth nothing at home.
+- **Guessing.** Addresses are cheap on the internet, so the brake per address does not stop somebody who knows a password from trying codes from many. After 10 wrong codes with the right
+  password the account is closed at the public door, until its owner signs in at home. Wrong passwords do not count, or every stranger could close it. The count is in memory: a restart begins it again.
+- **Home comes first.** Connections, and the queue for checking passwords, are apart, so a crowd outside keeps nobody at home from signing in. The log takes 30 failed sign-ins an hour from outside; the
+  others are only in the journal, so that strangers do not push the rest out of it.
+- **The list of networks is for the port at home.** The public door has none: Cloudflare Access takes its place.
 - **Cloudflare reads along.** It ends the TLS of the browser, so it sees what the page shows, and the password while it is typed. Whoever does not want that leaves `[public]` out and uses NeroNet.
 
 ### Look

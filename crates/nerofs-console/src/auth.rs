@@ -38,6 +38,14 @@ const FORGIVEN: Duration = Duration::from_secs(3600);
 const MAX_ADDRESSES: usize = 4096;
 /// Sign-ins that may wait for their turn. A password costs 64 MiB, so they are checked one at a time.
 const MAX_WAITING: usize = 8;
+/// The same for the public door, apart, so that nobody on the internet keeps those at home from signing in.
+const MAX_WAITING_OUTSIDE: usize = 2;
+/// Wrong codes with the right password at the public door before the account is closed there. Addresses are
+/// cheap on the internet, so there the brake alone does not stop somebody who knows a password.
+const MAX_WRONG_CODES: u32 = 10;
+/// Failed sign-ins at the public door that the log takes in an hour; the others are only in the journal.
+/// Otherwise a stranger could push everything else out of it.
+const MAX_NOTED: u32 = 30;
 /// Longest name.
 const MAX_NAME: usize = 64;
 
@@ -50,6 +58,8 @@ pub enum Denied {
     Wait(Duration),
     /// Too many at the same time.
     Busy,
+    /// Somebody who knows the password guessed too many codes: from the internet this account is closed.
+    OnlyHome,
     /// Their role does not allow it.
     NotAllowed,
     /// The invitation does not exist, was used, or is too old.
@@ -103,6 +113,8 @@ pub struct People {
 pub struct Moment {
     /// The address of the browser.
     pub from: IpAddr,
+    /// Whether it comes through the public door.
+    pub public: bool,
     /// The clock on the wall, for what people read and for codes.
     pub now: Time,
     /// The clock that nobody can set, for everything that ends.
@@ -122,6 +134,8 @@ impl Moment {
 
 struct Session {
     name: String,
+    /// It works only at the door where it began, so that what is stolen outside is worth nothing at home.
+    public: bool,
     began: Instant,
     seen: Instant,
 }
@@ -139,6 +153,10 @@ struct Inside {
     sessions: HashMap<String, Session>,
     /// The secret for the app of whoever is using an invitation, by the hash of its code.
     joining: HashMap<String, AppSecret>,
+    /// Wrong codes with the right password at the public door, by the name of the account.
+    wrong_codes: HashMap<String, u32>,
+    /// Failed sign-ins at the public door that the log took, and since when they are counted.
+    noted: Option<(Instant, u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -153,6 +171,7 @@ pub struct Door {
     tries: Mutex<HashMap<IpAddr, Tries>>,
     hashing: Mutex<()>,
     waiting: AtomicUsize,
+    waiting_outside: AtomicUsize,
     /// Whether nobody has ever come in.
     new: AtomicBool,
     /// Checked when there is no such account, so that a wrong name takes as long as a wrong password.
@@ -230,10 +249,13 @@ impl Door {
                 store,
                 sessions: HashMap::new(),
                 joining: HashMap::new(),
+                wrong_codes: HashMap::new(),
+                noted: None,
             }),
             tries: Mutex::new(HashMap::new()),
             hashing: Mutex::new(()),
             waiting: AtomicUsize::new(0),
+            waiting_outside: AtomicUsize::new(0),
             nobody: secret::hash_password(&secret::token().map_err(failed)?).map_err(failed)?,
         })
     }
@@ -274,15 +296,20 @@ impl Door {
     }
 
     /// Runs the slow part, one at a time, unless too many wait already.
-    fn hashed<T>(&self, f: impl FnOnce() -> T) -> Result<T, Denied> {
-        if self.waiting.fetch_add(1, Ordering::Relaxed) >= MAX_WAITING {
-            self.waiting.fetch_sub(1, Ordering::Relaxed);
+    fn hashed<T>(&self, public: bool, f: impl FnOnce() -> T) -> Result<T, Denied> {
+        let (waiting, most) = if public {
+            (&self.waiting_outside, MAX_WAITING_OUTSIDE)
+        } else {
+            (&self.waiting, MAX_WAITING)
+        };
+        if waiting.fetch_add(1, Ordering::Relaxed) >= most {
+            waiting.fetch_sub(1, Ordering::Relaxed);
             return Err(Denied::Busy);
         }
         let turn = lock(&self.hashing);
         let out = f();
         drop(turn);
-        self.waiting.fetch_sub(1, Ordering::Relaxed);
+        waiting.fetch_sub(1, Ordering::Relaxed);
         Ok(out)
     }
 
@@ -290,7 +317,7 @@ impl Door {
     ///
     /// # Errors
     ///
-    /// `Wrong` for any mistake, `Wait`, `Busy`, `Failed`.
+    /// `Wrong` for any mistake, `Wait`, `Busy`, `OnlyHome`, `Failed`.
     pub fn sign_in(
         &self,
         name: &str,
@@ -300,7 +327,7 @@ impl Door {
     ) -> Result<String, Denied> {
         let attempt = self.try_from(m)?;
         let came = self.check(name, password, code, m, &attempt);
-        if !matches!(came, Err(Denied::Wrong)) {
+        if !matches!(came, Err(Denied::Wrong | Denied::OnlyHome)) {
             attempt.does_not_count();
         }
         came
@@ -319,17 +346,23 @@ impl Door {
             .as_ref()
             .map_or(self.nobody.as_str(), |a| a.password.as_str());
         let fits = password.len() <= MAX_PASSWORD
-            && self.hashed(|| secret::password_fits(password, stored))?;
+            && self.hashed(m.public, || secret::password_fits(password, stored))?;
         let step = account
             .as_ref()
             .and_then(|a| a.app.accepts(code, m.now, a.app_step));
+        if let (Some(a), true, true) = (&account, fits, m.public) {
+            lock(&self.inside).one_more_code(&a.name, step.is_some())?;
+        }
         let (Some(account), true, Some(step)) = (&account, fits, step) else {
             let known = account.as_ref().map_or("", |a| a.name.as_str());
             // Not what was typed: people type their password in the wrong field.
-            lock(&self.inside)
-                .store
-                .note(m.entry(known, Event::Failed(attempt.mistakes())))
-                .map_err(Refusal::Disk)?;
+            let entry = m.entry(known, Event::Failed(attempt.mistakes()));
+            let mut inside = lock(&self.inside);
+            if !m.public || inside.takes_note(m.tick) {
+                inside.store.note(entry).map_err(Refusal::Disk)?;
+            } else {
+                tracing::warn!("a sign-in failed: \"{known}\" from {}", entry.from);
+            }
             return Err(Denied::Wrong);
         };
         let token = secret::token()?;
@@ -350,21 +383,22 @@ impl Door {
             Err(Refusal::Unknown) => return Err(Denied::Wrong),
             other => other?,
         }
-        inside.begin(&account.name, &token, m.tick);
+        inside.wrong_codes.remove(&account.name);
+        inside.begin(&account.name, &token, m);
         Ok(token)
     }
 
     /// Who has this token. `active` is false for a request that the page makes by itself: that does not
     /// keep somebody signed in.
     #[must_use]
-    pub fn who(&self, token: &str, active: bool, tick: Instant) -> Option<Who> {
+    pub fn who(&self, token: &str, active: bool, m: &Moment) -> Option<Who> {
         let mut inside = lock(&self.inside);
         let session = inside
             .sessions
             .get_mut(&fingerprint(token.as_bytes()))
-            .filter(|s| s.lives(tick))?;
+            .filter(|s| s.public == m.public && s.lives(m.tick))?;
         if active {
-            session.seen = tick;
+            session.seen = m.tick;
         }
         let name = session.name.clone();
         let a = inside.store.account(&name)?;
@@ -522,7 +556,7 @@ impl Door {
             return Err(Denied::Password);
         }
         let step = app.accepts(app_code, m.now, 0).ok_or(Denied::Wrong)?;
-        let hash = self.hashed(|| secret::hash_password(password))??;
+        let hash = self.hashed(m.public, || secret::hash_password(password))??;
         let token = secret::token()?;
         let account = Account {
             name: invitation.name.clone(),
@@ -543,7 +577,8 @@ impl Door {
         inside.joining.remove(&invitation.code);
         // Whoever was signed in under this name before is not the one who has the new password.
         inside.end(&invitation.name);
-        inside.begin(&invitation.name, &token, m.tick);
+        inside.wrong_codes.remove(&invitation.name);
+        inside.begin(&invitation.name, &token, m);
         Ok(token)
     }
 
@@ -627,8 +662,31 @@ impl Inside {
         }
     }
 
-    fn begin(&mut self, name: &str, token: &str, tick: Instant) {
-        self.sessions.retain(|_, s| s.lives(tick));
+    /// Counts a wrong code at the public door for somebody whose password is right.
+    fn one_more_code(&mut self, name: &str, right: bool) -> Result<(), Denied> {
+        let wrong = self.wrong_codes.entry(name.to_owned()).or_insert(0);
+        // Also for the right code: otherwise the answer would tell which one it is.
+        if *wrong >= MAX_WRONG_CODES {
+            return Err(Denied::OnlyHome);
+        }
+        if !right {
+            *wrong += 1;
+        }
+        Ok(())
+    }
+
+    /// Whether the log takes one more failed sign-in at the public door.
+    fn takes_note(&mut self, tick: Instant) -> bool {
+        let noted = self.noted.get_or_insert((tick, 0));
+        if tick.saturating_duration_since(noted.0) >= FORGIVEN {
+            *noted = (tick, 0);
+        }
+        noted.1 = noted.1.saturating_add(1);
+        noted.1 <= MAX_NOTED
+    }
+
+    fn begin(&mut self, name: &str, token: &str, m: &Moment) {
+        self.sessions.retain(|_, s| s.lives(m.tick));
         let mut theirs: Vec<_> = self
             .sessions
             .iter()
@@ -644,8 +702,9 @@ impl Inside {
             fingerprint(token.as_bytes()),
             Session {
                 name: name.to_owned(),
-                began: tick,
-                seen: tick,
+                public: m.public,
+                began: m.tick,
+                seen: m.tick,
             },
         );
     }
@@ -687,6 +746,7 @@ mod tests {
         fn at(&self, seconds: u64, from: &str) -> Moment {
             Moment {
                 from: from.parse().unwrap(),
+                public: false,
                 now: 1_800_000_000 + i64::try_from(seconds).unwrap(),
                 tick: self.start + Duration::from_secs(seconds),
             }
@@ -716,7 +776,7 @@ mod tests {
                 .door
                 .join(code, PASSWORD, &digits(&app, m.now), m)
                 .unwrap();
-            self.door.who(&token, true, m.tick).unwrap()
+            self.door.who(&token, true, m).unwrap()
         }
     }
 
@@ -733,10 +793,10 @@ mod tests {
             .door
             .sign_in("ada", PASSWORD, &h.code("Ada", &m), &m)
             .unwrap();
-        let who = |s, active| h.door.who(&token, active, h.at(s, "::1").tick).is_some();
+        let who = |s, active| h.door.who(&token, active, &h.at(s, "::1")).is_some();
         assert!(who(60 + 3500, true) && who(60 + 7000, false));
         assert!(!who(60 + 7200, true), "the page alone kept it");
-        assert!(h.door.who("", true, m.tick).is_none());
+        assert!(h.door.who("", true, &m).is_none());
         // Somebody who never stops has to sign in again after a day.
         let m = h.at(10_000, "::1");
         let token = h
@@ -745,13 +805,13 @@ mod tests {
             .unwrap();
         let mut last = 0;
         for s in (10_000..200_000).step_by(3000) {
-            if h.door.who(&token, true, h.at(s, "::1").tick).is_some() {
+            if h.door.who(&token, true, &h.at(s, "::1")).is_some() {
                 last = s;
             }
         }
         assert!((90_000..=96_400).contains(&last), "{last}");
         h.door.sign_out(&token, &m);
-        assert!(h.door.who(&token, true, m.tick).is_none());
+        assert!(h.door.who(&token, true, &m).is_none());
     }
 
     #[test]
@@ -900,7 +960,7 @@ mod tests {
             .set_role(&ada, "bob", Role::Person, Some(1001), &m)
             .unwrap();
         assert_eq!(
-            h.door.who(&token, true, m.tick).unwrap(),
+            h.door.who(&token, true, &m).unwrap(),
             Who {
                 name: "Bob".into(),
                 role: Role::Person,
@@ -908,11 +968,11 @@ mod tests {
             }
         );
         h.door.remove(&ada, "Bob", &m).unwrap();
-        assert!(h.door.who(&token, true, m.tick).is_none());
+        assert!(h.door.who(&token, true, &m).is_none());
         // Somebody new with the same name does not bring the old session back.
         let code = h.door.invite(&ada, "Bob", Role::Viewer, None, &m).unwrap();
         h.come(&code, &m);
-        assert!(h.door.who(&token, true, m.tick).is_none());
+        assert!(h.door.who(&token, true, &m).is_none());
     }
 
     #[test]
@@ -956,7 +1016,7 @@ mod tests {
             .sign_in("Ada", PASSWORD, &h.code("Ada", &m), &m)
             .unwrap();
         h.ada();
-        assert!(h.door.who(&old, true, m.tick).is_none());
+        assert!(h.door.who(&old, true, &m).is_none());
     }
 
     #[test]
@@ -984,6 +1044,87 @@ mod tests {
             .sign_in("Ada", PASSWORD, &h.code("Ada", &m), &m)
             .unwrap();
         assert_eq!(lock(&h.door.tries).len(), MAX_ADDRESSES);
+    }
+
+    #[test]
+    fn whoever_crowds_the_public_door_keeps_nobody_out_at_home() {
+        let h = Home::new();
+        h.ada();
+        let home = h.at(60, "192.168.1.5");
+        let outside = |ip: &str| Moment {
+            public: true,
+            ..h.at(60, ip)
+        };
+        let most = MAX_WAITING_OUTSIDE;
+        h.door.waiting_outside.store(most, Ordering::Relaxed);
+        assert!(matches!(
+            h.door
+                .sign_in("Ada", PASSWORD, "000000", &outside("203.0.113.7")),
+            Err(Denied::Busy)
+        ));
+        h.door
+            .sign_in("Ada", PASSWORD, &h.code("Ada", &home), &home)
+            .unwrap();
+        h.door.waiting_outside.store(0, Ordering::Relaxed);
+
+        // Nor do their mistakes push out of the log what happened there.
+        for n in 0..u8::try_from(MAX_NOTED).unwrap() + 20 {
+            let m = outside(&format!("203.0.113.{n}"));
+            let _ = h.door.sign_in("nobody", "wrong", "0", &m);
+        }
+        let failed = |h: &Home| {
+            let inside = lock(&h.door.inside);
+            let all = inside.store.recent();
+            all.filter(|e| matches!(e.what, Event::Failed(_))).count()
+        };
+        assert_eq!(failed(&h), MAX_NOTED as usize);
+        let later = Moment {
+            public: true,
+            ..h.at(60 + 3601, "203.0.113.99")
+        };
+        let _ = h.door.sign_in("nobody", "wrong", "0", &later);
+        assert_eq!(failed(&h), MAX_NOTED as usize + 1);
+    }
+
+    #[test]
+    fn whoever_knows_a_password_cannot_guess_the_code_from_the_internet() {
+        let h = Home::new();
+        h.ada();
+        let outside = |s, n: u32| Moment {
+            public: true,
+            ..h.at(s, &format!("2001:db8:0:{n:x}::1"))
+        };
+        // Wrong passwords do not close it: otherwise every stranger could.
+        for n in 0..20 {
+            let got = h.door.sign_in("Ada", "wrong", "0", &outside(60, n));
+            assert!(matches!(got, Err(Denied::Wrong)));
+        }
+        for n in 100..100 + MAX_WRONG_CODES {
+            let got = h.door.sign_in("Ada", PASSWORD, "0", &outside(60, n));
+            assert!(matches!(got, Err(Denied::Wrong)));
+        }
+        // Each guess from an address of its own, and now not even the right code opens.
+        let m = outside(60, 200);
+        for code in ["0", &h.code("Ada", &m)] {
+            let got = h.door.sign_in("Ada", PASSWORD, code, &m);
+            assert!(matches!(got, Err(Denied::OnlyHome)));
+        }
+        let home = h.at(60, "192.168.1.5");
+        h.door
+            .sign_in("Ada", PASSWORD, &h.code("Ada", &home), &home)
+            .unwrap();
+        let m = outside(120, 201);
+        let token = h
+            .door
+            .sign_in("Ada", PASSWORD, &h.code("Ada", &m), &m)
+            .unwrap();
+        // A session works at the door where it began.
+        assert!(h.door.who(&token, true, &m).is_some());
+        assert!(
+            h.door
+                .who(&token, true, &h.at(120, "192.168.1.5"))
+                .is_none()
+        );
     }
 
     #[test]

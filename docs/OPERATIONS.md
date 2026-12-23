@@ -429,6 +429,7 @@ router is opened: `cloudflared` connects from the server to Cloudflare.
 
 1. **First the gate.** In Cloudflare Zero Trust make an Access application for the name, with a policy that lets in only the people you name.
    Note its audience tag. For this name turn off what changes pages: Rocket Loader, email obfuscation, automatic analytics.
+   Turn on *Always Use HTTPS* for it (a configuration rule does it for one name; the switch of the zone changes all your names).
 2. Open the second door, in `/etc/nerofs/console.toml`, and restart the console:
 
    ```toml
@@ -443,7 +444,8 @@ router is opened: `cloudflared` connects from the server to Cloudflare.
    SupplementaryGroups=nerofs-public
    ```
 
-4. In the configuration of the tunnel. `access` is not optional: without it only the password and the code protect the page.
+4. In the configuration file of the tunnel. `access` is not optional: without it only the password and the code protect the page. A tunnel that
+   is managed in Cloudflare's dashboard ignores this file: set the same there (*Protect with Access*).
 
    ```yaml
    ingress:
@@ -459,7 +461,12 @@ router is opened: `cloudflared` connects from the server to Cloudflare.
 
 5. Try it from outside in a private window: the page of Cloudflare must come first, then that of NeroFS.
 
-From outside you can look, sign out, end sessions and remove somebody. Invitations and roles are given at home or through NeroNet.
+From outside you can look, sign out, end sessions and take back an invitation. Who may come in is decided at home or through NeroNet: invitations,
+roles, removing somebody. You sign in apart at each of the two.
+
+*"From the internet this account is closed"*: somebody typed 10 wrong codes with the right password. Sign in once at home and it opens again. If it
+was not you, your password is known: end all sessions, remove the account and invite it again.
+
 To close the door, remove `[public]` and restart the console.
 
 ## 6. Backup

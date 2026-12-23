@@ -9,8 +9,8 @@ use std::convert::Infallible;
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full};
@@ -122,6 +122,8 @@ struct Home {
     dir: tempfile::TempDir,
     /// What the second person uses.
     marco: Arc<AtomicU64>,
+    /// The key in the app of whoever came last.
+    key: Mutex<String>,
 }
 
 struct Got {
@@ -160,6 +162,7 @@ impl Home {
             site: Site::new(config, Door::open(dir.path()).unwrap(), source),
             dir,
             marco,
+            key: Mutex::default(),
         }
     }
 
@@ -220,7 +223,8 @@ impl Home {
             .split('<')
             .next()
             .unwrap();
-        let six = app(key);
+        *self.key.lock().unwrap() = key.to_owned();
+        let six = app(key, 0);
         let came = self
             .post(
                 "/join",
@@ -278,7 +282,8 @@ fn token(g: &Got) -> String {
 }
 
 /// An authenticator app (RFC 6238), written apart from the code under test.
-fn app(key: &str) -> String {
+/// `ahead`: how many codes after the one of now.
+fn app(key: &str, ahead: u64) -> String {
     let (mut bits, mut n, mut secret) = (0_u64, 0, Vec::new());
     for c in key.bytes() {
         let v = if c.is_ascii_uppercase() {
@@ -298,7 +303,7 @@ fn app(key: &str) -> String {
         .unwrap()
         .as_secs();
     let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &secret);
-    let mac = aws_lc_rs::hmac::sign(&key, &(now / 30).to_be_bytes());
+    let mac = aws_lc_rs::hmac::sign(&key, &(now / 30 + ahead).to_be_bytes());
     let at = usize::from(mac.as_ref()[19] & 15);
     let four = u32::from_be_bytes(mac.as_ref()[at..at + 4].try_into().unwrap()) & 0x7fff_ffff;
     format!("{:06}", four % 1_000_000)
@@ -600,7 +605,8 @@ const NAME: &str = "nerofs.example.org";
 #[tokio::test(flavor = "multi_thread")]
 async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
     let h = Home::new(true);
-    let ada = h.owner().await;
+    let at_home = h.owner().await;
+    let key = h.key.lock().unwrap().clone();
     let ask =
         async |method: &str, path: &str, token: &str, headers: &[(&str, &str)], form: &str| {
             let mut r = Request::builder()
@@ -617,6 +623,20 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
         };
     let visitor = ("cf-connecting-ip", "203.0.113.7");
     let good = [("host", NAME), visitor];
+    // A session works only at the door where it began.
+    let got = ask("GET", "/", &at_home, &good, "").await;
+    assert_eq!(got.location, "/sign-in");
+    let six = app(&key, 1);
+    let form = format!("name=Ada&password={PASSWORD}&code={six}");
+    let got = ask("POST", "/sign-in", "", &good, &form).await;
+    assert_eq!(
+        (got.status, got.location.as_str()),
+        (303, "/"),
+        "{}",
+        got.body
+    );
+    let ada = token(&got);
+    assert_eq!(h.get("/", &ada).await.location, "/sign-in");
     assert_eq!(ask("GET", "/", &ada, &good, "").await.status, 200);
     // Each name has one door, and the visitor is named once.
     for (headers, want) in [
@@ -648,7 +668,13 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
 
     // An owner from outside looks and closes, and lets nobody in.
     let bob = "name=Bob&role=owner&uid=";
-    for path in ["/people/invite", "/people/role", "/welcome", "/join"] {
+    for path in [
+        "/people/invite",
+        "/people/role",
+        "/people/remove",
+        "/welcome",
+        "/join",
+    ] {
         let got = ask("POST", path, &ada, &good, bob).await;
         assert!(
             got.status == 403 && got.body.contains("Only at home"),
@@ -662,14 +688,14 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
             "{path}"
         );
     }
-    let vera = h.invited(&ada, "name=Vera&role=viewer&uid=").await;
+    let vera = h.invited(&at_home, "name=Vera&role=viewer&uid=").await;
     assert_eq!(
         ask("POST", "/people/sessions", &ada, &good, "name=Vera")
             .await
             .location,
         "/people"
     );
-    assert_eq!(ask("GET", "/", &vera, &good, "").await.location, "/sign-in");
+    assert_eq!(h.get("/", &vera).await.location, "/sign-in");
 
     // The brake holds up one visitor, not the others, and the log knows the address.
     let wrong = "name=Ada&password=wrong&code=1";
@@ -680,7 +706,12 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
     let other = [("host", NAME), ("cf-connecting-ip", "2001:db8::1")];
     assert_eq!(ask("POST", "/sign-in", "", &other, wrong).await.status, 403);
     assert_eq!(h.post("/sign-in", "", wrong).await.status, 403);
-    assert!(h.get("/people", &ada).await.body.contains("203.0.113.7"));
+    assert!(
+        h.get("/people", &at_home)
+            .await
+            .body
+            .contains("203.0.113.7")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -728,4 +759,34 @@ async fn the_socket_of_the_tunnel_is_closed_to_others() {
         s.read_to_string(&mut text).unwrap();
         assert!(text.starts_with("HTTP/1.1 200"), "{text}");
     }
+    // One visitor who sends forms slowly does not hold every place.
+    let ask = |from: &str| {
+        let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        write!(
+            s,
+            "GET /sign-in HTTP/1.1\r\nHost: {NAME}\r\nCF-Connecting-IP: {from}\r\n\r\n"
+        )
+        .unwrap();
+        let mut text = String::new();
+        s.read_to_string(&mut text).unwrap();
+        text
+    };
+    let slow: Vec<_> = (0..16)
+        .map(|_| {
+            let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+            write!(s, "POST /sign-in HTTP/1.1\r\nHost: {NAME}\r\nOrigin: https://{NAME}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 9\r\nCF-Connecting-IP: 203.0.113.8\r\n\r\n").unwrap();
+            s
+        })
+        .collect();
+    let began = std::time::Instant::now();
+    while !ask("203.0.113.8").starts_with("HTTP/1.1 429") {
+        assert!(
+            began.elapsed().as_secs() < 5,
+            "one visitor takes all places"
+        );
+    }
+    let other = ask("203.0.113.9");
+    assert!(other.starts_with("HTTP/1.1 200"), "{other}");
+    assert!(other.contains("strict-transport-security: max-age="));
+    drop(slow);
 }
