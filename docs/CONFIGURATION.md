@@ -362,6 +362,8 @@ example is `config/console.example.toml`.
 | `listen` | address and port | required | Where the page listens, TLS 1.3 only |
 | `hosts` | names or addresses, without a port | required, at least one | What people type in the browser. A request for any other name is refused, which stops a foreign website from reaching the page through a name of its own |
 | `networks` | address prefixes | required, at least one | From where a browser may connect; anybody else is closed before a byte is read. Only loopback, private, link-local and `100.64.0.0/10` (NeroNet) prefixes are accepted |
+| `[public]` `host` | a name such as `nerofs.example.org` | none | Opens a second door for this name, behind a Cloudflare tunnel ([OPERATIONS.md](OPERATIONS.md#59-the-web-console-on-a-public-name)). It must not be in `hosts` too |
+| `[public]` `socket` | absolute path | `/run/nerofs-public/console.sock` | Where the tunnel connects. The directory belongs to the user that runs the page, and only its group may enter |
 | `server` | absolute path | `/run/nerofs-view/view.sock` | The `view_socket` of the server |
 | `state_dir` | absolute path | `/var/lib/nerofs-console` | Accounts, the log, the certificate and 400 days of history. It must belong to the user that runs the page, mode 0700 |
 | `certificate`, `key` | paths to PEM files | none | A certificate that browsers trust already. Without them the page makes its own |

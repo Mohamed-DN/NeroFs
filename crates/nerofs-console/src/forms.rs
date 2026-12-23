@@ -26,7 +26,7 @@ fn door(w: &Words, server: &str, title: &str, body: Html) -> Html {
         w,
         title,
         "out",
-        html! { main #main.door { p.word { (MARK) "NeroFS" } p.name { (server) } (body) } },
+        html! { main #main.door { p.word { (MARK) "NeroFS" } @if !server.is_empty() { p.name { (server) } } (body) } },
     )
 }
 

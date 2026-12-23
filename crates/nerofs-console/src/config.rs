@@ -26,6 +26,8 @@ pub struct Config {
     pub hosts: Vec<String>,
     /// From where a browser may connect. Everybody else is closed before a byte is read.
     pub networks: Vec<Network>,
+    /// A second door for a name on the internet; `None` unless somebody asked for it.
+    pub public: Option<Public>,
     /// The view socket of the server.
     pub server: PathBuf,
     /// Where the page keeps accounts, history and its log.
@@ -40,12 +42,25 @@ pub struct Config {
     pub names: BTreeMap<u32, String>,
 }
 
+/// The door behind a Cloudflare tunnel. It is a Unix socket, because on a port of this machine every program
+/// here could pretend to be the tunnel and make up the addresses of visitors.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Public {
+    /// The one name under which browsers ask for it.
+    pub host: String,
+    /// Where the tunnel connects.
+    #[serde(default = "public_socket")]
+    pub socket: PathBuf,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
     listen: SocketAddr,
     hosts: Vec<String>,
     networks: Vec<String>,
+    public: Option<Public>,
     #[serde(default = "server")]
     server: PathBuf,
     #[serde(default = "state_dir")]
@@ -60,6 +75,10 @@ struct File {
 
 fn server() -> PathBuf {
     "/run/nerofs-view/view.sock".into()
+}
+
+fn public_socket() -> PathBuf {
+    "/run/nerofs-public/console.sock".into()
 }
 
 fn state_dir() -> PathBuf {
@@ -187,6 +206,30 @@ impl Config {
                 ));
             }
         }
+        let mut public = f.public;
+        if let Some(p) = &mut public {
+            p.host.make_ascii_lowercase();
+            let name = p.host.contains('.')
+                && p.host.parse::<IpAddr>().is_err()
+                && p.host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-.".contains(&b));
+            if !name {
+                return Err(format!(
+                    "public: \"{}\" is not a name on the internet such as nerofs.example.org",
+                    p.host
+                ));
+            }
+            if f.hosts.iter().any(|h| h.eq_ignore_ascii_case(&p.host)) {
+                return Err(format!(
+                    "public: {} must not be in `hosts` too: each name has one door",
+                    p.host
+                ));
+            }
+            if !p.socket.is_absolute() {
+                return Err("public: socket must be an absolute path".to_owned());
+            }
+        }
         for (key, path) in [("server", &f.server), ("state_dir", &f.state_dir)] {
             if !path.is_absolute() {
                 return Err(format!("{key} must be an absolute path"));
@@ -221,6 +264,7 @@ impl Config {
             listen: f.listen,
             hosts: f.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
             networks,
+            public,
             server: f.server,
             state_dir: f.state_dir,
             tls,
@@ -264,6 +308,32 @@ mod tests {
             ("::1", false),
         ] {
             assert_eq!(c.admits(ip.parse().unwrap()), yes, "{ip}");
+        }
+    }
+
+    #[test]
+    fn a_public_name_is_asked_for_and_has_a_door_of_its_own() {
+        assert!(Config::parse(GOOD).unwrap().public.is_none());
+        let with = |table: &str| Config::parse(&format!("{GOOD}[public]\n{table}\n"));
+        let p = with("host = \"NeroFS.example.org\"")
+            .unwrap()
+            .public
+            .unwrap();
+        assert_eq!(
+            (p.host.as_str(), p.socket),
+            ("nerofs.example.org", public_socket())
+        );
+        for bad in [
+            "",
+            "host = \"\"",
+            "host = \"nero\"",
+            "host = \"1.2.3.4\"",
+            "host = \"a.example.org:443\"",
+            "host = \"NERO.local\"",
+            "host = \"a.example.org\"\nsocket = \"x\"",
+            "host = \"a.example.org\"\nport = 1",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
         }
     }
 

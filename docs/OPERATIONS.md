@@ -417,10 +417,65 @@ Invite others from the page, under *People*. An **owner** sees everything and de
 
 - **You lost the password or the phone:** run step 3 again with the same name. The old password, code and sessions end when the new code is used.
 - **Somebody lost a device:** *People*, their name, *Sign them out everywhere*.
-- **Never forward this port from the internet.** From outside, use NeroNet or another VPN.
+- **Never forward this port from the internet.** From outside, use NeroNet or another VPN, or a public name as in section 5.9.
 - *"The server does not answer"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
 - *Nights* are known while the console runs and the backups are checked. Of other nights the page shows nothing rather than a guess.
 - Its own log: `journalctl -u nerofs-console`. Who signed in and what they changed is on the page, under *People*.
+
+### 5.9 The web console on a public name
+
+Only if you want the page without NeroNet or a VPN. Cloudflare then sees what the page shows and what you type into it. No port of your
+router is opened: `cloudflared` connects from the server to Cloudflare.
+
+1. **First the gate.** In Cloudflare Zero Trust make an Access application for the name, with a policy that lets in only the people you name.
+   Note its audience tag. For this name turn off what changes pages: Rocket Loader, email obfuscation, automatic analytics.
+   Send `http://` to `https://` with a redirect rule for this name (*Always Use HTTPS* is one switch for all your names).
+   Protect the Cloudflare account with two-factor sign-in: whoever takes it can send the tunnel other rules, without the check of step 4.
+2. Open the second door, in `/etc/nerofs/console.toml`, and restart the console:
+
+   ```toml
+   [public]
+   host = "nerofs.example.org"
+   ```
+
+3. Let `cloudflared` reach it: `sudo systemctl edit cloudflared`, then restart it after step 4.
+
+   ```ini
+   [Service]
+   SupplementaryGroups=nerofs-public
+   ```
+
+4. In the configuration file of the tunnel. `access` is not optional: without it only the password and the code protect the page. A tunnel that
+   is managed in Cloudflare's dashboard ignores this file: set the same there (*Protect with Access*).
+
+   ```yaml
+   ingress:
+     - hostname: nerofs.example.org
+       service: unix:/run/nerofs-public/console.sock
+       originRequest:
+         access:
+           required: true
+           teamName: YOUR-TEAM
+           audTag: ["AUDIENCE-TAG"]
+     - service: http_status:404
+   ```
+
+5. Try it from outside in a private window: the page of Cloudflare must come first, then that of NeroFS. *"This name must be guarded by Cloudflare
+   Access"* means that step 1 or 4 is missing. Without signing in to Cloudflare, no address of the name may show anything of NeroFS:
+
+   ```bash
+   for p in / /sign-in /pulse /assets/console.css; do curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' "https://nerofs.example.org$p"; done
+   ```
+
+   Each line must be a redirect to `YOUR-TEAM.cloudflareaccess.com`, or a refusal.
+
+From outside you can look, sign out, end sessions and take back an invitation. Who may come in is decided at home or through NeroNet: invitations,
+roles, removing somebody. You sign in apart at each of the two.
+
+*"From the internet this account is closed"*: somebody typed 10 wrong codes with the right password. Sign in once at home and it opens again. If it
+was not you, your password is known: end all sessions, remove the account and invite it again.
+
+To close the door, remove `[public]` and restart the console.
 
 ## 6. Backup
 

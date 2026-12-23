@@ -29,6 +29,7 @@ Option 3, with HTML made on the server.
 2. **This version changes nothing in the storage.** Buttons that do will get a door of their own, action by action, each with its own review.
 3. **Never on the internet.** The configuration accepts only private prefixes and NeroNet's; a peer outside them is closed before TLS begins. TLS 1.3 only. Without a
    certificate the page makes its own, and prints the fingerprint on the server for comparison.
+   *Exception, only if the administrator asks for it with `[public]`:* one public name behind a Cloudflare tunnel, see "A public name" below.
 4. **Who comes in.** Password (Argon2id, 64 MiB, one at a time) and a one-time code (RFC 6238) that counts once. There is no first password and no open setup page: the first
    owner needs an invitation made on the server by whoever runs it. Others are invited from the page. An invitation is 100 random bits, works once, for 24 hours; its hash is stored. Failed
    sign-ins slow down their address, not the account. An address is a whole /64 in IPv6, because one device can take any address of it: so a hostile device on
@@ -41,6 +42,27 @@ Option 3, with HTML made on the server.
 7. **The page never claims more than is known.** Unknown is shown as unknown (also a night of which no later check of the backups was seen), a dataset without a proven backup or one that does not work is always something to do, and a silent server is said to be silent instead of
    showing its last numbers. It does not say that all files are intact, and it does not promise a single file back, because `nerofs-backup restore` restores a dataset.
 8. **History belongs to the page**: used space of each day for 400 days, the largest twenty users of each of the last 30 days, and the backups it has seen. What was before its first look is empty.
+
+### A public name
+The owner wants the page on a name on the internet too. `[public]` opens a second door for exactly one name. It is off without the table.
+
+- **A Unix socket, not a port.** The visitor's address comes in a header (`CF-Connecting-IP`), and the brake on guessing depends on it. On a loopback port every program of the machine
+  could send that header. The socket is in a directory that only the group `nerofs-public` can enter, and the tunnel is its only member.
+- **Each door has its names.** The port at home refuses the public name, and every request that carries the header of the tunnel, so a tunnel to the wrong door fails instead of
+  making all visitors one address. The public door refuses a request without exactly one address.
+  One mistake cannot be seen: a tunnel that leads raw connections (`tcp://`, or a private network) to the port at home carries no header and looks like a visitor there.
+- **Cloudflare Access comes first.** `cloudflared` checks its token (`access.required`), and refuses if it is missing. The page does not check the signature again: it would need the internet and keys that change.
+  It refuses a request without the token (`Cf-Access-Jwt-Assertion`). That proves nothing, but a gate that was forgotten then keeps out the owner too, instead of letting everybody in unseen.
+  It keeps its own password and one-time code behind it.
+- **Who may come in is not decided from outside.** Invitations, joining, roles and removing somebody are refused there. Looking, signing out, ending sessions and taking back an invitation work.
+- **A session works only at the door where it began.** What is stolen on the way is worth nothing at home.
+- **Guessing.** Addresses are cheap on the internet, so the brake per address does not stop somebody who knows a password from trying codes from many. After 10 wrong codes with the right
+  password the account is closed at the public door, until its owner signs in at home. Wrong passwords do not count, or every stranger could close it. A right password with a wrong code is always in the log, and so is the closing; after 5 of them the person
+  is told at their next sign-in and advised to change the password. The count is in memory: a restart begins it again.
+- **Home comes first.** Connections, and the queue for checking passwords, are apart, so a crowd outside keeps nobody at home from signing in. The log takes 30 other failed sign-ins an hour from outside; the
+  others are only in the journal, so that strangers do not push the rest out of it.
+- **The list of networks is for the port at home.** The public door has none: Cloudflare Access takes its place.
+- **Cloudflare reads along.** It ends the TLS of the browser, so it sees what the page shows, and the password while it is typed. Whoever does not want that leaves `[public]` out and uses NeroNet.
 
 ### Look
 The first page shows each dataset as a cloth. Its height is the disk, a coloured thread is a piece of somebody's space, time runs to the right, and the nightly backup weaves the threads

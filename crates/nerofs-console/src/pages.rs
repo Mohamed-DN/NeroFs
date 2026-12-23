@@ -1082,7 +1082,7 @@ pub fn people(
             h2 { (w.t("Cosa è successo", "What happened")) }
             ol.log {
                 @for e in log {
-                    li class=[matches!(e.what, Event::Failed(_)).then_some("bad")] {
+                    li class=[matches!(e.what, Event::Failed(_) | Event::WrongCode(_) | Event::ClosedOutside).then_some("bad")] {
                         time datetime=(Words::iso(e.at)) { (w.moment(e.at, now)) }
                         span { strong { @if e.who.is_empty() { (w.t("Uno sconosciuto", "Somebody unknown")) } @else { (e.who) } } " " (event(w, &e.what)) }
                         span.addr { (e.from) }
@@ -1114,6 +1114,20 @@ fn event(w: &Words, e: &Event) -> String {
             w.t("accesso rifiutato", "sign-in refused"),
             w.t("tentativi", "attempts")
         ),
+        Event::WrongCode(n) => format!(
+            "{}: {n} {}",
+            w.t(
+                "password giusta, codice sbagliato",
+                "right password, wrong code"
+            ),
+            w.t("tentativi", "attempts")
+        ),
+        Event::ClosedOutside => w
+            .t(
+                "non può più entrare da internet, finché non entra da casa: qualcuno conosce la password e prova i codici",
+                "can no longer sign in from the internet, until they do at home: somebody knows the password and tries codes",
+            )
+            .to_owned(),
         Event::Invited(who, r) => {
             format!("{} {who}: {}", w.t("ha invitato", "invited"), role(w, *r))
         }

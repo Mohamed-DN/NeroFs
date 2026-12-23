@@ -30,6 +30,8 @@ LimitCORE=0
 UMask=0077
 StateDirectory=nerofs-console
 StateDirectoryMode=0700
+# The socket for a tunnel, if `[public]` asks for it (tmpfiles.d/nerofs.conf makes the directory).
+ReadWritePaths=-/run/nerofs-public
 # If something goes wrong here, the storage server beside it keeps its memory and its processor.
 MemoryMax=512M
 TasksMax=128
