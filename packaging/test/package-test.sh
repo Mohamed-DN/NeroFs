@@ -51,12 +51,17 @@ finish() {
 }
 trap finish EXIT
 
+# What the service has logged since it was last started. Not to be piped into `grep -q`: that one ends at the
+# first match, and with `pipefail` the writer it cuts off fails the check.
+log_of_this_start() {
+    journalctl "_SYSTEMD_INVOCATION_ID=$(systemctl show --property=InvocationID --value nerofs)" --no-pager -o cat
+}
 wait_ready() {
     local id i
     for (( i = 0; i < 300; i++ )); do
         id="$(systemctl show --property=InvocationID --value nerofs)"
         if systemctl is-active --quiet nerofs && [[ -n "$id" ]] \
-            && grep -q 'nerofs-server ready' <<< "$(journalctl "_SYSTEMD_INVOCATION_ID=$id" --no-pager -o cat)"; then
+            && grep -q 'nerofs-server ready' <<< "$(log_of_this_start)"; then
             return
         fi
         sleep 0.2
@@ -366,7 +371,7 @@ mv /var/lib/nerofs/metadata/extra "$work/extra-metadata"
 start_service
 wait_ready
 [[ "$(curl -sS http://127.0.0.1:9464/readyz)" == *": not open" ]] || die "readyz does not say it"
-journalctl -u nerofs --no-pager -o cat | grep 'dataset not opened' | grep -q extra || die "the log does not say it"
+grep -q 'dataset not opened.*extra' <<< "$(log_of_this_start)" || die "the log does not say it"
 same_tree first
 ok "the other dataset is served, and the damaged one is reported"
 refused 'dataset "extra" was not backed up' \
