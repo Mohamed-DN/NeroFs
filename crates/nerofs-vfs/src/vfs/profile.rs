@@ -302,7 +302,7 @@ where
     /// `ReadOnly`, `AlreadyExists` (collisions), `InvalidArgument` (illegal names, or a snapshot
     /// exists), or I/O errors.
     pub fn switch_profile(&self, target: SemanticProfile) -> Result<()> {
-        let lock = self.begin()?;
+        let lock = self.begin_long()?;
         let from = self.profile();
         if from == target {
             return Ok(());

@@ -701,6 +701,7 @@ impl HealthSource for RealHealth {
         Some(DatasetSample {
             failures: vfs.failures(),
             refuses_new_files: vfs.refuses_new_files(),
+            disk_work: vfs.disk_work(),
             last_lsn: vfs.last_lsn().get(),
             durable_lsn: vfs.durable_lsn().get(),
             checkpoints: stats.checkpoints,

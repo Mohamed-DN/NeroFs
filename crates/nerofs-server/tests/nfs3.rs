@@ -1177,6 +1177,46 @@ async fn data_without_its_metadata_and_metadata_without_its_data_are_refused() {
     assert!(e.contains("already holds data"), "{e}");
 }
 
+/// The alerts know the dataset that is closed, survive a restart, and let go of the open one in time.
+#[test]
+fn a_closed_dataset_is_an_alert_until_it_opens() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = load(dir.path());
+    let at = |p: &str| dir.path().join(p);
+    let look = |begun: Option<i64>| {
+        let stack = NfsStack::open(&config).expect("open");
+        let id = stack.failed().first().and_then(|f| f.id);
+        let alerts = nerofs_server::Alerts::start(&config, &stack, Some(dir.path())).unwrap();
+        let open = alerts.open();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // The first look and its save are done when the file is there.
+        while !at("state/alerts.json").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(alerts);
+        stack.close().expect("nothing holds a dataset any more");
+        let open = open.get();
+        let closed: Vec<_> = open
+            .iter()
+            .filter(|a| a.code == nerofs_server::AlertCode::DatasetClosed)
+            .collect();
+        if let [alert] = closed[..] {
+            assert_eq!(&*alert.dataset, "tank");
+            assert_eq!(alert.dataset_id, id);
+            assert!(begun.is_none_or(|b| b == alert.since));
+        }
+        closed.first().map(|a| a.since)
+    };
+    NfsStack::open(&config).unwrap().close().unwrap();
+    std::fs::rename(at("m"), at("away")).unwrap();
+    let begun = look(None);
+    assert!(begun.is_some());
+    assert_eq!(look(begun), begun);
+    std::fs::rename(at("away"), at("m")).unwrap();
+    assert_eq!(look(begun), None);
+}
+
 /// The mount point of a metadata disk that is missing stays as it is, whatever else is still there.
 #[test]
 fn a_missing_metadata_disk_is_refused_and_nothing_is_written() {

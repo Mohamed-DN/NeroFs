@@ -39,7 +39,7 @@ use super::overlay::{
 use super::read::Reader;
 use super::recovery::check_ids_unused;
 use super::{
-    Alloc, ApplierMode, Attr, CHANGE_BITS, DirPage, FailureCause, ID_BLOCK, Limits,
+    Alloc, ApplierMode, Attr, CHANGE_BITS, Change, DirPage, FailureCause, ID_BLOCK, Limits,
     MAX_PARENT_STEPS, MAX_READDIR, PathConf, SetAttr, SetTime, StatFs, Vfs, WriteReply,
     XattrBridge, perm, poisoned,
 };
@@ -578,7 +578,15 @@ where
     /// lock. The failure state and the overlay bound are checked again under the lock (Minor-1,
     /// Minor-4), so a mutation never logs after a failure and the bound is exceeded by at most
     /// the records of one mutation (an ALLOC and its CREATE).
-    pub(super) fn begin(&self) -> Result<MutexGuard<'_, Alloc>> {
+    pub(super) fn begin(&self) -> Result<Change<'_>> {
+        let mut change = self.begin_long()?;
+        change._work = Some(self.inner.changing.begin());
+        Ok(change)
+    }
+
+    /// As [`Self::begin`], for calls that may hold the lock for minutes on a healthy disk because they
+    /// apply and checkpoint everything or read the whole dataset.
+    pub(super) fn begin_long(&self) -> Result<Change<'_>> {
         let max = self.inner.options.max_pending_bytes;
         loop {
             self.inner.failures.check_mutable()?;
@@ -586,7 +594,10 @@ where
             let lock = self.lock_mutation()?;
             self.inner.failures.check_mutable()?;
             if !room || self.inner.pending_bytes.load(Ordering::SeqCst) <= max {
-                return Ok(lock);
+                return Ok(Change {
+                    _work: None,
+                    alloc: lock,
+                });
             }
         }
     }
@@ -635,13 +646,13 @@ where
     }
 
     /// The LSN of the next record, which only the holder of the mutation lock can append.
-    pub(super) fn next_lsn(&self, _lock: &MutexGuard<'_, Alloc>) -> Lsn {
+    pub(super) fn next_lsn(&self, _lock: &Change<'_>) -> Lsn {
         Lsn::new(self.inner.last_lsn.load(Ordering::SeqCst).saturating_add(1))
     }
 
     /// Appends `record` (`volatile`) and inserts it into the overlay. The caller holds the
     /// mutation lock (`lock`), so LSN order and overlay order are the same.
-    pub(super) fn log(&self, lock: &MutexGuard<'_, Alloc>, record: Record) -> Result<Lsn> {
+    pub(super) fn log(&self, lock: &Change<'_>, record: Record) -> Result<Lsn> {
         // The dataset may have failed during validation (a poisoned overlay, C1-20).
         self.inner.failures.check_mutable()?;
         let crypto = self.inner.crypto.as_deref();
@@ -661,11 +672,13 @@ where
         let bytes = charged(&record, payload.len());
         let kvs = record_kvs(&record, crypto, self.profile().uses_casefold())?;
         self.admit_space(&record, bytes, &kvs)?;
-        let lsn = match self
+        let appending = self.inner.appending.begin();
+        let appended = self
             .inner
             .journal
-            .append_at(next, kind, &payload, Durability::Volatile)
-        {
+            .append_at(next, kind, &payload, Durability::Volatile);
+        drop(appending);
+        let lsn = match appended {
             Ok(lsn) => lsn,
             Err(e) => {
                 self.inner.fail(FailureCause::Journal, &e);
@@ -719,7 +732,7 @@ where
     }
 
     /// The next inode id; appends and syncs an ALLOC first when the block is used up (§3.4).
-    pub(super) fn alloc_id(&self, lock: &mut MutexGuard<'_, Alloc>) -> Result<InodeId> {
+    pub(super) fn alloc_id(&self, lock: &mut Change<'_>) -> Result<InodeId> {
         if lock.next >= lock.limit {
             let limit = lock
                 .limit
@@ -751,7 +764,7 @@ where
     /// must not use up ids, each block of which costs a synced ALLOC record.
     pub(super) fn log_creation(
         &self,
-        lock: &mut MutexGuard<'_, Alloc>,
+        lock: &mut Change<'_>,
         entry: NewEntry,
         parent_acl: Option<&Acl>,
     ) -> Result<Lsn> {
