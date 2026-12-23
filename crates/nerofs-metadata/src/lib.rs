@@ -15,6 +15,7 @@ pub mod engine;
 pub mod erase;
 pub mod manifest;
 pub mod profile;
+pub mod purge;
 pub mod quota;
 pub mod redb_engine;
 pub mod schema;

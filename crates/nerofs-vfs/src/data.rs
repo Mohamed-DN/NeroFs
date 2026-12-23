@@ -401,6 +401,17 @@ pub trait DataStore: Send + Sync {
         Ok((0, 0))
     }
 
+    /// Drops everything it knows about `files` from memory, so that their chunks are no longer in use.
+    /// Their rows are gone from the metadata, durably, and no record names them any more: a purge of
+    /// erased domains has removed them (`WP-2.5d`). Files it does not know are left out.
+    ///
+    /// # Errors
+    ///
+    /// `Io` if a panic poisoned its state.
+    fn forget(&self, _files: &BTreeSet<InodeId>) -> Result<()> {
+        Ok(())
+    }
+
     /// Punches a sparse hole `[offset, offset + len)` without changing logical file size
     /// (`WP-2.4a`, `PC-63`).
     ///

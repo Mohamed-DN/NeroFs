@@ -4,7 +4,8 @@
 
 //! `T-C4`, `erase_crash_matrix`: the process dies inside each step of an erase, at any access to the
 //! journal, the metadata engine, the packs, the key store or its holder. Once each step is a call of its
-//! own, and once a single call takes them all, as in production. The purge joins with step 8 of the brief.
+//! own, and once a single call takes them all, as in production. The purge comes with the deletion of the
+//! keys. Half of the runs count usage, and most have snapshots.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -24,10 +25,12 @@ use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectC
 
 use super::crash::{Countdown, CrashDir, CrashEngine, Io};
 use super::sim_keys::SimKeys;
+use super::wp25d::envelope_keys;
 use super::wp25d_domains::{admin, root};
+use super::wp25d_purge::{assert_no_rows, gc_everything};
 use super::{DATASET, clock, dyn_clock, env_count, manual_options};
 use crate::data_object::ObjectData;
-use crate::vfs::{EraseGap, EraseOptions, Vfs, VfsOptions};
+use crate::vfs::{EraseGap, EraseOptions, RestoreOptions, Vfs, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
 const DELAY: Duration = Duration::from_secs(3600);
@@ -99,6 +102,8 @@ struct Tree {
     nested: DomainId,
     secret: Vec<Planted>,
     public: Vec<Planted>,
+    /// Each snapshot with the number of files of either kind that it has.
+    snapshots: Vec<(u64, usize, usize)>,
 }
 
 struct Planted {
@@ -189,7 +194,22 @@ fn plant(v: &CrashVfs, rng: &mut SeededRng) -> Tree {
             body,
         }
     };
+    if rng.next_u64().unwrap().is_multiple_of(2) {
+        v.set_quota_accounting(true).unwrap();
+    }
     let dir = mkdir(ROOT, b"secret");
+    let mut snapshots = Vec::new();
+    let mut maybe_snapshot = |rng: &mut SeededRng, secret: usize, public: usize| {
+        if rng.next_u64().unwrap().is_multiple_of(2) {
+            let id = v
+                .create_snapshot(&format!("s{}", v.last_lsn().get()))
+                .unwrap()
+                .snapshot_id;
+            snapshots.push((id, secret, public));
+        }
+    };
+    // The root of the domain is an ordinary directory in this one.
+    maybe_snapshot(rng, 0, 0);
     let domain = v.set_directory_domain(&admin(), dir).unwrap();
     let sub = mkdir(dir, b"sub");
     let nested = v.set_directory_domain(&admin(), sub).unwrap();
@@ -204,13 +224,24 @@ fn plant(v: &CrashVfs, rng: &mut SeededRng) -> Tree {
         public.push(file(ROOT, &name, body(rng, "public ")));
         maybe_checkpoint(rng);
         public.push(file(other, &name, body(rng, "someone else's ")));
+        maybe_snapshot(rng, secret.len(), public.len());
+        // Only snapshots have these from now on.
+        for (dir, prefix) in [(dir, "gone"), (other, "past")] {
+            let past = file(dir, &format!("{prefix}{i}"), body(rng, "past "));
+            maybe_checkpoint(rng);
+            maybe_snapshot(rng, secret.len(), public.len());
+            v.unlink(&p, dir, past.name.as_bytes()).unwrap();
+        }
     }
+    // Not carved yet, so the checkpoint before the deletion of the keys has something to store.
+    public.push(file(ROOT, "last", body(rng, "last ")));
     v.sync().unwrap();
     Tree {
         domain,
         nested,
         secret,
         public,
+        snapshots,
     }
 }
 
@@ -260,6 +291,20 @@ fn check(m: &Matrix, v: &CrashVfs, t: &Tree) -> Option<EraseState> {
             Err(e) => assert!(sealed && e.kind() == ErrorKind::Stale, "{e}"),
         }
     }
+    for (id, secret, public) in &t.snapshots {
+        let view = v.snapshot_view(*id).unwrap();
+        for f in &t.public[..*public] {
+            assert_eq!(view.read(&p, f.ino, 0, 1 << 20).unwrap(), f.body);
+        }
+        for f in &t.secret[..*secret] {
+            match view.read(&p, f.ino, 0, 1 << 20) {
+                Ok(read) => assert!(!sealed && read == f.body),
+                Err(e) => assert!(sealed && e.kind() == ErrorKind::Stale, "{e}"),
+            }
+        }
+        let report = v.verify_snapshot(*id, false).unwrap();
+        assert!(report.is_clean(), "{:?}: {report:?}", v.list_erases());
+    }
     let crypto = v.inner.crypto.as_ref().unwrap();
     let deleted = state.is_some_and(|s| s >= EraseState::KeysDeleted);
     for d in [t.domain, t.nested] {
@@ -293,7 +338,7 @@ fn finish(m: &Matrix, v: &CrashVfs, t: &Tree) {
         check(m, v, t);
         id = v.list_erases().unwrap()[0].id;
         let gaps = v.erase_receipt(id).unwrap().gaps;
-        if gaps == [EraseGap::NotPurged] {
+        if gaps.is_empty() {
             break;
         }
         if gaps
@@ -303,10 +348,24 @@ fn finish(m: &Matrix, v: &CrashVfs, t: &Tree) {
             v.confirm_live_key_store(&admin()).unwrap();
         }
     }
-    assert_eq!(v.erase_receipt(id).unwrap().gaps, [EraseGap::NotPurged]);
+    assert_eq!(v.erase_receipt(id).unwrap().gaps, []);
     assert_eq!(check(m, v, t), Some(EraseState::Destroyed));
     let progress = v.advance_erases().unwrap();
     assert!(progress.moved.is_empty() && progress.failed.is_empty());
+    if v.quota_accounting() {
+        assert_eq!(v.verify_quotas().unwrap(), []);
+    }
+    v.checkpoint().unwrap();
+    let erased = [t.domain, t.nested];
+    assert_no_rows(&m.engine.inner, &m.keys, &erased);
+    // The first pass compacts, and the second one drops what that left.
+    v.run_gc(&gc_everything()).unwrap();
+    v.run_gc(&gc_everything()).unwrap();
+    for pack in m.packs.list_packs().unwrap() {
+        let keys = envelope_keys(&m.packs.read_pack(pack).unwrap());
+        assert!(keys.iter().all(|(d, _)| !erased.contains(d)), "pack {pack}");
+    }
+    check(m, v, t);
 }
 
 /// Where a crash landed. `None` is one after the last access.
@@ -363,10 +422,53 @@ fn end(m: &Matrix, v: CrashVfs, t: &Tree) {
     v.close().unwrap();
 }
 
+/// Goes back to a snapshot and dies at the `n`-th access. The next open completes the restore or finds
+/// that it never began, and what was erased is not back either way.
+fn restore_and_crash(m: &mut Matrix, t: &Tree, rng: &mut SeededRng, hits: &mut Hits) {
+    let Some(&(id, secret, public)) = t.snapshots.last() else {
+        return;
+    };
+    let v = m.open().unwrap();
+    m.cd.arm(1 + rng.next_u64().unwrap() % 20, None);
+    let done = v.restore_snapshot(id, RestoreOptions::default());
+    *hits.entry(m.cd.fired_io()).or_default() += 1;
+    if let Ok(report) = &done {
+        assert_eq!(report.erased.len(), usize::from(secret > 0));
+    }
+    let done = done.is_ok();
+    m.crash(rng);
+    if rng.next_u64().unwrap().is_multiple_of(2) {
+        m.cd.arm(1 + rng.next_u64().unwrap() % 12, None);
+        drop(m.open());
+        m.crash(rng);
+    }
+    let v = m.open().unwrap();
+    let p = root();
+    let back = v.lookup(&p, ROOT, b"last").is_err();
+    assert!(back || !done, "the restore was forgotten");
+    let count = if back { public } else { t.public.len() };
+    for (i, f) in t.public.iter().enumerate() {
+        let read = v.read(&p, f.ino, 0, 1 << 20);
+        assert_eq!(read.ok().as_ref(), (i < count).then_some(&f.body));
+    }
+    // Only the ordinary directory from before the domain can be back.
+    let plain = v.lookup(&p, ROOT, b"secret").map(|a| a.ino).ok();
+    assert_eq!(plain.is_some(), back && secret == 0);
+    let page = v.readdir(&p, ROOT, 0, 0, 100).unwrap();
+    let attr = v.getattr(ROOT).unwrap();
+    assert_eq!(attr.size, page.entries.len() as u64);
+    v.checkpoint().unwrap();
+    assert_no_rows(&m.engine.inner, &m.keys, &[t.domain, t.nested]);
+    if v.quota_accounting() {
+        assert_eq!(v.verify_quotas().unwrap(), []);
+    }
+    v.close().unwrap();
+}
+
 /// One run in which a single call takes the requested erase to its end, as with the default options.
 /// The process dies at the `n`-th access, and then up to three times more while it opens and goes on.
 /// Without `n` it only counts the accesses.
-fn run_whole(seed: u64, n: Option<u64>, hits: &mut Hits, later: &mut Hits) -> u64 {
+fn run_whole(seed: u64, n: Option<u64>, [hits, later, restores]: &mut [Hits; 3]) -> u64 {
     let mut m = Matrix::new(seed, Duration::ZERO);
     let mut rng = SeededRng::new(seed);
     let v = m.open().unwrap();
@@ -409,6 +511,7 @@ fn run_whole(seed: u64, n: Option<u64>, hits: &mut Hits, later: &mut Hits) -> u6
     assert!(after >= reached, "forgot {reached:?}, is at {after:?}");
     finish(&m, &v, &t);
     end(&m, v, &t);
+    restore_and_crash(&mut m, &t, &mut rng, restores);
     n
 }
 
@@ -450,12 +553,94 @@ fn erase_crash_matrix() {
 fn erase_crash_matrix_in_one_call() {
     let seeds = env_count("NEROFS_ERASE_CRASH_SEEDS", 200);
     let all = [Io::Journal, Io::Engine, Io::Data, Io::Keys];
-    let (mut hits, mut later) = (Hits::new(), Hits::new());
+    let mut hits = [Hits::new(), Hits::new(), Hits::new()];
     for case in 0..seeds {
         let seed = 0x25D_C480_0000 + case;
-        let calls = run_whole(seed, None, &mut hits, &mut later);
-        run_whole(seed, Some(crash_point(seed, calls)), &mut hits, &mut later);
+        let calls = run_whole(seed, None, &mut hits);
+        run_whole(seed, Some(crash_point(seed, calls)), &mut hits);
     }
-    covered("one call", seeds, &hits, &all);
-    covered("after the first crash", seeds, &later, &all);
+    let [first, later, restores] = &hits;
+    covered("one call", seeds, first, &all);
+    covered("after the first crash", seeds, later, &all);
+    let kinds = [Io::Journal, Io::Engine];
+    covered("in a restore afterwards", seeds, restores, &kinds);
+}
+
+/// The process dies at every access while a directory becomes a domain, and then at every access while
+/// the key that this may leave behind is deleted. A key is never missing, one left over is found and can
+/// go, and the directory can be protected in the end.
+#[test]
+fn a_new_domain_survives_a_crash() {
+    let p = root();
+    let mut unused_seen = 0;
+    let mut deleting = Hits::new();
+    let mut creating = Hits::new();
+    for seed in 0..env_count("NEROFS_ERASE_CRASH_SEEDS", 200) {
+        let mut m = Matrix::new(0x25D_C500_0000 + seed, DELAY);
+        let mut rng = SeededRng::new(seed);
+        let v = m.open().unwrap();
+        let dir = v.mkdir(&p, ROOT, b"d", 0o700).unwrap().ino;
+        let kept = v.create(&p, ROOT, b"kept", 0o600).unwrap().ino;
+        v.write(&p, kept, 0, b"kept", Durability::LocalDurable)
+            .unwrap();
+        m.cd.arm(1 + seed % 6, None);
+        let done = v.set_directory_domain(&admin(), dir);
+        assert!(done.is_ok() || m.cd.fired(), "{done:?}");
+        *creating.entry(m.cd.fired_io()).or_default() += 1;
+        drop(v);
+        m.crash(&mut rng);
+
+        let domain_of_dir = |v: &CrashVfs| {
+            let known: Vec<_> = v.list_domains().unwrap().iter().map(|d| d.id).collect();
+            let live: Vec<_> = m.keys.live_domains().iter().map(|(d, _)| *d).collect();
+            assert!(known.iter().all(|d| live.contains(d)), "a key is missing");
+            assert_eq!(v.read(&p, kept, 0, 9).unwrap(), b"kept");
+            known.into_iter().find(|d| *d != super::sim_keys::DEFAULT)
+        };
+        let v = m.open().unwrap();
+        let found = domain_of_dir(&v);
+        if let Ok(domain) = done {
+            assert_eq!(found, Some(domain), "an acknowledged domain was forgotten");
+        }
+        let unused = v.unused_keys().unwrap();
+        assert!(unused.len() <= usize::from(found.is_none()), "{unused:?}");
+        let v = if let Some(&unused) = unused.first() {
+            unused_seen += 1;
+            m.cd.arm(1 + (seed / 6) % 3, None);
+            let gone = v.delete_unused_key(&admin(), unused);
+            *deleting.entry(m.cd.fired_io()).or_default() += 1;
+            drop(v);
+            m.cd.disarm();
+            m.keys.restart();
+            let v = m.open().unwrap();
+            assert_eq!(domain_of_dir(&v), None);
+            let left = v.unused_keys().unwrap();
+            assert!(gone.is_err() || left.is_empty(), "the key is back");
+            for key in left {
+                v.delete_unused_key(&admin(), key).unwrap();
+            }
+            v
+        } else {
+            v
+        };
+        assert_eq!(v.unused_keys().unwrap(), []);
+        let domain = match found {
+            Some(domain) => domain,
+            None => v.set_directory_domain(&admin(), dir).unwrap(),
+        };
+        let f = v.create(&p, dir, b"f", 0o600).unwrap().ino;
+        v.write(&p, f, 0, b"secret", Durability::LocalDurable)
+            .unwrap();
+        v.close().unwrap();
+        let v = m.open().unwrap();
+        assert_eq!(domain_of_dir(&v), Some(domain));
+        assert_eq!(v.read(&p, f, 0, 9).unwrap(), b"secret");
+        v.close().unwrap();
+    }
+    println!("creating {creating:?}, deleting {deleting:?}, unused keys {unused_seen}");
+    assert!(unused_seen > 20);
+    for hits in [&creating, &deleting] {
+        assert!(hits.contains_key(&Some(Io::Keys)) && hits.contains_key(&None));
+    }
+    assert!(creating.contains_key(&Some(Io::Journal)));
 }

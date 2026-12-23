@@ -94,7 +94,8 @@ pub enum EraseGap {
     NotConfirmed,
     /// This kind of key holder can never confirm it. The erase ends here.
     HolderCannotConfirm,
-    /// The unreadable remains still take up space.
+    /// The unreadable remains are still in the metadata, so their chunks take up space. Once they are gone,
+    /// the next garbage collections delete the chunks; no receipt waits for that.
     NotPurged,
     /// The older copies of the key store are useless now, and the server has not saved a new one since
     /// it started or since a domain was created. Without a copy by other means, the file of the key store is the only way to the data
@@ -126,7 +127,7 @@ impl fmt::Display for EraseGap {
             Self::HolderCannotConfirm => {
                 "this key holder can never confirm that the old wrapping key is destroyed"
             }
-            Self::NotPurged => "the unreadable remains have not been removed yet",
+            Self::NotPurged => "the unreadable remains have not been removed from the metadata yet",
             Self::KeyStoreNotCopied => {
                 "older copies of the key store are useless now, and the server has not saved a new one \
                  since it started or since a domain was created"
@@ -459,6 +460,30 @@ where
         store.lock_for_change()?.confirm_live()?;
         *retry = HolderRetry::default();
         self.take_due_steps(&mut retry)
+    }
+
+    /// Refuses as long as an erase can still get further. With the dataset would go the record of what is
+    /// left to do for it, and the wrapping key of the erased data would stay alive somewhere.
+    pub(super) fn require_final_receipts(&self) -> Result<()> {
+        for job in self.list_erases()? {
+            let receipt = self.erase_receipt(job.id)?;
+            let open = |gap: &&EraseGap| {
+                !matches!(
+                    gap,
+                    EraseGap::Cancelled
+                        | EraseGap::HolderCannotConfirm
+                        | EraseGap::NotPurged
+                        | EraseGap::KeyStoreNotCopied
+                )
+            };
+            if let Some(gap) = receipt.gaps.iter().find(open) {
+                return Err(Error::new(
+                    ErrorKind::NotPermitted,
+                    format!("the erase {} has not ended: {gap}", job.id),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// What is proven about the erase `id` now.
