@@ -211,7 +211,7 @@ one has already passed.
 
 ## Crash matrix of the first four transitions
 
-**Not reviewed yet.** `erase_crash_matrix` lets the process die at a random access to the journal, the metadata engine, the
+Reviewed afterwards, see the next section. `erase_crash_matrix` lets the process die at a random access to the journal, the metadata engine, the
 packs, the key store or its holder while an erase is requested, sealed, loses its keys, or has its wrapping key rolled. Every
 other run dies again while it opens. The key store is simulated here. By the author, in a cloud container and not on the lab VM:
 5000 seeds for each transition in a release build without a failure (200 in the normal test run). Mutants that log the
@@ -234,7 +234,8 @@ Mutants for these: no report (M3), deletion before the seal (M1), no crash in th
 
 ### A real OpenBao server
 
-`erase_key_holder_destroy_confirmed`, run by `scripts/openbao-lab.sh` with OpenBao 2.7.4 on PostgreSQL, not reviewed yet. A
+`erase_key_holder_destroy_confirmed`, run by `scripts/openbao-lab.sh` with OpenBao 2.7.4 on PostgreSQL. Code and script were
+read and approved in the review of steps 8 and 9 below; the reviewer had no Docker and did not run them. A
 database trigger makes the server fail between the two writes of a key deletion.
 
 - The server answers 400 to the deletion and 404 for the key from then on, while the bytes of the key are still stored.
@@ -247,3 +248,43 @@ A mutant that takes the 404 as proof is killed by the live test, and one without
 
 Checks by the author, in a cloud container and not on the lab VM, with the quotas (`b942b07`) and the backup tool (`2c5dec0`)
 merged in: `cargo test --workspace` 1171 passed, 0 failed, 3 ignored; both matrices with 1000 seeds in a release build.
+
+## Part B, steps 8 and 9 (purge, restore after an erase, reachability)
+
+An independent reviewer checked `9da2fef`, and with it `c1f8303` and the OpenBao test. Verdict: **approved after fixes**. No loss
+of data outside the erased domains, no erased data that comes back and no wrong claim about keys. No Critical, three Important
+and five Minor findings.
+
+| # | Finding | Fix (`9757bc5`) |
+|---|---|---|
+| I1 | `Purged` read as if the chunks were gone too, while GC removes them later | ADR-0014 D7 and D9 row 15, table 2 of the receipt and the brief say that the encrypted chunks go with later GC |
+| I2 | One damaged inode row stopped every purge, and with it every restore | The purge goes past it, removes everything readable, then names the inode. A restore is let through if the keys are gone and nothing readable is left |
+| I3 | A step could read any number of rows while it held the mutation lock | Rows only looked at count against a budget, a file that is done is jumped over, root directories are read by pages |
+| M4 | No test noticed when the cleanup of snapshots ran during a purge | A test that holds the guard, and a debug assertion in each step |
+| M5 | Neither half of the check of stored roots had its own test | `a_changed_root_is_noticed_after_an_erase` |
+| M6 | Two precautions can be removed without a failing test | The brief no longer claims a test for them. The code stays |
+| M7 | Rows without an inode after a replay could not be reproduced | Wording of the brief |
+| M8 | Names and wording in the documents | Corrected |
+
+The reviewer's stress test with writers, snapshots and GC around erases was taken over
+(`erases_among_writers_snapshots_and_gc`).
+
+### Second look at steps 8 and 9
+
+The same reviewer checked `9757bc5`, compiled at `fb76593`. Verdict: **approved**, the Important findings resolved. Five Minor
+findings, handled in `329e615` and in the merge that adds this section, and checked by the author only:
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | No test with the keys gone and readable rows left before a restore | Added to `a_restore_waits_for_the_purge` |
+| 2 | Pages of root directories were never crossed in the model test | Small pages in the tests of the crate, and a harder case for the budget test, which small pages had weakened |
+| 3 | With quotas on, a damaged live row also stops the recount, without a name | The error names the inode, the test runs with quotas too, the brief says that the usage stays until the repair |
+| 4 | A short page counted as the end of a prefix | Only an empty page does |
+| 5 | The search for rows without an inode has no budget | Known limit, stated in the brief |
+
+Mutants by the author: 12 against `9757bc5`, nine killed. The three alive were the two of findings 1 and 2, which the new tests
+kill, and a restore that does not look whether the state is still `Sealed`: the readable rows of such a domain refuse it anyway.
+At `329e615` one more is alive, with the same answer in the end: a restore that searches again although the purge is recorded.
+
+Checks by the author, in a cloud container and not on the lab VM, at `329e615`: `cargo test --workspace` 1294 passed, 0 failed,
+3 ignored; the three crash matrices with 1000 seeds in a release build passed.

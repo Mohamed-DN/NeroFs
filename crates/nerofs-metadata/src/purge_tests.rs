@@ -476,14 +476,23 @@ impl<W: WriteTxn> WriteTxn for Counting<W> {
 #[test]
 fn a_step_reads_only_so_much() {
     const ROWS: usize = 16;
-    // Many rows of others and few files; many files with few rows; one large root directory.
-    for (others, files, entries) in [(3000, 1, 0), (10, 1500, 0), (10, 1, 2500)] {
+    // Many rows of others and few files; many files with few rows; one large root directory; files
+    // without entries between directories of others that have some, so that no jump saves much.
+    for (others, files, entries) in [(3000, 1, 0), (10, 1500, 0), (10, 1, 2500), (900, 900, 0)] {
         let mut world = World::new(1);
         world.create(ERASED);
+        let mixed = others == files;
         for _ in 0..others {
-            world.create(PLAIN);
+            if mixed {
+                world.create(ERASED);
+                let row = key(crate::schema::PREFIX_DIRENT, world.next, 0);
+                world.create(PLAIN);
+                world.put(&row, &[1]);
+            } else {
+                world.create(PLAIN);
+            }
         }
-        for _ in 0..files {
+        for _ in 0..if mixed { 0 } else { files } {
             world.create(ERASED);
         }
         world.put(&key(PREFIX_INODE, ROOT, 0), &[ERASED]);

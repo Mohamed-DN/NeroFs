@@ -26,7 +26,8 @@
 //! `NEROFS_VFS_KILL_EPOCH` kills (default 250; the sequence stays deterministic), a progress line
 //! goes to stderr every 100 kills, and the parent's resident memory must stay below
 //! `NEROFS_VFS_KILL_MAX_RSS_MIB` (default 1024; the parent's VmHWM is about 565 MiB for 67 MB of
-//! live data, see the memory notes at the loop). One run uses one disk; the lab run of
+//! live data, see the memory notes at the loop). The parent is a process with that one test, so that
+//! tests running beside it do not count. One run uses one disk; the lab run of
 //! step 1.5's G4 is three runs, one per ext4 disk of R-P-2, for example:
 //!
 //! ```text
@@ -137,6 +138,8 @@ const LIVE_CAP: u64 = 64 * 1024 * 1024;
 const DEFAULT_EPOCH: u64 = 250;
 /// Default bound on the parent's resident memory (`NEROFS_VFS_KILL_MAX_RSS_MIB`).
 const DEFAULT_MAX_RSS_MIB: u64 = 1024;
+/// Set in the process that runs one kill test alone.
+const ALONE_ENV: &str = "NEROFS_VFS_KILL_ALONE";
 /// A progress line on stderr every this many kills.
 const PROGRESS_EVERY: u64 = 100;
 
@@ -1537,14 +1540,48 @@ fn fill_and_recover(small: &Path, stores: &str, filler: Filler, part: usize) {
 
 #[test]
 fn sigkill_then_recover_keeps_every_acknowledged_operation() {
-    sigkill_loop(false);
+    in_own_process(
+        "sigkill_then_recover_keeps_every_acknowledged_operation",
+        || sigkill_loop(false),
+    );
 }
 
 /// The same loop with quota accounting on (`WP-2.5a`, T-C2): after every kill the counters equal a
 /// recount.
 #[test]
 fn quota_sigkill() {
-    sigkill_loop(true);
+    in_own_process("quota_sigkill", || sigkill_loop(true));
+}
+
+/// Runs `test`, the body of the test `name` of this file, in a process of its own: its bound on the
+/// resident memory is to find a leak there, and the other tests of this binary run beside it.
+fn in_own_process(name: &str, test: impl FnOnce()) {
+    if std::env::var_os(ALONE_ENV).is_some() {
+        return test();
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .arg(format!("vfs::tests::real::{name}"))
+        .args(["--exact", "--nocapture", "--test-threads=1"])
+        .env(ALONE_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut passed = false;
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        passed |= line.starts_with("test result: ok. 1 passed;");
+        // Not the harness's own lines: whoever counts tests would count this one twice.
+        let ours = ["vfs sigkill", "vfs power cut"];
+        if let Some(at) = ours.iter().find_map(|start| line.find(start)) {
+            println!("{}", &line[at..]);
+        }
+    }
+    let status = child.wait().unwrap();
+    assert!(
+        status.success() && passed,
+        "{name} failed in its own process ({status}), see the messages above"
+    );
 }
 
 fn sigkill_loop(quotas: bool) {

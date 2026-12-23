@@ -20,7 +20,7 @@ use tokio::sync::{Notify, Semaphore};
 
 use crate::audit::LogLimiter;
 use crate::handle::{FileHandle, HandleError, HandleRegistry, export_id};
-use crate::rpc::SquashPolicy;
+use crate::rpc::{AuthSys, Credential, SquashPolicy};
 
 /// An inode and its generation: what a handle names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -718,6 +718,8 @@ pub struct ConnContext {
     auth_wake: Notify,
     gate_share: Arc<Semaphore>,
     on_authenticated: AuthHook,
+    identity: Option<Credential>,
+    withdrawn: Notify,
 }
 
 impl std::fmt::Debug for ConnContext {
@@ -751,7 +753,39 @@ impl ConnContext {
             auth_wake: Notify::new(),
             gate_share: Arc::new(Semaphore::new(CONN_BLOCKING_SHARE)),
             on_authenticated: Box::new(on_authenticated),
+            identity: None,
+            withdrawn: Notify::new(),
         }
+    }
+
+    /// The same connection, of a person the network vouches for: every call on it is theirs,
+    /// whatever ids it carries. At most 15 groups, so that the list counts as complete.
+    #[must_use]
+    pub fn with_identity(mut self, uid: u32, gid: u32, groups: &[u32]) -> Self {
+        self.identity = Some(Credential::Sys(AuthSys {
+            stamp: 0,
+            machine_name_len: 0,
+            uid,
+            gid,
+            gids: groups.to_vec(),
+        }));
+        self
+    }
+
+    /// The identity that replaces the one in a call, if the network gave one.
+    #[must_use]
+    pub fn identity(&self) -> Option<&Credential> {
+        self.identity.as_ref()
+    }
+
+    /// The network no longer vouches for the peer: the connection driver closes the connection.
+    pub fn withdraw(&self) {
+        self.withdrawn.notify_one();
+    }
+
+    /// Completes when [`ConnContext::withdraw`] ran. One waiter (the driver); an earlier call counts.
+    pub async fn withdrawn(&self) {
+        self.withdrawn.notified().await;
     }
 
     /// The peer address in canonical form (IPv4-mapped IPv6 reduced to IPv4).

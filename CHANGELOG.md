@@ -435,3 +435,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
     chunks. Usage is counted again. A restore leaves out what was erased since the snapshot.
   - Any hold on a snapshot refuses an erase. A restore waits for the purge of a running erase.
   - Residual table version 2: snapshots, recycle bins outside the erased directory, and chunks until the next garbage collection.
+- 2026-12-22 — NeroNet identity (`nerofs-server`, `nerofs-security`, `nerofs-nfs`, `nerofs-core`): with the new
+  `[neronet]` table, the NeroNet node on the host says which person a connecting device stands for, and that
+  person's configured uid, gid and groups replace whatever the client claims. Unknown, unassigned and
+  forwarding devices are refused, and so is everybody while the node does not answer. Open connections end when
+  their device is removed. The zone's listeners accept from the tunnel's interface only (Linux). Off by default.
