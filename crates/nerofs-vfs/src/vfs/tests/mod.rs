@@ -22,6 +22,7 @@ mod crash;
 mod damage;
 mod gc;
 mod mb3;
+mod new_blocks;
 mod object;
 mod object_crash;
 mod prop;
