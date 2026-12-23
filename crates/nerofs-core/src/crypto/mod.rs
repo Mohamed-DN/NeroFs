@@ -21,8 +21,9 @@ pub use envelope::{
     parse_header, seal_chunk, unkeyed_tag,
 };
 pub use keys::{
-    DatasetKey, DatasetSubkeys, DomainKey, DomainSubkeys, SecretKey, Wek, aead_open, aead_seal,
-    derive_chunk_aead, derive_dataset_subkeys, derive_domain_subkeys, derive_labeled_aead,
+    DatasetKey, DatasetSubkeys, DomainKey, DomainSubkeys, NONCE_LEN, ROW_NONCE_LEN, RowKey,
+    SecretKey, Wek, aead_open, aead_seal, derive_chunk_aead, derive_dataset_subkeys,
+    derive_domain_subkeys, derive_labeled_aead,
 };
 pub use keystore::{
     KEY_RECORD_AAD_LEN, KEY_RECORD_MAGIC, KEY_RECORD_VERSION, KeyRecordHeader, KeyRecordKind,

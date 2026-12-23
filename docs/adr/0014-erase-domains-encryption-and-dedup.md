@@ -359,6 +359,42 @@ and metadata database together looks like that older state. The format record, t
 and the orphan markers are still stored without authentication. Of the journal record header, only
 the kind and the LSN are authenticated.
 
+## Addendum A3 (2026-12-23): XAES-256-GCM for rows and names
+
+**Problem.** Every metadata row and directory name is its own envelope, with its own key and nonce
+derived by HKDF-SHA256. A lookup opens three of them, a listing one per entry. For values this small
+the derivation costs more than the decryption, most of all on processors without SHA instructions.
+
+**Decision.** `NFMV` envelopes and directory-name `NFDV` envelopes are written with algorithm 2,
+[XAES-256-GCM](https://c2sp.org/XAES-256-GCM): AES-256-GCM under a key derived with AES-256-CMAC in
+the counter-mode KDF of NIST SP 800-108r1, from a random 192-bit nonce. It needs two AES blocks per
+envelope and no hash. The code is checked against both test vectors of the specification.
+
+- **Keys.** Two new HKDF subkeys, `K_ds.rows` and `K_d.name_rows`, with labels of their own. No key
+  is used by both algorithms. `K_d.name_rows` comes from `K_d`, so an erase removes it like the others.
+- **Layout.** Nothing moves: the nonce takes the first 24 bytes of the 32-byte salt field, and the
+  last 8 must be 0. The algorithm byte and the salt field are part of the AAD, as before.
+- **Nonces.** They are random. The specification allows 2^80 messages under one key with a collision
+  risk of 2^-32.
+- **Unchanged.** Symlink targets, xattrs and chunks (`NFCE`) stay on HKDF-SHA256: they are opened
+  rarely, or are large enough that the derivation does not matter. What each envelope is bound to
+  (D6, addendum A1) does not change, and neither does the erase claim.
+
+**Compatibility.** Envelopes of algorithm 1 are still opened, so a dataset may hold both, and a row
+moves to algorithm 2 when it is next written. A version without this addendum refuses each algorithm 2
+row with `UnsupportedFormat`, but not the dataset: it may open one that holds both, and write to it,
+before it meets such a row. There is no new `incompat` bit, because no released version can create an
+encrypted dataset. If one is released before this change, the bit is needed. This changes a format
+frozen at step 2.1.
+
+**Alternatives.** A cache of opened directory inodes was tried and dropped: it kept more plaintext
+in memory for little gain. AES-256-GCM directly under one key with 96-bit random nonces is limited
+to 2^32 messages per key, too few for metadata rows. AES-256-GCM-SIV has the same nonce length and
+costs two passes.
+
+**Cost.** To be measured in the lab with `vfs_bench` before and after, against `T-B4`. The result belongs in
+the step 2.6 report, not here.
+
 ## Acceptance criteria
 
 1. `spikes/s07-erase-domain` builds and its tests pass on the lab VM. `cargo run` exits 0: the

@@ -421,9 +421,7 @@ impl Opponent {
             return true;
         }
         let name = |binding: NameBinding<'_>, sealed: &[u8]| {
-            self.any(|key, domain| {
-                open_domain_name(&key.name, DATASET, domain, binding, sealed).ok()
-            })
+            self.any(|key, domain| open_domain_name(key, DATASET, domain, binding, sealed).ok())
         };
         let opened = match key[0] {
             b'D' => {

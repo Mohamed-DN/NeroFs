@@ -47,11 +47,11 @@ pub use crate::quota::{
 pub use crate::schema_crypto::{
     DEDUP_KEY_LEN, DOMAIN_KEY_LEN, DOMAIN_RECORD_LEN, DomainKind, DomainRecord, DomainState,
     ENCRYPTED_DIRENT_KEY_LEN, EncryptedCookieEntry, EncryptedDirent, KeyRange, MAX_XATTR_NAME_LEN,
-    MAX_XATTR_TOTAL_PER_INODE, MAX_XATTR_VALUE_LEN, META_AEAD_AES256_GCM, NAME_PAD_BUCKET,
-    NFDV_HEADER_LEN, NFDV_MAGIC, NFDV_VERSION, NFMV_HEADER_LEN, NFMV_MAGIC, NFMV_VERSION,
-    NameBinding, PREFIX_ACL, PREFIX_CASEFOLD, PREFIX_DEDUP, PREFIX_DOMAIN, PREFIX_MANIFEST,
-    PREFIX_PROTOCOL, PREFIX_QUOTA, PREFIX_SNAPSHOT, PREFIX_XATTR, XattrNamespace, XattrValue,
-    acl_key, all_casefold_range, canonical_xattr_name, casefold_key, casefold_range,
+    MAX_XATTR_TOTAL_PER_INODE, MAX_XATTR_VALUE_LEN, META_AEAD_AES256_GCM, META_AEAD_XAES256_GCM,
+    NAME_PAD_BUCKET, NFDV_HEADER_LEN, NFDV_MAGIC, NFDV_VERSION, NFMV_HEADER_LEN, NFMV_MAGIC,
+    NFMV_VERSION, NameBinding, PREFIX_ACL, PREFIX_CASEFOLD, PREFIX_DEDUP, PREFIX_DOMAIN,
+    PREFIX_MANIFEST, PREFIX_PROTOCOL, PREFIX_QUOTA, PREFIX_SNAPSHOT, PREFIX_XATTR, XattrNamespace,
+    XattrValue, acl_key, all_casefold_range, canonical_xattr_name, casefold_key, casefold_range,
     dedup_domain_range, dedup_key, directory_ranges, domain_key, domain_range,
     encrypted_casefold_key, encrypted_dirent_key, encrypted_xattr_key, manifest_key,
     manifest_range, open_domain_name, open_domain_symlink, open_domain_xattr, open_meta_value,
@@ -2472,8 +2472,8 @@ mod tests {
     #[test]
     fn v2_nfmv_and_nfdv_round_trip_padding_and_aad_tamper() {
         use nerofs_core::crypto::{
-            DatasetKey, DomainKey, aead_open, derive_dataset_subkeys, derive_domain_subkeys,
-            derive_labeled_aead,
+            DatasetKey, DomainKey, aead_open, aead_seal, derive_dataset_subkeys,
+            derive_domain_subkeys, derive_labeled_aead,
         };
         use nerofs_core::rand::SeededRng;
 
@@ -2519,18 +2519,10 @@ mod tests {
             cookie,
         };
         let row = entry(id(1), id(9), FileType::Regular, 3);
-        let short_name = seal_domain_name(
-            &d_sub.name,
-            ds,
-            dom,
-            KeyEpoch::INITIAL,
-            row,
-            b"hi",
-            &mut rng,
-        )
-        .unwrap();
+        let short_name =
+            seal_domain_name(&d_sub, ds, dom, KeyEpoch::INITIAL, row, b"hi", &mut rng).unwrap();
         let name_30 = seal_domain_name(
-            &d_sub.name,
+            &d_sub,
             ds,
             dom,
             KeyEpoch::INITIAL,
@@ -2540,7 +2532,7 @@ mod tests {
         )
         .unwrap();
         let name_31 = seal_domain_name(
-            &d_sub.name,
+            &d_sub,
             ds,
             dom,
             KeyEpoch::INITIAL,
@@ -2560,7 +2552,7 @@ mod tests {
             "31 bytes spills to 64B bucket"
         );
         assert_eq!(
-            open_domain_name(&d_sub.name, ds, dom, row, &short_name).unwrap(),
+            open_domain_name(&d_sub, ds, dom, row, &short_name).unwrap(),
             (KeyEpoch::INITIAL, b"hi".to_vec())
         );
         for moved in [
@@ -2572,7 +2564,7 @@ mod tests {
             NameBinding::Casefold { row_key: b"C" },
         ] {
             assert_eq!(
-                kind(open_domain_name(&d_sub.name, ds, dom, moved, &short_name)),
+                kind(open_domain_name(&d_sub, ds, dom, moved, &short_name)),
                 ErrorKind::Corrupt,
                 "{moved:?}"
             );
@@ -2580,7 +2572,7 @@ mod tests {
         // A name inside a journal record opens under its own parent only.
         let record = |parent| NameBinding::Record { parent };
         let logged = seal_domain_name(
-            &d_sub.name,
+            &d_sub,
             ds,
             dom,
             KeyEpoch::INITIAL,
@@ -2590,12 +2582,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            open_domain_name(&d_sub.name, ds, dom, record(id(1)), &logged).unwrap(),
+            open_domain_name(&d_sub, ds, dom, record(id(1)), &logged).unwrap(),
             (KeyEpoch::INITIAL, b"hi".to_vec())
         );
         for moved in [record(id(2)), row] {
             assert_eq!(
-                kind(open_domain_name(&d_sub.name, ds, dom, moved, &logged)),
+                kind(open_domain_name(&d_sub, ds, dom, moved, &logged)),
                 ErrorKind::Corrupt,
                 "{moved:?}"
             );
@@ -2603,10 +2595,10 @@ mod tests {
         // The documented layout: a 44-byte header, then AES-256-GCM over the padded name with
         // `header | dataset | domain | 'D' | parent | child | type | cookie` as associated data.
         let (header, ct) = short_name.split_at(NFDV_HEADER_LEN);
-        assert_eq!(header[..8], *b"NFDV\x02\x01\x20\x00");
-        let salt = header[12..].try_into().unwrap();
-        let (key, nonce) =
-            derive_labeled_aead(&d_sub.name, &salt, b"nerofs-domain-name-env-v2").unwrap();
+        assert_eq!(header[..8], *b"NFDV\x02\x02\x20\x00");
+        assert_eq!(header[36..], [0; 8]);
+        let nonce = header[12..36].try_into().unwrap();
+        let (key, nonce) = d_sub.name_rows.derive(&nonce).unwrap();
         let mut aad = header.to_vec();
         aad.extend_from_slice(&ds.to_bytes());
         aad.extend_from_slice(&dom.to_bytes());
@@ -2618,31 +2610,58 @@ mod tests {
         let padded = aead_open(&key, &nonce, &aad, ct).unwrap();
         assert_eq!(padded[..4], [0, 2, b'h', b'i']);
         assert_eq!(padded.len(), 32);
+        // Names and values sealed with the first algorithm still open.
+        let mut old_header = header.to_vec();
+        old_header[5] = META_AEAD_AES256_GCM;
+        old_header[12..].fill(7);
+        let label = b"nerofs-domain-name-env-v2";
+        let (key, nonce) = derive_labeled_aead(&d_sub.name, &[7; 32], label).unwrap();
+        aad[..NFDV_HEADER_LEN].copy_from_slice(&old_header);
+        let old = [
+            &old_header[..],
+            &aead_seal(&key, &nonce, &aad, &padded).unwrap(),
+        ]
+        .concat();
+        assert_eq!(
+            open_domain_name(&d_sub, ds, dom, row, &old).unwrap(),
+            (KeyEpoch::INITIAL, b"hi".to_vec())
+        );
+        let mut old = b"NFMV\x01\x01\x00\x00".to_vec();
+        old.extend([7; 32]);
+        let (key, nonce) =
+            derive_labeled_aead(&ds_sub.metadata, &[7; 32], b"nerofs-meta-val-v2").unwrap();
+        let aad = [&old[..], &ds.to_bytes(), &key_a].concat();
+        old.extend(aead_seal(&key, &nonce, &aad, b"value").unwrap());
+        assert_eq!(
+            open_meta_value(&ds_sub, ds, &key_a, &old).unwrap(),
+            b"value"
+        );
+        // The algorithm cannot be swapped, and there is one spelling of a nonce.
+        for (at, to, want) in [
+            (5, 1, ErrorKind::Corrupt),
+            (5, 3, ErrorKind::UnsupportedFormat),
+            (32, 1, ErrorKind::Corrupt),
+        ] {
+            let mut changed = sealed.clone();
+            changed[at] = to;
+            assert_eq!(kind(open_meta_value(&ds_sub, ds, &key_a, &changed)), want);
+            let mut changed = short_name.clone();
+            changed[if at == 5 { 5 } else { 36 }] = to;
+            assert_eq!(kind(open_domain_name(&d_sub, ds, dom, row, &changed)), want);
+        }
         // The layout that bound a name to its parent only is refused, not misread.
         let mut v1 = short_name.clone();
         v1[4] = 1;
         assert_eq!(
-            kind(open_domain_name(&d_sub.name, ds, dom, row, &v1)),
+            kind(open_domain_name(&d_sub, ds, dom, row, &v1)),
             ErrorKind::UnsupportedFormat
         );
         assert_eq!(
-            kind(open_domain_name(
-                &d_sub.name,
-                ds,
-                other_dom,
-                row,
-                &short_name
-            )),
+            kind(open_domain_name(&d_sub, ds, other_dom, row, &short_name)),
             ErrorKind::Corrupt
         );
         assert_eq!(
-            kind(open_domain_name(
-                &d_sub.name,
-                other_ds,
-                dom,
-                row,
-                &short_name
-            )),
+            kind(open_domain_name(&d_sub, other_ds, dom, row, &short_name)),
             ErrorKind::Corrupt
         );
 
