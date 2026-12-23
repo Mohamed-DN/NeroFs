@@ -42,6 +42,7 @@ MIB = 1024 * 1024
 SHARING_VIOLATION = 0xC0000043
 LOCK_NOT_GRANTED = 0xC0000055
 ACCESS_DENIED = 0xC0000022
+NOT_FOUND = (0xC0000034, 0xC000003A)
 
 
 class Client:
@@ -376,6 +377,81 @@ def test_delete_while_open(args, a, b, d):
     assert b.read(f) == b"again"
 
 
+# --- deleted files ----------------------------------------------------------------------------
+
+def deleted(client, d, *parts):
+    """Where the client finds what it deleted in the test directory d."""
+    return "\\".join([rf"\\{client.args.server}\{client.name}-deleted", d.rsplit("\\", 1)[1], *parts])
+
+
+def test_deleted_file_comes_back(args, a, b, d):
+    f, content = d + "\\Città 🏖.jpg", payload(3, 300_000)
+    for i in range(2):
+        a.write(f, content + bytes([i]))
+        a.write(f + ":tag", b"red")
+        a.remove(f)
+    a.write(d + "\\kept", b"kept")
+    assert a.listdir(d) == ["kept"]
+    names = sorted(a.listdir(deleted(a, d)))
+    assert names == ["Città 🏖.jpg", "Copy #1 of Città 🏖.jpg"], names
+    found = {a.read(deleted(a, d, n)) for n in names}
+    assert found == {content + b"\0", content + b"\1"}, "other content"
+    # A file that was taken back is an ordinary file, and can be deleted again.
+    a.write(f, a.read(deleted(a, d, names[0])))
+    a.write(f + ":tag", b"blue")
+    assert b.read(f + ":tag") == b"blue"
+    a.remove(f)
+    assert len(a.listdir(deleted(a, d))) == 3
+    # Deleting there is final.
+    a.remove(deleted(a, d, names[0]))
+    assert len(a.listdir(deleted(a, d))) == 2
+
+
+def test_deleted_folder_comes_back(args, a, b, d):
+    a.makedirs(d + "\\x\\y")
+    a.write(d + "\\x\\y\\f", b"f")
+    a.rmtree(d + "\\x")
+    assert a.listdir(d) == []
+    assert a.read(deleted(a, d, "x", "y", "f")) == b"f"
+
+
+def test_deleted_while_open_comes_back(args, a, b, d):
+    a.write(d + "\\f", b"still here")
+    with b.open(d + "\\f") as r:
+        a.remove(d + "\\f")
+        assert r.read(100) == b"still here"
+    owners = [c.name for c in (a, b) if d.rsplit("\\", 1)[1] in c.listdir(rf"\\{args.server}\{c.name}-deleted")]
+    assert len(owners) == 1, owners
+
+
+def test_empty_files_are_not_kept(args, a, b, d):
+    for name in ("empty", ".DS_Store", "._x"):
+        a.write(d + "\\" + name, b"" if name == "empty" else b"x")
+        a.remove(d + "\\" + name)
+    expect_error(NOT_FOUND, a.listdir, deleted(a, d))
+
+
+def test_deleted_files_are_private(args, a, b, d):
+    for c in (a, b):
+        c.write(d + "\\" + c.name, b"secret")
+        c.remove(d + "\\" + c.name)
+    for own, other in ((a, b), (b, a)):
+        assert own.listdir(deleted(own, d)) == [own.name]
+        expect_error((ACCESS_DENIED,), own.listdir, deleted(other, d))
+    top = a.path()
+    assert not [n for n in a.listdir(top) if n.startswith(".nero")]
+    for name in (".nerosmb-deleted", ".NEROSMB-Deleted", ".nerosmb-deleted\\" + b.name):
+        expect_error(NOT_FOUND, a.listdir, a.path(name))
+        expect_error(NOT_FOUND, a.mkdir, a.path(name, "x"))
+        expect_error(NOT_FOUND, a.rename, d, a.path(name, "x"))
+    # A phone may write the name with a capital letter.
+    capital = Client(args, f"{a.name.capitalize()}:{a.password}")
+    capital.write(d + "\\capital", b"x")
+    capital.remove(d + "\\capital")
+    capital.close()
+    assert sorted(a.listdir(deleted(a, d))) == sorted([a.name, "capital"])
+
+
 # --- sizes ------------------------------------------------------------------------------------
 
 def test_large_file(args, a, b, d):
@@ -486,6 +562,10 @@ def main():
         except Exception as e:  # noqa: BLE001
             failed.append(name + " (cleanup)")
             print(f"  FAIL  {name}: cannot remove its directory: {e}", flush=True)
+        # What the tests deleted, for good. Not every bridge keeps it.
+        for c in (a, b):
+            with contextlib.suppress(SMBException, OSError, ValueError):
+                c.rmtree(deleted(c, d))
     print(f"{len(tests)} tests, {len(failed)} failed: {', '.join(failed) or 'none'}")
     a.close()
     b.close()

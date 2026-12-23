@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+"""Deleted files of the SMB bridge (docs/SMB_BRIDGE.md, section 5): keeps them for some days, then removes them.
+
+Samba moves what a user deletes to .nerosmb-deleted/USER in the shared folder. Clients cannot see that place;
+each user has a share of their own, USER-deleted, that shows only their part of it.
+
+  nerosmb-deleted mount             root, from nerosmb-files.service: makes the folders of the users visible
+  nerosmb-deleted umount
+  nerosmb-deleted expire            user nerosmb, from nerosmb-deleted.timer: removes what is too old, and the
+                                    oldest files earlier when the disk is nearly full
+  nerosmb-deleted empty USER        user nerosmb: removes everything USER deleted, now
+  nerosmb-deleted retire USER       user nerosmb: a later user of the same name must not find these files
+"""
+import argparse
+import functools
+import grp
+import os
+import pwd
+import re
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+BASE = "/var/lib/nerosmb"
+SHARE = BASE + "/share"
+BIN = SHARE + "/files/.nerosmb-deleted"
+STREAMS = SHARE + "/.nerosmb-streams"
+VIEWS = BASE + "/deleted"
+SETTING = "/etc/nerosmb/keep-deleted"
+GIB = 1024 ** 3
+
+
+def days_kept():
+    """The days after which a deleted file goes. Files deleted before the bin was switched off age as before."""
+    with open(SETTING) as f:
+        words = f.read().split()
+    days = int(words[-1])
+    if not 1 <= days <= 3650:
+        raise ValueError(f"{SETTING} holds no number of days between 1 and 3650")
+    return days
+
+
+@functools.lru_cache
+def nfs_source():
+    """What is mounted on SHARE, as in the mount table: 127.0.0.1:/bridge."""
+    with open("/proc/self/mounts", "rb") as f:
+        return [line.split()[0] for line in f if line.split()[1] == SHARE.encode()][-1]
+
+
+def tag_folder(inode):
+    """Where Samba (streams_depot with fileid:algorithm = fsname) keeps the tags of a file."""
+    source = nfs_source()
+    device = 0x238F13AF * len(source)
+    for i, byte in enumerate(source):
+        device += byte << (i * 5 % 24)
+    name = struct.pack("<QQ", (1103515243 * device + 12345) % 2 ** 64, inode)
+    value = 0x238F13AF * len(name)
+    for i, byte in enumerate(name):
+        value += byte << (i * 5 % 24)
+    value = (1103515243 * value + 12345) % 2 ** 32
+    return f"{STREAMS}/{value & 255:02X}/{value >> 8 & 255:02X}/{name.hex().upper()}"
+
+
+def listing(folder):
+    try:
+        with os.scandir(folder) as entries:
+            return list(entries)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
+def deleted_files(folder):
+    """(time of deletion, bytes on the disk, inode, path) of every file. The change time is that of the move to the bin."""
+    for entry in listing(folder):
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                yield from deleted_files(entry.path)
+                continue
+            info = entry.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        yield info.st_ctime, info.st_blocks * 512, info.st_ino, entry.path
+
+
+def remove(inode, path):
+    tags = tag_folder(inode)
+    for entry in listing(tags):
+        os.unlink(entry.path)
+    if os.path.isdir(tags):
+        os.rmdir(tags)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass    # the user was faster
+
+
+def remove_empty_folders(folder, keep):
+    for entry in listing(folder):
+        if entry.is_dir(follow_symlinks=False):
+            remove_empty_folders(entry.path, keep=False)
+    if not keep:
+        try:
+            # Not one that is just being filled.
+            if time.time() - os.lstat(folder).st_ctime > 60:
+                os.rmdir(folder)
+        except OSError:
+            pass    # not empty
+
+
+def expire(days, reserve, folder=BIN):
+    disk = os.statvfs(SHARE)
+    missing = reserve - disk.f_bavail * disk.f_frsize
+    limit = time.time() - days * 86400
+    old = room = 0
+    for deleted, size, inode, path in sorted(deleted_files(folder)):
+        if deleted < limit:
+            old += 1
+        elif missing > 0:
+            room += 1
+        else:
+            break
+        remove(inode, path)
+        missing -= size
+    for user in listing(BIN):
+        if user.is_dir(follow_symlinks=False):
+            remove_empty_folders(user.path, keep=not user.name.startswith("."))
+    if old or room:
+        print(f"removed {old} deleted files older than {days:g} days and {room} newer ones to make room")
+    if missing > 0:
+        print("the disk is nearly full and there is no deleted file left to remove", file=sys.stderr)
+
+
+def reserve_wanted():
+    disk = os.statvfs(SHARE)
+    return min(disk.f_blocks * disk.f_frsize // 10, 20 * GIB)
+
+
+def cmd_expire(args):
+    reserve = reserve_wanted() if args.reserve is None else args.reserve
+    disk = os.statvfs(SHARE)
+    # The timer comes every five minutes to look at the free space. The files are looked at once an hour.
+    if args.timer and disk.f_bavail * disk.f_frsize >= reserve and time.time() % 3600 >= 300:
+        return
+    expire(days_kept() if args.days is None else args.days, reserve, user_folder(args.user) if args.user else BIN)
+
+
+def user_folder(name):
+    if not re.fullmatch(r"[a-z][a-z0-9-]{1,30}", name):
+        sys.exit(f"{name} is not a user name")
+    return f"{BIN}/{name}"
+
+
+def cmd_empty(args):
+    folder, count = user_folder(args.user), 0
+    for _, _, inode, path in list(deleted_files(folder)):
+        remove(inode, path)
+        count += 1
+    print(f"Removed {count} deleted files of {args.user}.")
+
+
+def cmd_retire(args):
+    folder = user_folder(args.user)
+    if listing(folder):
+        os.rename(folder, f"{BIN}/.{args.user}-{int(time.time())}")
+
+
+def bridge_users():
+    return [name for name in grp.getgrnam("nerosmb-users").gr_mem if re.fullmatch(r"[a-z][a-z0-9-]{1,30}", name)]
+
+
+def cmd_mount(args):
+    owner = pwd.getpwnam("nerosmb")
+    os.makedirs(VIEWS, mode=0o755, exist_ok=True)
+    for name in bridge_users():
+        view = f"{VIEWS}/{name}"
+        if os.path.ismount(view):
+            continue
+        # Read-only for everybody, like the other mount points: without the mount nothing can be stored here.
+        os.makedirs(view, mode=0o555, exist_ok=True)
+        try:
+            # Root does not write in the share: a link there must not lead it anywhere.
+            subprocess.run(["mkdir", "-p", "-m", "0700", "--", user_folder(name)], check=True,
+                           user=owner.pw_uid, group=owner.pw_gid, extra_groups=[], umask=0o077)
+            # As in nerosmb-files.service: the kernel, which follows no links on this mount, resolves the path.
+            subprocess.run(["mount", "--no-canonicalize", "--bind", user_folder(name), view], check=True)
+        except subprocess.CalledProcessError as error:
+            # The others can still work. This user sees an empty folder where nothing can be stored.
+            print(f"{name} cannot see their deleted files: {error}", file=sys.stderr)
+
+
+def cmd_umount(args):
+    for entry in listing(VIEWS):
+        if os.path.ismount(entry.path):
+            subprocess.run(["umount", "--lazy", entry.path], check=True)
+        if stat.S_ISDIR(entry.stat(follow_symlinks=False).st_mode):
+            os.rmdir(entry.path)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(required=True, metavar="COMMAND")
+    for name in ("mount", "umount", "expire", "empty", "retire"):
+        command = commands.add_parser(name)
+        command.set_defaults(run=globals()["cmd_" + name])
+        if name in ("empty", "retire"):
+            command.add_argument("user")
+        if name == "expire":
+            command.add_argument("--timer", action="store_true")
+            command.add_argument("--days", type=float, help="instead of the setting")
+            command.add_argument("--reserve", type=int, help="bytes to keep free, instead of a tenth of the disk")
+            command.add_argument("--user", help="only the files that this user deleted")
+    args = parser.parse_args()
+    if args.run not in (cmd_mount, cmd_umount) and os.geteuid() == 0:
+        sys.exit("run it as nerosmb")
+    if args.run is not cmd_umount and not os.path.ismount(SHARE):
+        sys.exit(f"{SHARE} is not mounted")
+    args.run(args)
+
+
+if __name__ == "__main__":
+    main()

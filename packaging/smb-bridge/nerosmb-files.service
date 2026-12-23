@@ -20,5 +20,7 @@ RemainAfterExit=yes
 # its place would look as if the files were lost.
 # --no-canonicalize leaves the path to the kernel, which refuses links on this mount (nosymfollow).
 ExecStart=/usr/bin/mount --no-canonicalize --bind /var/lib/nerosmb/share/files /var/lib/nerosmb/files
+ExecStart=/etc/nerosmb/nerosmb-deleted mount
+ExecStop=/etc/nerosmb/nerosmb-deleted umount
 # Lazy: with a program still inside, the next start would otherwise mount a second time on top.
 ExecStop=/usr/bin/umount --lazy /var/lib/nerosmb/files

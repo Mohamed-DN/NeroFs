@@ -32,15 +32,16 @@ save there. It is a network drive, not a sync service:
 |---|---|
 | Two or more devices at once: Samba keeps their locks and tells one that the other has a file open | Files are not kept on the phone: without a connection to the server there is nothing to open |
 | Accents, emoji, long names, tags | A copy that is cut off must be started again; the unfinished file stays and can be deleted |
+| A file deleted by mistake can be taken back for 30 days ([below](#files-you-deleted)) | An older version of a file that was changed or replaced is not kept |
 | A file is safe on the server's disk once the copy has ended, also if the server then crashes | Photos are not uploaded by themselves: you choose them and use *Save to Files* |
 
 **Do not change the same files over NFS at the same time.** The locks exist only inside the bridge. An
 NFS client that writes to a file which a phone holds open is not stopped, and one of the two changes is
 lost. Reading over NFS is fine; changes appear within about a second.
 
-**Watch the free space.** NeroFS has no quotas yet, and when its disk is full the dataset refuses writes
-until there is room **and** `nerofs` was restarted ([OPERATIONS.md](OPERATIONS.md#53-watch-the-free-space)).
-A phone full of videos can do that. Give the dataset its own disk if you can.
+**Watch the free space.** A phone full of videos can fill the disk, and deleted files use space too. The oldest
+deleted files then go first ([below](#files-you-deleted)); when nothing else helps, new files are refused
+([OPERATIONS.md](OPERATIONS.md#53-watch-the-free-space)). Give the dataset its own disk if you can.
 
 ## 2. Install
 
@@ -59,7 +60,7 @@ and `var-lib-nerosmb-share.mount`, and `/etc/nerosmb/`. It starts nothing.
 
 After an upgrade of the `nerofs` package, run the same `install` command again and then
 `sudo nerofs-smb-bridge start`: the package does not touch an installed bridge. Users, `share.conf` and
-`firewall.nft` are kept.
+`firewall.nft` are kept, but a `share.conf` that nobody changed is replaced by the new one.
 
 The package `nfs-common` also starts `rpcbind`, which listens on port 111 on every address. The bridge
 does not need it. If nothing else on the machine does: `sudo systemctl disable --now rpcbind.socket rpcbind`.
@@ -87,7 +88,7 @@ command printed. Your other NFS clients then need `all_squash` with the same num
 
 The phone sees only the folder `files` of the dataset, which the bridge creates. Move into it, over NFS,
 what the phone should see; it must be a real folder, not a link. Beside it, `.nerosmb-streams` holds the tags and other extra data that Apple
-devices attach to files: leave it alone.
+devices attach to files, and inside `files`, `.nerosmb-deleted` holds deleted files: leave both alone.
 
 ## 4. Add a user
 
@@ -113,6 +114,35 @@ The phone must be on the home network, or connected to it as in section 6.
 To check that it works: long-press an empty place, **New Folder**, then save a photo there from the Photos
 app with **Share > Save to Files**, and open it again. If *New Folder* is missing, the phone sees the
 share as read-only: see section 8.
+
+### Files you deleted
+
+The Files app has no "Recently Deleted" for a file server. The bridge keeps what you delete for **30 days**:
+
+1. In Files, use **Connect to Server** again, with your own name in the address: `smb://192.168.1.10/anna-deleted`
+   for the user `anna`, with the same password.
+2. The file is in the folder where it was. Copy or move it back to the ordinary share.
+
+Two deleted files with the same name are both kept, one as `Copy #1 of ...`. Each user finds only what they deleted
+themselves. Deleting something *there* is final.
+
+**A deleted file is not gone, and still uses space**, until the 30 days are over. When less than a tenth of the disk
+(at most 20 GiB) is free, the oldest deleted files go earlier, to make room: the bridge looks every five minutes. On the server:
+
+```sh
+sudo nerofs-smb-bridge empty-deleted anna     # remove for good what anna deleted, now
+sudo nerofs-smb-bridge keep-deleted 7         # keep deleted files for 7 days
+sudo nerofs-smb-bridge keep-deleted off       # from now on, deleted means gone
+```
+
+What it does not do:
+
+- **Tags are not kept.** Samba removes them before it moves the file. The file itself comes back unchanged.
+- Files that are changed, replaced by another one, or deleted over NFS are not kept. Empty files, `.DS_Store` and
+  `._` files are not either.
+- It is not a backup. `nerofs-backup` copies deleted files too, and old backups keep them after they are gone here. Secure erase
+  is not offered for the bridge's dataset yet; when it is, it must cover `.nerosmb-deleted` as well.
+- Whoever administers the server, or can read the dataset over NFS, can read the deleted files.
 
 ## 6. Away from home
 
@@ -154,6 +184,7 @@ When the phone moves between Wi-Fi and mobile data, an open copy may stop. Start
 | One address cannot use up all the connections | At most 32 of 256 from one address; dead ones are closed after about two minutes |
 | A hole in Samba does not give the machine away | Samba runs as `nerosmb`, not as root, with one capability (port 445) and a read-only system, cannot open network connections and does not see D-Bus or the name service |
 | A link planted in the dataset does not lead out of it | Samba follows no links, and the shared folder and the folder of the tags are attached so that the kernel follows none either |
+| Nobody sees what another user deleted | The place is hidden from the shared folder, and each user's share of deleted files admits only that user |
 | ... nor the other NeroFS datasets | The NFS listener is on 127.0.0.1, takes root-only ports, and its export maps every request to one user in one dataset. Another program that took NeroFS's port while it is stopped would not be heard |
 | You can see who came in | `journalctl -u nerosmb --grep Auth`: every login, accepted or refused, with name and address |
 
@@ -185,6 +216,7 @@ the dataset and in its backup.
 | The share is there, but read-only | Check `/etc/nerosmb/share.conf` against the original: Apple devices need the `vfs objects` line |
 | Copies fail after the disk was full | Free some space, then `sudo systemctl restart nerofs` |
 | `nerosmb` does not start | It never starts without the NeroFS mount: `systemctl status var-lib-nerosmb-share.mount nerosmb-files nerofs`. Nor without the folder `files`: if somebody renamed it over NFS, give it its name back |
+| A deleted file still uses space | It is kept for 30 days: section 5, *Files you deleted* |
 | Names look strange on Linux | Apple devices send `:` and other characters that SMB forbids as substitutes; Apple and Windows clients show them correctly |
 
 `sudo nerofs-smb-bridge uninstall` removes the bridge and its users, and prints what to take out of
@@ -222,5 +254,10 @@ client with the profile the console issues, behind the NAT of two carriers): a p
 a copy went on after a change of carrier and after 20 seconds without network; a phone without permission did not reach the
 bridge, and a revoked one was cut off during a copy. With a carrier MTU below 1340 copies almost stopped until the
 profile said `MTU = 1200`. This shows nothing about the Files app, the WireGuard app or real mobile data.
+
+**The bin for deleted files** was added after those runs, on 2026-12-23. `bridge_test.py` (5 more tests) and
+`confinement-test.sh` (3 more) cover it: files, folders and files that somebody still has open come back whole; nobody
+sees what another user deleted; old files go, and the oldest first when room is needed; it can be switched off.
+Not tried with an iPhone.
 
 Not checked: other Samba versions, loss of power of the physical machine, and a phone that changes network during a copy.
