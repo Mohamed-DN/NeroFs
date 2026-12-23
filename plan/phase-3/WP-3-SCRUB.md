@@ -71,16 +71,25 @@ remote_full_interval_days = 0  # read them completely; 0 = never by itself
 
 ## 5. Alerts
 
-Agreed names of `ALERTS.md` stay. The source is a new `Vfs::scrub_health()` that reads the scrub state from memory; its lock is never held during I/O.
+Agreed with the owner of `ALERTS.md`, who adds the codes there and in the server (its step 5) once `scrub_health()` exists. An alert names no
+file; it says which command shows them.
+
+The source is a new `Vfs::scrub_health()`. It reads memory only, and its lock is never held during I/O, because the alert thread must not wait. It returns: the
+number of confirmed findings that count for `damage-found`, whether findings were lost, whether repair stopped, the last complete pass, since when the scrub is on, when
+something was last repaired, and whether the disk does not read (below).
 
 | Code | Severity | Begins | Ends |
 |---|---|---|---|
 | `damage-found` | urgent | A confirmed finding (two equal reads) that repair gave up on, or that is open for 24 h, or findings that did not fit in the list | None of these is left: repaired, restored, or the file is gone |
 | `repair-stopped` (new) | urgent | Repair stopped because too much was damaged at once. This points at the disk, the controller or the memory, not at single files | The owner lets it go on (section 6) |
-| `check-late` (new) | warning | The last complete pass is older than two intervals, or was never completed in that time. Not while the scrub is off | A complete pass |
+| `check-late` (new) | warning | The last complete pass is older than two intervals. Without one, the time counts from when the scrub was switched on, so a new server is not late on its first day. Not while the scrub is off | A complete pass |
 | `damage-repaired` | notice | Something was repaired, or the metadata file went back to its older commit and the journal brought back the rest | 30 days later |
 
-- `damage-repaired` must remember its time in the list of alerts: the next pass removes a repaired finding from the scrub state.
+- The time of the last repair and the time since when the scrub is on are stored with the scrub state of the dataset (a new version of its rows). The list of
+  alerts may be deleted at any time, and the next pass removes a repaired finding.
+- **One cause, one alert.** Reads of the scrub do not count in `Vfs::read_errors()`, neither the bad nor the good ones: a good one would say that the disk
+  answers again. A single bad sector gives `damage-found` with a file. When many reads in a row fail, the disk or its cable is gone and not the files. The pass
+  then pauses without a finding for each file, and `scrub_health()` says "the disk does not read", which opens `disk-errors`. A good read of the scrub ends that.
 - A commit of the metadata that was lost and replayed (`RolledBack`) is only reported by the repair code today, which then counts it as given
   up. It would be an urgent alert about nothing. It has to end as repaired once the replay is durable.
 - Unstable and inconclusive findings give no alert. `scrub status` shows them.
@@ -136,7 +145,7 @@ Each step is one pull request with its own review.
 | Step | Content | Needs |
 |---|---|---|
 | 1 | `[dataset.scrub]`, the thread, `scrub status, start, stop`, metrics, for native mode: journal, metadata, name index | PR 50, PR 51; R3-2 |
-| 2 | The four alerts | 1 |
+| 2 | `scrub_health()` with the two stored times; then the four alerts, in step 5 of `ALERTS.md` | 1 |
 | 3 | Native mode: read every file once in an interval, to find sectors the disk can no longer read. A finding with the file and the range | 1 |
 | 4 | Object mode: packs, manifests, S3; repair by itself; `findings` with paths; `repair` | Object mode in the server; M-4, R5-M3, R2-1 |
 | 5 | Opening a dataset although single manifests are damaged, as a decision of the owner by command, never by itself | 4; R2-3 |
@@ -152,7 +161,8 @@ Steps 1 to 3 already help every owner of today. `findings` with paths is built i
 3. A disk that hangs, in one of two datasets: the other is served and checked.
 4. A clock that jumps forward or back by a year begins no endless passes and hides no late one.
 5. Clients during a pass: latency with and without, on a hard disk and an SSD (WP-2.6). This decides the default pace.
-6. Step 3: a device that fails reads of chosen sectors (`dm-error` in the lab) gives a finding with the right file and range, and nothing else.
+6. Step 3: a device that fails reads of chosen sectors (`dm-error` in the lab) gives a finding with the right file and range, and nothing else. A device that
+   fails every read gives `disk-errors` and no findings, and the pass goes on when it works again.
 7. Step 4: the campaigns `T-K1` run through the server's thread with automatic repair, with clients writing at the same time.
 8. An old configuration file starts unchanged, with the defaults.
 
