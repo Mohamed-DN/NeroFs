@@ -268,6 +268,10 @@ To repair it:
    exception is `nfs-handle-keys`, section 7).
 3. Check that every disk of the dataset is mounted (section 5.2) and has free space (section 5.3). If one was
    not, mount it and go on with step 5.
+   If a disk had write errors and works again, check its file system before it is mounted again, or let the start of the
+   machine do it. For ext4 that is `sudo e2fsck -p /dev/...` on the unmounted disk. If it refuses with "needs_recovery flag
+   is clear, but journal has data", run `sudo e2fsck -f /dev/...` and answer yes to "Run journal anyway". A mount without
+   this check throws that journal away, and with it changes that the disk had already confirmed.
 4. If the disks are fine, move the journal, metadata and data directories of the dataset away **together** and
    restore a backup (section 7). Keep the old ones until you have what you need: files in the data directory
    may still be whole, although their names are lost.

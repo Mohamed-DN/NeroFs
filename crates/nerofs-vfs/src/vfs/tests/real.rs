@@ -2061,10 +2061,15 @@ fn error_writes_latch_then_recover_keeps_every_acknowledged_operation() {
             let end = v.last_lsn();
             let acks = acks_durably(&call, &want);
             let ok = got == want;
-            if injected
-                && got == Outcome::Err(nerofs_core::ErrorKind::Io)
-                && v.failures().is_empty()
-            {
+            // Only redb answers `ReadOnly` before the dataset has failed: once a write of its file has
+            // failed, a read that needs the file is refused, while the commit that met the error may
+            // not have returned to the applier yet.
+            let refused = match got {
+                Outcome::Err(nerofs_core::ErrorKind::Io) => true,
+                Outcome::Err(nerofs_core::ErrorKind::ReadOnly) => cause == FailureCause::Engine,
+                _ => false,
+            };
+            if injected && refused && v.failures().is_empty() {
                 // A file system that has given up its journal answers every call with an I/O error,
                 // which can be a moment before the write or sync that made it do so returns to the
                 // applier. An operation can meet that where it asks the host before it logs

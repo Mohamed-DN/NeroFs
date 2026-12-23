@@ -150,7 +150,8 @@ cleanup() {
         losetup -d "$l" || echo "power-cut: could not detach $l" >&2
     done
     rm -f "$backing/cut.sh" "$backing/restore.sh" "$backing/inject.sh" "$backing/check.sh" \
-        "$backing/recover.sh" "$backing/remount.sh" "$backing/injected.log"
+        "$backing/recover.sh" "$backing/remount.sh" "$backing/injected.log" \
+        "$backing/replayed.log"
     if [[ ${NEROFS_PC_KEEP_IMAGES:-0} != 1 ]]; then
         for s in "${stores[@]}"; do
             rm -f "$backing/$prefix-$s.img"
@@ -320,19 +321,40 @@ EOF
         echo '# closed its files.'
         # The unmount function of restore.sh.
         sed -n '/^set -euo/,/^}/p' "$backing/restore.sh"
+        printf 'replayed=%q\n' "$backing/replayed.log"
+        cat <<'EOF'
+# Exit status 1 of e2fsck: errors were corrected, such as the error flag the failed writes set.
+# One state it leaves to the administrator: ext4 gave up its journal in the last step of the unmount
+# (jbd2_journal_destroy), after ext4_put_super had looked whether it was given up, and so cleared
+# the recovery flag. The journal then holds what the failed writes did not bring to its place, so it
+# must be replayed; a plain mount would discard it. Anything else that -p refuses fails the run.
+check_ext4() {
+    local out status=0
+    out=$(e2fsck -p "$1" 2>&1) || status=$?
+    ((status > 1)) || return 0
+    printf '%s\n' "$out" >&2
+    [[ $out == *"needs_recovery flag is clear, but journal has data"* ]] || return "$status"
+    status=0
+    out=$(e2fsck -fy "$1" 2>&1) || status=$?
+    printf '%s\n' "$out" >&2
+    ((status <= 1)) || return "$status"
+    e2fsck -fn "$1" >&2
+    printf 'run %s, %s:\n%s\n' "$NEROFS_TK3_RUN" "$1" "$out" >>"$replayed"
+}
+EOF
         for s in "${stores[@]}"; do
             printf 'unmount %q\n' "$backing/mnt/$s"
             printf 'blockdev --flushbufs %q\n' "/dev/mapper/$prefix-$s"
-            # Exit status 1: errors were corrected, such as the error flag the failed writes set.
-            # XFS recovers its log at the mount and has no such flag.
+            # XFS recovers its log at the mount and has no error flag.
             if [[ $s != data || $data_fs != xfs ]]; then
-                printf 'e2fsck -p %q || (($? == 1))\n' "/dev/mapper/$prefix-$s"
+                printf 'check_ext4 %q\n' "/dev/mapper/$prefix-$s"
             fi
             printf 'mount %q %q\n' "/dev/mapper/$prefix-$s" "$backing/mnt/$s"
         done
     } >"$backing/remount.sh"
     chmod 0755 "$backing"/{inject,check,recover,remount}.sh
     : >"$backing/injected.log"
+    : >"$backing/replayed.log"
 }
 
 echo "power-cut: devices ${created_devs[*]} on ${loops[*]}, ${size_mib} MiB each, under $backing"
@@ -375,6 +397,10 @@ if [[ -n $error_dev ]]; then
     # Not left to the test alone: a run without an injected error proves nothing.
     injected=$(sort -un "$backing/injected.log" | wc -l)
     echo "power-cut: $injected runs with an error injected on $error_dev"
+    if [[ -s $backing/replayed.log ]]; then
+        echo "power-cut: ext4 journals replayed by e2fsck -fy, because -p refused:"
+        cat "$backing/replayed.log"
+    fi
     if ((status == 0 && injected < 10#$iterations)); then
         echo "power-cut: fewer than the $iterations runs asked for" >&2
         status=1

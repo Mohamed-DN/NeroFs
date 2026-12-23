@@ -85,7 +85,7 @@ and with the number of the run, unique in one invocation, in `NEROFS_TK3_RUN`:
 | `NEROFS_TK3_INJECT_CMD` | Writes a marker to the kernel log, then loads the `error_writes` table (`suspend --nolockfs`) |
 | `NEROFS_TK3_CHECK_CMD` | Exit 0 if the kernel log shows an I/O error on that device after the marker, 3 if not |
 | `NEROFS_TK3_RECOVER_CMD` | Loads the normal table; the file system stays mounted |
-| `NEROFS_TK3_REMOUNT_CMD` | Unmounts all three file systems, runs `e2fsck -p`, mounts them again |
+| `NEROFS_TK3_REMOUNT_CMD` | Unmounts all three file systems, runs `e2fsck -p` (and `-fy` in the one case described below), mounts them again |
 
 It also sets `NEROFS_TK3_DEVICE`, `NEROFS_TK3_RUNS` and `NEROFS_TK3_SEED` (if given), and the store
 directories as in the power-cut mode. The test must do, in each run:
@@ -96,6 +96,12 @@ directories as in the power-cut mode. The test must do, in each run:
 3. run the check; a run without an injected error (exit 3) does not count and is repeated;
 4. recover the device, and check that no later write or sync succeeds;
 5. close everything, remount, reopen, and check that every acknowledged write is present.
+
+`e2fsck -p` refuses one state that failed writes can leave: "needs_recovery flag is clear, but journal
+has data". The journal must then be replayed, because it holds what did not reach its place, and a plain
+mount would discard it. The script runs `e2fsck -fy` in this case only, checks the result with
+`e2fsck -fn`, and prints what was repaired at the end. The comparison with the model in step 5 stays
+the same, so a file that is lost this way still fails the test.
 
 The script counts the runs with an injected error itself and fails if there are fewer than asked
 for. It also refuses a test binary that does not contain the test, because a filter that matches
