@@ -125,8 +125,8 @@ The Files app has no "Recently Deleted" for a file server. The bridge keeps what
    and hold an empty place, and choose **Paste**.
 
 This share is only for looking and copying out: nothing can be put, moved or deleted there, so nothing gets lost by
-mistake. The deleted copy stays until its time is over or its room is
-needed. To try the bin, delete a file in `NeroFS`, not here.
+mistake. The deleted copy stays until its time is over or its room is needed. To try the bin, delete a file in `NeroFS`,
+not here.
 
 Two deleted files with the same name are both kept, one as `Copy #1 of ...`. Each user finds only their own. If somebody
 else has the file open at that moment, for example a video that is playing, it goes to the bin of the one who closes it
@@ -276,7 +276,7 @@ almost stopped until the profile said `MTU = 1200`. This shows nothing about the
 mobile data.
 
 **The bin for deleted files** was added after those runs, on 2026-12-23. `bridge_test.py` (7 more tests) and
-`confinement-test.sh` (4 more) cover it: files, folders and files that somebody still has open come back whole; nobody
+`confinement-test.sh` (5 more) cover it: files, folders and files that somebody still has open come back whole; nobody
 sees what another user deleted; old files go, and the oldest first when room is needed; folders damaged over NFS stop
 nothing; it can be switched off. Not tried with an iPhone.
 

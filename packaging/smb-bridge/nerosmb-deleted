@@ -205,7 +205,15 @@ def show(file, used):
         try:
             os.unlink(path)
         except FileNotFoundError:
-            os.unlink(new)    # another run named it, or it is gone
+            # Another run named it. Or NeroFS restarted after it had removed the old name, and the kernel asked
+            # again: then this is the only name left. Opening the file makes NFS ask for the present count.
+            handle = os.open(new, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                others = os.fstat(handle).st_nlink > 1
+            finally:
+                os.close(handle)
+            if others:
+                os.unlink(new)
     except FileNotFoundError:
         pass
     except OSError as error:
