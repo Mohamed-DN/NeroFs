@@ -243,11 +243,10 @@ impl Drop for RedbBackend {
     fn drop(&mut self) {
         let db = self.db.take();
         let shared = std::mem::take(&mut self.shared);
-        let closed = catch_unwind(AssertUnwindSafe(|| {
-            drop(shared);
-            drop(db);
-        }));
-        if closed.is_err() {
+        // One at a time: a second panic while the first unwinds would end the process.
+        let ended = catch_unwind(AssertUnwindSafe(|| drop(shared)));
+        let closed = catch_unwind(AssertUnwindSafe(|| drop(db)));
+        if ended.is_err() || closed.is_err() {
             self.file.release();
         }
     }
@@ -858,13 +857,7 @@ impl RedbBackend {
             reusable_bytes = reusable,
             "compacting the metadata file, its file system is nearly full; this may take minutes"
         );
-        let health = Arc::clone(&self.health);
-        let result = health.guarded(|| {
-            let _committing = Committing::begin(&self.shared);
-            let db = self.db.as_mut();
-            let db = db.ok_or_else(|| io("the engine is being closed"))?;
-            db.compact(CompactionMode::Balanced).map_err(map)
-        });
+        let result = self.compact();
         let available_bytes = self.host_room()?.map_or(0, |r| r.avail_bytes);
         match &result {
             Ok(_) => tracing::info!(%file, available_bytes, "metadata file compacted"),
@@ -874,6 +867,17 @@ impl RedbBackend {
             ),
         }
         Ok(result.is_ok())
+    }
+
+    /// redb compacts only while no read transaction is open, so the sharing ends first.
+    fn compact(&mut self) -> Result<bool> {
+        let health = Arc::clone(&self.health);
+        health.guarded(|| {
+            let _committing = Committing::begin(&self.shared);
+            let db = self.db.as_mut();
+            let db = db.ok_or_else(|| io("the engine is being closed"))?;
+            db.compact(CompactionMode::Balanced).map_err(map)
+        })
     }
 
     /// Fail-stop on a redb error inside `apply` (commit or any mid-batch operation).
@@ -1261,6 +1265,15 @@ mod tests {
                 done.store(n, std::sync::atomic::Ordering::SeqCst);
             }
         });
+    }
+
+    #[test]
+    fn a_shared_transaction_does_not_stop_the_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = open_backend(dir.path(), &RedbOptions::default()).unwrap();
+        drop(engine.snapshot().unwrap());
+        assert!(engine.shared.read().unwrap().tables.is_some());
+        engine.compact().unwrap();
     }
 
     /// Pages of old states are used again although every state had a reader.
