@@ -420,8 +420,8 @@ def test_deleted_while_open_comes_back(args, a, b, d):
     with b.open(d + "\\f") as r:
         a.remove(d + "\\f")
         assert r.read(100) == b"still here"
-    owners = [c.name for c in (a, b) if d.rsplit("\\", 1)[1] in c.listdir(rf"\\{args.server}\{c.name}-deleted")]
-    assert len(owners) == 1, owners
+    # Samba moves it when the last one closes it, and counts it as deleted by that one (docs, section 5).
+    assert b.read(deleted(b, d, "f")) == b"still here"
 
 
 def test_empty_files_are_not_kept(args, a, b, d):

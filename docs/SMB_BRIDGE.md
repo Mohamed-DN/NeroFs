@@ -39,8 +39,8 @@ save there. It is a network drive, not a sync service:
 NFS client that writes to a file which a phone holds open is not stopped, and one of the two changes is
 lost. Reading over NFS is fine; changes appear within about a second.
 
-**Watch the free space.** A phone full of videos can fill the disk, and deleted files use space too. The oldest
-deleted files then go first ([below](#files-you-deleted)); when nothing else helps, new files are refused
+**Watch the free space.** A phone full of videos can fill the disk, and deleted files use space too. Deleted files
+then go first ([below](#files-you-deleted)); when nothing else helps, new files are refused
 ([OPERATIONS.md](OPERATIONS.md#53-watch-the-free-space)). Give the dataset its own disk if you can.
 
 ## 2. Install
@@ -86,9 +86,9 @@ existing dataset instead, export it to the bridge and first give its files to `n
 client that may (`root_squash = false`): `sudo chown -R UID:GID /mnt/share`, with the numbers the install
 command printed. Your other NFS clients then need `all_squash` with the same numbers.
 
-The phone sees only the folder `files` of the dataset, which the bridge creates. Move into it, over NFS,
-what the phone should see; it must be a real folder, not a link. Beside it, `.nerosmb-streams` holds the tags and other extra data that Apple
-devices attach to files, and inside `files`, `.nerosmb-deleted` holds deleted files: leave both alone.
+The phone sees only the folder `files` of the dataset, which the bridge creates. Move into it, over NFS, what the phone
+should see; it must be a real folder, not a link. Beside it, `.nerosmb-streams` holds the tags and other extra data that
+Apple devices attach to files, and inside `files`, `.nerosmb-deleted` holds deleted files: leave both alone.
 
 ## 4. Add a user
 
@@ -123,11 +123,13 @@ The Files app has no "Recently Deleted" for a file server. The bridge keeps what
    for the user `anna`, with the same password.
 2. The file is in the folder where it was. Copy or move it back to the ordinary share.
 
-Two deleted files with the same name are both kept, one as `Copy #1 of ...`. Each user finds only what they deleted
-themselves. Deleting something *there* is final.
+Two deleted files with the same name are both kept, one as `Copy #1 of ...`. Each user finds only their own. Deleting
+something *there* is final. If somebody else has the file open at that moment, for example a video that is playing, it
+goes to the bin of the one who closes it last.
 
-**A deleted file is not gone, and still uses space**, until the 30 days are over. When less than a tenth of the disk
-(at most 20 GiB) is free, the oldest deleted files go earlier, to make room: the bridge looks every five minutes. On the server:
+**A deleted file is not gone, and still uses space**, until the 30 days are over. When less than a tenth of the disk (at
+most 20 GiB) is free, deleted files go earlier, to make room: the oldest of the user with the most in the bin first. The
+bridge looks every five minutes, and `status` says when this happens. On the server:
 
 ```sh
 sudo nerofs-smb-bridge empty-deleted anna     # remove for good what anna deleted, now
@@ -140,8 +142,12 @@ What it does not do:
 - **Tags are not kept.** Samba removes them before it moves the file. The file itself comes back unchanged.
 - Files that are changed, replaced by another one, or deleted over NFS are not kept. Empty files, `.DS_Store` and
   `._` files are not either.
-- It is not a backup. `nerofs-backup` copies deleted files too, and old backups keep them after they are gone here. Secure erase
-  is not offered for the bridge's dataset yet; when it is, it must cover `.nerosmb-deleted` as well.
+- In rare cases a delete is final, without a message: when the bin already holds a *file* with the name of the deleted
+  file's folder, or a *folder* with the name of the file; for a second file with a name of more than about 240
+  characters; and when the bin cannot be written.
+- A user who made a second name (a hard link) for a file before it was deleted can still change it through that name.
+- It is not a backup. `nerofs-backup` copies deleted files too, and old backups keep them after they are gone here.
+  Secure erase is not offered for the bridge's dataset yet; when it is, it must cover `.nerosmb-deleted` as well.
 - Whoever administers the server, or can read the dataset over NFS, can read the deleted files.
 
 ## 6. Away from home
@@ -161,14 +167,15 @@ its routes by itself. Turn Tailscale on and use the same `smb://` address as at 
   in your tailnet, limit port 445 of the server to your own devices in those rules.
 - Do not use Tailscale Funnel for this. It publishes to the Internet.
 
-With **NeroNet**, the phone uses the ordinary WireGuard app and a profile from the NeroNet console; no port is opened at home
-if NeroNet's gateway has a public address. Tried only in a simulation so far (section 9).
+With **NeroNet**, the phone uses the ordinary WireGuard app and a profile from the NeroNet console; no port is opened at
+home if NeroNet's gateway has a public address. Tried only in a simulation so far (section 9).
 
-- Run a NeroNet node on the machine of the bridge, and `install` again with `--allow 100.64.0.0/10` added, then `start`. Do not
-  run Tailscale on the same machine: both use that range.
+- Run a NeroNet node on the machine of the bridge, and `install` again with `--allow 100.64.0.0/10` added, then `start`.
+  Do not run Tailscale on the same machine: both use that range.
 - The address on the phone is the machine's NeroNet address: `smb://100.64.x.y/NeroFS`.
-- Write one NeroNet rule: from the phone to that machine, TCP port 445. **Without any rule, NeroNet lets every device reach
-  every other one**, and with the first one it closes everything that no rule allows, also between your other devices.
+- Write one NeroNet rule: from the phone to that machine, TCP port 445. **Without any rule, NeroNet lets every device
+  reach every other one**, and with the first one it closes everything that no rule allows, also between your other
+  devices.
 - If copies hardly move on mobile data, add `MTU = 1200` under `[Interface]` in the phone's profile.
 
 When the phone moves between Wi-Fi and mobile data, an open copy may stop. Start it again.
@@ -184,7 +191,7 @@ When the phone moves between Wi-Fi and mobile data, an open copy may stop. Start
 | One address cannot use up all the connections | At most 32 of 256 from one address; dead ones are closed after about two minutes |
 | A hole in Samba does not give the machine away | Samba runs as `nerosmb`, not as root, with one capability (port 445) and a read-only system, cannot open network connections and does not see D-Bus or the name service |
 | A link planted in the dataset does not lead out of it | Samba follows no links, and the shared folder and the folder of the tags are attached so that the kernel follows none either |
-| Nobody sees what another user deleted | The place is hidden from the shared folder, and each user's share of deleted files admits only that user |
+| Nobody sees what another user deleted | The place is hidden from the shared folder, and each user's share of deleted files admits only that user. The exception: a file goes to the user who had it open last |
 | ... nor the other NeroFS datasets | The NFS listener is on 127.0.0.1, takes root-only ports, and its export maps every request to one user in one dataset. Another program that took NeroFS's port while it is stopped would not be heard |
 | You can see who came in | `journalctl -u nerosmb --grep Auth`: every login, accepted or refused, with name and address |
 
@@ -240,24 +247,26 @@ in an emulated virtual machine with Ubuntu. Everything in `packaging/smb-bridge/
 | NeroFS's disk full (VM, earlier version) | the write fails, and the dataset refuses writes until `nerofs` is restarted |
 | An NFS client writes to a file that an SMB client holds open for itself (VM, earlier version) | **not stopped**, see section 1 |
 
-On the same day the owner's lab ran the bridge on Debian 13 in a virtual machine on real hardware (commit `609e5fa`, before the last
-change to the status command). The tests that existed then passed: 20 of 20 and 11 of 11, with a 4 GiB file written at 59 and
-read at 88 MiB/s; no acknowledged file was damaged when NeroFS and Samba were killed (594 files) or when the machine was cut
-off while another one wrote (483 files).
+On the same day the owner's lab ran the bridge on Debian 13 in a virtual machine on real hardware (commit `609e5fa`,
+before the last change to the status command). The tests that existed then passed: 20 of 20 and 11 of 11, with a 4 GiB
+file written at 59 and read at 88 MiB/s; no acknowledged file was damaged when NeroFS and Samba were killed (594 files)
+or when the machine was cut off while another one wrote (483 files).
 
-**A real iPhone** connected there over Wi-Fi, although the server does not list its shares, with SMB 3.1.1, AES-128-GCM and
-AES-128-CMAC, created a folder and saved a photo. Not yet tried with it: videos and tags. The way through Tailscale is **not confirmed**: the
-owner had trouble with the Tailscale app on the phone.
+**A real iPhone** connected there over Wi-Fi, although the server does not list its shares, with SMB 3.1.1, AES-128-GCM
+and AES-128-CMAC, created a folder and saved a photo. Not yet tried with it: videos and tags. The way through Tailscale
+is **not confirmed**: the owner had trouble with the Tailscale app on the phone.
 
-**Through NeroNet, simulated** (NeroNet `54d8cb9`; the bridge with NeroFS in an emulated machine behind NAT; a plain WireGuard
-client with the profile the console issues, behind the NAT of two carriers): a photo-sized and a 30 MiB file came back identical;
-a copy went on after a change of carrier and after 20 seconds without network; a phone without permission did not reach the
-bridge, and a revoked one was cut off during a copy. With a carrier MTU below 1340 copies almost stopped until the
-profile said `MTU = 1200`. This shows nothing about the Files app, the WireGuard app or real mobile data.
+**Through NeroNet, simulated** (NeroNet `54d8cb9`; the bridge with NeroFS in an emulated machine behind NAT; a plain
+WireGuard client with the profile the console issues, behind the NAT of two carriers): a photo-sized and a 30 MiB file
+came back identical; a copy went on after a change of carrier and after 20 seconds without network; a phone without
+permission did not reach the bridge, and a revoked one was cut off during a copy. With a carrier MTU below 1340 copies
+almost stopped until the profile said `MTU = 1200`. This shows nothing about the Files app, the WireGuard app or real
+mobile data.
 
 **The bin for deleted files** was added after those runs, on 2026-12-23. `bridge_test.py` (5 more tests) and
-`confinement-test.sh` (3 more) cover it: files, folders and files that somebody still has open come back whole; nobody
-sees what another user deleted; old files go, and the oldest first when room is needed; it can be switched off.
-Not tried with an iPhone.
+`confinement-test.sh` (4 more) cover it: files, folders and files that somebody still has open come back whole; nobody
+sees what another user deleted; old files go, and the oldest first when room is needed; folders damaged over NFS stop
+nothing; it can be switched off. Not tried with an iPhone.
 
-Not checked: other Samba versions, loss of power of the physical machine, and a phone that changes network during a copy.
+Not checked: other Samba versions, loss of power of the physical machine, and a phone that changes network during a
+copy.

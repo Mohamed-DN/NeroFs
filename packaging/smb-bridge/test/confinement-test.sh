@@ -240,6 +240,19 @@ deleted_files_of_a_removed_user() {
     "$bridge" remove-user "$name" || return 1
     password="$("$bridge" add-user "$name" | awk '/^Password:/ {print $2}')"
     [[ -z "$(client "$name:$password" list "$name-deleted")" ]] || return 1
+    # The same when the bridge is stopped in between.
+    delete_one "$name:$password" bin-gone || return 1
+    systemctl stop nerosmb
+    "$bridge" remove-user "$name" && password="$("$bridge" add-user "$name" | awk '/^Password:/ {print $2}')" || return 1
+    systemctl start nerosmb
+    [[ -z "$(client "$name:$password" list "$name-deleted")" ]] || return 1
+    # Access ends even if the settings cannot be written.
+    ln -s /dev/full /etc/nerosmb/deleted.conf.new
+    local held=0
+    "$bridge" remove-user "$name" || held=1
+    rm /etc/nerosmb/deleted.conf.new
+    [[ "$held" == 0 ]] && ! client "$name:$password" list NeroFS || return 1
+    password="$("$bridge" add-user "$name" | awk '/^Password:/ {print $2}')"
     # A link in place of the folder is not followed, by root or by Samba.
     "$bridge" remove-user "$name" || return 1
     local bin=/var/lib/nerosmb/share/files/.nerosmb-deleted
@@ -251,6 +264,26 @@ deleted_files_of_a_removed_user() {
     find "$bin" -maxdepth 1 -name ".$name-*" -exec setpriv --reuid=nerosmb --regid=nerosmb --clear-groups rm -r -- {} +
     systemctl reset-failed
     "$bridge" remove-user "$name" && "$bridge" start
+}
+damaged_bin() { # an NFS client can do anything to the folders: the bridge starts, and the other files still expire
+    local user name bin=/var/lib/nerosmb/share/files/.nerosmb-deleted
+    user="$(sed -n 1p "$users")" name="$(sed -n 1p "$users" | cut -d: -f1)"
+    as nerosmb rm -r "$bin" || return 1
+    "$bridge" start && delete_one "$user" bin-1 && [[ "$(client "$user" list "$name-deleted")" == bin-1 ]] || return 1
+    as nerosmb sh -c "mkdir '$bin/$name/locked' && touch '$bin/$name/locked/x' && chmod 0 '$bin/$name/locked'"
+    # Deeper than Python can call.
+    as nerosmb python3 -c '
+import os, sys
+os.chdir(sys.argv[1])
+for _ in range(1100):
+    os.mkdir("d")
+    os.chdir("d")
+open("deep", "w").write("x")' "$bin/$name"
+    sleep 1
+    ! bin_tool expire --user "$name" --reserve 0 --days 0 || return 1    # it says that something was skipped
+    [[ -z "$(as nerosmb find "$bin/$name" -name 'bin-1' -o -name deep)" ]] || return 1
+    as nerosmb chmod 700 "$bin/$name/locked"
+    as nerosmb rm -r "$bin/$name/locked" "$bin/$name/d"
 }
 crowd() { # one address cannot take every session
     python3 -c '
@@ -278,6 +311,7 @@ check 'links in place of the folders of the bridge lead nowhere' swapped_folders
 check 'deleted files go when they are old, and the oldest first when the disk is nearly full' deleted_files_expire
 check 'keeping deleted files can be changed and switched off' deleted_files_setting
 check 'nobody inherits the deleted files of a removed user' deleted_files_of_a_removed_user
+check 'damaged folders of deleted files stop neither the bridge nor the expiry' damaged_bin
 check 'one address cannot take every session' crowd
 sleep 2
 check 'both users still get in' login "$(sed -n 1p "$users")"
