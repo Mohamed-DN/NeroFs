@@ -2127,7 +2127,7 @@ fn erased_data_is_not_copied_again() {
                 }
             }
             if lose_local {
-                assert_eq!(env.packs.list_packs().unwrap(), [], "{ctx}");
+                assert!(env.packs.list_packs().unwrap().is_empty(), "{ctx}");
             }
             // The missing copies are no damage.
             let report = env.scrub(&v, ScrubTarget::Manifests);
