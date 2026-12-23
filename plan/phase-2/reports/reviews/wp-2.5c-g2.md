@@ -103,6 +103,11 @@ finding, Minor: a manifest that grew past 16 MiB while a newer snapshot was bein
 damaged by GC and the space report until the cleanup had run. Fixed in the next commit with the test
 `a_manifest_that_grows_before_a_cleanup_is_whole`, which fails without the fix.
 
+Last look at 86b78b2, the merge with `main` 048ef04, by reading only: **clean**. One Minor finding is left to the
+purge step of WP-2.5d, which already plans table version 2: the erase receipt does not list what snapshots keep
+(ADR-0014 D9 row 13), nor that the name of the erased directory stays in snapshots of its parent. It must be
+fixed before snapshots and erase domains are offered together; no configuration key offers either today.
+
 `copies_for_a_snapshot_never_fill_the_metadata` failed once on a 24 MiB file system and passed three times with
 the same program: with 20 % free, the room was sometimes enough for removing every file. The test now
 starts with 15 % free for that case.
