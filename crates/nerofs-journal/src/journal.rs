@@ -181,6 +181,8 @@ pub struct Journal<D: JournalDir> {
     buf: Vec<u8>,
     /// `None` when it could not be written: the journal then works as without one.
     watermark: Option<Watermark<D::File>>,
+    /// A failed write of the mark that no caller has been told of yet.
+    mark_failure: Option<Error>,
 }
 
 impl<D: JournalDir> std::fmt::Debug for Journal<D> {
@@ -576,6 +578,7 @@ impl<D: JournalDir> Journal<D> {
                 failed: None,
                 buf: Vec::new(),
                 watermark,
+                mark_failure: None,
             };
             return Ok((journal, report));
         }
@@ -738,6 +741,7 @@ impl<D: JournalDir> Journal<D> {
             failed: None,
             buf: Vec::new(),
             watermark,
+            mark_failure: None,
         };
         Ok((journal, report))
     }
@@ -759,12 +763,11 @@ impl<D: JournalDir> Journal<D> {
     /// still true, and is not written any more.
     fn raise_mark(&mut self) {
         let lsn = self.durable_lsn;
-        if self
-            .watermark
-            .as_mut()
-            .is_some_and(|w| w.raise(lsn).is_err())
+        if let Some(w) = &mut self.watermark
+            && let Err(e) = w.raise(lsn)
         {
             self.watermark = None;
+            self.mark_failure = Some(e);
         }
     }
 
@@ -778,6 +781,9 @@ impl<D: JournalDir> Journal<D> {
     /// it is durable already or there is no mark.
     pub(crate) fn begin_mark_sync(&mut self) -> Result<Option<(Lsn, Box<dyn SyncHandle>)>> {
         self.check_failed()?;
+        if let Some(e) = self.mark_failure.take() {
+            return Err(e);
+        }
         let Some(w) = &self.watermark else {
             return Ok(None);
         };

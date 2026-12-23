@@ -302,19 +302,28 @@ other dataset the metadata file is damaged, and step 4 applies.
 
 **The journal ends too early.** "journal ends at LSN 41 but LSN 45 was durable" means that the server had confirmed changes that
 the journal no longer holds: the disk lost or damaged them. Here they are the last ones before the stop, in the example up to
-four changes. Nothing was altered by the refused start. First do steps 1 to 3 above, because the disk may be failing. Then choose:
+four changes. The refused start did not alter the journal or the data. First do steps 1 to 3 above, because the disk may be
+failing. Then restore a backup (step 4), or try to go on without the lost changes.
 
-- Restore a backup (step 4). That is right if the backup is recent or the disk is bad.
-- Go on without the lost changes. Everything before them is kept. Only if the message names `docs/OPERATIONS.md`, and only with
-  the service stopped, copy the three directories somewhere else, then move the mark away and start. For a dataset `photos`:
+Going on without them works when they were, for example, new folders, new names or new permissions. **It usually does not work when
+they created a file or made one longer:** the data directory then holds something that the journal does not explain, and the
+start is refused again. That second start has already cut the damaged end off the journal, so it cannot be undone without a copy.
+Try it only if the message names `docs/OPERATIONS.md`, and make the copy first. For a dataset `photos`, with room for a full copy
+in `/mnt/copy`:
 
-  ```sh
-  sudo mv /var/lib/nerofs/journal/photos/durable-mark /root/photos-durable-mark
-  sudo systemctl start nerofs
-  ```
+```sh
+sudo systemctl stop nerofs
+# The copy first; if any part of it fails, nothing after it runs.
+sudo cp -a /var/lib/nerofs/journal/photos /mnt/copy/photos-journal &&
+sudo cp -a /var/lib/nerofs/metadata/photos /mnt/copy/photos-metadata &&
+sudo cp -a /var/lib/nerofs/data/photos /mnt/copy/photos-data &&
+sudo mv /var/lib/nerofs/journal/photos/durable-mark /mnt/copy/photos-durable-mark &&
+sudo systemctl start nerofs
+```
 
-  The log then says "journal recovery cut bytes". Files written in the last minute before the stop may be missing or
-  incomplete: check them. If the start is still refused, the damage is elsewhere too, and only the backup helps.
+If the dataset opens, the log says "journal recovery cut bytes". Files written in the last minute before the stop may be missing or
+incomplete: check them. If it stays closed, restore a backup (step 4) and keep the copy: the files in its data directory
+may still be whole.
 
 To start empty on purpose, stop the service, move all three directories away together, and start it again; it
 creates new ones. With separate disks, move the dataset directory of each (`.../journal/main` and so on), never the

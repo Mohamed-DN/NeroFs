@@ -209,6 +209,7 @@ fn a_mark_that_cannot_be_written_does_not_stop_the_journal() {
         let got = gc.append(1, b"x", Durability::LocalDurable).unwrap();
         assert_eq!(got, Lsn::new(want));
     }
+    assert_eq!(gc.sync_mark().unwrap_err().kind(), ErrorKind::Io);
     gc.sync_mark().unwrap();
     assert!(!gc.with_journal(|j| Ok(j.has_mark())).unwrap());
 
@@ -246,6 +247,29 @@ fn the_mark_follows_syncs_and_rolls_but_never_an_unsynced_record() {
     dir.fail_sync_in(0).unwrap();
     assert!(j.sync().is_err());
     assert_eq!(seen(&dir), MarkState::Read(Lsn::new(3)));
+}
+
+/// A record that another thread appends during a group sync is not covered by that sync, so the mark
+/// must not claim it: after a power cut that would keep a healthy journal closed.
+#[test]
+fn the_mark_does_not_claim_a_record_appended_during_the_sync() {
+    let mut lost = 0;
+    for seed in 0..20 {
+        let dir = SimDir::new();
+        let mut j = open_sim(&dir, Lsn::ZERO);
+        append(&mut j, 1, Durability::Volatile);
+        let (target, handle) = j.begin_sync().unwrap().unwrap();
+        let synced = handle.sync_data();
+        append(&mut j, 1, Durability::Volatile);
+        j.finish_sync(target, synced).unwrap();
+        settle_mark(&mut j);
+        drop(j);
+        power_loss(&dir, seed);
+        let (j, report) = open(&dir, Lsn::ZERO).unwrap();
+        assert_eq!(report.mark, MarkState::Read(Lsn::new(1)));
+        lost += u32::from(j.last_lsn() == Lsn::new(1));
+    }
+    assert!(lost > 0, "the second record never got lost");
 }
 
 #[test]

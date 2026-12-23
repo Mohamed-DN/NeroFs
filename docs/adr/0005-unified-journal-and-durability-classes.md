@@ -25,14 +25,16 @@ crash, cut it with a warning and opened the dataset.
 
 **Decision.** The journal directory holds a small file, `durable-mark`, that says up to which LSN the journal was
 durable. It is written after each sync of the journal, without a sync of its own, and synced once the journal has been quiet
-for 50 ms. Recovery refuses a journal that ends before the mark and changes nothing. The segments keep their
+for 50 ms. Recovery refuses a journal that ends before the mark, and leaves the journal and the data as they are. The segments keep their
 format, and an older version ignores the file.
 
 - The mark is only ever a lower bound. A missing, damaged, foreign or newer mark counts as none, and a failure to write
   it is a warning; neither keeps a dataset closed or stops writes.
 - A purge removes the mark before the segments. A backup is made of a closed dataset and holds both. A snapshot
   of a virtual machine is like a power cut, for which the mark is built.
-- The owner can open without the lost changes on purpose, by moving the mark away (`docs/OPERATIONS.md` section 5.6).
+- The owner can try to open without the lost changes, by moving the mark away (`docs/OPERATIONS.md` section 5.6). In native mode that
+  fails when they created or extended a file, because the check of the data directory then refuses the dataset, after the
+  journal was cut. A backup is the way back in that case. Comparing the data directory before the cut is a follow-up.
 
 **What remains.** A batch that is damaged and was confirmed less than about 50 ms before a power cut, with no record
 after it, still looks like a torn tail. Closing that as well needs a second sync for every batch, which was rejected for its cost.

@@ -272,8 +272,8 @@ impl<D: JournalDir> GroupCommit<D> {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::ReadOnly`] after a failure of the journal. After an I/O error of the mark itself
-    /// the journal goes on without one, and later calls do nothing.
+    /// [`ErrorKind::ReadOnly`] after a failure of the journal. An I/O error of the mark itself is
+    /// returned once, also one of an earlier write; the journal goes on without a mark.
     pub fn sync_mark(&self) -> Result<()> {
         let Some((lsn, handle)) = self.lock()?.journal.begin_mark_sync()? else {
             return Ok(());
