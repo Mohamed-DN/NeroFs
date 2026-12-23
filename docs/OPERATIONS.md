@@ -524,13 +524,19 @@ affected, and the server can build the index again while it is stopped:
 ```sh
 sudo systemctl stop nerofs
 sudo -u nerofs nerofs-server switch-profile --config /etc/nerofs/nerofs.toml --dataset main --to posix
-# The second command needs a file that says "posix"; the real one stays as it is.
+# Go on only if this worked. The next command needs a file that says "posix"; the real one stays as it is.
 sed 's/^\( *profile *= *\).*/\1"posix"/' /etc/nerofs/nerofs.toml | sudo tee /etc/nerofs/index-repair.toml >/dev/null
 sudo -u nerofs nerofs-server switch-profile --config /etc/nerofs/index-repair.toml --dataset main --to mixed   # or windows, as it was
 sudo rm /etc/nerofs/index-repair.toml
 sudo systemctl start nerofs
 sudo nerofs scrub start main
 ```
+
+If the switch back is refused because of names that differ only by case, somebody made the second one while the index was wrong. The dataset is now `posix`:
+
+1. Remove `index-repair.toml`, set `profile = "posix"` in `/etc/nerofs/nerofs.toml` and start the service.
+2. Rename one of the two names in the message, from a client. Both files are whole.
+3. Stop the service, run the command with `--to mixed` (or `windows`) and `/etc/nerofs/nerofs.toml`, set the old `profile` there again and start the service.
 
 **Journal.** Nothing to do. The server has stored what it describes elsewhere and removes the damaged part. `scrub status` says when something was last repaired.
 

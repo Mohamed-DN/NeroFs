@@ -1,0 +1,41 @@
+# Review of WP-3-SCRUB, step 1
+
+> **Cloud container only, not the lab gate.** Independent review by a second Claude agent that did not write the code, in two rounds on 2026-12-23.
+> "Reproduced" means that the reviewer ran it.
+
+## Round 1, commit c1e1e88: changes needed
+
+No loss of stored bytes and no gap in the authorization was found.
+
+| ID | Finding | Reproduced | What was done |
+|---|---|---|---|
+| H1 | The runbook sent the owner to an old backup for damaged metadata where a restart is often enough | Yes | `OPERATIONS.md` 5.10 rewritten: save what is new, look at the disk, restart, backup last |
+| H2 | `Vfs::close` could loop for ever when findings cannot be stored | Yes | It ends without progress, or after 5 seconds. Test `a_close_ends_although_findings_cannot_be_stored` |
+| H3 | A disk that dies in the middle of a step gave false damage | Yes | The probe also runs after good reads. Test `a_disk_that_dies_during_a_step_is_not_damage_either` |
+| H4 | The guide said that the server repairs the name index. It does not | Yes | Corrected; the way by hand is described and was run with the real binary. Test `a_switch_of_the_profile_and_back_puts_the_name_index_right` |
+| M1 | A full read of S3 went on after it was switched off | Yes | It needs the schedule or a request that still holds. Test `an_unfinished_remote_pass_needs_the_schedule_or_the_owner` |
+| M2 | On a nearly full metadata disk each restart read S3 again | No | The full read waits. Test `a_full_remote_read_waits_while_findings_have_no_room` |
+| M3 | A finding of a clock that was ahead stayed after the damage was gone | Yes | Test `a_finding_of_a_clock_that_was_ahead_ends_with_the_damage` |
+| M4 | The check of 512 names in one step could hold up writers | No | 16 names, charged with 8 KiB each. **Not measured on a hard disk**: open for WP-2.6 |
+| M5 | Not every finding was in the log in the same words, or with its dataset | No | One line for each, `scrub finding`, inside a span with the dataset |
+| M6 | Damage in the metadata leaves no trace after a restart | Yes | Documented. A note outside the metadata belongs to step 2 |
+| Low 1 to 8 | Metric for what cannot be checked; clock not set; lost start request; a step that panics; texts of the status; S3 pace and start line; small file system in CI | In part | All corrected |
+
+## Round 2, commit d47d1e9: small changes needed
+
+The four High findings are solved. New ones, all corrected afterwards:
+
+| ID | Finding | What was done |
+|---|---|---|
+| N1 | Damage that did not fit into the list was shown as repaired | Test `damage_outside_the_list_counts_for_its_part` |
+| N2 | With a single pack, a bad sector in its header looked like a silent disk | A good read after the failure ends the suspicion. Test `a_bad_header_of_the_only_pack_is_damage` |
+| N3 | A line about S3 in the log of datasets without S3 | Asks for the store |
+| N4 | The way to build the name index did not say what to do when the switch back is refused | Added |
+| N5 | A start time noted by a clock that was ahead stayed | Test `a_start_noted_by_a_clock_that_was_ahead_is_put_right` |
+
+The corrections of round 2 were not reviewed a third time.
+
+## Open
+
+- M4 on a cold hard disk (WP-2.6), M6 (step 2).
+- No test used a real S3 store or a real failing disk.

@@ -1085,9 +1085,12 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
             } else {
                 "To go on"
             };
-            let text = format!(
+            let mut text = format!(
                 "The check of dataset {dataset} is stopped. {again}: sudo nerofs scrub start {dataset}\n"
             );
+            if reply.known.s3_bytes.is_some() {
+                text.push_str("A full read of S3 begun with --s3-full goes on only when you ask for it again.\n");
+            }
             Ok(Output::new(reply.all, text, false))
         }
     }

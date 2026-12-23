@@ -331,7 +331,8 @@ where
     })?;
     // Repair is left to the owner until its open points are settled (WP-3-SCRUB, step 4).
     vfs.watch_scrub(config.enabled, false)?;
-    if config.enabled && config.remote_interval() > 0 && config.remote_full_interval() == 0 {
+    if config.enabled && config.remote_full_interval() == 0 && vfs.remote_stored_bytes()?.is_some()
+    {
         tracing::info!(
             dataset,
             "the objects in the S3 store are never read completely by itself, because that can cost money \

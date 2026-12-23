@@ -112,7 +112,7 @@ pub(super) struct ScrubState {
     /// Asked for by the owner, whatever the schedule says, and not completed yet.
     pub(super) requested: BTreeSet<ScrubTarget>,
     /// Targets whose findings may be among those that did not fit.
-    lost: BTreeSet<ScrubTarget>,
+    pub(super) lost: BTreeSet<ScrubTarget>,
     /// Targets that lost findings in the pass that runs.
     losing: BTreeSet<ScrubTarget>,
     /// The disk of the local packs answered no read at all.

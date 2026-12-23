@@ -159,7 +159,7 @@ pub struct ScrubStatus {
     /// The schedule is not being met: the last complete pass is older than two intervals, or the
     /// running one takes longer than one. The pace is not raised to catch up (§6.4).
     pub overdue: bool,
-    /// Findings of this target that are not repaired.
+    /// Findings of this target that are not repaired. Those that did not fit into the list count as one.
     pub open_findings: u64,
 }
 
@@ -617,6 +617,9 @@ where
             for (id, _) in rows.filter(|(_, row)| row.state != FindingState::Repaired) {
                 *open.entry(id.target).or_default() += 1;
             }
+            for &target in &st.lost {
+                *open.entry(target).or_default() += 1;
+            }
             (st.targets.clone(), st.requested.clone(), open)
         })?;
         Ok(ScrubTarget::ALL
@@ -785,7 +788,9 @@ where
         let now = self.inner.clock.now();
         self.inner.scrub.with(|st| {
             st.auto_repair = auto_repair;
-            let known = |t: &Timestamp| t.secs() >= CLOCK_IS_SET;
+            let is_set = |t: &Timestamp| t.secs() >= CLOCK_IS_SET;
+            // A stored time ahead of the clock is wrong, unless the clock is the one that is not set.
+            let known = |t: &Timestamp| is_set(t) && (*t <= now || !is_set(&now));
             let since = enabled.then(|| st.watch.enabled_since.filter(known).unwrap_or(now));
             if since != st.watch.enabled_since {
                 st.watch.enabled_since = since;
@@ -852,11 +857,15 @@ where
     /// Records `n` damaged chunks, as a scrub of failing local packs would.
     #[cfg(test)]
     pub(super) fn pretend_damage(&self, n: usize) -> Result<()> {
+        self.pretend_damage_of(ScrubTarget::LocalPacks, n)
+    }
+
+    #[cfg(test)]
+    pub(super) fn pretend_damage_of(&self, target: ScrubTarget, n: usize) -> Result<()> {
         let now = self.inner.clock.now();
         self.inner.scrub.with(|st| {
             for pack in 0..n as u64 {
                 let item = FindingItem::Chunk(pack, ChunkAddress::from_bytes([7; 32]));
-                let target = ScrubTarget::LocalPacks;
                 st.see(FindingId { target, item }, FindingClass::Damaged, now);
             }
         })

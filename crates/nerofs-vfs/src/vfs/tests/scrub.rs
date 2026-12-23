@@ -3183,3 +3183,49 @@ fn a_switch_of_the_profile_and_back_puts_the_name_index_right() {
     assert_eq!(env.scrub(&v, ScrubTarget::NameIndex).open_findings, 0);
     assert!(v.lookup(&root(), ROOT, b"alpha").is_ok());
 }
+
+/// The only pack has a bad sector at its beginning: the disk answers for the rest of it.
+#[test]
+fn a_bad_header_of_the_only_pack_is_damage() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    env.add(&v, "f", 3000);
+    for _ in 0..2 {
+        env.packs.queue_read_fault(SimReadFault::Io).unwrap();
+    }
+    let nothing = SimReadFault::FlipByte { offset: 0, xor: 0 };
+    env.packs.queue_read_fault(nothing).unwrap();
+    for _ in 0..20 {
+        env.packs.queue_read_fault(SimReadFault::Io).unwrap();
+    }
+    let report = env.scrub(&v, ScrubTarget::LocalPacks);
+    assert_eq!(report.outcome, ScrubOutcome::Damaged);
+    assert_eq!(report.open_findings, 1);
+}
+
+/// Damage that did not fit into the list is not taken for repaired.
+#[test]
+fn damage_outside_the_list_counts_for_its_part() {
+    let env = Env::new(false, false);
+    let v = env.open().unwrap();
+    v.pretend_damage(MAX_FINDINGS).unwrap();
+    v.pretend_damage_of(ScrubTarget::Manifests, 1).unwrap();
+    let status = v.scrub_status(&ScrubSchedule::NEVER).unwrap();
+    let lists = status.iter().find(|s| s.target == ScrubTarget::Manifests);
+    assert_eq!(lists.unwrap().open_findings, 1);
+}
+
+#[test]
+fn a_start_noted_by_a_clock_that_was_ahead_is_put_right() {
+    let env = Env::new(false, false);
+    let v = env.open().unwrap();
+    let real = env.clock.now();
+    let wall = |t: nerofs_core::time::Timestamp| i64::try_from(t.as_unix_nanos()).unwrap();
+    env.clock
+        .set_wall(wall(real.checked_add(DAY * 365).unwrap()));
+    v.watch_scrub(true, false).unwrap();
+    env.clock.set_wall(wall(real));
+    v.watch_scrub(true, false).unwrap();
+    let health = v.scrub_health(&ScrubSchedule::default()).unwrap();
+    assert!(health.enabled_since <= Some(env.clock.now()));
+}

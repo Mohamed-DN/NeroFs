@@ -159,7 +159,8 @@ Steps 1 to 3 already help every owner of today. `findings` with paths is built i
 2. A stop in every phase of a pass ends in time and the dataset closes. A restart goes on from the stored place.
 3. A disk that hangs, in one of two datasets: the other is served and checked.
 4. A clock that jumps forward or back by a year begins no endless passes and hides no late one.
-5. Clients during a pass: latency with and without, on a hard disk and an SSD (WP-2.6). This decides the default pace.
+5. Clients during a pass: latency with and without, on a hard disk and an SSD (WP-2.6). This decides the default pace. Also with `profile = "mixed"`
+   and a cold cache: the check of the name index looks up 16 names while writers wait.
 6. Step 3: a device that fails reads of chosen sectors (`dm-error` in the lab) gives a finding with the right file and range, and nothing else. A device that
    fails every read gives `disk-errors` and no findings, and the pass goes on when it works again.
 7. Step 4: the campaigns `T-K1` run through the server's thread with automatic repair, with clients writing at the same time.

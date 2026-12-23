@@ -280,7 +280,7 @@ struct LocalReads<'a, B> {
     bytes: Cell<u64>,
     bypassed: Cell<bool>,
     intact: Cell<u64>,
-    /// The first item with a finding because of an I/O error, and the number of findings before it.
+    /// The first item with an I/O error after the last intact one, and the number of findings before it.
     unanswered: Cell<Option<(u64, u64, usize)>>,
 }
 
@@ -460,6 +460,8 @@ impl<B: PackBackend> LocalTier<B> {
             };
             let Some(failure) = failure else {
                 reads.intact.set(reads.intact.get().saturating_add(1));
+                // The disk has answered after the failure, which is then about one place.
+                reads.unanswered.set(None);
                 continue;
             };
             if self.sealed_pack(pack.pack_id)?.is_none() {
