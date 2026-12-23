@@ -2236,6 +2236,9 @@ async fn a_frozen_disk_of_one_dataset_does_not_stop_the_other_dataset() {
     eprintln!("{results:?}");
     assert!(matches!(results[..], [(8, true, 0), (16, true, 1..=8)]));
     drop(c);
+    running.stop().await;
+}
+
 /// R-MB3-31 and R-MB2-53 over the wire: a set-group-ID directory gives its group to what is created in
 /// it. A client other than root that names an owner or a group in CREATE is ignored in that, and the
 /// rest of its attributes still apply.

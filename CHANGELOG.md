@@ -504,3 +504,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   logged, the dataset stops answering until the next start, which finishes the seal.
 - 2026-12-23 — State manager (`nerofs-vfs`): locks and lease breaks are searched for expired ones only when one is due, not on
   every operation. A second exclusive SMB lock over a lock of the same open is refused, as on Windows.
+- 2026-12-23 — What a start logs itself (the first records of a new dataset, the removal of files that were unlinked while open) is
+  checked against the metadata before it goes into the journal, as every operation already was. A record that could not be applied would
+  have kept the dataset closed. An unlinked file whose rows are damaged stays in place, with an error in the log, and the dataset opens.

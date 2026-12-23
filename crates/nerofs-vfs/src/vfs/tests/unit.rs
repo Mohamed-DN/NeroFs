@@ -25,6 +25,7 @@ use super::crash::{Stack, TVfs};
 use super::{DATASET, id, kind, manual_options, root};
 use crate::data::{ApplyMode, DataStore};
 use crate::record::{self, MAX_FILE_SIZE, Record, Write};
+use crate::vfs::recovery::log_at_open;
 use crate::vfs::{ApplierMode, FailureCause, SetAttr, SetTime, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
@@ -824,6 +825,37 @@ fn a_precondition_violation_fails_the_dataset_and_reopen_refuses() {
     assert_eq!(kind(v.read(&root(), f.ino, 0, 4)), ErrorKind::Io);
     drop(v);
     assert_eq!(kind(s.open(manual_options())), ErrorKind::Corrupt);
+}
+
+/// What an open logs itself is checked before it is logged: a refused record in the journal would keep
+/// the dataset closed for good.
+#[test]
+fn a_record_refused_at_open_is_never_logged() {
+    let (s, v) = fresh();
+    let f = v.create(&root(), ROOT, b"f", 0o644).unwrap().ino;
+    let last = v.last_lsn();
+    v.close().unwrap();
+    let mut journal = Journal::open(
+        s.dir.clone(),
+        DATASET,
+        nerofs_journal::JournalOptions::default(),
+        last,
+    )
+    .unwrap()
+    .0;
+    // The file is not an orphan.
+    let refused = log_at_open(
+        &*s.engine,
+        &mut journal,
+        &s.data,
+        &Record::ReclaimOrphan { id: f },
+        None,
+    );
+    assert_eq!(kind(refused), ErrorKind::Corrupt);
+    assert_eq!(journal.last_lsn(), last);
+    drop(journal);
+    let v = s.open(manual_options()).unwrap();
+    assert_eq!(v.lookup(&root(), ROOT, b"f").unwrap().ino, f);
 }
 
 // ---------------------------------------------------------------------------------------------
