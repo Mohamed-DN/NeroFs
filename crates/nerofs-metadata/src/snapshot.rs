@@ -645,8 +645,8 @@ mod tests {
     use crate::engine::{bounds_valid, in_bounds};
     use crate::schema::{
         PREFIX_ALLOC, PREFIX_CARVED, PREFIX_CHECKPOINT, PREFIX_DEDUP, PREFIX_DOMAIN,
-        PREFIX_DRAINED, PREFIX_EPOCH, PREFIX_FORMAT, PREFIX_PROFILE, PREFIX_PROTOCOL, PREFIX_QUOTA,
-        PREFIX_REMOTE_PACK,
+        PREFIX_DRAINED, PREFIX_EPOCH, PREFIX_FORMAT, PREFIX_INDEX, PREFIX_PROFILE, PREFIX_PROTOCOL,
+        PREFIX_QUOTA, PREFIX_REMOTE_PACK, PREFIX_STATE,
     };
 
     fn kind<T: std::fmt::Debug>(r: Result<T>) -> ErrorKind {
@@ -1093,7 +1093,7 @@ mod tests {
     /// until someone decides whether snapshots must preserve its rows (WP-2.5c §2.2).
     #[test]
     fn every_prefix_is_classified() {
-        const CLASSES: [(u8, bool); 22] = [
+        const CLASSES: [(u8, bool); 24] = [
             (PREFIX_INODE, true),
             (PREFIX_DIRENT, true),
             (PREFIX_COOKIE, true),
@@ -1116,6 +1116,8 @@ mod tests {
             (PREFIX_QUOTA, false),
             (PREFIX_SNAPSHOT, false),
             (PREFIX_PRESERVED, false),
+            (PREFIX_STATE, false),
+            (PREFIX_INDEX, false),
         ];
         /// Scrub state (WP-2.5b); its constant may not exist yet.
         const SCRUB: u8 = b'B';

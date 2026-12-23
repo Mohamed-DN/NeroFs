@@ -28,6 +28,7 @@ mod prop;
 #[cfg(target_os = "linux")]
 mod real;
 mod remote;
+mod schedule;
 mod sim_keys;
 mod unit;
 mod v2;

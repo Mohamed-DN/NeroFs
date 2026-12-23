@@ -39,7 +39,7 @@ None of these needs a paid account.
 | 4 | Automatic snapshots: every hour, day and week, old ones removed by rule | Nobody takes snapshots by hand | M | Snapshots, object mode | At most 256 snapshots; full disks |
 | 5 | Old versions people open themselves: a `.snapshots` folder, and "Previous Versions" in Windows through the bridge | Get a file back without asking anybody | M | 4 | Old permissions apply to old versions; the bridge maps everyone to one user |
 | 6 | Alerts that reach the owner: disk full, damaged data, late backup, disk health | Disk health is the top topic at TrueNAS: 108 replies, 499 likes [V][1] | S-M | Metrics exist | Sends data out, so off until the owner sets it up |
-| 7 | Reserve what later items need in the disk format | No conversion of data later | S | Before the freeze in 3A.4 | See section 4 |
+| 7 | Reserve what later items need in the disk format. Done: `docs/METADATA_ENGINE_DESIGN.md`, section 3.7 | No conversion of data later | S | Before the freeze in 3A.4 | See section 4 |
 
 ### Next
 
@@ -78,6 +78,8 @@ None of these needs a paid account.
 - **A Mac client based on FSKit, for now.** A developer reported serious faults in macOS 27.0 [V][13].
 
 ## 4. Reserve now, before the format freeze (3A.4)
+
+Done on 2026-12-23; the places are in `docs/METADATA_ENGINE_DESIGN.md`, section 3.7.
 
 The decoders refuse unknown flags and reserved bytes that are not zero, so spare bytes alone do not help. Each point is either defined now or
 covered by a feature bit with `upgrade-format`.

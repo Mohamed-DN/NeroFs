@@ -446,3 +446,10 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-23 — A dataset with a missing directory is refused before anything is created (`nerofs-server`): no new
   `dataset-id` and no empty directory in place of a disk that is not mounted. `/readyz` names such a dataset by the id
   in its data directory, and `check-config` finds the case too.
+- 2026-12-23 — Plan 3A.4, first part (`nerofs-metadata`, `nerofs-vfs`): places in the disk format for later features
+  (`docs/METADATA_ENGINE_DESIGN.md` §3.7). Nothing new is written. A journal record with an unknown header flag is
+  now refused as a newer format and no longer as damage; tests check that the journal of a newer server stays as it is.
+- 2026-12-23 — Snapshots by schedule (`nerofs-vfs`, library only): `Vfs::run_snapshot_schedule` takes one snapshot an hour (or
+  day, week, month) if the dataset changed, and keeps the last one of each of the last N hours, days, weeks and
+  months. Clock errors do not use up the history, and
+  it never removes a snapshot that a person, a backup or a restore took. The server setting follows with object mode.

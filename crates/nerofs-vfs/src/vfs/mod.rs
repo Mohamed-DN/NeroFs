@@ -52,6 +52,7 @@ mod quota;
 mod read;
 mod recovery;
 mod restore;
+mod schedule;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -94,6 +95,7 @@ pub use nerofs_metadata::snapshot::{
 pub use profile::{CasefoldCollision, ProfilePreflightReport};
 pub use quota::{QuotaMismatch, QuotaStatus};
 pub use restore::{RestoreError, RestoreOptions, RestoreReport};
+pub use schedule::{MAX_SCHEDULED_SNAPSHOTS, ScheduleReport, SnapshotSchedule};
 pub use snapshot::{MAX_LIVE_SNAPSHOTS, SnapshotSpaceReport, SnapshotVerifyReport, SnapshotView};
 
 use crate::crypto::DatasetCrypto;
@@ -573,6 +575,10 @@ struct Inner<E, D: JournalDir, S> {
     boot: u64,
     /// LSN of the last appended record.
     last_lsn: AtomicU64,
+    /// LSN of the last record that a new snapshot would show; after an open the last one of all.
+    last_change: AtomicU64,
+    /// One run of a snapshot schedule at a time. Taken before every other lock.
+    schedule_lock: Mutex<()>,
     failures: Failures,
     applier: Mutex<ApplierState>,
     /// Serializes concurrent `Vfs::drain_remote` and `Vfs::run_gc` calls so `W` advances
