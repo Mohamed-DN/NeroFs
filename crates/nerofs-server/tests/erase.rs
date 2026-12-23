@@ -11,20 +11,33 @@
     reason = "test helpers; a failure is a failed test"
 )]
 
+use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nerofs_core::crypto::{
+    DomainKeyStore, DomainSubkeys, HEADER_LEN, open_chunk, parse_header, unkeyed_tag,
+};
 use nerofs_core::durability::Durability;
-use nerofs_core::id::{DatasetId, DomainId, InodeId, WekEpoch};
+use nerofs_core::id::{DatasetId, DomainId, InodeId, KeyEpoch, Lsn, WekEpoch};
 use nerofs_core::principal::Principal;
 use nerofs_core::rand::SeededRng;
 use nerofs_core::time::{Clock, ManualClock};
 use nerofs_core::{ErrorKind, Result};
 use nerofs_journal::dir::FsDir;
+use nerofs_journal::journal::{Journal, JournalOptions};
 use nerofs_metadata::batch::BatchEngine;
+use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::erase::EraseState;
 use nerofs_metadata::redb_engine::{self, RedbBackend};
+use nerofs_metadata::schema::{
+    EncryptedCookieEntry, EncryptedDirent, InodeRecord, NameBinding, XattrNamespace,
+    open_domain_name, open_domain_symlink, open_domain_xattr, open_meta_value, parse_casefold_key,
+    parse_cookie_key, parse_encrypted_dirent_key, parse_inode_key, parse_xattr_key,
+};
+use nerofs_metadata::snapshot::{PREFIX_PRESERVED, decode_preserved, parse_preserved_key};
 use nerofs_security::keyholder::openbao::{LabHttpTransport, OpenBaoToken};
 use nerofs_security::{
     FlatKeyStore, HeldKeyStore, KeyHolder, MemoryKeyHolder, OpenBaoConfig, OpenBaoTransitKeyHolder,
@@ -32,7 +45,10 @@ use nerofs_security::{
 };
 use nerofs_storage::object::{ChunkPolicy, FsPackBackend, LocalTier};
 use nerofs_vfs::data_object::ObjectData;
-use nerofs_vfs::vfs::{EraseCapability, EraseGap, EraseOptions, KeyStoreHandle};
+use nerofs_vfs::vfs::{
+    EraseCapability, EraseGap, EraseOptions, KeyStoreHandle, RestoreOptions, SemanticProfile,
+    SetXattrFlags,
+};
 use nerofs_vfs::{ApplierMode, DatasetCrypto, Vfs, VfsOptions};
 
 type FileVfs = Vfs<BatchEngine<RedbBackend>, FsDir, ObjectData<FsPackBackend>>;
@@ -50,6 +66,7 @@ struct Site {
     clock: Arc<ManualClock>,
     /// The copies of the key store that the server saved.
     saved: Arc<Mutex<Vec<Vec<u8>>>>,
+    profile: SemanticProfile,
 }
 
 fn private_dir(dir: &Path) {
@@ -68,6 +85,7 @@ impl Site {
             holder,
             clock: Arc::new(ManualClock::new(1_700_000_000_000_000_000)),
             saved: Arc::default(),
+            profile: SemanticProfile::Posix,
         };
         let root = site.root("live");
         PARTS.iter().for_each(|part| private_dir(&root.join(part)));
@@ -128,6 +146,7 @@ impl Site {
             key_roll_window: DAY,
             accept_restored_backup: restored,
             applier: ApplierMode::Manual,
+            profile: self.profile,
             ..VfsOptions::default()
         };
         Vfs::open(
@@ -215,6 +234,420 @@ fn an_old_copy_of_everything_does_not_open_erased_data() {
     let gone = read(&old, secret).unwrap_err().kind();
     assert!(matches!(gone, ErrorKind::NotFound | ErrorKind::Stale));
     old.close().unwrap();
+}
+
+/// Text that is in every secret, in the content, the names, the link target and the attribute.
+const SECRET: &[u8] = b"erase-me-9f27c1";
+/// The same for the data that stays.
+const PUBLIC: &[u8] = b"keep-me-51b0de";
+
+/// What an opponent makes readable, by where it was found.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Loot {
+    /// Chunks in packs and in the journal.
+    chunks: usize,
+    /// Records of the journal.
+    records: usize,
+    /// Values of the metadata by the kind of row, preserved rows with those of the live dataset.
+    rows: BTreeMap<char, usize>,
+}
+
+fn has(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let entries = std::fs::read_dir(dir).unwrap();
+    let paths = entries.map(|e| e.unwrap().path());
+    paths
+        .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+        .collect()
+}
+
+/// Someone with every copy of the dataset and of the key store that ever existed, and with access to
+/// the key holder.
+struct Opponent {
+    /// The names of the copies.
+    images: Vec<String>,
+    /// The keys of every key store that still opens.
+    keys: Vec<DatasetCrypto>,
+    /// Every key of a domain in them, whatever domain it is for.
+    domain_keys: Vec<Arc<DomainSubkeys>>,
+    /// Every domain that there ever was. Values are bound to these numbers, which are no secret.
+    domains: Vec<DomainId>,
+}
+
+impl Opponent {
+    fn new(site: &Site, images: &[String], domains: &[DomainId]) -> Self {
+        let mut stores: Vec<Vec<u8>> = images
+            .iter()
+            .map(|image| std::fs::read(site.root(image).join(KEY_STORE)).unwrap())
+            .collect();
+        stores.extend(site.saved.lock().unwrap().iter().cloned());
+        let mut found = Self {
+            images: images.to_vec(),
+            keys: Vec::new(),
+            domain_keys: Vec::new(),
+            domains: domains.to_vec(),
+        };
+        for bytes in stores {
+            let dir = tempfile::tempdir().unwrap();
+            private_dir(dir.path());
+            let file = dir.path().join("keystore.nfks");
+            std::fs::write(&file, bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let store = match FlatKeyStore::open(DATASET, dir.path(), &*site.holder) {
+                Ok(store) => store,
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+                    continue;
+                }
+            };
+            let rng = Box::new(SeededRng::new(4));
+            let store = HeldKeyStore::new(store, Arc::clone(&site.holder), rng);
+            let rng = Box::new(SeededRng::new(5));
+            let crypto = DatasetCrypto::from_key_store(&store, DEFAULT, rng).unwrap();
+            for (domain, epoch) in store.live_domains() {
+                let key = crypto.domain_subkeys(domain, epoch).unwrap();
+                found.domain_keys.push(key);
+            }
+            found.keys.push(crypto);
+        }
+        found
+    }
+
+    /// Tries every key on every chunk, record, name, link target and attribute of every copy, and
+    /// counts those that show `marker`.
+    fn loot(&self, site: &Site, marker: &[u8]) -> Loot {
+        let mut loot = Loot::default();
+        for image in &self.images {
+            let root = site.root(image);
+            for part in ["packs", "journal"] {
+                for (_, raw) in files(&root.join(part)) {
+                    loot.chunks += self.chunks(&raw, marker);
+                }
+            }
+            loot.records += self.records(&root.join("journal"), marker);
+            self.rows(&root.join("metadata"), marker, &mut loot.rows);
+        }
+        loot
+    }
+
+    fn chunks(&self, raw: &[u8], marker: &[u8]) -> usize {
+        let mut count = 0;
+        for at in raw.windows(4).enumerate().filter(|(_, w)| w == b"NFCE") {
+            let len = &raw[at.0 + HEADER_LEN - 4..at.0 + HEADER_LEN];
+            let len = u32::from_be_bytes(len.try_into().unwrap()) as usize;
+            let envelope = &raw[at.0..at.0 + HEADER_LEN + len];
+            let domain = parse_header(envelope).unwrap().domain_id;
+            count += usize::from(self.domain_keys.iter().any(|key| {
+                open_chunk(envelope, DATASET, domain, None, None, Some(key))
+                    .is_ok_and(|chunk| has(&chunk.plaintext, marker))
+            }));
+        }
+        count
+    }
+
+    fn records(&self, dir: &Path, marker: &[u8]) -> usize {
+        let copy = tempfile::tempdir().unwrap();
+        for (path, raw) in files(dir) {
+            std::fs::write(copy.path().join(path.file_name().unwrap()), raw).unwrap();
+        }
+        let dir = FsDir::create(copy.path().to_path_buf()).unwrap();
+        let options = JournalOptions::default();
+        let (journal, _) = Journal::open(dir, DATASET, options, Lsn::ZERO).unwrap();
+        // The records print names and content as lists of numbers.
+        let marker = format!("{marker:?}");
+        let marker = marker.trim_matches(['[', ']']);
+        let records = journal.replay_all(journal.first_lsn()).unwrap();
+        let shown = |r: &&nerofs_journal::journal::Record| {
+            self.keys.iter().any(|crypto| {
+                nerofs_vfs::record::decode(r.kind, &r.payload, r.lsn, Some(crypto))
+                    .is_ok_and(|record| format!("{record:?}").contains(marker))
+            })
+        };
+        records.iter().filter(shown).count()
+    }
+
+    fn rows(&self, dir: &Path, marker: &[u8], out: &mut BTreeMap<char, usize>) {
+        let copy = tempfile::tempdir().unwrap();
+        for (path, raw) in files(dir) {
+            std::fs::write(copy.path().join(path.file_name().unwrap()), raw).unwrap();
+        }
+        let engine = redb_engine::open(copy.path()).unwrap();
+        let all = engine.read().unwrap();
+        let all = all.range(Bound::Unbounded, Bound::Unbounded, usize::MAX);
+        for (key, value) in all.unwrap() {
+            let (key, value) = if key.first() == Some(&PREFIX_PRESERVED) {
+                let (_, original) = parse_preserved_key(&key).unwrap();
+                match decode_preserved(&value).unwrap() {
+                    Some(value) => (original.to_vec(), value.to_vec()),
+                    None => continue,
+                }
+            } else {
+                (key, value)
+            };
+            if self.row_shows(&key, &value, marker) {
+                *out.entry(char::from(key[0])).or_default() += 1;
+            }
+        }
+    }
+
+    /// What `open` returns for the first key and domain that fit.
+    fn any(
+        &self,
+        open: impl Fn(&DomainSubkeys, DomainId) -> Option<(KeyEpoch, Vec<u8>)>,
+    ) -> Option<Vec<u8>> {
+        let mut pairs = self
+            .domain_keys
+            .iter()
+            .flat_map(|key| self.domains.iter().map(move |domain| (key, *domain)));
+        pairs.find_map(|(key, domain)| open(key, domain).map(|(_, plain)| plain))
+    }
+
+    /// Whether some keys open the row and show `marker` in it.
+    fn row_shows(&self, key: &[u8], value: &[u8], marker: &[u8]) -> bool {
+        let plain = self
+            .keys
+            .iter()
+            .find_map(|crypto| open_meta_value(crypto.dataset_subkeys(), DATASET, key, value).ok());
+        // Entries, their cookie rows and folded names are stored as they are.
+        let plain = plain.as_deref().unwrap_or(value);
+        if has(plain, marker) {
+            return true;
+        }
+        let name = |binding: NameBinding<'_>, sealed: &[u8]| {
+            self.any(|key, domain| {
+                open_domain_name(&key.name, DATASET, domain, binding, sealed).ok()
+            })
+        };
+        let opened = match key[0] {
+            b'D' => {
+                let (parent, _) = parse_encrypted_dirent_key(key).unwrap();
+                let Ok(row) = EncryptedDirent::decode(plain) else {
+                    return false;
+                };
+                let binding = NameBinding::Entry {
+                    parent,
+                    child: row.child,
+                    file_type: row.file_type,
+                    cookie: row.cookie,
+                };
+                name(binding, &row.enc_name)
+            }
+            b'R' => {
+                let (parent, cookie) = parse_cookie_key(key).unwrap();
+                let Ok(row) = EncryptedCookieEntry::decode(plain) else {
+                    return false;
+                };
+                let binding = NameBinding::Entry {
+                    parent,
+                    child: row.child,
+                    file_type: row.file_type,
+                    cookie,
+                };
+                name(binding, &row.enc_name)
+            }
+            b'C' => {
+                parse_casefold_key(key).unwrap();
+                name(NameBinding::Casefold { row_key: key }, plain)
+            }
+            b'I' => {
+                let ino = parse_inode_key(key).unwrap();
+                let Some(target) = InodeRecord::decode(plain).ok().and_then(|i| i.target) else {
+                    return false;
+                };
+                self.any(|key, domain| {
+                    open_domain_symlink(&key.data, DATASET, domain, ino, &target).ok()
+                })
+            }
+            b'X' => {
+                let (ino, ns, _) = parse_xattr_key(key).unwrap();
+                self.any(|key, domain| {
+                    open_domain_xattr(&key.data, DATASET, domain, ino, ns, plain).ok()
+                })
+            }
+            _ => return false,
+        };
+        opened.iter().any(|plain| has(plain, marker))
+    }
+}
+
+/// Text of `len` bytes that repeats `marker`.
+fn repeat(marker: &[u8], len: usize) -> Vec<u8> {
+    marker.iter().copied().cycle().take(len).collect()
+}
+
+/// Fills `dir` with everything that keeps a name or a value: files small and large, a link, an attribute.
+fn fill(v: &FileVfs, dir: InodeId, marker: &[u8], tag: &str) {
+    let p = Principal::root();
+    let name = |what: &str| [marker, what.as_bytes(), tag.as_bytes()].concat();
+    write(v, dir, &name("small"), marker);
+    write(v, dir, &name("large"), &repeat(marker, 90_000));
+    let target = name("target");
+    let link = v.symlink(&p, dir, &name("link"), &target).unwrap().ino;
+    assert_eq!(v.readlink(link).unwrap(), target);
+    let file = v.lookup(&p, dir, &name("small")).unwrap().ino;
+    let (ns, how) = (XattrNamespace::User, SetXattrFlags::Default);
+    v.setxattr(&p, file, ns, &name("attr"), marker, how)
+        .unwrap();
+}
+
+/// `erase_key_reachability`, `erase_marker_scan` and `erase_survivors_verify` of ADR-0014. The dataset
+/// is copied after every step, as a backup, a storage with old object versions or a stolen disk would
+/// have it. It has snapshots of the erased directory, and goes back to one of them at the end.
+#[test]
+fn no_key_that_is_left_opens_anything_erased() {
+    for profile in [SemanticProfile::Posix, SemanticProfile::Windows] {
+        nothing_erased_opens(profile);
+    }
+}
+
+fn nothing_erased_opens(profile: SemanticProfile) {
+    let mut site = Site::new(Arc::new(MemoryKeyHolder::new()));
+    site.profile = profile;
+    let site = site;
+    let p = Principal::root();
+    let admin = EraseCapability::for_administrator(&p).unwrap();
+    let mut images: Vec<String> = Vec::new();
+    // Half of the copies are of a server that was killed, with work left in the journal.
+    let mut copy = |v: FileVfs, close: bool| {
+        if close {
+            v.close().unwrap();
+        } else {
+            drop(v);
+        }
+        images.push(format!("copy{}", images.len()));
+        site.back_up(&images[images.len() - 1]);
+        (site.open("live", false).unwrap(), images.clone())
+    };
+
+    let v = site.open("live", false).unwrap();
+    let mkdir = |v: &FileVfs, parent, name: &[u8]| v.mkdir(&p, parent, name, 0o700).unwrap().ino;
+    let dir = mkdir(&v, InodeId::ROOT, b"case");
+    let domain = v.set_directory_domain(&admin, dir).unwrap();
+    let sub = mkdir(&v, dir, &[SECRET, b"dir"].concat());
+    let nested = v.set_directory_domain(&admin, sub).unwrap();
+    let other = mkdir(&v, InodeId::ROOT, b"other");
+    let kept = v.set_directory_domain(&admin, other).unwrap();
+    let domains = [DEFAULT, domain, nested, kept];
+    for (dir, marker) in [
+        (dir, SECRET),
+        (sub, SECRET),
+        (other, PUBLIC),
+        (InodeId::ROOT, PUBLIC),
+    ] {
+        fill(&v, dir, marker, "-a");
+    }
+    let snapshot = v.create_snapshot("before").unwrap().snapshot_id;
+    let (v, _) = copy(v, false);
+    v.checkpoint().unwrap();
+    // From now on only the snapshot has this file, and the old content of the other.
+    let small = [SECRET, b"small-a"].concat();
+    v.unlink(&p, sub, &small).unwrap();
+    let file = v.lookup(&p, dir, &small).unwrap().ino;
+    let again = [SECRET, b" again"].concat();
+    v.write(&p, file, 0, &again, Durability::LocalDurable)
+        .unwrap();
+    let (v, _) = copy(v, true);
+    fill(&v, dir, SECRET, "-b");
+    fill(&v, other, PUBLIC, "-b");
+    v.create_snapshot("between").unwrap();
+    let (v, _) = copy(v, false);
+
+    let now = EraseOptions {
+        delay: Duration::ZERO,
+    };
+    let id = v.request_erase(&admin, domain, now).unwrap().id;
+    assert_eq!(v.advance_erases().unwrap().failed, []);
+    let state = |v: &FileVfs| v.erase_receipt(id).unwrap().job.state;
+    assert_eq!(state(&v), EraseState::KeysDeleted);
+    let (v, so_far) = copy(v, false);
+
+    // The control: before the roll the old copies open, so this search does find what is there.
+    let opponent = Opponent::new(&site, &so_far, &domains);
+    assert_eq!(opponent.keys.len(), so_far.len());
+    let loot = opponent.loot(&site, SECRET);
+    let mut kinds = vec!['C', 'D', 'I', 'R', 'X'];
+    if profile == SemanticProfile::Posix {
+        kinds.remove(0);
+    }
+    assert!(loot.chunks > 0 && loot.records > 0, "{loot:?}");
+    assert_eq!(loot.rows.keys().copied().collect::<Vec<_>>(), kinds);
+    // The purge emptied the dataset itself already.
+    let live = Opponent::new(&site, &so_far, &domains);
+    let live = Opponent {
+        images: so_far[so_far.len() - 1..].to_vec(),
+        ..live
+    };
+    assert_eq!(live.loot(&site, SECRET).rows, BTreeMap::new());
+
+    site.clock.advance(DAY);
+    assert_eq!(v.advance_erases().unwrap().failed, []);
+    assert_eq!(state(&v), EraseState::Destroyed);
+    let (v, _) = copy(v, true);
+    let options = RestoreOptions::default();
+    let report = v.restore_snapshot(snapshot, options).unwrap();
+    assert_eq!(report.erased, [dir]);
+    let v = site.open("live", false).unwrap();
+    v.checkpoint().unwrap();
+    let (v, all) = copy(v, true);
+    v.close().unwrap();
+
+    // Now every copy that ever existed gives up everything but the erased data.
+    let opponent = Opponent::new(&site, &all, &domains);
+    assert!(!opponent.keys.is_empty() && opponent.keys.len() < all.len() + 1);
+    assert_eq!(opponent.loot(&site, SECRET), Loot::default());
+    let loot = opponent.loot(&site, PUBLIC);
+    assert!(loot.chunks > 0 && loot.records > 0, "{loot:?}");
+    assert_eq!(loot.rows.keys().copied().collect::<Vec<_>>(), kinds);
+
+    // No copy has a marker or its plain hash in the open.
+    let hash = |marker: &[u8]| unkeyed_tag(marker).to_bytes().to_vec();
+    for marker in [SECRET, PUBLIC] {
+        let folded = marker.to_ascii_uppercase();
+        for needle in [
+            marker.to_vec(),
+            folded,
+            hash(marker),
+            hash(&repeat(marker, 90_000)),
+        ] {
+            for (image, part) in all.iter().flat_map(|i| PARTS.map(|part| (i, part))) {
+                for (path, raw) in files(&site.root(image).join(part)) {
+                    assert!(!has(&raw, &needle), "{}", path.display());
+                }
+            }
+        }
+    }
+
+    // The others read back, live and in the oldest copy with the key store of the last one.
+    let survivors = |v: &FileVfs| {
+        for dir in [&b"other"[..], b""] {
+            let path = |name: &'static [u8]| {
+                let name = [PUBLIC, name].concat();
+                let parts = [dir.to_vec(), name];
+                let parts: Vec<_> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+                let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+                read(v, &parts).unwrap()
+            };
+            assert_eq!(path(b"small-a"), PUBLIC);
+            assert_eq!(path(b"large-a"), repeat(PUBLIC, 90_000));
+        }
+        let gone = read(v, &[b"case", &small]).unwrap_err().kind();
+        assert!(matches!(gone, ErrorKind::NotFound | ErrorKind::Stale));
+    };
+    let v = site.open("live", false).unwrap();
+    survivors(&v);
+    v.close().unwrap();
+    let newest = site.root(&all[all.len() - 1]).join(KEY_STORE);
+    std::fs::copy(newest, site.root(&all[0]).join(KEY_STORE)).unwrap();
+    let v = site.open(&all[0], true).unwrap();
+    survivors(&v);
+    v.close().unwrap();
 }
 
 fn lab(name: &str) -> String {

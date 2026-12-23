@@ -565,3 +565,82 @@ fn erase_crash_matrix_in_one_call() {
     let kinds = [Io::Journal, Io::Engine];
     covered("in a restore afterwards", seeds, restores, &kinds);
 }
+
+/// The process dies at every access while a directory becomes a domain, and then at every access while
+/// the key that this may leave behind is deleted. A key is never missing, one left over is found and can
+/// go, and the directory can be protected in the end.
+#[test]
+fn a_new_domain_survives_a_crash() {
+    let p = root();
+    let mut unused_seen = 0;
+    let mut deleting = Hits::new();
+    let mut creating = Hits::new();
+    for seed in 0..env_count("NEROFS_ERASE_CRASH_SEEDS", 200) {
+        let mut m = Matrix::new(0x25D_C500_0000 + seed, DELAY);
+        let mut rng = SeededRng::new(seed);
+        let v = m.open().unwrap();
+        let dir = v.mkdir(&p, ROOT, b"d", 0o700).unwrap().ino;
+        let kept = v.create(&p, ROOT, b"kept", 0o600).unwrap().ino;
+        v.write(&p, kept, 0, b"kept", Durability::LocalDurable)
+            .unwrap();
+        m.cd.arm(1 + seed % 6, None);
+        let done = v.set_directory_domain(&admin(), dir);
+        assert!(done.is_ok() || m.cd.fired(), "{done:?}");
+        *creating.entry(m.cd.fired_io()).or_default() += 1;
+        drop(v);
+        m.crash(&mut rng);
+
+        let domain_of_dir = |v: &CrashVfs| {
+            let known: Vec<_> = v.list_domains().unwrap().iter().map(|d| d.id).collect();
+            let live: Vec<_> = m.keys.live_domains().iter().map(|(d, _)| *d).collect();
+            assert!(known.iter().all(|d| live.contains(d)), "a key is missing");
+            assert_eq!(v.read(&p, kept, 0, 9).unwrap(), b"kept");
+            known.into_iter().find(|d| *d != super::sim_keys::DEFAULT)
+        };
+        let v = m.open().unwrap();
+        let found = domain_of_dir(&v);
+        if let Ok(domain) = done {
+            assert_eq!(found, Some(domain), "an acknowledged domain was forgotten");
+        }
+        let unused = v.unused_keys().unwrap();
+        assert!(unused.len() <= usize::from(found.is_none()), "{unused:?}");
+        let v = if let Some(&unused) = unused.first() {
+            unused_seen += 1;
+            m.cd.arm(1 + (seed / 6) % 3, None);
+            let gone = v.delete_unused_key(&admin(), unused);
+            *deleting.entry(m.cd.fired_io()).or_default() += 1;
+            drop(v);
+            m.cd.disarm();
+            m.keys.restart();
+            let v = m.open().unwrap();
+            assert_eq!(domain_of_dir(&v), None);
+            let left = v.unused_keys().unwrap();
+            assert!(gone.is_err() || left.is_empty(), "the key is back");
+            for key in left {
+                v.delete_unused_key(&admin(), key).unwrap();
+            }
+            v
+        } else {
+            v
+        };
+        assert_eq!(v.unused_keys().unwrap(), []);
+        let domain = match found {
+            Some(domain) => domain,
+            None => v.set_directory_domain(&admin(), dir).unwrap(),
+        };
+        let f = v.create(&p, dir, b"f", 0o600).unwrap().ino;
+        v.write(&p, f, 0, b"secret", Durability::LocalDurable)
+            .unwrap();
+        v.close().unwrap();
+        let v = m.open().unwrap();
+        assert_eq!(domain_of_dir(&v), Some(domain));
+        assert_eq!(v.read(&p, f, 0, 9).unwrap(), b"secret");
+        v.close().unwrap();
+    }
+    println!("creating {creating:?}, deleting {deleting:?}, unused keys {unused_seen}");
+    assert!(unused_seen > 20);
+    for hits in [&creating, &deleting] {
+        assert!(hits.contains_key(&Some(Io::Keys)) && hits.contains_key(&None));
+    }
+    assert!(creating.contains_key(&Some(Io::Journal)));
+}

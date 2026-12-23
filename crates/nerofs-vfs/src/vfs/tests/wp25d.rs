@@ -55,19 +55,23 @@ fn set_domain_offline(
     w.commit(Commit::Checkpoint).unwrap();
 }
 
+/// Every envelope in `raw`.
+pub(super) fn envelopes(raw: &[u8]) -> Vec<Vec<u8>> {
+    let starts = raw.windows(4).enumerate().filter(|(_, w)| w == b"NFCE");
+    let envelope = |at: usize| {
+        let len = raw.get(at + HEADER_LEN - 4..at + HEADER_LEN).unwrap();
+        let len = u32::from_be_bytes(len.try_into().unwrap()) as usize;
+        raw.get(at..at + HEADER_LEN + len).unwrap().to_vec()
+    };
+    starts.map(|(at, _)| envelope(at)).collect()
+}
+
 /// The erase domain and key epoch in the header of every envelope in `raw`.
 pub(super) fn envelope_keys(raw: &[u8]) -> BTreeSet<(DomainId, KeyEpoch)> {
-    let mut out = BTreeSet::new();
-    for (at, magic) in raw.windows(4).enumerate() {
-        if magic == b"NFCE" {
-            let len = raw.get(at + HEADER_LEN - 4..at + HEADER_LEN).unwrap();
-            let len = u32::from_be_bytes(len.try_into().unwrap()) as usize;
-            let envelope = raw.get(at..at + HEADER_LEN + len).unwrap();
-            let header = parse_header(envelope).unwrap();
-            out.insert((header.domain_id, header.key_epoch));
-        }
-    }
-    out
+    let headers = envelopes(raw)
+        .into_iter()
+        .map(|e| parse_header(&e).unwrap());
+    headers.map(|h| (h.domain_id, h.key_epoch)).collect()
 }
 
 pub(super) fn pack_keys(s: &ObjStack) -> BTreeSet<(DomainId, KeyEpoch)> {

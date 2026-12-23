@@ -335,8 +335,87 @@ fn a_purge_takes_open_files_too() {
     s.open().close().unwrap();
 }
 
-/// A purge that fails is reported, tried again, and does not stop the rest of the erase. It needs no
-/// answer of the key holder either.
+/// A purge that fails is reported and tried again, and until then nothing claims that it was done. The
+/// next one also forgets the files whose rows the failed one had removed.
+#[test]
+fn a_failed_purge_is_not_recorded() {
+    let mut s = Setup::new(0x25D_0528);
+    s.window = Duration::ZERO;
+    let v = s.open();
+    let dir = mkdir(&v, ROOT, b"d");
+    let domain = v.set_directory_domain(&admin(), dir).unwrap();
+    let first = put_file(&v, dir, b"f", &[5; 30_000]);
+    put_file(&v, dir, b"g", b"secret");
+    let kept = put_file(&v, ROOT, b"kept", b"kept");
+    seal(&v, domain);
+    v.checkpoint().unwrap();
+
+    // The purge reads every inode row, and this one is damaged.
+    let key = inode_key(kept);
+    let good = s.s.engine.read().unwrap().get(&key).unwrap().unwrap();
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    let put = |raw: &[u8]| {
+        let mut w = s.s.engine.write().unwrap();
+        w.put(&key, raw).unwrap();
+        w.commit(Commit::Checkpoint).unwrap();
+    };
+    put(&bad);
+    let progress = v.advance_erases().unwrap();
+    assert_eq!(progress.failed.len(), 1);
+    assert_eq!(progress.failed[0].kind, ErrorKind::Corrupt);
+    assert!(progress.next_at_ns.is_some());
+    let job = v.list_erases().unwrap().remove(0);
+    assert_eq!((job.state, job.purged_at_ns), (EraseState::Destroyed, 0));
+    assert_eq!(state_of(&v, domain), DomainState::Destroyed);
+    let gaps = v.erase_receipt(job.id).unwrap().gaps;
+    assert_eq!(gaps, [EraseGap::NotPurged]);
+
+    // The rows of one file went before the failure.
+    let mut w = s.s.engine.write().unwrap();
+    for (_, key) in inode_rows(&s.s.engine).into_keys() {
+        if ino_of(&key) == first {
+            w.delete(&key).unwrap();
+        }
+    }
+    w.put(&key, &good).unwrap();
+    w.commit(Commit::Checkpoint).unwrap();
+    v.inner.lock_applier().unwrap().purged_files.insert(first);
+    let progress = v.advance_erases().unwrap();
+    assert_eq!(progress.failed, []);
+    assert_eq!(state_of(&v, domain), DomainState::Purged);
+    assert_nothing_left(&s, &v, &[domain]);
+    v.close().unwrap();
+    s.open().close().unwrap();
+}
+
+/// Going back to a snapshot waits until the rows of an erased domain are gone, or it would put them
+/// back.
+#[test]
+fn a_restore_waits_for_the_purge() {
+    let mut s = Setup::new(0x25D_0588);
+    s.window = Duration::ZERO;
+    let v = s.open();
+    let dir = mkdir(&v, ROOT, b"d");
+    let domain = v.set_directory_domain(&admin(), dir).unwrap();
+    put_file(&v, dir, b"f", b"secret");
+    let snap = v.create_snapshot("s").unwrap().snapshot_id;
+    let job = seal(&v, domain);
+    let options = RestoreOptions {
+        safety_snapshot: false,
+        ..RestoreOptions::default()
+    };
+    let refused = v.restore_snapshot(snap, options).map(drop).unwrap_err();
+    assert_eq!(refused.error.kind(), ErrorKind::Unsupported);
+    let v = s.open();
+    assert_eq!(v.list_erases().unwrap()[0].state, job.state);
+    assert_eq!(v.advance_erases().unwrap().failed, []);
+    let report = v.restore_snapshot(snap, options).unwrap();
+    assert_eq!(report.erased, [dir]);
+    s.open().close().unwrap();
+}
+
+/// The purge needs no answer of the key holder.
 #[test]
 fn a_purge_does_not_wait_for_the_key_holder() {
     let mut s = Setup::new(0x25D_0530);
