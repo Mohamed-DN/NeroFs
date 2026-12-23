@@ -44,6 +44,7 @@ import json
 import os
 import pwd
 import re
+import resource
 import shutil
 import signal
 import stat
@@ -67,6 +68,12 @@ HANDLE_KEYS = "nfs-handle-keys"
 F_OFD_SETLK = getattr(fcntl, "F_OFD_SETLK", 37)
 # Free space to leave on a disk that a copy is written to.
 RESERVE = 64 << 20
+# Bounds on what an archive may make this tool do. A dataset is three directories deep and has no long
+# names; the memory is enough for the list of holes of a file in about 15 million pieces.
+DEEPEST = 32
+LONGEST_HEADER = 1 << 20
+MEMORY = 2 << 30
+BLOCK = 4096
 # What nerofs-server accepts as the name of a dataset. It is also the start of a file name in the backup.
 DATASET_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -633,6 +640,31 @@ class HashingReader:
         return self.digest.hexdigest(), self.size
 
 
+class Member(tarfile.TarInfo):
+    """A member of an archive. Its extra headers, for example a long name, are read into memory whole."""
+
+    def _proc_member(self, archive):
+        extra = (
+            tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK, tarfile.XHDTYPE, tarfile.XGLTYPE,
+            tarfile.SOLARIS_XHDTYPE,
+        )
+        if self.type in extra and self.size > LONGEST_HEADER:
+            raise Failure("not a readable archive: a header is too long")
+        return super()._proc_member(archive)
+
+
+@contextlib.contextmanager
+def limited_memory():
+    """Ends a run on an archive that needs far too much memory before the machine has none left."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limits = [limit for limit in (soft, hard, MEMORY) if limit != resource.RLIM_INFINITY]
+    resource.setrlimit(resource.RLIMIT_AS, (min(limits), hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+
+
 def member_path(name):
     """The path of a member below the dataset directory.
 
@@ -644,6 +676,8 @@ def member_path(name):
     start, _, path = name.partition("/")
     if start != "." or any(step in ("", ".", "..") for step in path.split("/")):
         raise Failure(f"{name!r} is not a path inside a dataset")
+    if path.count("/") >= DEEPEST:
+        raise Failure(f"{name[:80]!r}... is deeper than any path inside a dataset")
     return path
 
 
@@ -652,6 +686,20 @@ def extents(member):
     if member.sparse is None:
         return [(0, member.size)]
     return [(offset, size) for offset, size in member.sparse if size != 0]
+
+
+def disk_size(member):
+    """The room a checked member takes when it is unpacked: every block that it has a byte in."""
+    if member.islnk():
+        return 0
+    # One for the inode, or for the entries of a directory.
+    blocks, free = 1, 0
+    for offset, size in extents(member):
+        if size > 0:
+            first, end = max(offset // BLOCK, free), (offset + size - 1) // BLOCK + 1
+            blocks += max(end - first, 0)
+            free = end
+    return blocks * BLOCK
 
 
 def check_member(member):
@@ -683,19 +731,24 @@ def check_member(member):
 
 
 def read_archive(file, part, unpack=None):
-    """Checks every member of an archive and gives it to `unpack`; returns the checksum and size.
+    """Checks every member of an archive and gives it to `unpack`; returns the checksum and size,
+    the room that its files need, and what is wrong with it.
 
     Checking and unpacking use the same parser, so they cannot understand an archive differently.
     """
     reader = HashingReader(file)
     problem = None
     seen_metadata = False
+    room = 0
     try:
-        with tarfile.open(fileobj=reader, mode="r|", bufsize=1 << 20) as archive:
+        with limited_memory(), tarfile.open(
+            fileobj=reader, mode="r|", bufsize=1 << 20, tarinfo=Member
+        ) as archive:
             while (member := archive.next()) is not None:
                 # tarfile keeps every member; a dataset can have millions of files.
                 archive.members.clear()
                 path, target = check_member(member)
+                room += disk_size(member)
                 seen_metadata |= path == METADATA_FILE
                 if unpack is not None:
                     unpack(archive, member, path, target)
@@ -705,7 +758,9 @@ def read_archive(file, part, unpack=None):
         problem = e
     except (tarfile.TarError, ValueError, OverflowError, RecursionError) as e:
         problem = Failure(f"not a readable archive: {e}")
-    return *reader.finish(), problem
+    except MemoryError:
+        problem = Failure(f"not a readable archive: it needs more than {MEMORY >> 20} MiB of memory")
+    return *reader.finish(), room, problem
 
 
 def open_regular(path):
@@ -718,7 +773,7 @@ def open_regular(path):
 
 
 def verify(source, noted=None):
-    """Checks every file of a backup and returns its manifest."""
+    """Checks every file of a backup. Returns its manifest, with the `room` each part needs on a disk."""
     manifest = read_manifest(source, noted)
     expected = [(CONFIG_COPY, None, {"sha256": manifest["config_sha256"]})]
     for parts in manifest["datasets"].values():
@@ -726,27 +781,16 @@ def verify(source, noted=None):
     for name, part, entry in expected:
         try:
             with open_regular(source / name) as f:
-                checksum, size, problem = read_archive(f, part) if part else (*sha256_copy(f), None)
+                checksum, size, room, problem = read_archive(f, part) if part else (*sha256_copy(f), 0, None)
         except OSError as e:
             raise Failure(f"{source}: damaged backup: {name}: {e.strerror}") from e
         if checksum != entry["sha256"] or size != entry.get("bytes", size):
             raise Failure(f"{source}: damaged backup: {name} does not match its checksum")
         if problem is not None:
             raise Failure(f"{source}: refused, not a backup of a dataset: {name}: {problem}")
+        entry["room"] = room
     say(f"{source}: {len(expected)} files match their checksums")
     return manifest
-
-
-def make_parents(directory, owner):
-    missing = []
-    parent = directory.parent
-    while not parent.exists():
-        missing.append(parent)
-        parent = parent.parent
-    for p in reversed(missing):
-        p.mkdir(mode=0o700)
-        if owner is not None:
-            os.chown(p, *owner)
 
 
 def owner_ids(name):
@@ -801,6 +845,102 @@ def as_owner(owner, action):
         raise Failure(reason or "the process that unpacks it was killed")
 
 
+def way_to(path):
+    """Every directory on the way to an existing one, through symbolic links, with the next step in it."""
+    here, steps, links = "/", list(reversed(Path(os.path.abspath(path)).parts[1:])), 0
+    while steps:
+        step = steps.pop()
+        yield here, step
+        place = os.path.join(here, step)
+        if step == "..":
+            here = os.path.dirname(here)
+        elif os.path.islink(place):
+            links += 1
+            if links > 40:
+                raise Failure(f"{path}: too many symbolic links")
+            target = os.readlink(place)
+            here = "/" if target.startswith("/") else here
+            steps += reversed([s for s in target.split("/") if s not in ("", ".")])
+        else:
+            here = place
+    yield here, None
+
+
+def controls(owner, directory):
+    """Whether that user can change where the path of an existing directory leads, or what is in it."""
+    open_to_all = []
+    for place, step in way_to(directory):
+        status = os.stat(place)
+        if status.st_uid == owner[0]:
+            return True
+        # In a directory such as /tmp nobody can replace what belongs to root.
+        sticky = status.st_mode & stat.S_ISVTX and step is not None
+        if not sticky or os.lstat(os.path.join(place, step)).st_uid != 0:
+            open_to_all.append(place)
+
+    def check():
+        for place in open_to_all:
+            if os.access(place, os.W_OK):
+                raise Failure(place)
+
+    try:
+        as_owner(owner, check)
+    except Failure:
+        return True
+    return False
+
+
+def existing_parent(directory):
+    parent = directory.parent
+    while not parent.exists():
+        parent = parent.parent
+    return parent
+
+
+def make_directory(directory, owner):
+    """Makes a directory and its missing parents for the user the files will belong to.
+
+    Root makes at most the first of them, and only where that user can change nothing. All others are
+    made by the user, with no more rights than the user has.
+    """
+    parent = existing_parent(directory)
+    missing = [directory, *directory.parents]
+    missing = missing[: missing.index(parent)][::-1]
+    if owner is not None and not controls(owner, parent):
+        first = missing.pop(0)
+        first.mkdir(mode=0o700)
+        os.chown(first, *owner, follow_symlinks=False)
+
+    def make():
+        for place in missing:
+            place.mkdir(mode=0o700)
+
+    try:
+        as_owner(owner, make)
+    except (Failure, OSError) as e:
+        raise Failure(f"cannot create {directory} as the user of the server: {e}") from e
+
+
+def put_in_place(staging, target, owner):
+    def move():
+        staging.rename(target)
+        fsync_dir(target.parent)
+
+    if owner is not None and controls(owner, target.parent):
+        as_owner(owner, move)
+    else:
+        move()
+
+
+def remove_staging(staging, owner):
+    """Removes an unfinished copy, as its user."""
+    with contextlib.suppress(Failure, OSError):
+        as_owner(owner, lambda: shutil.rmtree(staging, ignore_errors=True))
+    # Only root can remove the directory itself from one of root. It is empty now.
+    with contextlib.suppress(OSError):
+        staging.rmdir()
+
+
 def unpack_archive(file, part, checksum, staging):
     """Unpacks an archive into an empty directory of its own. `checksum` is that of the checked archive."""
     directories = []
@@ -838,7 +978,7 @@ def unpack_archive(file, part, checksum, staging):
                 os.fchmod(fd, member.mode & 0o777)
                 os.utime(fd, (member.mtime, member.mtime))
 
-    actual, _, problem = read_archive(file, part, unpack)
+    actual, _, _, problem = read_archive(file, part, unpack)
     if problem is not None:
         raise problem
     if actual != checksum:
@@ -869,10 +1009,7 @@ def restore_into(source, manifest, datasets, owner):
     try:
         for tarball, staging, target, part, checksum in moves:
             say(f"restoring {target}")
-            make_parents(target, owner)
-            staging.mkdir(mode=0o700)
-            if owner is not None:
-                os.chown(staging, *owner, follow_symlinks=False)
+            make_directory(staging, owner)
             try:
                 with open_regular(tarball) as f:
                     as_owner(owner, lambda: unpack_archive(f, part, checksum, staging))
@@ -882,11 +1019,10 @@ def restore_into(source, manifest, datasets, owner):
                 raise Failure(f"cannot write {target} to disk")
     except BaseException:
         for _, staging, _, _, _ in moves:
-            shutil.rmtree(staging, ignore_errors=True)
+            remove_staging(staging, owner)
         raise
     for _, staging, target, _, _ in moves:
-        staging.rename(target)
-        fsync_dir(target.parent)
+        put_in_place(staging, target, owner)
 
 
 def restore(args):
@@ -900,6 +1036,14 @@ def restore(args):
     for d in datasets:
         if d["name"] not in manifest["datasets"]:
             raise Failure(f"{args.source}: no dataset \"{d['name']}\" in this backup")
+    disks = {}
+    for d in datasets:
+        for part in PARTS:
+            place = existing_parent(Path(d[f"{part}_dir"]))
+            disk = disks.setdefault(os.stat(place).st_dev, [place, 0])
+            disk[1] += manifest["datasets"][d["name"]][part]["room"]
+    for place, room in disks.values():
+        need_space(place, room, "this restore")
     restore_into(args.source, manifest, datasets, owner)
     say("done; the configuration file was not changed (the backup holds a copy of the old one)")
     say("clients that had the share mounted must unmount it and mount it again")
@@ -951,7 +1095,7 @@ def run_drill(source, args):
             "does not list as left out"
         )
     need_space(
-        workdir, sum(parts[p]["bytes"] for parts in manifest["datasets"].values() for p in PARTS), "this drill"
+        workdir, sum(parts[p]["room"] for parts in manifest["datasets"].values() for p in PARTS), "this drill"
     )
     with tempfile.TemporaryDirectory(prefix="nerofs-drill-", dir=workdir) as scratch:
         lines = ["config_version = 2"]

@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 import os
+import resource
 import shutil
 import stat
 import subprocess
@@ -21,6 +22,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent.parent / "nerofs-backup.py"
@@ -246,6 +248,118 @@ class BackupTest(unittest.TestCase):
             self.correct_checksum(backup, "metadata")
             self.refused(self.restore(backup), "main.metadata.tar")
             self.nothing_restored()
+
+    # ---- archives that cost far more than they hold ----------------------------------------------
+
+    def test_an_archive_that_costs_too_much_is_refused(self):
+        deep = [member("./" + "/".join(["d"] * n), tarfile.DIRTYPE, 0o700) for n in range(1, 1900, 1)]
+        long = [member("./" + "n" * (2 << 20), content=b"x")]
+        for what, extra in {"deeper than": deep, "header is too long": long}.items():
+            with self.subTest(what):
+                backup = self.fresh_backup()
+                self.change_archive(backup, "data", *extra)
+                self.refused(self.tool("verify", "--from", backup), what)
+                self.refused(self.restore(backup), what)
+                self.nothing_restored()
+
+    def test_the_memory_for_an_archive_has_a_limit(self):
+        tool = load_tool()
+        before = resource.getrlimit(resource.RLIMIT_AS)
+        backup = self.create()
+        tool.disk_size = lambda member: len(bytearray(tool.MEMORY))
+        with self.assertRaisesRegex(tool.Failure, "of memory"):
+            tool.verify(backup)
+        self.assertEqual(resource.getrlimit(resource.RLIMIT_AS), before)
+
+    def test_the_space_check_counts_the_blocks_of_a_file_with_holes(self):
+        # One byte in every other block takes a block each.
+        with open(self.directory("main", "data") / SHARD, "r+b") as f:
+            for block in range(0, 4000, 2):
+                f.seek(block << 12)
+                f.write(b"x")
+        tool = load_tool()
+        tool.say = lambda text: None
+        backup = self.create()
+        entry = tool.verify(backup)["datasets"]["main"]["data"]
+        self.assertGreater(entry["room"], 2000 << 12)
+        self.assertLess(entry["room"], 2100 << 12)
+        # Both commands check that number before they write.
+        for command in ("restore", "drill"):
+            source = TOOL.read_text().replace("RESERVE = 64 << 20", "RESERVE = 1 << 60")
+            strict = self.work / "strict.py"
+            strict.write_text(source)
+            self.write_config("main", base="restored")
+            args = ["--config", self.config] if command == "restore" else ["--workdir", self.work, "--server", self.server]
+            result = subprocess.run(
+                [sys.executable, str(strict), command, "--from", str(backup), "--owner", "nobody", *map(str, args)],
+                capture_output=True, text=True, check=False, timeout=120,
+            )
+            self.refused(result, f"this {command} needs about")
+            self.nothing_restored()
+
+    # ---- the directories of a restore ------------------------------------------------------------
+
+    @unittest.skipUnless(os.geteuid() == 0, "only root acts for another user")
+    def test_root_makes_directories_only_where_the_user_can_change_nothing(self):
+        tool = load_tool()
+        owner = tool.owner_ids("nobody")
+        theirs, ours = self.work / "theirs", self.work / "ours"
+        for place in (theirs, ours, ours / "deep"):
+            place.mkdir(mode=0o755)
+        os.chown(theirs, *owner)
+        (ours / "link").symlink_to(theirs)
+        (theirs / "back").symlink_to(ours / "deep")
+        shared = self.work / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        (shared / "ours").mkdir()
+        sticky = self.work / "sticky"
+        sticky.mkdir()
+        sticky.chmod(0o1777)
+        (sticky / "ours").mkdir()
+        (sticky / "theirs").symlink_to(ours / "deep")
+        os.lchown(sticky / "theirs", *owner)
+        for place, controlled in {
+            ours: False, ours / "deep": False, theirs: True, ours / "link": True, theirs / "back": True,
+            shared: True, shared / "ours": True, sticky: True, sticky / "ours": False, sticky / "theirs": True,
+            Path("/"): False, ours / "deep" / "..": False,
+        }.items():
+            self.assertEqual(tool.controls(owner, place), controlled, place)
+
+        # Whatever changes hands by root's doing is the first new directory below one of root.
+        handed_over = []
+        chown = os.chown
+        with unittest.mock.patch.object(
+            os, "chown", lambda path, *a, **k: (handed_over.append(Path(path)), chown(path, *a, **k))
+        ):
+            tool.make_directory(ours / "a" / "b" / "c", owner)
+            tool.make_directory(theirs / "a" / "b", owner)
+            with self.assertRaisesRegex(tool.Failure, "Permission denied"):
+                tool.make_directory(theirs / "back" / "new", owner)
+        self.assertEqual(handed_over, [ours / "a"])
+        for place in (ours / "a", ours / "a/b/c", theirs / "a", theirs / "a/b"):
+            self.assertEqual((place.stat().st_uid, place.stat().st_mode & 0o777), (owner[0], 0o700), place)
+        self.assertEqual(list((ours / "deep").iterdir()), [])
+
+    @unittest.skipUnless(os.geteuid() == 0, "only root acts for another user")
+    def test_a_restore_works_below_directories_of_root_and_of_the_user(self):
+        backup = self.create()
+        for theirs in (False, True):
+            with self.subTest(theirs=theirs):
+                base = self.work / "restored"
+                shutil.rmtree(base, ignore_errors=True)
+                for part in PARTS:
+                    self.directory("main", part, "restored").parent.mkdir(parents=True, exist_ok=True)
+                # An empty target of root is replaced, too, where root may do that.
+                if theirs:
+                    shutil.chown(base / "main", "nobody")
+                else:
+                    self.directory("main", "data", "restored").mkdir()
+                result = self.restore(backup)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for part in PARTS:
+                    self.assertNotEqual(self.directory("main", part, "restored").stat().st_uid, 0)
+                self.assertEqual((base / "main").stat().st_uid == 0, not theirs)
 
     # ---- S2: the manifest and the names in it ----------------------------------------------------
 

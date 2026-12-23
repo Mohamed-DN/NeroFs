@@ -394,12 +394,15 @@ that every file still has its data to the end, and removes the copy. **Never del
 before the newest one has passed its drill:** `create` copies a dataset as it is, also one that has
 already lost files, for example because the data disk was not mounted. The drill cannot find bytes
 that changed on the disk before the backup; NeroFS does not checksum file contents in this mode.
-`nerofs-backup verify --from ...` checks only the checksums and the contents list of the copy.
+`nerofs-backup verify --from ...` checks only the checksums and the contents list of the copy: it says that the
+copy is unchanged, the drill says that it is complete.
 
 `verify`, `drill` and `restore` look at every entry of the archives before they unpack anything. They take only what a dataset
 consists of, regular files and directories with paths inside the dataset (and a second name for such a file, which a killed first start leaves
 behind), and refuse symbolic links, devices, pipes and set-user-ID files. `create` leaves out a dataset with such a file in its
-directories, names the file and fails: move it away. A drill also fails when a dataset in the saved configuration is not in the backup.
+directories, names the file and fails: move it away. They also refuse an archive that would need more than 2 GiB of memory to
+read, and check the free space for its files before they write. `restore` makes missing directories as the user `nerofs`, so that
+user must be able to write in the directory above, unless only root can. A drill also fails when a dataset in the saved configuration is not in the backup.
 
 A drill that passes is noted in the backup. `create --drill` runs it at once, after the service has started again.
 `nerofs-backup status --in /mnt/backup` lists the backups and fails when the newest one, or the newest one that passed its

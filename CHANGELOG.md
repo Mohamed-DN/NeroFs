@@ -485,6 +485,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   - New option `--manifest-sha256` for `verify`, `drill` and `restore`: the checksum that `create` now prints. The checksums in a
     backup show damage, not who made it.
   - **Changed:** `create` leaves out a dataset with such a foreign file in its directories, names the file and fails.
+  - `restore` creates directories as the service user, and both `restore` and `drill` check the free space for the files as they will
+    be on the disk. Archives that need too much memory or nest too deep are refused.
   - New tests: `packaging/test/backup_test.py`.
 - 2026-12-23 — A disk that hangs stops only its own dataset (`nerofs-nfs`, `nerofs-server`): each dataset has its own limit of calls that
   run at once and its own I/O threads, and calls that wait for a disk no longer take the places of calls to other
