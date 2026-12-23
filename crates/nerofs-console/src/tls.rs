@@ -103,7 +103,8 @@ pub fn server_config(config: &Config) -> io::Result<Arc<ServerConfig>> {
     Ok(Arc::new(tls))
 }
 
-/// The SHA-256 of the certificate as browsers show it, to compare at the first visit.
+/// The SHA-256 of the certificate as browsers show it, to compare at the first visit. A configured one is read
+/// from its file, so after a change it is right once the page was restarted.
 ///
 /// # Errors
 ///

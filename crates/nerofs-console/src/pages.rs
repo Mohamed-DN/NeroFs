@@ -16,6 +16,8 @@ use crate::model::{
 use crate::text::Words;
 
 const DAY: i64 = 86_400;
+/// For a state that only a newer server knows.
+const UNKNOWN: &str = "dataset-unknown";
 /// The alert after which nobody may restart the server.
 const REFUSED: &str = "new-files-refused";
 /// The roles that can be given. The one between owner and viewer comes with the first button that changes
@@ -154,35 +156,54 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
     };
     match a.code.as_str() {
         "disk-low" => {
-            let (title, _, next) = texts(
-                ("Il disco si sta riempiendo", "The disk is filling up"),
-                ("", ""),
-                (
-                    "Togli file che non servono, oppure aggiungi spazio. In Spazio vedi chi ne usa di più.",
-                    "Remove files nobody needs, or add room. Space shows who uses most.",
-                ),
-            );
-            let left = d.data.map_or_else(String::new, |r| {
-                format!("{} {}. ", w.t("Restano", "Left:"), w.size(r.free))
-            });
-            let when = full_day(d).map_or_else(String::new, |at| {
-                format!(
-                    "{} {}. ",
-                    w.t(
-                        "Al ritmo dell'ultimo mese finiscono verso il",
-                        "At last month's pace it runs out around"
-                    ),
-                    w.day(at, a.since)
-                )
-            });
+            let low = low(w, d);
+            let left: String = low
+                .iter()
+                .map(|(_, name, r)| {
+                    format!(
+                        "{} {name}: {}. ",
+                        w.t("Restano per", "Left for"),
+                        w.size(r.free)
+                    )
+                })
+                .collect();
+            let files = low.iter().any(|(files, ..)| *files);
+            let when = full_day(d)
+                .filter(|_| files)
+                .map_or_else(String::new, |at| {
+                    format!(
+                        "{} {}. ",
+                        w.t(
+                            "Al ritmo dell'ultimo mese finiscono verso il",
+                            "At last month's pace it runs out around"
+                        ),
+                        w.day(at, a.since)
+                    )
+                });
             let then = w.t(
                 "Quando il disco è pieno NeroFS rifiuta i file nuovi e tiene quelli che ci sono.",
                 "On a full disk NeroFS refuses new files and keeps those it has.",
             );
-            (title, format!("{left}{when}{then}"), next)
+            let next = if files {
+                w.t(
+                    "Togli file che non servono, oppure aggiungi spazio. In Spazio vedi chi ne usa di più.",
+                    "Remove files nobody needs, or add room. Space shows who uses most.",
+                )
+            } else {
+                w.t(
+                    "Con df vedi quale disco è. Ingrandiscilo, o togli altro che ci sta sopra. Mai a mano dentro le cartelle di NeroFS.",
+                    "df shows which disk it is. Enlarge it, or remove other things on it. Never by hand inside the directories of NeroFS.",
+                )
+            };
+            (
+                w.t("Un disco si sta riempiendo", "A disk is filling up")
+                    .to_owned(),
+                format!("{left}{when}{then}"),
+                next.to_owned(),
+            )
         }
         "disk-full" => texts(
-            ("Il disco è pieno", "The disk is full"),
+            ("Un disco è pieno", "A disk is full"),
             (
                 "I file nuovi vengono rifiutati, o lo saranno tra poco.",
                 "New files are refused, or will be soon.",
@@ -262,6 +283,20 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "Change nothing in its directories yet. What to do is in the guide, section 5.6.",
             ),
         ),
+        UNKNOWN => texts(
+            (
+                "Questa pagina non conosce lo stato di questi dati",
+                "This page does not know the state of this data",
+            ),
+            (
+                "Il server ne dice uno nuovo per lei.",
+                "The server names one that is new to it.",
+            ),
+            (
+                "Guardalo con: sudo nerofs status",
+                "Look at it with: sudo nerofs status",
+            ),
+        ),
         "dataset-newer-format" => texts(
             (
                 "L'ha scritto un NeroFS più nuovo",
@@ -293,8 +328,8 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "Reading works, writing does not",
             ),
             (
-                "Un disco ha dato un errore e NeroFS si è fermato prima di fare danni.",
-                "A disk failed and NeroFS stopped before doing harm.",
+                "Un disco o un controllo è fallito, e NeroFS si è fermato prima di fare danni.",
+                "A disk or a check failed, and NeroFS stopped before doing harm.",
             ),
             (
                 "Leggi il registro (journalctl -u nerofs), ripara la causa, poi: sudo systemctl restart nerofs",
@@ -325,6 +360,27 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
         ),
         _ => (a.message.clone(), String::new(), a.next_step.clone()),
     }
+}
+
+/// The disks of a dataset that are nearly full: whether it is that of the files, what is on it, its room.
+fn low<'w>(w: &'w Words, d: &Dataset) -> Vec<(bool, &'w str, Room)> {
+    [
+        (true, w.t("i file", "files"), d.data),
+        (
+            false,
+            w.t("il diario delle modifiche", "the journal of changes"),
+            d.journal,
+        ),
+        (
+            false,
+            w.t("il catalogo dei nomi", "the catalogue of names"),
+            d.metadata,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(files, name, room)| Some((files, name, room?)))
+    .filter(|(.., r)| r.free < r.low_at())
+    .collect()
 }
 
 /// Bytes that the used space grows by each day, from the last 30 days, by least squares.
@@ -360,10 +416,13 @@ fn full_day(d: &Dataset) -> Option<Time> {
 
 /// What a dataset that does not work is called if no alert says it: nobody may be looking for alerts.
 fn broken(d: &Dataset) -> Option<&'static str> {
+    let newer = d.problems.iter().any(|p| p.code == "read_only_format");
     let codes: &[&'static str] = match d.state {
+        DatasetState::ReadOnly if newer => &["dataset-newer-format", "dataset-read-only"],
         DatasetState::NotOpen | DatasetState::Closed => &["dataset-closed"],
         DatasetState::ReadOnly => &["dataset-read-only", "dataset-newer-format"],
-        DatasetState::Writable | DatasetState::Unknown => &[],
+        DatasetState::Unknown => &[UNKNOWN],
+        DatasetState::Writable => &[],
     };
     let told = d.alerts.iter().any(|a| codes.contains(&a.code.as_str()));
     codes.first().copied().filter(|_| !told)
@@ -486,7 +545,7 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
                             @if one.is_empty() && v.datasets.len() > 1 { p.where { (d.name) } }
                             @if a.code != REFUSED && let Some(first) = &first { p { strong { (first) } } }
                             p { (meaning) @if !meaning.is_empty() { " " } (next) }
-                            @if a.code.starts_with("dataset-") { @for p in &d.problems { p.where { (w.t("Il server dice:", "The server says:")) " " span lang="en" { (p.message) } } } }
+                            @if a.code.starts_with("dataset-") { @for p in &d.problems { p.where { (w.t("Il server dice:", "The server says:")) " " span lang="en" { (p.message) ". " (p.next_step) } } } }
                         }
                     }
                 }
@@ -497,7 +556,7 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
     let colours = cloth::colours(v);
     let body = html! {
         @for (id, d) in v.datasets.iter().enumerate() {
-            @let marks: Vec<_> = list.iter().enumerate().filter(|(_, (of, _))| of.name == d.name).filter_map(|(i, (_, a))| Some((i + 1, spot(a)?))).collect();
+            @let marks: Vec<_> = list.iter().enumerate().filter(|(_, (of, _))| of.name == d.name).filter_map(|(i, (_, a))| Some((i + 1, spot(w, d, a)?))).collect();
             section.dataset {
                 div.top { h2 { (d.name) } p { (state(w, v, d)) } }
                 (cloth::cloth(w, v, d, id, &colours, &marks))
@@ -519,9 +578,12 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
 }
 
 /// Where the number of an alert stands on the cloth, if it is about something that is drawn there.
-fn spot(a: &Alert) -> Option<Spot> {
+fn spot(w: &Words, d: &Dataset, a: &Alert) -> Option<Spot> {
     match a.code.as_str() {
-        "disk-low" | "disk-full" => Some(Spot::Room),
+        "disk-low" | "disk-full" => low(w, d)
+            .iter()
+            .any(|(files, ..)| *files)
+            .then_some(Spot::Room),
         "backup-late" | "backup-incomplete" | "backup-unknown" => Some(Spot::Backup),
         _ => None,
     }

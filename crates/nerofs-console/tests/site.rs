@@ -33,6 +33,9 @@ use tokio::net::UnixListener;
 const HOST: &str = "nero.local:9470";
 const PASSWORD: &str = "a+long%26enough%3Done";
 
+/// What the second person uses when the disk with that number hangs.
+const HANGS: u64 = 1;
+
 /// What a server with two people says. A name in it tries to be HTML.
 fn answer(path: &str, marco: u128) -> String {
     let quota = |uid, used| Quota {
@@ -96,8 +99,15 @@ fn server(socket: &Path, marco: &Arc<AtomicU64>) {
             let (stream, _) = listener.accept().await.unwrap();
             let marco = Arc::clone(&marco);
             let service = service_fn(move |r: Request<hyper::body::Incoming>| {
-                let text = answer(r.uri().path(), marco.load(Ordering::Relaxed).into());
-                async move { Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(text)))) }
+                let used = marco.load(Ordering::Relaxed);
+                let hangs = used == HANGS && r.uri().path().ends_with("/quotas");
+                let text = answer(r.uri().path(), used.into());
+                async move {
+                    if hangs {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(text))))
+                }
             });
             tokio::spawn(
                 hyper::server::conn::http1::Builder::new()
@@ -565,4 +575,20 @@ async fn an_open_page_loads_again_only_for_what_it_shows() {
     let after = both().await;
     assert_ne!(after.0, before.0);
     assert_eq!(after.1, before.1, "somebody else's files");
+}
+
+/// The alert about the disk is on the page when it is needed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_that_hangs_does_not_hide_the_alerts() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    h.marco.store(HANGS, Ordering::Relaxed);
+    let page = h.get("/", &ada).await;
+    assert!(
+        page.status == 200 && page.body.contains("&lt;script&gt;alert(1)"),
+        "{}",
+        page.body
+    );
+    let page = h.get("/space", &ada).await.body;
+    assert!(page.contains("did not say who uses how much"), "{page}");
 }

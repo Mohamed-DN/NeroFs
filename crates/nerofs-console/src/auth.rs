@@ -190,6 +190,8 @@ fn good_name(name: &str) -> bool {
 struct Try<'a> {
     door: &'a Door,
     place: IpAddr,
+    at: Instant,
+    before: Instant,
 }
 
 impl Try<'_> {
@@ -199,6 +201,10 @@ impl Try<'_> {
         if let Some(t) = tries.get_mut(&self.place) {
             // Only this one: whoever has an account must not be able to clear their guesses at another.
             t.mistakes = t.mistakes.saturating_sub(1);
+            // Nor must somebody who waited begin again.
+            if t.last == self.at {
+                t.last = self.before;
+            }
         }
     }
 
@@ -258,8 +264,13 @@ impl Door {
             return Err(Denied::Wait(wait.saturating_sub(since)));
         }
         t.mistakes = t.mistakes.saturating_add(1);
-        t.last = m.tick;
-        Ok(Try { door: self, place })
+        let before = std::mem::replace(&mut t.last, m.tick);
+        Ok(Try {
+            door: self,
+            place,
+            at: m.tick,
+            before,
+        })
     }
 
     /// Runs the slow part, one at a time, unless too many wait already.
@@ -288,18 +299,27 @@ impl Door {
         m: &Moment,
     ) -> Result<String, Denied> {
         let attempt = self.try_from(m)?;
+        let came = self.check(name, password, code, m, &attempt);
+        if !matches!(came, Err(Denied::Wrong)) {
+            attempt.does_not_count();
+        }
+        came
+    }
+
+    fn check(
+        &self,
+        name: &str,
+        password: &str,
+        code: &str,
+        m: &Moment,
+        attempt: &Try<'_>,
+    ) -> Result<String, Denied> {
         let account = lock(&self.inside).store.account(name).cloned();
         let stored = account
             .as_ref()
             .map_or(self.nobody.as_str(), |a| a.password.as_str());
         let fits = password.len() <= MAX_PASSWORD
-            && match self.hashed(|| secret::password_fits(password, stored)) {
-                Ok(fits) => fits,
-                Err(busy) => {
-                    attempt.does_not_count();
-                    return Err(busy);
-                }
-            };
+            && self.hashed(|| secret::password_fits(password, stored))?;
         let step = account
             .as_ref()
             .and_then(|a| a.app.accepts(code, m.now, a.app_step));
@@ -331,8 +351,6 @@ impl Door {
             other => other?,
         }
         inside.begin(&account.name, &token, m.tick);
-        drop(inside);
-        attempt.does_not_count();
         Ok(token)
     }
 
@@ -808,7 +826,8 @@ mod tests {
         h.door
             .sign_in("Ada", PASSWORD, &h.code("Ada", &m), &m)
             .unwrap();
-        assert!(matches!(guess(201, "fd00::1"), Err(Denied::Wait(_))));
+        assert!(matches!(guess(201, "fd00::1"), Err(Denied::Wrong)));
+        assert!(matches!(guess(202, "fd00::1"), Err(Denied::Wait(d)) if d.as_secs() == 119));
         assert_eq!(wait_after(4_000_000_000), LONGEST_WAIT);
         assert!(
             matches!(guess(200 + 3601, "fd00::1"), Err(Denied::Wrong)),
@@ -954,6 +973,7 @@ mod tests {
             ));
         }
         h.door.waiting.store(0, Ordering::Relaxed);
+        assert_eq!(lock(&h.door.tries)[&m.from].mistakes, 0);
         // Every address that is remembered made a mistake.
         for n in 0..u32::try_from(MAX_ADDRESSES).unwrap() {
             let from = IpAddr::V4((0x0a00_0000 + n).into());

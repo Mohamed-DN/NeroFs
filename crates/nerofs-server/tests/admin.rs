@@ -655,7 +655,7 @@ const ON: &str = "{\"enabled\": true}";
 /// The files are served from the same threads. Whoever asks a disk that hangs again and again, and leaves
 /// each time, must not take them all.
 #[test]
-fn a_disk_that_hangs_keeps_two_threads_however_often_it_is_asked() {
+fn a_disk_that_hangs_keeps_one_thread_however_often_it_is_asked() {
     let slow = Arc::new(Slow {
         held: Mutex::new(true),
         hold_quotas: true,
@@ -671,7 +671,7 @@ fn a_disk_that_hangs_keeps_two_threads_however_often_it_is_asked() {
     }
     let (status, answer) = channel.call("GET", "/v1/datasets/slow/quotas", "");
     assert_eq!((status, &answer["error"]["code"]), (503, &json!("busy")));
-    assert_eq!(slow.readers.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(slow.readers.load(std::sync::atomic::Ordering::SeqCst), 1);
     // The others are asked as before.
     assert_eq!(channel.call("GET", "/v1/status", "").0, 200);
     slow.release();

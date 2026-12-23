@@ -22,6 +22,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::model::{
@@ -34,6 +35,9 @@ use crate::text::days_back;
 const FRESH: Duration = Duration::from_secs(5);
 /// How long the server may take for everything.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// How long it may take to say who uses how much of a dataset. That can hang with its disk, and then the alert
+/// about the disk must be on the page.
+const USAGE: Duration = Duration::from_secs(3);
 /// Largest answer.
 const MAX_ANSWER: usize = 4 * 1024 * 1024;
 /// Pages of quotas for one dataset: a hundred thousand people.
@@ -57,7 +61,7 @@ struct Past {
     used: Vec<(Time, u64)>,
     /// When each proven backup was made.
     proven: Vec<Time>,
-    /// The first look of each day that knew about backups, and the newest proven one at that time.
+    /// The first check of the backups that was seen of each day, and the newest proven one at that time.
     #[serde(default)]
     looks: Vec<(Time, Option<Time>)>,
     /// The largest users of each day.
@@ -128,8 +132,7 @@ impl Source {
             return kept.answer.clone();
         }
         let now = Timestamp::now().as_second();
-        let asked = tokio::time::timeout(PATIENCE, self.ask()).await;
-        let answer = asked.unwrap_or_else(|_| Err("the server did not answer in time".to_owned()));
+        let answer = self.ask().await;
         kept.answer = answer.map(|(overview, quotas)| {
             Arc::new(self.build(overview, &quotas, &mut kept.history, now))
         });
@@ -153,7 +156,11 @@ impl Source {
     }
 
     async fn ask(&self) -> Result<(Overview, BTreeMap<String, Vec<Quota>>), String> {
-        let overview: Overview = self.get("/v1/overview").await?;
+        let asked = tokio::time::timeout(PATIENCE, get::<Overview>(&self.socket, "/v1/overview"));
+        let overview = asked
+            .await
+            .unwrap_or_else(|_| Err("the server did not answer in time".to_owned()))?;
+        let mut asking = JoinSet::new();
         let mut quotas = BTreeMap::new();
         for d in overview
             .status
@@ -169,61 +176,22 @@ impl Source {
             {
                 continue;
             }
-            // One dataset that cannot say who uses it does not hide the rest.
-            match self.quotas(&d.name).await {
-                Ok(list) => drop(quotas.insert(d.name.clone(), list)),
-                Err(e) => tracing::warn!("usage of {}: {e}", d.name),
+            let (socket, name) = (self.socket.clone(), d.name.clone());
+            asking.spawn(async move {
+                let list = tokio::time::timeout(USAGE, quotas_of(&socket, &name)).await;
+                let list = list.unwrap_or_else(|_| Err("no answer in time".to_owned()));
+                (name, list)
+            });
+        }
+        // All at once, and one dataset that cannot say who uses it does not hide the rest.
+        while let Some(answer) = asking.join_next().await {
+            match answer {
+                Ok((name, Ok(list))) => drop(quotas.insert(name, list)),
+                Ok((name, Err(e))) => tracing::warn!("usage of {name}: {e}"),
+                Err(e) => tracing::error!("{e}"),
             }
         }
         Ok((overview, quotas))
-    }
-
-    async fn quotas(&self, dataset: &str) -> Result<Vec<Quota>, String> {
-        let (mut all, mut after) = (Vec::new(), String::new());
-        for _ in 0..MAX_PAGES {
-            let page: QuotaPage = self
-                .get(&format!("/v1/datasets/{dataset}/quotas{after}"))
-                .await?;
-            all.extend(page.quotas);
-            match page.next {
-                // Groups come after the users, and this page does not show them.
-                Some(next @ (Subject::User(_) | Subject::Dataset)) => {
-                    after = format!("?after={next}")
-                }
-                _ => return Ok(all),
-            }
-        }
-        Err("too many people".to_owned())
-    }
-
-    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
-        let stream = UnixStream::connect(&self.socket)
-            .await
-            .map_err(|e| format!("the server is not there: {e}"))?;
-        let text = |e: hyper::Error| e.to_string();
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(text)?;
-        let running = tokio::spawn(connection);
-        let request = Request::get(path)
-            .header("host", "localhost")
-            .body(Empty::<Bytes>::new())
-            .map_err(|e| e.to_string())?;
-        let answer = async {
-            let response = sender.send_request(request).await.map_err(text)?;
-            let status = response.status();
-            let body = Limited::new(response.into_body(), MAX_ANSWER)
-                .collect()
-                .await
-                .map_err(|e| e.to_string())?;
-            if status != StatusCode::OK {
-                return Err(format!("the server answered {status} to {path}"));
-            }
-            serde_json::from_slice(&body.to_bytes()).map_err(|e| format!("{path}: {e}"))
-        }
-        .await;
-        running.abort();
-        answer
     }
 
     fn name(&self, uid: u32) -> String {
@@ -249,8 +217,8 @@ impl Source {
                 .and_then(|t| Time::try_from(t).ok());
             let past = history.datasets.entry(d.name.clone()).or_default();
             past.note(data, now, &self.zone);
-            if backup.is_some() {
-                past.note_backup(proven, now, &self.zone);
+            if let Some(checked) = backup.and_then(|b| Time::try_from(b.checked_at).ok()) {
+                past.note_backup(proven, checked, &self.zone);
             }
             let people = quotas.get(&d.name).map(|q| self.people(q));
             if let Some(people) = &people {
@@ -271,6 +239,7 @@ impl Source {
                     .problems
                     .into_iter()
                     .map(|p| Problem {
+                        code: p.code,
                         message: p.message,
                         next_step: p.next_step,
                     })
@@ -337,6 +306,50 @@ impl Source {
     }
 }
 
+async fn quotas_of(socket: &Path, dataset: &str) -> Result<Vec<Quota>, String> {
+    let (mut all, mut after) = (Vec::new(), String::new());
+    for _ in 0..MAX_PAGES {
+        let page: QuotaPage = get(socket, &format!("/v1/datasets/{dataset}/quotas{after}")).await?;
+        all.extend(page.quotas);
+        match page.next {
+            // Groups come after the users, and this page does not show them.
+            Some(next @ (Subject::User(_) | Subject::Dataset)) => after = format!("?after={next}"),
+            _ => return Ok(all),
+        }
+    }
+    Err("too many people".to_owned())
+}
+
+async fn get<T: DeserializeOwned>(socket: &Path, path: &str) -> Result<T, String> {
+    let stream = UnixStream::connect(socket)
+        .await
+        .map_err(|e| format!("the server is not there: {e}"))?;
+    let text = |e: hyper::Error| e.to_string();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(text)?;
+    let running = tokio::spawn(connection);
+    let request = Request::get(path)
+        .header("host", "localhost")
+        .body(Empty::<Bytes>::new())
+        .map_err(|e| e.to_string())?;
+    let answer = async {
+        let response = sender.send_request(request).await.map_err(text)?;
+        let status = response.status();
+        let body = Limited::new(response.into_body(), MAX_ANSWER)
+            .collect()
+            .await
+            .map_err(|e| e.to_string())?;
+        if status != StatusCode::OK {
+            return Err(format!("the server answered {status} to {path}"));
+        }
+        serde_json::from_slice(&body.to_bytes()).map_err(|e| format!("{path}: {e}"))
+    }
+    .await;
+    running.abort();
+    answer
+}
+
 fn number(n: u128) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
@@ -385,11 +398,11 @@ impl Past {
         }
     }
 
-    fn note_backup(&mut self, proven: Option<Time>, now: Time, zone: &TimeZone) {
+    fn note_backup(&mut self, proven: Option<Time>, checked: Time, zone: &TimeZone) {
         // The clock may have been wrong before.
-        self.looks.retain(|l| l.0 <= now);
-        if self.looks.last().map(|l| date(l.0, zone)) != Some(date(now, zone)) {
-            self.looks.push((now, proven));
+        self.looks.retain(|l| l.0 <= checked);
+        if self.looks.last().map(|l| date(l.0, zone)) != Some(date(checked, zone)) {
+            self.looks.push((checked, proven));
             let extra = self.looks.len().saturating_sub(NIGHTS + 1);
             self.looks.drain(..extra);
         }
@@ -417,11 +430,11 @@ impl Past {
         self.days.drain(..extra);
     }
 
-    /// The nights of which it is known. One is missed only if a look on a later day still found an older
-    /// backup to be the newest: while this page did not look, there may have been one.
+    /// The nights of which it is known. One is missed only if a check of the backups on a later day still
+    /// found an older one to be the newest: while nobody checks, or this page does not run, there may be one.
     fn nights(&self, now: Time, zone: &TimeZone) -> Vec<(Time, bool)> {
         let made: Vec<_> = self.proven.iter().filter_map(|t| date(*t, zone)).collect();
-        // Without any proven backup, only the days since this page looks.
+        // Without any proven backup, only the days since the first check.
         let first = self.looks.first().and_then(|l| date(l.0, zone));
         let missed: Vec<_> = self
             .looks
@@ -517,10 +530,10 @@ mod tests {
         };
         let mut p = Past::default();
         assert!(nights(&p, DAY).is_empty());
-        // First look on day 10; the backup it tells of was made on day 8.
+        // First check on day 10; the backup it tells of was made on day 8.
         p.note_backup(Some(8 * DAY + 60), 10 * DAY + 5, &utc);
         assert_eq!(nights(&p, 10 * DAY + 9), [(8, true), (9, false)]);
-        // Nobody looked on days 11 to 14. Day 15 has a new one: what was made before is not known.
+        // Nobody checked on days 11 to 14. Day 15 has a new one: what was made before is not known.
         p.note_backup(Some(15 * DAY + 60), 15 * DAY + 90, &utc);
         p.note_backup(Some(15 * DAY + 60), 16 * DAY + 90, &utc);
         let known = [(8, true), (9, false), (15, true)];
@@ -534,6 +547,13 @@ mod tests {
         assert_eq!(nights(&p, 17 * DAY + 2).last(), Some(&(16, false)));
         p.note_backup(Some(16 * DAY + 86_000), 17 * DAY + 900, &utc);
         assert_eq!(nights(&p, 17 * DAY + 999).last(), Some(&(16, true)));
+
+        // The same old check, seen again and again, says nothing about later nights.
+        let mut p = Past::default();
+        for _ in 0..5 {
+            p.note_backup(Some(10 * DAY + 60), 10 * DAY + 900, &utc);
+        }
+        assert_eq!(nights(&p, 15 * DAY), [(10, true)]);
 
         let mut p = Past::default();
         p.note_backup(None, 10 * DAY, &utc);

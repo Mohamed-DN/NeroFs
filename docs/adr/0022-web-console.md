@@ -35,10 +35,10 @@ Option 3, with HTML made on the server.
    the same IPv6 network can make the others there wait, up to 15 minutes; they still get in over IPv4, or from another network.
 5. **What the browser may do.** A list of names (against DNS rebinding), forms only from our own page, a `__Host-` cookie with `SameSite=Strict`, a content policy without any inline
    script or style, no resource of anybody else. Sessions live in memory: 256 random bits, one hour idle, one day at most. An open page asks every 30 seconds whether
-   something it shows changed, and loads again if so; neither keeps the session alive.
+   something changed, and loads again if so; neither keeps the session alive.
 6. **Roles.** Owner, viewer, and own space only. The role is read again at each request, so a change counts at once. An operator role exists in the model and is offered when there is
    something it may do. The last owner cannot be removed. No role reads files.
-7. **The page never claims more than is known.** Unknown is shown as unknown (also a night during which the page did not look), a dataset without a proven backup or one that does not work is always something to do, and a silent server is said to be silent instead of
+7. **The page never claims more than is known.** Unknown is shown as unknown (also a night of which no later check of the backups was seen), a dataset without a proven backup or one that does not work is always something to do, and a silent server is said to be silent instead of
    showing its last numbers. It does not say that all files are intact, and it does not promise a single file back, because `nerofs-backup restore` restores a dataset.
 8. **History belongs to the page**: used space of each day for 400 days, the largest twenty users of each of the last 30 days, and the backups it has seen. What was before its first look is empty.
 
@@ -53,10 +53,12 @@ on purpose; those of the threads, with the orange, were checked in pairs for col
 - Whoever takes over the page can lie to the owner about the state of the storage, but not change it.
 - Accounts of the page are not accounts of the file shares.
 - The page knows who may come in over NFS, not who comes in through the SMB bridge, and says so.
-- The threads that read who uses how much are those that serve files. The server lets two readings of a dataset run at one time, so a disk that hangs cannot use them up.
+- The threads that read who uses how much are those that serve files. The server lets one reading of a dataset run at one time for each of its two sockets, so a disk that hangs cannot use them up.
 
 ## Acceptance criteria
 - Every route is tried by an owner, a viewer, a person and a stranger (test).
 - A foreign name, a foreign form, a second `Host` and a name full of HTML are refused or shown as text (tests).
-- The server keeps its speed for files with the page open (measured before the merge).
+- The server keeps its speed for files with the page open. Measured on 2026-12-23 in a container with 4 cores, release build, one NFS client,
+  four runs of 1.5 s each, median per second without and with an open page: synced writes of 64 KiB 600 and 614, reads of 64 KiB 1535 and 1569,
+  attributes 5336 and 5332. With about 185 questions a second at the view: 596, 1241, 5267.
 - The page works with a real server in a real browser, and says so when that server stops.

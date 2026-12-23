@@ -73,9 +73,6 @@ const SPACE_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 /// More pieces of work than can ever run at one time.
 const MAX_WORK: u32 = 1024;
-/// Readings of one dataset at one time. A disk that hangs keeps its thread for ever, also after whoever asked
-/// has gone, and the files are served from the same threads.
-const MAX_READS: usize = 2;
 /// How long a reading waits for its turn.
 const READ_TURN: Duration = Duration::from_secs(5);
 /// Pause after a failed `accept()`, so that the loop cannot spin.
@@ -90,8 +87,9 @@ struct Slot {
     dataset: Arc<dyn AdminDataset>,
     /// One change or check at a time.
     busy: Arc<Semaphore>,
-    /// [`MAX_READS`]
-    reading: Arc<Semaphore>,
+    /// One reading at a time for each socket. A disk that hangs keeps its thread for ever, also after whoever
+    /// asked has gone, and the files are served from the same threads.
+    reading: [Arc<Semaphore>; 2],
     /// One question about free space at a time, because a disk that hangs never answers. Everybody
     /// who asks meanwhile gets the same answer.
     asking_space: Arc<Semaphore>,
@@ -106,7 +104,7 @@ impl Slot {
         Self {
             dataset,
             busy: Arc::new(Semaphore::new(1)),
-            reading: Arc::new(Semaphore::new(MAX_READS)),
+            reading: [(); 2].map(|()| Arc::new(Semaphore::new(1))),
             asking_space: Arc::new(Semaphore::new(1)),
             asked_space_at: Mutex::new(tokio::time::Instant::now()),
             space: watch::channel(None).0,
@@ -168,6 +166,7 @@ struct Caller {
     uid: u32,
     pid: Option<i32>,
     request_id: String,
+    door: Door,
 }
 
 impl Caller {
@@ -485,6 +484,7 @@ impl State {
             uid,
             pid,
             request_id,
+            door,
         };
         let allowed = peer.is_some() && (door == Door::View || uid == 0 || uid == server_uid());
         let answer = if allowed && turned_away {
@@ -668,14 +668,19 @@ impl State {
         })
     }
 
-    /// Reads from a dataset on the blocking pool, at most [`MAX_READS`] at one time.
+    /// Reads from a dataset on the blocking pool, one at a time for each socket.
     async fn read<T: Send + 'static>(
         &self,
         caller: &Caller,
         slot: &Arc<Slot>,
         f: impl FnOnce(&dyn AdminDataset) -> Result<T> + Send + 'static,
     ) -> Answer<T> {
-        let turn = tokio::time::timeout(READ_TURN, Arc::clone(&slot.reading).acquire_owned()).await;
+        let [admin, view] = &slot.reading;
+        let reading = match caller.door {
+            Door::Admin => admin,
+            Door::View => view,
+        };
+        let turn = tokio::time::timeout(READ_TURN, Arc::clone(reading).acquire_owned()).await;
         let Ok(Ok(turn)) = turn else {
             return Err(caller.refuse(
                 StatusCode::SERVICE_UNAVAILABLE,

@@ -419,7 +419,7 @@ Invite others from the page, under *People*. An **owner** sees everything and de
 - **Somebody lost a device:** *People*, their name, *Sign them out everywhere*.
 - **Never forward this port from the internet.** From outside, use NeroNet or another VPN.
 - *"The server does not answer"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
-- *Nights* are known while the console runs. For nights during which it was off the page shows nothing rather than a guess.
+- *Nights* are known while the console runs and the backups are checked. Of other nights the page shows nothing rather than a guess.
 - Its own log: `journalctl -u nerofs-console`. Who signed in and what they changed is on the page, under *People*.
 
 ## 6. Backup

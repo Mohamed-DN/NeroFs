@@ -82,6 +82,8 @@ pub struct Alert {
 /// Why a dataset takes no changes, in the words of the server.
 #[derive(Debug, Clone)]
 pub struct Problem {
+    /// Stable code.
+    pub code: String,
     /// What it is.
     pub message: String,
     /// What to do.

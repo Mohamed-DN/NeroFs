@@ -39,6 +39,8 @@ use crate::text::{Lang, Theme, Words};
 const MAX_CONNECTIONS: usize = 256;
 /// Connections of one address at one time.
 const MAX_FROM_ONE: usize = 32;
+/// Connections of one /64 at one time.
+const MAX_FROM_NETWORK: usize = 128;
 /// Time for the handshake, for a request head, for a body, and between two requests.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// Time for a whole connection.
@@ -741,21 +743,30 @@ fn news(v: &View) -> String {
     format!("{v:?}")
 }
 
-/// How many connections each address, or each /64, has.
-type Counts = Arc<Mutex<HashMap<IpAddr, usize>>>;
+/// How many connections each address has, and with `true` each /64.
+type Counts = Arc<Mutex<HashMap<(IpAddr, bool), usize>>>;
 
 /// One connection of an address, for as long as it lasts.
 struct Seat(Counts, IpAddr);
 
 impl Seat {
+    /// One device can take many addresses of its /64, so that has a limit too, with room for the other devices.
+    fn limits(ip: IpAddr) -> [((IpAddr, bool), usize); 2] {
+        [
+            ((ip, false), MAX_FROM_ONE),
+            ((place(ip), true), MAX_FROM_NETWORK),
+        ]
+    }
+
     fn take(counts: &Counts, ip: IpAddr) -> Option<Self> {
-        let ip = place(ip);
         let mut all = counts.lock().unwrap_or_else(PoisonError::into_inner);
-        let n = all.entry(ip).or_insert(0);
-        if *n >= MAX_FROM_ONE {
+        let full = |(key, most)| all.get(&key).is_some_and(|n| *n >= most);
+        if Self::limits(ip).into_iter().any(full) {
             return None;
         }
-        *n += 1;
+        for (key, _) in Self::limits(ip) {
+            *all.entry(key).or_insert(0) += 1;
+        }
         Some(Self(Arc::clone(counts), ip))
     }
 }
@@ -763,10 +774,12 @@ impl Seat {
 impl Drop for Seat {
     fn drop(&mut self) {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(n) = all.get_mut(&self.1) {
-            *n -= 1;
-            if *n == 0 {
-                all.remove(&self.1);
+        for (key, _) in Self::limits(self.1) {
+            if let Some(n) = all.get_mut(&key) {
+                *n -= 1;
+                if *n == 0 {
+                    all.remove(&key);
+                }
             }
         }
     }

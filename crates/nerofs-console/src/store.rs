@@ -222,13 +222,13 @@ impl Store {
     /// The same, and those that the command on the server made.
     #[must_use]
     pub fn open_invitations(&self, now: Time) -> Vec<Invitation> {
-        let made = self.commanded().into_iter().map(|(_, i)| i);
+        let made = self.commanded(now).into_iter().map(|(_, i)| i);
         let ours = self.invitations(now).cloned();
-        ours.chain(made.filter(|i| i.until > now)).collect()
+        ours.chain(made).collect()
     }
 
-    /// The invitations of the command on the server and their files.
-    fn commanded(&self) -> Vec<(PathBuf, Invitation)> {
+    /// The invitations of the command on the server that still work, and their files. The others go.
+    fn commanded(&self, now: Time) -> Vec<(PathBuf, Invitation)> {
         let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
         files
             .filter(|f| {
@@ -237,6 +237,14 @@ impl Store {
                 name.starts_with("invitation-") && name.ends_with(".json")
             })
             .filter_map(|f| Some((f.path(), read(&f.path()).ok().flatten()?)))
+            .filter(|(file, i): &(PathBuf, Invitation)| {
+                if i.until <= now
+                    && let Err(e) = std::fs::remove_file(file)
+                {
+                    tracing::warn!("{}: {e}", file.display());
+                }
+                i.until > now
+            })
             .take(MOST)
             .collect()
     }
@@ -319,7 +327,7 @@ impl Store {
     ///
     /// `Unknown`, `Disk`.
     pub fn cancel(&mut self, name: &str, entry: Entry) -> Result<(), Refusal> {
-        let made = self.commanded();
+        let made = self.commanded(entry.at);
         let files: Vec<_> = made.iter().filter(|(_, i)| same(&i.name, name)).collect();
         for (file, _) in &files {
             std::fs::remove_file(file)?;

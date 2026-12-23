@@ -95,16 +95,19 @@ fn nothing_to_do_is_said_only_if_it_is_so() {
         DatasetState::NotOpen,
         DatasetState::Closed,
         DatasetState::ReadOnly,
+        DatasetState::Unknown,
     ] {
         let mut d = good("a");
         d.state = state;
         d.problems = vec![Problem {
+            code: "new".into(),
             message: "the <reason>".into(),
-            next_step: String::new(),
+            next_step: "Make a copy first.".into(),
         }];
         let page = today(vec![good("b"), d]);
         assert!(
-            page.contains("One thing to do in a") && page.contains("the &lt;reason&gt;"),
+            page.contains("One thing to do in a")
+                && page.contains("the &lt;reason&gt;. Make a copy first."),
             "{page}"
         );
     }
@@ -215,4 +218,28 @@ fn a_share_can_be_mounted_as_the_page_says() {
     v.shares = vec![share(vec![zone(None)])];
     let page = pages::shares(&words(), &me(Role::Viewer), &v).into_string();
     assert!(!page.contains("mount -t"), "nobody can reach it");
+}
+
+#[test]
+fn the_disk_that_is_nearly_full_is_named() {
+    let mut d = good("a");
+    d.alerts = vec![alert("disk-low", Severity::Warning)];
+    d.metadata = Some(Room {
+        total: 100 * GB,
+        free: 2 * GB,
+    });
+    let page = today(vec![d.clone()]);
+    assert!(
+        page.contains("Left for the catalogue of names: 2\u{a0}GB")
+            && !page.contains("Left for files")
+            && !page.contains("Remove files"),
+        "{page}"
+    );
+    d.metadata = None;
+    d.data = Some(Room {
+        total: 1000 * GB,
+        free: 3 * GB,
+    });
+    let page = today(vec![d]);
+    assert!(page.contains("Left for files: 3\u{a0}GB") && page.contains("Remove files"));
 }
