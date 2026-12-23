@@ -1,0 +1,58 @@
+# ADR-0022: The web console
+
+- Status: Proposed (2026-12-23)
+- Deciders: owner (Mohamed-DN)
+- Phase: 3 (roadmap review, item 8); before the dashboard of Phase 4 (`MANAGEMENT_PLANE.md` §7)
+
+## Context
+An owner who does not live in a terminal cannot see whether the storage works, and cannot let somebody else look. The owner asked for a page in the browser
+with rules for several people, in Rust, fast, and with substance instead of decoration.
+
+Web consoles are where storage products get broken into. In 2026 alone: a login page that ran commands of whoever reached it
+([Cockpit, CVE-2026-4631](https://openwall.com/lists/oss-security/2026/04/10/5)), requests without a login that ran as root
+([Unraid, ZDI-26-172](https://www.zerodayinitiative.com/advisories/ZDI-26-172/)), and
+[Synology-SA-26:06](https://www.synology.com/security/advisory/Synology_SA_26_06). The common cause is one: the page has the rights of the storage.
+
+## Options considered
+1. **Pages inside `nerofs-server`.** No second process. An error in a login form is then an error in the process that holds the files and the keys.
+2. **A process of its own that uses the admin socket** (ADR-0020). Separate memory, but the socket can do everything, so whoever takes the page has the storage.
+3. **A process of its own that uses a socket which can only show.** Taking the page gives what the page shows.
+
+For the page itself: a program in the browser (WebAssembly or JavaScript) against HTML made on the server. The first needs an API for the browser, a
+second build and far more bytes before the first word is readable. The pages here change a few times a minute.
+
+## Decision
+Option 3, with HTML made on the server.
+
+1. **A process of its own.** `nerofs-console` runs as the user `nerofs-console`. It links no crate of the storage stack, and systemd hides the directories of
+   NeroFS from it and limits its memory and processor. The server opens `view_socket` for it: reading only, every other method refused before the path is looked at.
+2. **This version changes nothing in the storage.** Buttons that do will get a door of their own, action by action, each with its own review.
+3. **Never on the internet.** The configuration accepts only private prefixes and NeroNet's; a peer outside them is closed before TLS begins. TLS 1.3 only. Without a
+   certificate the page makes its own, and prints the fingerprint on the server for comparison.
+4. **Who comes in.** Password (Argon2id, 64 MiB, one at a time) and a one-time code (RFC 6238) that counts once. There is no first password and no open setup page: the first
+   owner needs an invitation made on the server by whoever runs it. Others are invited from the page. An invitation is 100 random bits, works once, for 24 hours; its hash is stored. Failed
+   sign-ins slow down their address, not the account, so nobody can lock the owner out from elsewhere.
+5. **What the browser may do.** A list of names (against DNS rebinding), forms only from our own page, a `__Host-` cookie with `SameSite=Strict`, a content policy without any inline
+   script or style, no resource of anybody else. Sessions live in memory: 256 random bits, one hour idle, one day at most.
+6. **Roles.** Owner, viewer, and own space only. The role is read again at each request, so a change counts at once. An operator role exists in the model and is offered when there is
+   something it may do. The last owner cannot be removed. No role reads files.
+7. **The page never claims more than is known.** Unknown is shown as unknown, a dataset without a proven backup is always something to do, and a silent server is said to be silent instead of
+   showing its last numbers. It does not say that all files are intact, and it does not promise a single file back, because `nerofs-backup restore` restores a dataset.
+8. **History belongs to the page**: used space of each day for 400 days, the largest twenty users of each of the last 30 days, and the backups it has seen. What was before its first look is empty.
+
+### Look
+The first page shows each dataset as a cloth. Its height is the disk, a coloured thread is a piece of somebody's space, time runs to the right, and the nightly backup weaves the threads
+together. A night without one leaves them loose. Orange dots mean "look here", with numbers that stand both in the text and on the cloth, and are used for nothing else. The colours are calm
+on purpose; those of the threads, with the orange, were checked in pairs for colour-blind readers, and a name always stands beside them. Dark and light theme.
+
+## Consequences
+- Two processes and two configuration files instead of one. A guided setup is a later step.
+- A certificate made at home gives one warning in each browser. NeroNet names with a trusted certificate remove it; passkeys need such a name and come with it.
+- Whoever takes over the page can lie to the owner about the state of the storage, but not change it.
+- Accounts of the page are not accounts of the file shares.
+
+## Acceptance criteria
+- Every route is tried by an owner, a viewer, a person and a stranger (test).
+- A foreign name, a foreign form, a second `Host` and a name full of HTML are refused or shown as text (tests).
+- The server keeps its speed for files with the page open (measured before the merge).
+- The page works with a real server in a real browser, and says so when that server stops.

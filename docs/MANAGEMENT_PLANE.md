@@ -105,6 +105,8 @@ Kubernetes is never required for a single-node deployment (spec §12).
 
 Phase 4, served by the management listener only, as a client of the REST API (no private endpoints).
 
+A first part exists before Phase 4 (ADR-0022): `nerofs-console`, a process of its own that only shows, over the view socket of the server. It speaks the same `/v1/` paths.
+
 In scope: server and dataset health; shares, users, groups, roles, policies and device list; semantic-profile and
 reduced-guarantee display per share (`ARCHITECTURE.md` §4.1); quotas and usage; snapshots; sessions and locks
 (read-only first); audit viewer with chain verification status; metrics overview and links to Prometheus/OTel;

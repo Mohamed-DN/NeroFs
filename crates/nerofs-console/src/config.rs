@@ -244,6 +244,13 @@ mod tests {
     const GOOD: &str = "listen = \"192.168.1.10:9470\"\nhosts = [\"Nero.local\", \"192.168.1.10\"]\nnetworks = [\"192.168.1.0/24\", \"100.64.0.0/10\"]\n";
 
     #[test]
+    fn the_example_is_valid() {
+        let c = Config::parse(include_str!("../../../config/console.example.toml")).unwrap();
+        assert_eq!(c.server, server());
+        assert_eq!(c.state_dir, state_dir());
+    }
+
+    #[test]
     fn only_the_named_private_networks_come_in() {
         let c = Config::parse(GOOD).unwrap();
         assert_eq!(c.hosts, ["nero.local", "192.168.1.10"]);

@@ -373,6 +373,19 @@ Notes on the partly built rows:
 | TM-SY-07 | A7 | X3 | Fills the disk with staged files, or holds connections | M | M | Quotas and limits for each device, expiry (D1, D8) | `sec_sync_limits` | Quotas must be merged first |
 | TM-SY-08 | A7 | X2 | Malformed HTTP, JSON or TLS from a device that is not paired | M | H | Without a known key only the pairing request exists, and only during a pairing; fuzzed decoders (D1, D2) | fuzz targets, `sec_sync_unpaired_silent` | Bugs in the TLS library |
 
+### 4.17 The web console (ADR-0022)
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-WC-01 | A1, A7 | X1 | Reaches the page from the internet | M | H | Only private prefixes can be configured, checked for the peer address before a byte is read (D3) | `config` and `web` unit tests | A proxy or port forward on the same network makes everybody look local |
+| TM-WC-02 | A1 | X2 | Takes over the page and through it the storage | L | H | Separate process and user; it knows one socket that has no way to change anything; systemd takes the rest away (D1) | `the_view_shows_everything_and_changes_nothing` (server), `package-test.sh` | It could show the owner false numbers, and read who uses how much |
+| TM-WC-03 | A1 | X2 | Guesses passwords or codes | H | H | Password and a code that counts once; brake per address; one Argon2id at a time; the same answer for an unknown name (D4) | `auth` unit tests | Somebody on the same address can slow others there down for up to 15 minutes |
+| TM-WC-04 | A1 | X1 | A foreign website uses the browser of a signed-in owner | M | H | List of names (421), forms only from our own page, `__Host-` cookie with `SameSite=Strict`, closed content policy (D5) | `a_request_that_is_not_for_us_or_not_from_us_is_refused` | Bugs of the browser |
+| TM-WC-05 | A1 | X3 | Sees or does more than the role allows | M | H | Role read at each request; every route checked in one test; the own-space page is built from the person's own numbers only (D6) | `each_role_sees_its_pages_and_no_more` | None known |
+| TM-WC-06 | A1 | X3 | Puts HTML in a name or a message | M | H | Templates escape at compile time; no script or style in the page is allowed to run (D5) | `what_the_server_says_is_text_and_every_page_is_closed` | None known |
+| TM-WC-07 | A7 | X2 | Opens many connections or many expensive sign-ins | M | M | 256 connections, 32 per address, 10 s patience, forms up to 8 KiB, own limits for memory and processor (D1, D4) | `web` unit tests | The page can be made slow, the storage not |
+| TM-WC-08 | A1 | none | The page says all is well when nobody looked | M | H | Unknown is shown as unknown; no proven backup is always something to do; no old numbers when the server is silent (D7) | `a_dataset_without_a_backup_is_never_passed_over`, `cloth` unit tests | The server itself may not know, see `backup-unknown` |
+
 ## 5. DittoFS lessons carried into this model
 
 | Lesson | Evidence | Where handled |

@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# The web console (docs/OPERATIONS.md, section 5.8; every key: docs/CONFIGURATION.md). Copy this file to
+# /etc/nerofs/console.toml and change the first three. It holds no secret.
+
+# Where the page listens: the address of this server at home, or in NeroNet.
+listen = "192.0.2.10:9443"
+# What people type in the browser to get here, without the port.
+hosts = ["nero.local", "192.0.2.10"]
+# From where they may come. Only private networks are accepted: this page is never open to the internet.
+networks = ["192.168.1.0/24"]
+
+# The clock and the language of the page.
+# time_zone = "Europe/Rome"             # default: that of the server
+# language = "en"                       # "en" (default) or "it", for browsers that ask for neither
+
+# A certificate that browsers already trust. Without it the page makes its own, and the browser asks once.
+# certificate = "/etc/nerofs/console-certificate.pem"
+# key = "/etc/nerofs/console-key.pem"   # readable by the user nerofs-console only
+
+# Who the numbers are (`id NAME` on the client).
+# [names]
+# 1000 = "Anna"

@@ -1583,7 +1583,7 @@ mod tests {
         let name: Arc<str> = "d".into();
         for code in [AlertCode::DiskLow, AlertCode::DiskFull] {
             w.list.apply(&name, code, Sign::On, S(0), 5);
-            w.publish(9);
+            w.publish(S(0), 9);
             assert_eq!(codes(&open), [code]);
         }
     }
