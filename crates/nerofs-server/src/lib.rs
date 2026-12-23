@@ -32,6 +32,7 @@ mod maintenance;
 mod metrics;
 mod neronet;
 mod nfs_stack;
+mod scrub;
 mod server;
 mod storage;
 mod verify_copy;
@@ -49,6 +50,7 @@ pub use hardening::harden_process;
 pub use logging::{AUDIT_TARGET, level_filter, log_filter};
 pub use metrics::{DatasetSample, HealthSource, MetricsHandler};
 pub use nfs_stack::{NfsHandler, NfsStack};
+pub use scrub::{ScrubActivity, ScrubSample, ScrubView};
 pub use server::{
     DRAIN_TIMEOUT, DrainReport, GateStats, Server, ServerOptions, ShutdownHandle, StatsSnapshot,
 };

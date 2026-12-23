@@ -176,6 +176,8 @@ pub struct ScrubHealth {
     pub last_repaired: Option<Timestamp>,
     /// The disk of the local packs answered no read of the scrub.
     pub disk_silent: bool,
+    /// Items that could not be judged: two reads differed, or none was possible. Not confirmed damage.
+    pub unclear: u64,
 }
 
 /// How long repair may take before damage counts as open.
@@ -727,6 +729,17 @@ where
                 enabled_since: st.watch.enabled_since,
                 last_repaired: st.watch.last_repaired,
                 disk_silent: st.disk_silent,
+                unclear: st
+                    .findings
+                    .values()
+                    .filter(|row| {
+                        row.state != FindingState::Repaired
+                            && matches!(
+                                row.class,
+                                FindingClass::Unstable | FindingClass::Inconclusive
+                            )
+                    })
+                    .count() as u64,
             }
         })
     }
@@ -748,6 +761,16 @@ where
                 st.touch(ScrubKey::Watch);
             }
         })
+    }
+
+    /// Bytes that a full read of the remote tier takes; `None` without one.
+    ///
+    /// # Errors
+    ///
+    /// Lock errors.
+    pub fn remote_stored_bytes(&self) -> Result<Option<u64>> {
+        let bridge = self.inner.data.remote_bridge();
+        bridge.map(|b| b.catalog().stored_bytes()).transpose()
     }
 
     /// Lets [`Self::scrub_due_step`] begin a pass of every local target and of the remote objects without

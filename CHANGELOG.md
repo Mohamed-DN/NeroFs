@@ -599,3 +599,7 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   the room on the three disks, the state of the backups and the shares.
 - 2026-12-23 — Web console on a public name (`nerofs-console`, `[public]` in `console.toml`): a second door for a Cloudflare tunnel, off
   unless asked for. From outside nobody can invite, change roles or remove somebody.
+- 2026-12-23 — The server checks its stored data by itself (`nerofs-server`, `nerofs-vfs`, `plan/phase-3/WP-3-SCRUB.md`, step 1): everything once
+  in 30 days at 32 MiB per second at most, set in `[dataset.scrub]`. `nerofs scrub status, start, stop` and new metrics show the result. In native mode
+  the contents of files are not checked, because they have no checksum. Damage to file data is reported and not repaired yet.
+  - **Fixed**: thousands of findings on a small, nearly full metadata disk could use its last room, and the dataset then became read-only.

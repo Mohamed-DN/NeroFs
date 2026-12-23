@@ -368,6 +368,101 @@ pub struct QuotaAccounting {
 #[serde(deny_unknown_fields)]
 pub struct NoOptions {}
 
+/// `GET /v1/datasets/{name}/scrub`: the check of the stored data. Times are seconds since 1970, by the clock of
+/// the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scrub {
+    /// What the check does now.
+    pub activity: ScrubActivity,
+    /// Seconds until a stopped check goes on by itself; only for [`ScrubActivity::Stopped`].
+    pub resumes_in_seconds: Option<u64>,
+    /// Whether the dataset is checked by itself.
+    pub enabled: bool,
+    /// Days in which everything on the local disks is checked once.
+    pub interval_days: u32,
+    /// The most that is read in one second, in MiB.
+    pub max_mib_per_second: u32,
+    /// Whether changed contents of files can be recognized. `false` for plain files: they have no checksum.
+    pub contents_checked: bool,
+    /// Bytes in the S3 store, which a full check reads; `None` without a store.
+    pub s3_bytes: Option<Bytes>,
+    /// Each part of the dataset.
+    pub checks: Vec<ScrubCheck>,
+    /// Confirmed damage that is not repaired.
+    pub damaged: u64,
+    /// There is more damage than the server can note.
+    pub damage_incomplete: bool,
+    /// Parts that could not be judged, because reads failed or differed.
+    pub unclear: u64,
+    /// The disk of the data directory answered no read of the check.
+    pub disk_silent: bool,
+    /// A part was not checked completely for two intervals.
+    pub late: bool,
+    /// When something was last repaired.
+    pub last_repaired_at: Option<i64>,
+}
+
+/// What a [`Scrub`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrubActivity {
+    /// Something is being checked.
+    Running,
+    /// Nothing is due.
+    Idle,
+    /// Stopped with a command.
+    Stopped,
+    /// Switched off in the configuration, and nobody started it.
+    Off,
+    /// The dataset is read-only, so nothing is checked until the server starts again.
+    ReadOnly,
+    /// Something a newer server knows. A server never sends it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// A part of a dataset in [`Scrub`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrubCheck {
+    /// `data`, `s3` (without reading the objects), `s3_full`, `file_lists`, `journal`, `metadata` or
+    /// `name_index`. A newer server may send others.
+    pub part: String,
+    /// It has begun and not ended.
+    pub running: bool,
+    /// When it began, or the last one did.
+    pub started_at: Option<i64>,
+    /// When the last complete one ended.
+    pub completed_at: Option<i64>,
+    /// What was found: by the running one so far, else by the last one.
+    pub result: Option<ScrubResult>,
+}
+
+/// What a [`ScrubCheck`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrubResult {
+    /// Everything was read and is intact.
+    Intact,
+    /// Damage was found. It may be repaired by now.
+    Damaged,
+    /// No damage was found, but not everything could be judged.
+    Unclear,
+    /// There is nothing to compare with.
+    NotCheckable,
+    /// Something a newer server knows. A server never sends it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// `POST /v1/datasets/{name}/scrub/start`: no body, or this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScrubStart {
+    /// Also reads every object in the S3 store completely. The store may charge for it.
+    #[serde(default)]
+    pub s3_full: bool,
+}
+
 /// What a [`Job`] does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

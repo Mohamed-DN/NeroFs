@@ -1171,6 +1171,70 @@ fn encrypted_data_survives_restarts_and_leaves_no_plaintext_on_disk() {
     assert_no_plaintext(&lab);
 }
 
+/// A changed byte in a pack is found without anybody reading the file.
+#[test]
+fn damage_in_a_pack_is_found_by_a_check_on_request() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let admin = "[admin]\nsocket = \"@/admin.sock\"\n";
+    let config = lab.config(
+        "",
+        &[OBJECT, SEALED, NO_GC].concat(),
+        &[DISK, admin].concat(),
+    );
+    let s = lab.start(&config);
+    let mut c = s.client();
+    let fh = c.create("file");
+    c.write(&fh, 0, &noise(9, 8 * MIB), false);
+    c.commit(&fh);
+    let packs = || lab.files_with("", ".nfpk");
+    let nerofs = |line: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_nerofs"))
+            .args(line.split_whitespace())
+            .arg("--socket")
+            .arg(lab.path("admin.sock"))
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    wait_until("a pack", || !packs().is_empty());
+    drop(c);
+    // Chunks that are not in a pack yet are not checked.
+    s.term();
+    let s = lab.start(&config);
+
+    let check = || {
+        let before = s.output().matches("target=LocalPacks").count();
+        let (code, text) = nerofs("scrub start tank");
+        assert_eq!(code, Some(0), "{text}");
+        wait_until("the check", || {
+            s.output()
+                .matches("a check of the stored data ended")
+                .count()
+                > 0
+                && s.output().matches("target=LocalPacks").count() > before
+        });
+        nerofs("scrub status tank")
+    };
+    let (code, text) = check();
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("plain files have no checksum"), "{text}");
+
+    let pack = packs().remove(0);
+    let mut bytes = std::fs::read(&pack).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    std::fs::write(&pack, bytes).unwrap();
+    let (code, text) = check();
+    assert_eq!(code, Some(4), "{text}");
+    assert!(text.contains("DAMAGE FOUND"), "{text}");
+    assert!(text.contains("damaged and not repaired: 1."), "{text}");
+    s.term();
+}
+
 #[test]
 fn an_openbao_key_holder_is_needed_at_start_and_only_then() {
     let lab = Lab::new();

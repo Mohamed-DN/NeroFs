@@ -17,8 +17,8 @@ use hyper::{Method, Request, header};
 use hyper_util::rt::TokioIo;
 use nerofs_api::{
     Alert, ApiError, Bytes, DEFAULT_SOCKET, DatasetState, DatasetStatus, ErrorReply, Job,
-    JobAction, JobState, LimitsPatch, Quota, QuotaAccounting, QuotaChange, QuotaPage, Status,
-    Subject, Usage,
+    JobAction, JobState, LimitsPatch, Quota, QuotaAccounting, QuotaChange, QuotaPage, Scrub,
+    ScrubActivity, ScrubCheck, ScrubResult, ScrubStart, Status, Subject, Usage,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -53,6 +53,9 @@ Usage: nerofs status [DATASET]
        nerofs quota on | off | check | repair DATASET
        nerofs quota set DATASET (--total | --user UID | --group GID)
                         [--space SIZE|none] [--files NUMBER|none]
+       nerofs scrub status [DATASET]
+       nerofs scrub start DATASET [--s3-full]
+       nerofs scrub stop DATASET
        nerofs --version | --help
 
 Commands:
@@ -66,11 +69,16 @@ Commands:
   quota repair  Count again and correct the numbers. Writing waits, as for `on`
   quota set     Limit space, or the number of files, folders and links. What you leave
                 out stays as it is; `none` removes a limit
+  scrub status  When the stored data was last checked, and whether damage was found
+  scrub start   Check everything now, in the background and at the configured pace, or go
+                on with a check that was stopped
+  scrub stop    Stop checking for a day, or until `scrub start`
 
 Options:
   --total | --user UID | --group GID   The whole dataset, or a user or group by number
   --space SIZE     A number and a unit: 500GB (1000s) or 500GiB (1024s)
-  --yes            Do not ask before `quota on` and `quota repair`
+  --s3-full        Also read the whole copy in the S3 store, which may charge for it
+  --yes            Do not ask before `quota on`, `quota repair` and `--s3-full`
   --output json    Print the server's answer as JSON
   --socket PATH    The admin socket (default /run/nerofs/admin.sock)
 
@@ -78,7 +86,7 @@ Exit status: 0 done, 1 refused or failed, 2 wrong usage, 3 no server answers or 
 not let you in, 4 the command worked and found a problem.";
 
 /// Commands that people will look for and that cannot work yet, with the reason.
-const NOT_YET: [(&str, &str); 4] = [
+const NOT_YET: [(&str, &str); 3] = [
     (
         "snapshot",
         "Snapshots are not available yet: they need object mode, and this server keeps plain files. \
@@ -88,7 +96,6 @@ const NOT_YET: [(&str, &str); 4] = [
         "erase",
         "Secure erase is not available yet: it needs encryption, and this server keeps plain files.",
     ),
-    ("scrub", "Checking the stored data is not available yet."),
     (
         "gc",
         "There is nothing to collect: this server keeps plain files, and a deleted file is gone at once.",
@@ -102,6 +109,9 @@ enum Action {
     QuotaShow(String, Subject),
     QuotaSet(String, Subject, LimitsPatch),
     QuotaJob(String, JobAction),
+    ScrubStatus(Option<String>),
+    ScrubStart(String, ScrubStart),
+    ScrubStop(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +140,7 @@ struct Options {
     socket: Option<PathBuf>,
     json: bool,
     yes: bool,
+    s3_full: bool,
 }
 
 fn parse(args: &[String]) -> Parsed {
@@ -183,9 +194,13 @@ fn option<'a>(
     rest: &mut impl Iterator<Item = &'a str>,
     options: &mut Options,
 ) -> Result<(), String> {
-    if matches!(name, "--total" | "--yes") {
+    if matches!(name, "--total" | "--yes" | "--s3-full") {
         if inline.is_some() {
             return Err(format!("{name} takes no value"));
+        }
+        if name == "--s3-full" {
+            options.s3_full = true;
+            return Ok(());
         }
         if name == "--yes" {
             options.yes = true;
@@ -348,16 +363,38 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
                 clean(verb)
             ));
         }
-        ["status" | "quota", ..] => return Err("too many words".to_owned()),
+        ["scrub", "status"] => Action::ScrubStatus(None),
+        ["scrub", "status", dataset] => Action::ScrubStatus(Some(name(dataset)?)),
+        ["scrub", "start", dataset] => {
+            let start = ScrubStart {
+                s3_full: options.s3_full,
+            };
+            Action::ScrubStart(name(dataset)?, start)
+        }
+        ["scrub", "stop", dataset] => Action::ScrubStop(name(dataset)?),
+        ["scrub", verb @ ("start" | "stop")] => {
+            return Err(format!(
+                "scrub {verb} needs the name of a dataset; `nerofs status` lists them"
+            ));
+        }
+        ["scrub"] => return Err("scrub needs status, start or stop".to_owned()),
+        ["scrub", verb] | ["scrub", verb, _] if !matches!(*verb, "status" | "start" | "stop") => {
+            return Err(format!("unknown command: scrub {}", clean(verb)));
+        }
+        ["status" | "quota" | "scrub", ..] => return Err("too many words".to_owned()),
         [other, ..] => return Err(format!("unknown command: {}", clean(other))),
     };
     // An option without effect is a misunderstanding, so it is an error.
     let asks = matches!(
         action,
         Action::QuotaJob(_, JobAction::QuotaOn | JobAction::QuotaRepair)
+            | Action::ScrubStart(_, ScrubStart { s3_full: true })
     );
     if options.yes && !asks {
-        return Err("--yes belongs to `quota on` and `quota repair`".to_owned());
+        return Err("--yes belongs to `quota on`, `quota repair` and `--s3-full`".to_owned());
+    }
+    if options.s3_full && !matches!(action, Action::ScrubStart(..)) {
+        return Err("--s3-full belongs to `scrub start`".to_owned());
     }
     if has_limits && !matches!(action, Action::QuotaSet(..)) {
         return Err("--space and --files belong to `quota set`".to_owned());
@@ -900,19 +937,27 @@ fn job_text(dataset: &str, job: &Job) -> String {
 
 /// Asks before writers have to wait. `Err` if nobody can be asked.
 fn agreed(dataset: &str) -> Result<bool, Failure> {
+    ask(
+        "this counts every file, and writing to the dataset waits until it is done",
+        &format!(
+            "This counts every file of dataset {dataset}. Until it is done, everybody who writes to it \
+             waits; with many clients writing, reading and other datasets can wait too.\n\
+             No data changes."
+        ),
+    )
+}
+
+/// Asks for a yes. `Err` with `short` if nobody can be asked.
+fn ask(short: &str, long: &str) -> Result<bool, Failure> {
     if !io::stdin().is_terminal() {
         return Err(Failure::new(
             EXIT_USAGE,
             "not_confirmed",
-            "this counts every file, and writing to the dataset waits until it is done",
+            short,
             "Add --yes if that is fine.",
         ));
     }
-    eprint!(
-        "This counts every file of dataset {dataset}. Until it is done, everybody who writes to it \
-         waits; with many clients writing, reading and other datasets can wait too.\n\
-         No data changes. Start now? [y/N] "
-    );
+    eprint!("{long} Start now? [y/N] ");
     let _ = io::stderr().flush();
     let mut answer = String::new();
     let read = io::stdin().read_line(&mut answer);
@@ -960,8 +1005,7 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
                     ));
                 }
             }
-            let now = SystemTime::now().duration_since(UNIX_EPOCH);
-            let now = now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+            let now = now();
             Ok(Output::new(
                 all,
                 status_text(&status, now),
@@ -1000,7 +1044,213 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
             Ok(Output::new(change.all, text, false))
         }
         Action::QuotaJob(dataset, action) => quota_job(&client, dataset, *action, invocation).await,
+        Action::ScrubStatus(only) => scrub_status(&client, only.as_deref()).await,
+        Action::ScrubStart(dataset, start) => {
+            let path = format!("/v1/datasets/{dataset}/scrub");
+            if start.s3_full && !invocation.yes {
+                let now = client.get::<Scrub>(&path).await?.known;
+                // Without a store the server says so.
+                if let Some(bytes) = now.s3_bytes {
+                    let size = human(bytes);
+                    let long = format!(
+                        "This reads the whole copy of dataset {dataset} in the S3 store: {size}. The store may \
+                         charge for the data it sends."
+                    );
+                    if !ask(
+                        &format!("this reads {size} from the S3 store, which may charge for it"),
+                        &long,
+                    )? {
+                        return Err(Failure::new(
+                            EXIT_FAILURE,
+                            "not_confirmed",
+                            "nothing was started",
+                            "Without --s3-full only the size and the end of each object are read.",
+                        ));
+                    }
+                }
+            }
+            let path = format!("{path}/start");
+            let reply: Reply<Scrub> = client.call(Method::POST, &path, Some(start)).await?;
+            let text = format!(
+                "The check of dataset {dataset} runs in the background. See how it goes: sudo nerofs scrub \
+                 status {dataset}\n"
+            );
+            Ok(Output::new(reply.all, text, false))
+        }
+        Action::ScrubStop(dataset) => {
+            let path = format!("/v1/datasets/{dataset}/scrub/stop");
+            let reply: Reply<Scrub> = client.call(Method::POST, &path, None::<&()>).await?;
+            let again = if reply.known.enabled {
+                "It goes on by itself in a day or after a restart, from where it was. Sooner"
+            } else {
+                "To go on"
+            };
+            let text = format!(
+                "The check of dataset {dataset} is stopped. {again}: sudo nerofs scrub start {dataset}\n"
+            );
+            Ok(Output::new(reply.all, text, false))
+        }
     }
+}
+
+/// The check of `only`, or of every dataset that is open.
+async fn scrub_status(client: &Client, only: Option<&str>) -> Result<Output, Failure> {
+    let names = match only {
+        Some(name) => vec![name.to_owned()],
+        None => {
+            let status = client.get::<Status>("/v1/status").await?.known;
+            let open = status.datasets.into_iter();
+            open.filter(|d| d.state != DatasetState::NotOpen)
+                .map(|d| d.name)
+                .collect()
+        }
+    };
+    let now = now();
+    let (mut all, mut text, mut problem) = (serde_json::Map::new(), String::new(), false);
+    for name in names {
+        let reply: Reply<Scrub> = client.get(&format!("/v1/datasets/{name}/scrub")).await?;
+        problem |=
+            reply.known.damaged > 0 || reply.known.damage_incomplete || reply.known.disk_silent;
+        scrub_text(&mut text, &name, &reply.known, now);
+        all.insert(name, reply.all);
+    }
+    if text.is_empty() {
+        text.push_str("No dataset is open: sudo nerofs status\n");
+    }
+    Ok(Output::new(json!({ "datasets": all }), text, problem))
+}
+
+fn scrub_text(out: &mut String, dataset: &str, s: &Scrub, now: i64) {
+    let days = |n: u32| {
+        if n == 1 {
+            "every day".to_owned()
+        } else {
+            format!("every {n} days")
+        }
+    };
+    let state = match s.activity {
+        ScrubActivity::Running => "running".to_owned(),
+        ScrubActivity::Idle => "nothing to do now".to_owned(),
+        ScrubActivity::Stopped => format!(
+            "stopped; it goes on in {}, or with: sudo nerofs scrub start {dataset}",
+            duration(s.resumes_in_seconds.unwrap_or(0))
+        ),
+        ScrubActivity::Off => {
+            format!("off in the configuration. To check once: sudo nerofs scrub start {dataset}")
+        }
+        ScrubActivity::ReadOnly => {
+            format!("ended, because the dataset is read-only: sudo nerofs status {dataset}")
+        }
+        ScrubActivity::Unknown => {
+            "not known to this command; use the one of the server's version".to_owned()
+        }
+    };
+    let _ = write!(out, "\nDataset {dataset}\n  Check   {state}\n");
+    if s.enabled {
+        let _ = writeln!(
+            out,
+            "  Plan    everything {}, at most {} MiB per second",
+            days(s.interval_days),
+            s.max_mib_per_second
+        );
+    }
+    for c in &s.checks {
+        let _ = writeln!(out, "  {:<32} {}", part(&c.part), check_text(c, now));
+    }
+    if !s.contents_checked {
+        out.push_str(
+            "  The contents of the files are not checked: plain files have no checksum to compare with.\n",
+        );
+    }
+    if s.damaged > 0 {
+        let _ = writeln!(
+            out,
+            "  Problem: damaged and not repaired: {}.\n  What to do: read docs/OPERATIONS.md, section \
+             5.10. The server's log names the parts: journalctl -u nerofs --grep 'scrub finding'",
+            s.damaged
+        );
+    }
+    if s.damage_incomplete {
+        out.push_str(
+            "  Problem: more is damaged than the server can note.\n  What to do: look at the disks first; so \
+             much damage points at a disk, its cable or the memory.\n",
+        );
+    }
+    if s.disk_silent {
+        out.push_str(
+            "  Problem: the disk of data_dir answers no read.\n  What to do: check the disk and its cable; dmesg \
+             shows the errors.\n",
+        );
+    }
+    if s.unclear > 0 {
+        let _ = writeln!(
+            out,
+            "  Note: not judged: {}, because reads failed or gave different answers. If this \
+             comes again, check the disk, its cable and the memory.",
+            s.unclear
+        );
+    }
+    if s.late {
+        out.push_str(
+            "  Warning: a part was not checked completely for two intervals.\n  What to do: raise \
+             max_mib_per_second or interval_days in [dataset.scrub], or look why the check does not get on: \
+             journalctl -u nerofs\n",
+        );
+    }
+    if let Some(at) = s.last_repaired_at {
+        let _ = writeln!(out, "  Something was last repaired {} ago.", ago(at, now));
+    }
+}
+
+fn part(code: &str) -> &str {
+    match code {
+        "data" => "Stored data",
+        "s3" => "S3 copy, size and end of objects",
+        "s3_full" => "S3 copy, everything",
+        "file_lists" => "Which data belongs to which file",
+        "journal" => "Journal",
+        "metadata" => "Metadata",
+        "name_index" => "Index of names",
+        // From a newer server.
+        other => other,
+    }
+}
+
+fn ago(at: i64, now: i64) -> String {
+    duration(now.saturating_sub(at).max(0).unsigned_abs())
+}
+
+fn check_text(c: &ScrubCheck, now: i64) -> String {
+    let result = match c.result {
+        Some(ScrubResult::Intact) => "intact",
+        Some(ScrubResult::Damaged) => "DAMAGE FOUND",
+        Some(ScrubResult::Unclear) => {
+            "no damage found, but not everything could be read from the disk itself"
+        }
+        Some(ScrubResult::NotCheckable) => "cannot be checked",
+        Some(ScrubResult::Unknown) => "see the server's log",
+        None => return "not checked yet".to_owned(),
+    };
+    match (c.running, c.started_at, c.completed_at) {
+        (true, Some(began), _) => {
+            let so_far = if c.result == Some(ScrubResult::Damaged) {
+                "DAMAGE FOUND"
+            } else {
+                "nothing found so far"
+            };
+            format!("running for {}, {so_far}", ago(began, now))
+        }
+        (_, _, Some(ended)) if c.result != Some(ScrubResult::NotCheckable) => {
+            format!("{result}, {} ago", ago(ended, now))
+        }
+        _ => result.to_owned(),
+    }
+}
+
+/// Seconds since 1970.
+fn now() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 async fn quota_job(
@@ -1140,8 +1390,9 @@ fn main() -> ExitCode {
 #[allow(clippy::unwrap_used, reason = "a failure is a failed test")]
 mod tests {
     use super::{
-        Action, Bytes, DatasetState, JobAction, LimitsPatch, Parsed, Status, Subject, clean, human,
-        json, needs_somebody, parse, size, status_text,
+        Action, Bytes, DatasetState, JobAction, LimitsPatch, Parsed, Scrub, ScrubActivity,
+        ScrubStart, Status, Subject, clean, human, json, needs_somebody, parse, scrub_text, size,
+        status_text,
     };
 
     fn args(line: &str) -> Parsed {
@@ -1225,13 +1476,84 @@ mod tests {
     }
 
     #[test]
-    fn what_cannot_work_yet_says_why() {
-        for line in [
-            "snapshot create main --name x",
-            "erase main",
-            "scrub",
-            "gc main",
+    fn scrub_commands() {
+        assert_eq!(action("scrub status"), Action::ScrubStatus(None));
+        assert_eq!(
+            action("scrub status main"),
+            Action::ScrubStatus(Some("main".into()))
+        );
+        let start = |s3_full| Action::ScrubStart("main".into(), ScrubStart { s3_full });
+        assert_eq!(action("scrub start main"), start(false));
+        assert_eq!(action("scrub start --s3-full main --yes"), start(true));
+        assert_eq!(action("scrub stop main"), Action::ScrubStop("main".into()));
+        for (line, why) in [
+            ("scrub", "status, start or stop"),
+            ("scrub start", "name of a dataset"),
+            ("scrub findings main", "unknown command: scrub findings"),
+            ("scrub stop main other", "too many words"),
+            ("scrub start main --yes", "--yes belongs to"),
+            ("scrub stop main --s3-full", "--s3-full belongs to"),
+            ("scrub start main --s3-full=1", "takes no value"),
         ] {
+            match args(line) {
+                Parsed::Invalid(m) => assert!(m.contains(why), "{line}: {m}"),
+                other => panic_with(line, &other),
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_says_what_was_found_and_what_cannot_be_known() {
+        let mut s: Scrub = serde_json::from_value(json!({
+            "activity": "running", "resumes_in_seconds": null, "enabled": true, "interval_days": 30,
+            "max_mib_per_second": 32, "contents_checked": false, "s3_bytes": null, "damaged": 0,
+            "damage_incomplete": false, "unclear": 0, "disk_silent": false, "late": false,
+            "last_repaired_at": null,
+            "checks": [
+                {"part": "data", "running": false, "started_at": 100, "completed_at": 100, "result": "not_checkable"},
+                {"part": "journal", "running": false, "started_at": 100, "completed_at": 3700, "result": "intact"},
+                {"part": "metadata", "running": true, "started_at": 7000, "completed_at": null, "result": "unclear"},
+                {"part": "name_index", "running": false, "started_at": null, "completed_at": null, "result": null},
+            ],
+        }))
+        .unwrap();
+        let text = |s: &Scrub| {
+            let mut out = String::new();
+            scrub_text(&mut out, "main", s, 7300);
+            out
+        };
+        let healthy = text(&s);
+        for part in [
+            "Check   running",
+            "every 30 days, at most 32 MiB",
+            "cannot be checked",
+            "intact, 1 h 0 min ago",
+            "running for 5 min, nothing found so far",
+            "not checked yet",
+            "plain files have no checksum",
+        ] {
+            assert!(healthy.contains(part), "{part}: {healthy}");
+        }
+        assert!(!healthy.contains("Problem") && !healthy.contains("Warning"));
+        s.damaged = 2;
+        s.disk_silent = true;
+        s.late = true;
+        s.activity = ScrubActivity::Stopped;
+        s.resumes_in_seconds = Some(7200);
+        let bad = text(&s);
+        for part in [
+            "damaged and not repaired: 2.",
+            "answers no read",
+            "Warning",
+            "goes on in 2 h 0 min",
+        ] {
+            assert!(bad.contains(part), "{part}: {bad}");
+        }
+    }
+
+    #[test]
+    fn what_cannot_work_yet_says_why() {
+        for line in ["snapshot create main --name x", "erase main", "gc main"] {
             assert!(matches!(args(line), Parsed::NotYet(_)), "{line}");
         }
     }

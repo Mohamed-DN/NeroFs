@@ -49,6 +49,7 @@ use prometheus_client::metrics::gauge::ConstGauge;
 
 use crate::alerts::{AlertCode, OpenAlerts};
 use crate::conn::{AcceptedConnection, HandlerFuture, ProtocolHandler};
+use crate::scrub::{ScrubSample, check_name};
 use crate::server::GateStats;
 
 /// Time one connection gets from accept to the end of the reply.
@@ -82,6 +83,8 @@ pub struct DatasetSample {
     pub retired_segments: u64,
     /// Bytes recovery cut from the end of the journal when the dataset was opened.
     pub recovery_truncated_bytes: u64,
+    /// The check of the stored data; `None` if nothing checks it.
+    pub scrub: Option<ScrubSample>,
 }
 
 /// Something with a dataset's health. `sample` runs on the network runtime: it must not block.
@@ -343,7 +346,12 @@ fn sample(
 
 type Field = fn(&DatasetSample) -> u64;
 
-const DATASET_GAUGES: [(&str, &str, Field); 4] = [
+/// A number about the check of the stored data; 0 if nothing checks it.
+fn of_scrub(sample: &DatasetSample, field: fn(&ScrubSample) -> u64) -> u64 {
+    sample.scrub.as_ref().map_or(0, field)
+}
+
+const DATASET_GAUGES: [(&str, &str, Field); 9] = [
     (
         "dataset_refuses_new_files",
         "1 while nothing new can be created, because a new file would replace unknown data",
@@ -364,9 +372,34 @@ const DATASET_GAUGES: [(&str, &str, Field); 4] = [
         "Bytes cut from the end of the journal when the dataset was opened",
         |s| s.recovery_truncated_bytes,
     ),
+    (
+        "dataset_scrub_enabled",
+        "1 while the stored data is checked by itself",
+        |s| of_scrub(s, |c| u64::from(c.health.enabled_since.is_some())),
+    ),
+    (
+        "dataset_scrub_open_damage",
+        "Confirmed damage in the stored data that is not repaired",
+        |s| of_scrub(s, |c| c.health.open_damage),
+    ),
+    (
+        "dataset_scrub_unclear",
+        "Parts of the stored data that could not be judged, because reads failed or differed",
+        |s| of_scrub(s, |c| c.health.unclear),
+    ),
+    (
+        "dataset_scrub_findings_lost",
+        "1 while there is more damage than the list of findings can hold",
+        |s| of_scrub(s, |c| u64::from(c.health.findings_lost)),
+    ),
+    (
+        "dataset_scrub_disk_silent",
+        "1 while the disk of the data directory answers no read of the check",
+        |s| of_scrub(s, |c| u64::from(c.health.disk_silent)),
+    ),
 ];
 
-const DATASET_COUNTERS: [(&str, &str, Field); 3] = [
+const DATASET_COUNTERS: [(&str, &str, Field); 5] = [
     (
         "dataset_read_errors",
         "Reads of file data that the disk answered with an error since the dataset was opened",
@@ -381,6 +414,16 @@ const DATASET_COUNTERS: [(&str, &str, Field); 3] = [
         "dataset_journal_segments_retired",
         "Journal segments retired since the dataset was opened",
         |s| s.retired_segments,
+    ),
+    (
+        "dataset_scrub_read_bytes",
+        "Bytes read to check the stored data since the dataset was opened",
+        |s| of_scrub(s, |c| c.metrics.bytes_scanned),
+    ),
+    (
+        "dataset_scrub_repaired",
+        "Damage repaired since the dataset was opened",
+        |s| of_scrub(s, |c| c.metrics.repaired),
     ),
 ];
 
@@ -458,6 +501,19 @@ fn encode_datasets(
         for (id, s) in open() {
             let value = ConstGauge::new(field(s));
             sample(&mut family, &[("dataset", id.as_str())], &value)?;
+        }
+    }
+    let mut family = encoder.encode_descriptor(
+        "dataset_scrub_last_complete_timestamp_seconds",
+        "When the last complete check of a part of the dataset ended, by the clock of the server",
+        None,
+        MetricType::Gauge,
+    )?;
+    for (id, s) in open() {
+        let passes = s.scrub.iter().flat_map(|c| &c.metrics.last_complete);
+        for (target, at) in passes {
+            let labels = [("dataset", id.as_str()), ("check", check_name(*target))];
+            sample(&mut family, &labels, &ConstGauge::new(at.secs()))?;
         }
     }
     for (name, help, field) in DATASET_COUNTERS {

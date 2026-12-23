@@ -176,6 +176,13 @@ so then nothing answers: alert on that too.
 | `nerofs_dataset_journal_last_lsn`, `nerofs_dataset_journal_durable_lsn` | `dataset` | Last journal record, and the last one known to be on stable storage |
 | `nerofs_dataset_journal_recovery_truncated_bytes` | `dataset` | Bytes cut from the end of the journal at the last start |
 | `nerofs_dataset_read_errors_total` | `dataset` | Reads of file data that a disk answered with an error, since the start |
+| `nerofs_dataset_scrub_enabled` | `dataset` | 1 while the server checks the stored data by itself (`[dataset.scrub]`) |
+| `nerofs_dataset_scrub_open_damage` | `dataset` | Damaged parts that were found and are not repaired ([what to do](OPERATIONS.md), section 5.10). **Alert above 0** |
+| `nerofs_dataset_scrub_findings_lost` | `dataset` | 1 while more is damaged than the server can note. **Alert on 1** |
+| `nerofs_dataset_scrub_disk_silent` | `dataset` | 1 while the disk of `data_dir` answers no read of the check. **Alert on 1** |
+| `nerofs_dataset_scrub_unclear` | `dataset` | Parts that could not be judged, because reads failed or gave different answers |
+| `nerofs_dataset_scrub_last_complete_timestamp_seconds` | `dataset`, `check` | When the last complete check of `data`, `s3`, `s3_full`, `file_lists`, `journal`, `metadata` or `name_index` ended; absent before the first |
+| `nerofs_dataset_scrub_read_bytes_total`, `nerofs_dataset_scrub_repaired_total` | `dataset` | Bytes read by the check and damage repaired, since the start |
 | `nerofs_dataset_checkpoints_total`, `nerofs_dataset_journal_segments_retired_total` | `dataset` | Counters since the start |
 | `nerofs_connections_accepted_total`, `nerofs_connections_served_total` | | Connections of all listeners before and after the network gate and limits |
 | `nerofs_connections_refused_total` | `reason` | `unknown_zone`, `zone_not_allowed`, `not_vouched`, `connection_limit` |
@@ -243,6 +250,23 @@ around the limit does not report again and again. Under systemd the open alerts 
 The directories must be absolute, contain no `..`, and be pairwise separate: none may equal or lie
 inside another directory of the same or another dataset. `serve` opens every dataset before it
 binds a listener (creating the three directories with mode 0700, replaying the journal when the last run did not close) and closes it (journal sync, checkpoint) after the drain on SIGTERM.
+
+#### `[dataset.scrub]` (optional, one in each `[[dataset]]`)
+
+The server reads the stored data again, a little at a time, to find damage while a backup is still good. Without the table
+the defaults apply. The command `nerofs scrub` shows the results (`OPERATIONS.md`, section 5.10).
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `enabled` | boolean | `true` | Check by itself. With `false` only `nerofs scrub start` begins a check |
+| `interval_days` | integer 1-365 | `30` | Everything on the local disks once in this time |
+| `max_mib_per_second` | integer 1-4096 | `32` | Never read faster than this. At 32, 4 TB take about 33 hours |
+| `remote_interval_days` | integer 0-365 | `7` | Only with an S3 store: ask for each object whether it is there, with the right size and end. At least one request for each object. `0` is never |
+| `remote_full_interval_days` | integer 0-365 | `0` | Only with an S3 store: read the objects completely. **The store may charge for it.** `0` is never by itself; `nerofs scrub start DATASET --s3-full` does it once |
+
+With `mode = "native"` the journal, the metadata and the name index are checked, but **not the contents of the files**: a plain file has no
+checksum to compare with. With `mode = "object"` the contents are checked too. Damage is reported. Only the journal and the metadata are
+put right by themselves, where what is known otherwise is enough.
 
 Peers that are IPv4-compatible (`::a.b.c.d`) or NAT64 (`64:ff9b::/96`) addresses are classified as IPv6 and so never match an IPv4 rule (fail closed).
 

@@ -1,7 +1,6 @@
 # Scrub and repair in the server
 
-> Status: **Proposed** (2026-12-23). Nothing here is built. Code facts are from `main` at `ac593a0`; those about reads of file
-> data that fail are from PR 50. Code starts when PR 50, PR 51 and the encryption branch are on `main`.
+> Status: **Step 1 built, with the `scrub_health()` of step 2** (2026-12-23). What differs from the proposal is in section 11. The rest is proposed.
 > This is step E of `WP-3A.2.md` and the scrub part of step 5 of `ALERTS.md`.
 
 ## 1. What an owner should experience
@@ -13,9 +12,9 @@
 
 ## 2. What can be checked today
 
-The server opens every dataset as plain files (native mode). This decides what the first step is worth:
+A dataset has plain files (native mode) unless its configuration says `mode = "object"`. This decides what the first step is worth:
 
-| Part | Native mode, today | Object mode |
+| Part | Native mode, the default | Object mode |
 |---|---|---|
 | Journal, metadata file, name index | Damage is found | The same |
 | Contents of files | **No.** There is no checksum to compare with, and the pass ends as `Unverifiable` | Damage is found by BLAKE3 |
@@ -100,7 +99,7 @@ something was last repaired, and whether the disk does not read (below).
 
 ```text
 nerofs scrub status [DATASET]        what was checked, when, with which result; what is still running
-nerofs scrub start DATASET [--remote-full]   begin a pass now, at the same pace
+nerofs scrub start DATASET [--s3-full]       begin a pass now, at the same pace
 nerofs scrub stop DATASET            stop it; it goes on later from the same place
 nerofs scrub findings DATASET        what is damaged, with the paths of the files, and what to do
 nerofs repair DATASET                try again what was given up, and let repair go on after a stop
@@ -114,7 +113,7 @@ nerofs repair DATASET                try again what was given up, and let repair
 | `POST /v1/datasets/{name}/repair` | A job |
 
 - `start` is no job: the thread of section 4 does the work, so quotas and other changes stay possible for the days a pass can take. `repair` is one.
-- `--remote-full` says how many bytes will be read and that the store may charge for them, and asks. `--yes` answers for a script.
+- `--s3-full` says how many bytes will be read and that the store may charge for them, and asks. `--yes` answers for a script.
 - `repair` after a stop first shows how much is damaged and says to look at the disk. It asks; `--yes` counts, because repair never deletes the last good copy.
 - **Paths:** a finding names inode numbers. Nothing finds a path from an inode today. The command needs one walk over the directory entries for all files of a page. Names are bytes and
   need the encoding that `WP-3A.2.md` section 6 asks for. Paths appear in the answer only, never in the log or an alert.
@@ -144,10 +143,10 @@ Each step is one pull request with its own review.
 
 | Step | Content | Needs |
 |---|---|---|
-| 1 | `[dataset.scrub]`, the thread, `scrub status, start, stop`, metrics, for native mode: journal, metadata, name index | PR 50, PR 51; R3-2 |
-| 2 | `scrub_health()` with the two stored times; then the four alerts, in step 5 of `ALERTS.md` | 1 |
+| 1, built | `[dataset.scrub]`, the thread, `scrub status, start, stop`, metrics. Native mode: journal, metadata, name index. Object mode: also packs, manifests and S3, but it only reports | PR 50, PR 51; R3-2 |
+| 2 | `scrub_health()` with the two stored times (built with step 1); then the four alerts, in step 5 of `ALERTS.md` | 1 |
 | 3 | Native mode: read every file once in an interval, to find sectors the disk can no longer read. A finding with the file and the range | 1 |
-| 4 | Object mode: packs, manifests, S3; repair by itself; `findings` with paths; `repair` | Object mode in the server; M-4, R5-M3, R2-1 |
+| 4 | Object mode: repair by itself, with the setting `repair`; `findings` with paths; `repair` | Object mode in the server; M-4, R5-M3, R2-1 |
 | 5 | Opening a dataset although single manifests are damaged, as a decision of the owner by command, never by itself | 4; R2-3 |
 | 6 | Checksums for quiet native files | Its own plan |
 
@@ -173,3 +172,17 @@ Steps 1 to 3 already help every owner of today. `findings` with paths is built i
 - S3 prices, an example on the page and not a general rate: <https://aws.amazon.com/s3/pricing/>
 - Not measured: what a pass costs the clients, and how long the disks of a home server stay awake because of it.
 - For the owner: decision D1 of WP-2.5b is still provisional.
+
+## 11. What step 1 changed
+
+- **No key `repair` yet.** It would promise something the server does not do. Until step 4 it is an unknown key and refused. Repair of the journal and the
+  metadata, which needs no second copy, happens inside the pass.
+- **Object mode is checked from the start**, because the server can open such datasets since PR 60. Damage is reported and counts in `scrub_health()`.
+- `scrub stop` lasts a day, or until `start` or a restart. A stop without an end would be forgotten.
+- The check does not wait for a quota count or a restore. Both hold the same lock as a step, so a step waits by itself, and the pace is the protection.
+- `scrub_health()` also returns `late_at`, the moment from which `check-late` holds, and `unclear`, the findings without a proof.
+- The two stored times are a new key under the prefix `B` and not a new version of the existing rows, so that older rows stay readable.
+- A disk that answers nothing is recognised by a probe of other packs before a finding is written.
+- **R3-2 was a real defect:** 65,536 findings on a 24 MiB disk with 20 % free ended in "No space left on device", and the dataset stopped. The rows now count in the space
+  that is kept free, and a pass that has no room for its findings waits at its place (`findings_never_fill_the_metadata`).
+- `RolledBack` ends as repaired once a checkpoint covers what the journal brought back.

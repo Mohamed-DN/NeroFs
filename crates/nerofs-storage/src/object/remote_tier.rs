@@ -338,6 +338,20 @@ impl RemoteCatalog {
         Ok(s.packs.keys().copied().collect())
     }
 
+    /// Bytes of the packs that are committed to the store, without the small footer of each object.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn stored_bytes(&self) -> Result<u64> {
+        let s = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "RemoteCatalog lock poisoned"))?;
+        let sizes = s.packs.values().map(|p| p.pack_len);
+        Ok(sizes.fold(0, u64::saturating_add))
+    }
+
     /// Returns clones of all committed [`DrainedPack`] records.
     ///
     /// # Errors

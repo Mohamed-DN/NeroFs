@@ -160,8 +160,8 @@ Notes on the partly built rows:
   For the last acknowledged records, which have no later one, the durable mark is that proof (ADR-0005, amendment). It is synced
   after 50 ms without writes: damage to a batch younger than that, together with a power cut, still looks like a torn tail.
   Whoever can write to the journal directory can remove the mark; the file system rights protect it like the segments.
-- **TM-MC-03:** checksums exist in object mode only. In the served native mode damage by the disk is not
-  detected. There is no scrub.
+- **TM-MC-03:** checksums exist in object mode only. In native mode damage by the disk to the contents
+  of files is not detected. The scrub checks journal, metadata and name index there, and the contents in object mode only.
 - **TM-MP-02:** memory after authentication is bounded per connection, not for the whole server. While a disk hangs a
   connection can hold more than its 16 requests, see the row.
 - **TM-MP-05, TM-XT-04:** the metrics listener is the only HTTP service on the network. It has no login and no TLS, and binds

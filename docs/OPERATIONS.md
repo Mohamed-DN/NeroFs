@@ -348,6 +348,7 @@ sudo nerofs quota set main --group 100 --files 200000
 sudo nerofs quota set main --total --space 2TB
 sudo nerofs quota set main --user 1000 --space none    # remove the limit
 sudo nerofs quota check main        # count again and compare; changes nothing
+sudo nerofs scrub status            # was the stored data checked, and is it intact (section 5.10)
 ```
 
 - **`quota on` and `quota repair` count every file, and everybody who writes to the dataset waits until the count is
@@ -364,7 +365,7 @@ sudo nerofs quota check main        # count again and compare; changes nothing
 
 For scripts, `--output json` prints the answer as JSON, `--yes` skips the question, and the exit status is 0 done,
 1 refused or failed, 2 wrong usage, 3 no server answers or it does not let you in, 4 a problem was found (`status` when a dataset is not writable or has an urgent alert, or the server no longer looks for alerts, `quota check`
-when numbers are wrong).
+when numbers are wrong, `scrub status` when something is damaged or a disk answers no read).
 
 *"no NeroFS server answers"* although the service runs: either the service was not restarted since an upgrade, or
 the configuration comes from an older package and does not have the socket. Add this and restart:
@@ -374,7 +375,7 @@ the configuration comes from an older package and does not have the socket. Add 
 socket = "/run/nerofs/admin.sock"
 ```
 
-Snapshots, secure erase and checking the stored data have no command yet, because the server cannot offer them yet.
+Snapshots and secure erase have no command yet.
 
 ### 5.8 The web console
 
@@ -477,6 +478,38 @@ roles, removing somebody. You sign in apart at each of the two.
 was not you, your password is known: end all sessions, remove the account and invite it again.
 
 To close the door, remove `[public]` and restart the console.
+
+### 5.10 Checking the stored data
+
+Disks lose data silently. The server therefore reads what it stored again, slowly, and everything once in 30 days. It starts by itself, between 10 and
+70 minutes after the server; nothing has to be set up. The settings are in `[dataset.scrub]` (`CONFIGURATION.md`).
+
+```sh
+sudo nerofs scrub status            # what was checked, when, and what was found
+sudo nerofs scrub start main        # check everything now, at the same pace
+sudo nerofs scrub stop main         # stop for a day, for example while a disk is busy
+```
+
+- **In a dataset with plain files (`mode = "native"`, the default) the contents of the files are not checked.** The server has no checksum of them.
+  It checks its own journal, metadata and name index. Your protection for the files is a backup that passed its drill (section 6).
+- `stop` lasts a day, or until `start` or a restart of the server. The check goes on from where it was.
+- `start --s3-full` also reads every object in S3 completely. The command says how much that is and asks, because the store may charge for it.
+- A check never makes the server unable to write: the list of what it found leaves the last room on the metadata disk alone.
+
+**If something is damaged**, `scrub status` says so and its exit status is 4. The log names each part:
+`journalctl -u nerofs --grep 'scrub finding'`.
+
+1. Look at the disk first: `sudo smartctl -a /dev/...`, `journalctl -k`, its cable. One damaged part is often the first of several.
+2. Check that you have a backup that passed its drill, and keep it: `sudo nerofs-backup status`. Do not delete older ones now.
+3. *Metadata*: the dataset becomes read-only when the server cannot trust it. Follow section 5.6, step 4.
+4. *Data* or *S3* (object mode): the damaged chunks belong to one or more files, and reading such a file gives an error. Restore these files from the backup,
+   then delete the damaged ones. The server does not name the files yet.
+5. Run `sudo nerofs scrub start main` again after the repair. A part that is no longer damaged leaves the list.
+
+*Journal* and *name index* need nothing from you: the server writes the data again from what it knows, and `scrub status` says when something was last repaired.
+
+*"the disk of data_dir answers no read"* is about the disk or its cable, not about single files, so no file is reported as damaged. The check goes on when the
+disk answers again.
 
 ## 6. Backup
 
