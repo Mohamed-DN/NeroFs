@@ -12,6 +12,10 @@ if [ "$1" = configure ]; then
         if systemctl is-active --quiet nerofs.service; then
             echo "nerofs: the old version is still running. Without a backup made before this upgrade, make one now with 'nerofs-backup create'; then run 'systemctl restart nerofs'."
         fi
+        # The server learns from the check what it knows of the backups; the next one may be hours away.
+        if systemctl is-active --quiet nerofs-backup-check.timer; then
+            systemctl start --no-block nerofs-backup-check.service || true
+        fi
     fi
     if [ -n "$2" ] && [ -e /etc/nerosmb/smb.conf ]; then
         for file in /usr/lib/nerofs/smb-bridge/*; do

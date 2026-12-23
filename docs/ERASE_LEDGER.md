@@ -103,6 +103,7 @@ inside it are sealed again under `K_d`. "Attributes" below means inode images (r
 | Magic | Structure | Class | Notes |
 |---|---|---|---|
 | `NEROJRNL` | Journal segment | See the record kinds | In clear: frame headers (LSN, kind, length) and the record header with domain id and key epoch (row 3) |
+| `NEROMARK` | Durable mark of the journal | None | Dataset id and one LSN |
 | `NFCE` | Chunk envelope | Erased + Residual (rows 2, 5) | Header: ids, key epoch, salt, stored length |
 | `NFMV` | Metadata value envelope | See the prefixes | Sealed under `K_ds` |
 | `NFDV` | Name, target and xattr envelope | Erased + Residual (row 3) | Name length rounded up to 32 bytes; target and xattr lengths exact |

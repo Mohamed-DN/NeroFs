@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use nerofs_core::config::{Config, LogConfig, LogFormat, MAX_CONFIG_BYTES, Protocol};
 use nerofs_server::{
-    AdminChannel, Alerts, DRAIN_TIMEOUT, HandlerRegistry, MetricsHandler, NfsStack, Server,
-    ServerOptions, check_datasets, harden_process, log_filter, verify_copies,
+    AdminChannel, AlertFiles, Alerts, DRAIN_TIMEOUT, HandlerRegistry, MetricsHandler, NfsStack,
+    Server, ServerOptions, check_datasets, harden_process, log_filter, verify_copies,
 };
 
 /// Exit status for an invalid config or a server that could not start.
@@ -191,8 +191,14 @@ async fn serve_async(config: Config) -> Result<(), String> {
     stack.publish_ports(&server.local_addrs());
     metrics.publish_gate_stats(server.stats());
     // systemd names the directory; started by hand, the list is not kept over a restart.
-    let state_dir = std::env::var_os("STATE_DIRECTORY").and_then(|v| Alerts::state_dir(&v));
-    let alerts = Alerts::start(&config, &stack, state_dir.as_deref())
+    let files = AlertFiles {
+        state_dir: std::env::var_os("STATE_DIRECTORY").and_then(|v| Alerts::state_dir(&v)),
+        // The unit of the package names it, where the units for the backup write it.
+        backup_note: std::env::var_os("NEROFS_BACKUP_NOTE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute()),
+    };
+    let alerts = Alerts::start(&config, &stack, files)
         .inspect_err(|e| tracing::error!(error = %e, "cannot watch for alerts"))
         .ok();
     // Without the thread the metrics and the status say that nobody looks.

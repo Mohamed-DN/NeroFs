@@ -96,6 +96,12 @@ fn workload(j: &mut Journal<SimDir>, dir: &SimDir, m: &mut Model, rng: &mut Seed
                 }
             }
             8 => {
+                // Sometimes the journal is quiet long enough for the mark to be synced.
+                if below(rng, 2) == 0
+                    && let Ok(Some((lsn, handle))) = j.begin_mark_sync()
+                {
+                    let _ = j.finish_mark_sync(lsn, handle.sync_data());
+                }
                 if let Ok(d) = j.sync() {
                     assert_eq!(d, m.written);
                     m.acked = d;
@@ -123,7 +129,11 @@ fn reopen(dir: &SimDir, m: &Model, rng: &mut SeededRng, ctx: &str) -> Journal<Si
         if faulty {
             inject_fault(dir, rng);
         }
-        match Journal::open(dir.clone(), DATASET, options, m.acked) {
+        // The caller knows what it applied, not all that was acknowledged; the durable mark, which
+        // may be behind, must never claim more than what the crash left.
+        let retired = m.checkpoint.get().saturating_sub(1);
+        let applied = Lsn::new(retired + below(rng, m.acked.get() + 1 - retired));
+        match Journal::open(dir.clone(), DATASET, options, applied) {
             Ok((j, _)) => return j,
             Err(e) => {
                 assert!(faulty, "{ctx}: recovery failed without a fault: {e}");

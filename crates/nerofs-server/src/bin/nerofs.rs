@@ -747,7 +747,11 @@ fn dataset_text(out: &mut String, d: &DatasetStatus, now: i64) {
         "dataset-newer-format",
     ];
     for a in d.alerts.iter().filter(|a| !said.contains(&a.code.as_str())) {
-        let word = if is_urgent(a) { "Problem" } else { "Warning" };
+        let word = match a.severity.as_str() {
+            "notice" => "Note",
+            "warning" => "Warning",
+            _ => "Problem",
+        };
         let age = duration(now.saturating_sub(a.since).max(0).unsigned_abs());
         let _ = writeln!(
             out,

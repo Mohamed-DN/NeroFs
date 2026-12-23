@@ -13,6 +13,7 @@ use crate::dir::JournalDir;
 use crate::format::{SegmentHeader, SegmentTag, encode_record};
 use crate::journal::{Journal, segment_name};
 use crate::sim::SimDir;
+use crate::watermark::MARK_NAME;
 
 /// A synced journal with `n` records and its segment names (oldest first).
 fn filled(n: u64) -> (SimDir, Vec<String>) {
@@ -24,8 +25,7 @@ fn filled(n: u64) -> (SimDir, Vec<String>) {
             .unwrap();
     }
     j.sync().unwrap();
-    let mut names: Vec<String> = dir.list().unwrap();
-    names.sort();
+    let names = super::segment_names(&dir);
     (dir, names)
 }
 
@@ -293,7 +293,7 @@ fn bp201_bit_flip_in_acknowledged_record_past_applied_lsn_is_corrupt_not_truncat
         if i == 4 {
             // Sync 1..=3 first so durable_bytes reflects the exact start offset of record 4.
             j.sync().unwrap();
-            let names = dir.list().unwrap();
+            let names = super::segment_names(&dir);
             rec4_offset = dir.durable_bytes(last(&names)).unwrap().unwrap().len();
             assert!(
                 rec4_offset > crate::format::SEGMENT_HEADER_LEN,
@@ -311,10 +311,12 @@ fn bp201_bit_flip_in_acknowledged_record_past_applied_lsn_is_corrupt_not_truncat
     j.sync().unwrap();
     drop(j);
 
-    let names = dir.list().unwrap();
+    let names = super::segment_names(&dir);
     let name = last(&names);
     let orig = dir.durable_bytes(name).unwrap().unwrap();
     // Case A: flip a bit inside record 4's payload (fast-path boundary intact).
+    // Without the durable mark, which would refuse first.
+    dir.remove(MARK_NAME).unwrap();
     let mut flipped_payload = orig.clone();
     flipped_payload[rec4_offset + crate::format::RECORD_HEADER_LEN] ^= 0x01;
     dir.put_durable(name, flipped_payload.clone()).unwrap();
@@ -391,7 +393,7 @@ fn bp201_corrupt_lsn_and_known_durable_regression_are_refused() {
     j.sync().unwrap();
     drop(j);
 
-    let names = dir.list().unwrap();
+    let names = super::segment_names(&dir);
     let name = last(&names);
     let orig = dir.durable_bytes(name).unwrap().unwrap();
     // Flip a bit in record 1's `lsn` field (header + 12..20); record 4 is the witness (kd=3).
@@ -606,7 +608,7 @@ fn damage_in_covered_segments_is_retired_and_reported() {
                 .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Corrupt, "how={how}");
         assert_eq!(
-            dir.list().unwrap().len(),
+            super::segment_names(&dir).len(),
             names.len() - usize::from(how == 4),
             "how={how}: a refusal removes nothing"
         );
@@ -636,7 +638,7 @@ fn covered_damage_is_kept_if_a_later_segment_is_damaged_too() {
     let covered = Lsn::new(first_of(&names[1]) - 1);
     let err = Journal::open_covered(dir.clone(), DATASET, small(), Lsn::ZERO, covered).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Corrupt);
-    assert_eq!(dir.list().unwrap().len(), names.len());
+    assert_eq!(super::segment_names(&dir).len(), names.len());
 }
 
 #[test]
