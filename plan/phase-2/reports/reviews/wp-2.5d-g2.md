@@ -143,10 +143,107 @@ the commit that adds this section. That commit was checked by its author only: f
 | N5 | After a write in doubt, `unused_keys` could miss a key | It reopens the store first |
 | N6 | The rule that an erase is recursive is in ADR-0014 D1, not D6 | Corrected |
 
-Not reviewed or tested yet: the VFS on the real key store file and on OpenBao, and crashes inside
+### Third look
+
+The same reviewer checked `c42e48d` and the merge of `main`, `7bad99f`. Verdict: **approve**, N1 to N6 resolved, nothing of
+either side lost in the merge. Three Minor notes: the errors of `unused_keys` were not all documented (fixed); no test
+with the real key store for a key whose *creation* was in doubt (open, step 9); a caller that polls `unused_keys` without a
+pause slows down writers (to limit when the server offers that call).
+
+## Part B, step 7 (key roll, receipt)
+
+Reviewed: `b0ee74b`, by another independent reviewer, with faults injected at every call of the key holder and random
+faults on the real key store file. Verdict: **changes required**: no Critical, four Important and nine Minor findings. No
+false `Destroyed`, no lost wrapping key and no state without a way out was found.
+
+| # | Finding | Fix |
+|---|---|---|
+| I1 | With a holder that cannot confirm, a failed copy or destruction was never tried again, and the receipt did not say so | An error of the holder is no answer: it is reported, tried again and named (`WrappingKeyNotDestroyed`), and the roll is recorded only after an answer |
+| I2 | A clock that was ahead when the keys were deleted delayed the roll until it caught up | A deletion in the future makes the roll due |
+| I3 | An erase that waited for a confirmation delayed the roll of new ones by up to 24 h | Separate pauses |
+| I4 | The receipt said "no key opens" before `Destroyed`; a cancelled erase had no gap; the interrupted rolls that block a new one were not named; a rebuilt erase showed an invented request time | Text of row 5, `EraseGap::Cancelled`, interrupted rolls named while a roll is due, own wording for rebuilt erases |
+| M1 | After a commit in doubt the wrapping key was rolled twice | The store is reopened before anything is read from it |
+| M2, M3 | Times were taken before the holder's work: too early in the receipt, and too short a pause | Taken after it |
+| M4 | A restart hid that no copy of the key store had been saved | The server saves one at the next call and names the gap until then |
+| M5 | A failed seal or deletion gave no time for the next try | After one minute |
+| M6 | Error texts of the copy hook went into the receipt | Errors are no longer recorded |
+| M7 | The copy hook runs under locks, undocumented | Documented |
+| M8 | `EraseJob::next_action` was a second, unused schedule | Removed |
+| M9 | Missing tests | Added |
+
+Checks of the fixes by the author, in a cloud container and not on the lab VM: `cargo test --workspace` 1059 passed, 0 failed,
+1 ignored. 29 mutants of the reworked code by
+hand: 27 killed. One survivor was an equivalent condition, which is gone. The other asks whether *any* instead of *all*
+domains of an erase are destroyed; after a roll the key store gives the same answer for all of them.
+`crates/nerofs-server/tests/erase.rs` runs an erase on real files with the real key store: a full copy from before the
+erase opens the data until the roll and not after it.
+
+Not reviewed or tested yet: OpenBao, and crashes inside
 `set_directory_domain` and `delete_unused_key`. They belong to step 9 of the brief.
 
 The merge of `main` = `79eba71` (damage fixes) needed no change by hand: `keep_part` there already uses the newest key of the
 file's own domain. Checked by the author in a cloud container: 1060 passed, 0 failed, 1 ignored. The reviewer has also
 looked at `c42e48d` and `7bad99f` and approved them; the one open remark, incomplete error documentation of
 `unused_keys`, is fixed with step 7.
+
+### Second look at step 7
+
+The same reviewer checked `54c786a`. Verdict: **changes required**: no Critical, one Important and four Minor findings, 12 of the
+first 13 resolved. All five are fixed in the commit that adds this section.
+
+| # | Finding | Fix |
+|---|---|---|
+| N1 | With a holder that cannot confirm, the answer to an old roll stood in for one that never came: after a restore of key store and holder together, or a confirmation that failed half way | The key store says whether an answer is missing (`destruction_pending`), also after a restart. The holder is asked and the receipt names it until then |
+| N2 | A saved copy of the key store lacks domains created later, and the dataset does not open with it | A new domain makes the copy count as missing, so the next call saves one |
+| N3 | The receipt called for the administrator although the next roll could still work alone | Only when a roll is refused, or when one has passed the interrupted ones |
+| N4 | With a holder that cannot confirm, one confirmation was not always enough | An interrupted epoch that the holder does not have is forgotten after the next roll |
+| N5 | A failing copy was tried twice in a call and also blamed on another erase | Once, for the erase that needs it |
+
+Checks by the author, in a cloud container and not on the lab VM: `cargo test --workspace` 1086 passed, 0 failed,
+1 ignored, with `main` = `79eba71` merged in. 12 mutants of these fixes by hand, all killed.
+
+### Third look at step 7
+
+The same reviewer checked `745d9d1`. Verdict: **approve**, N1 to N5 resolved. Two Minor findings, fixed in the commit that adds this
+section and checked by the author only (six mutants, all killed): a dataset that runs from the copy that a roll saved now has
+the old epoch destroyed and gets a new copy although no erase waits, and a new erase names an interrupted roll that an earlier
+one has already passed.
+
+## Crash matrix of the first four transitions
+
+**Not reviewed yet.** `erase_crash_matrix` lets the process die at a random access to the journal, the metadata engine, the
+packs, the key store or its holder while an erase is requested, sealed, loses its keys, or has its wrapping key rolled. Every
+other run dies again while it opens. The key store is simulated here. By the author, in a cloud container and not on the lab VM:
+5000 seeds for each transition in a release build without a failure (200 in the normal test run). Mutants that log the
+deletion before it happens, that do not make a request or a step durable, or that always claim `Destroyed` are killed by it;
+a deletion without the checkpoint before it is only caught by its own unit test, because recovery copes with that
+as well. `cargo test --workspace`: 1089 passed, 0 failed, 1 ignored.
+
+### Crash matrix and `2d15fb9`: independent look at `db5a2a4`
+
+Verdict: approved, with no Critical or Important finding and four Minor ones. The fixes are checked by their author only.
+
+| # | Finding | Fix |
+|---|---|---|
+| M1 | The matrix took each step in a call of its own. Production takes them all in one, and a deletion moved before the seal there went unnoticed | `erase_crash_matrix_in_one_call`: one call, then up to three more crashes while the dataset opens, the erase goes on and an administrator confirms the key store |
+| M2 | The matrix did not check where its crashes landed: without any crash in the key store it still passed | Each kind of access must be the last one in at least 2 % of the runs. Survivors are also looked up by name |
+| M3 | A key store that cannot be reopened was not reported when no erase waits | It is reported for the last rolled erase |
+| M4 | The simulated key store was stricter or looser than the real one in three rules | Aligned |
+
+Mutants for these: no report (M3), deletion before the seal (M1), no crash in the key store (M2). All killed.
+
+### A real OpenBao server
+
+`erase_key_holder_destroy_confirmed`, run by `scripts/openbao-lab.sh` with OpenBao 2.7.4 on PostgreSQL, not reviewed yet. A
+database trigger makes the server fail between the two writes of a key deletion.
+
+- The server answers 400 to the deletion and 404 for the key from then on, while the bytes of the key are still stored.
+- The erase stays at `KeysDeleted`, also after a restart and a second failure. That second try replaces the stored bytes.
+- When the server works again, both entries go, and only then does the receipt say `Destroyed`. The old copy of the dataset does not open.
+- `encrypt` with a missing key creates it if the token may. `wrap` now looks the key up first, and the policy in the script
+  refuses the creation (403).
+
+A mutant that takes the 404 as proof is killed by the live test, and one without the lookup by the mock test.
+
+Checks by the author, in a cloud container and not on the lab VM, with the quotas (`b942b07`) and the backup tool (`2c5dec0`)
+merged in: `cargo test --workspace` 1171 passed, 0 failed, 3 ignored; both matrices with 1000 seeds in a release build.

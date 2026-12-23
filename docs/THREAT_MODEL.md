@@ -348,6 +348,20 @@ Notes on the partly built rows:
 | TM-DS-03 | A7, A3 | none/X5 | Journal volume full or failed backend | M | H | See TM-MC-02, TM-PA-03; journal on its own volume (deployment doc) | `fault_journal_full` | Explicit failure instead of data loss |
 | TM-DS-04 | A7 | X2 | Algorithmic complexity (casefold lookups, huge directories, deep trees); DittoFS scans directory children on SMB case-insensitive miss (`file_modify.go:109-147`) | M | M | Casefold secondary index (ARCH §3 META); bounded rename-cycle checks; depth limit | `perf_big_dir_lookup` | Index rebuild cost on upgrade |
 
+### 4.16 Sync interface for the iPhone app (ADR-0018; designed, nothing implemented)
+
+| ID | Asset | Attacker | Attack | L | I | Mitigation | Test | Residual |
+|---|---|---|---|---|---|---|---|---|
+| TM-SY-01 | A1, A5 | X2 | Photographs or overhears the pairing code and pairs its own device | L | H | One use, five minutes, only while a local root command waits; the operator compares six digits on both screens (D2) | `sec_sync_pair_once` | An operator who confirms without comparing |
+| TM-SY-02 | A1 | X2 | Pretends to be the server | M | H | The key of the server comes with the QR code and is pinned (D2, D3) | `sec_sync_wrong_server` | None known while the server's key is safe |
+| TM-SY-03 | A1 | X3 | Uses a lost or removed device | M | H | Device list checked at every request; removal closes connections (D3) | `sec_sync_revoked_open_connection` | Files already on the phone, see TM-CX-04 |
+| TM-SY-04 | A1 | X3 | Learns names or contents outside its rights through the change list or a guessed id | M | H | Authenticated ids; every item needs a path from the root that the user may walk now; moved folders and folders with new rights are walked again (D4, D5); the trash is private to the user (D10) | `sec_sync_feed_rights` | Counters show that something changed |
+| TM-SY-05 | A1, A3 | none | A restored backup hands out old versions and anchors for new contents; the phone overwrites silently | M | H | A new epoch at every restore, contained in ids, versions and anchors (D6) | `sync_restore_epoch` | A copy of the disks made outside NeroFS's tools keeps the epoch |
+| TM-SY-06 | A1 | none | A lost answer makes the phone repeat a change | H | M | Result kept in the same transaction as the change (D9) | `sync_repeat_after_kill` | After seven days, at worst a second copy |
+| TM-SY-09 | A1, A3 | none | A crash makes the server use version numbers and LSNs again that a phone has already seen | M | H | The interface answers from durable state only (D6, D7) | `sync_kill_after_unsynced_write` | Storage that lies about a sync |
+| TM-SY-07 | A7 | X3 | Fills the disk with staged files, or holds connections | M | M | Quotas and limits for each device, expiry (D1, D8) | `sec_sync_limits` | Quotas must be merged first |
+| TM-SY-08 | A7 | X2 | Malformed HTTP, JSON or TLS from a device that is not paired | M | H | Without a known key only the pairing request exists, and only during a pairing; fuzzed decoders (D1, D2) | fuzz targets, `sec_sync_unpaired_silent` | Bugs in the TLS library |
+
 ## 5. DittoFS lessons carried into this model
 
 | Lesson | Evidence | Where handled |

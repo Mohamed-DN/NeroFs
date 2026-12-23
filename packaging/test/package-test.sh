@@ -243,8 +243,12 @@ step "restore after losing the dataset"
 refused "is not empty" nerofs-backup restore --from "$crashed"
 mv /var/lib/nerofs "$work/lost"
 nerofs-backup restore --from "$crashed"
+keys=/var/lib/nerofs/metadata/main/nfs-handle-keys
+[ ! -e "$keys" ] || die "the restore brought back the handle keys"
 start_service
 wait_ready
+[ -s "$keys" ] || die "the server made no new handle keys"
+! cmp -s "$keys" "$work/lost/metadata/main/nfs-handle-keys" || die "the handle keys did not change"
 same_tree second
 ok "the restored tree is identical, contents and attributes"
 systemctl stop nerofs
@@ -257,7 +261,14 @@ ok "an older backup brings back the older tree"
 
 step "damaged backups"
 cp -a "$backup" "$work/damaged"
-printf X | dd of="$work/damaged/main.data.tar" bs=1 seek=1000000 conv=notrunc status=none
+# Changes one byte whatever it was: the data is random, so a fixed byte could already be there.
+python3 -c '
+import sys
+with open(sys.argv[1], "r+b") as f:
+    f.seek(1_000_000)
+    byte = f.read(1)[0]
+    f.seek(1_000_000)
+    f.write(bytes([byte ^ 0xFF]))' "$work/damaged/main.data.tar"
 refused "does not match its checksum" nerofs-backup verify --from "$work/damaged"
 rm "$work/damaged/main.metadata.tar"
 refused "damaged backup" nerofs-backup restore --from "$work/damaged"

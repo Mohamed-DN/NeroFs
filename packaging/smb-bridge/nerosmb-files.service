@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# Gives the folder "files" of the dataset, which is what clients see, a mount point of its own.
+# An NFS client of the dataset can put a link in place of the folder, and Samba would follow it to any
+# file it can read. It cannot replace a mount point.
+
+[Unit]
+Description=Shared folder of the NeroFS SMB bridge
+Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/SMB_BRIDGE.md
+BindsTo=var-lib-nerosmb-share.mount
+After=var-lib-nerosmb-share.mount
+AssertPathIsMountPoint=/var/lib/nerosmb/share
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Only "nerofs-smb-bridge start" creates the folder. If it is missing later, this fails: an empty folder in
+# its place would look as if the files were lost.
+# --no-canonicalize leaves the path to the kernel, which refuses links on this mount (nosymfollow).
+ExecStart=/usr/bin/mount --no-canonicalize --bind /var/lib/nerosmb/share/files /var/lib/nerosmb/files
+# Lazy: with a program still inside, the next start would otherwise mount a second time on top.
+ExecStop=/usr/bin/umount --lazy /var/lib/nerosmb/files

@@ -502,7 +502,7 @@ impl FlatKeyStore {
     }
 
     /// Whether an epoch before the current one is not confirmed destroyed.
-    fn has_outstanding_epoch(&self) -> bool {
+    pub(crate) fn has_outstanding_epoch(&self) -> bool {
         !self.state.retired.is_empty() || self.passed_interrupted().next().is_some()
     }
 
@@ -677,11 +677,44 @@ impl FlatKeyStore {
     ///   the store must be reopened. A failure to destroy old epochs is not an error here; see
     ///   [`RollOutcome::destruction`].
     pub fn roll_wek(&mut self, holder: &dyn KeyHolder, rng: &mut dyn Rng) -> Result<RollOutcome> {
-        self.check_usable()?;
+        let (old_epoch, new_epoch) = self.replace_wek(holder, rng)?;
+        // The roll stands whatever happens here, so a failure is part of the outcome.
+        let destruction = self.destroy_retired_weks(holder);
+        Ok(RollOutcome {
+            old_epoch,
+            new_epoch,
+            rewrapped_keys: 1 + self.state.domains.len(),
+            erased_domains: Vec::new(),
+            all_destroyed: !self.has_outstanding_epoch(),
+            destruction,
+        })
+    }
+
+    /// Whether [`MAX_INTERRUPTED_ROLLS`] is reached, so that a roll is refused until
+    /// [`Self::destroy_interrupted_weks`] was called.
+    #[must_use]
+    pub fn refuses_rolls(&self, holder: &dyn KeyHolder) -> bool {
         // Without a holder that confirms, no call could ever bring the number down again.
-        if holder.capabilities().can_confirm_destroy
+        holder.capabilities().can_confirm_destroy
             && self.state.interrupted.len() >= MAX_INTERRUPTED_ROLLS
-        {
+    }
+
+    /// The first half of [`Self::roll_wek`]: every key moves to a new epoch, and the old one is retired
+    /// but not destroyed. Returns the old and the new epoch.
+    ///
+    /// Until [`Self::destroy_retired_weks`], older copies of this store still work, so this is the time
+    /// to save a new one ([`Self::encode_snapshot`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::roll_wek`].
+    pub fn replace_wek(
+        &mut self,
+        holder: &dyn KeyHolder,
+        rng: &mut dyn Rng,
+    ) -> Result<(WekEpoch, WekEpoch)> {
+        self.check_usable()?;
+        if self.refuses_rolls(holder) {
             return Err(Error::new(
                 ErrorKind::NotPermitted,
                 format!(
@@ -743,20 +776,9 @@ impl FlatKeyStore {
         next.current_epoch = new_epoch;
         next.interrupted.remove(&new_epoch);
         next.retired.insert(old_epoch);
-        let rewrapped_keys = 1 + next.domains.len();
+        // Only after this may the old epoch go, with any left over from earlier interrupted rolls.
         self.commit(next)?;
-
-        // 5. Only now may the old epoch go, with any left over from earlier interrupted rolls. The
-        // roll stands whatever happens here, so a failure is part of the outcome.
-        let destruction = self.destroy_retired_weks(holder);
-        Ok(RollOutcome {
-            old_epoch,
-            new_epoch,
-            rewrapped_keys,
-            erased_domains: Vec::new(),
-            all_destroyed: !self.has_outstanding_epoch(),
-            destruction,
-        })
+        Ok((old_epoch, new_epoch))
     }
 
     /// The state with every key wrapped under `new_epoch`.
@@ -847,7 +869,11 @@ impl FlatKeyStore {
         for epoch in self.passed_interrupted() {
             // Absent means that nobody uses it. Asking for its destruction removes what an attempt that
             // failed half way may have left.
-            let answer = match holder.wek_exists(self.state.dataset_id, epoch) {
+            let exists = holder.wek_exists(self.state.dataset_id, epoch);
+            // A holder that cannot confirm says no more than that. The epoch of the store before the
+            // last roll stays retired, so nothing is reported as destroyed because of this.
+            let absent = matches!(exists, Ok(false)) && !can_confirm;
+            let answer = match exists {
                 Ok(true) => Ok(DestroyReceipt {
                     confirmed: false,
                     holder_kind: holder.capabilities().kind.to_owned(),
@@ -859,7 +885,7 @@ impl FlatKeyStore {
             };
             match answer {
                 Ok(receipt) => {
-                    if receipt.confirmed && can_confirm {
+                    if absent || (receipt.confirmed && can_confirm) {
                         next.interrupted.remove(&epoch);
                     }
                     outcomes.push(RetiredWekOutcome { epoch, receipt });
@@ -1703,6 +1729,31 @@ mod tests {
             store.interrupted_epochs(),
             &BTreeSet::from([WekEpoch::new(3)])
         );
+    }
+
+    /// One confirmation is enough: the number that it keeps ends with the next roll.
+    #[test]
+    fn a_holder_that_cannot_confirm_forgets_an_absent_epoch() {
+        let dir = private_tempdir();
+        let holder = FaultyHolder {
+            cannot_confirm: true,
+            ..FaultyHolder::default()
+        };
+        let mut rng = SeededRng::new(427);
+        let mut store = store_with_two_domains(dir.path(), &holder, &mut rng);
+        store.delete_domain_keys(&[DOM_A], Lsn::new(9), 77).unwrap();
+        crash_in_roll(&mut store, &holder, &mut rng);
+        store.roll_wek(&holder, &mut rng).unwrap();
+        // Its key is still there, so it needs a decision.
+        assert_eq!(store.interrupted_epochs().len(), 1);
+        store.destroy_interrupted_weks(&holder).unwrap();
+        assert!(store.interrupted_epochs().is_empty());
+        crash_in_roll(&mut store, &holder, &mut rng);
+        store.destroy_interrupted_weks(&holder).unwrap();
+        assert_eq!(store.interrupted_epochs().len(), 1);
+        store.roll_wek(&holder, &mut rng).unwrap();
+        assert!(store.interrupted_epochs().is_empty());
+        assert_eq!(store.domain_key_status(DOM_A), DomainKeyStatus::KeysDeleted);
     }
 
     #[test]

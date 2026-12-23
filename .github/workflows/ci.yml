@@ -155,6 +155,18 @@ jobs:
           bash scripts/run-tests.sh 2 --release -p nerofs-storage --features s3 --test s3_lab --locked -- \
             --ignored --nocapture --skip s3_lab_child_uploader
 
+  openbao:
+    # WP-2.5d criterion 6: an erase whose key deletion fails half way inside a real OpenBao server.
+    name: openbao (live server)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: bash scripts/openbao-lab.sh
+
   fuzz:
     # G5 smoke run of every target that `cargo fuzz list` knows, so a new target joins by itself.
     # Longer runs: nightly.yml, and the lab VM (WP-1.6c).

@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# When nftables.service is started while the bridge runs, it throws away the bridge's rules, and systemd
+# tells nerosmb-firewall.service only about restarts and reloads. This loads them again.
+[Unit]
+Description=Load the firewall rules of the NeroFS SMB bridge again
+Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/SMB_BRIDGE.md
+After=nftables.service
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/systemctl --quiet is-active nerosmb-firewall.service
+ExecStart=/usr/bin/systemctl reload nerosmb-firewall.service
+
+[Install]
+WantedBy=nftables.service

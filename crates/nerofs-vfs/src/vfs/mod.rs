@@ -45,6 +45,7 @@ mod admit;
 mod applier;
 mod apply;
 mod erase;
+mod erase_keys;
 mod ext;
 mod gc;
 mod ops;
@@ -75,6 +76,7 @@ use nerofs_storage::object::gc::GcTracker;
 pub use erase::{
     DomainInfo, EraseCapability, EraseFailure, EraseOptions, EraseProgress, KeyStoreHandle,
 };
+pub use erase_keys::{EraseGap, EraseReceipt};
 pub use ext::{
     MAX_XATTR_COUNT_PER_INODE, PreallocPolicy, SetXattrFlags, SpecialFileKind, XattrBridge,
 };
@@ -150,6 +152,10 @@ pub struct VfsOptions {
     pub crypto: Option<Arc<DatasetCrypto>>,
     /// The key store that [`Self::crypto`] was built from. Needed for erase domains (`WP-2.5d`).
     pub key_store: Option<KeyStoreHandle>,
+    /// How long an erase may wait for others, so that they share one roll of the wrapping key; at most
+    /// 24 h (`Q2-05`). Until the roll, older copies of the key store can open the erased keys, so the
+    /// default is not to wait.
+    pub key_roll_window: Duration,
     /// Retain journal segments until they are drained to the remote tier (`WP-2.2a`).
     pub retain_journal_until_drained: bool,
     /// Allow creating character and block device nodes via `mknod` (root only, `PC-64`).
@@ -192,6 +198,7 @@ impl Default for VfsOptions {
             root_mode: 0o755,
             crypto: None,
             key_store: None,
+            key_roll_window: Duration::ZERO,
             accept_restored_backup: false,
             retain_journal_until_drained: false,
             allow_device_nodes: false,
@@ -553,7 +560,7 @@ struct Inner<E, D: JournalDir, S> {
     /// monotonically and GC never races drain.
     drain_lock: Mutex<()>,
     /// Serializes the steps of erase jobs (`WP-2.5d`); taken before the mutation lock.
-    erase_lock: Mutex<()>,
+    erase_lock: Mutex<erase_keys::HolderRetry>,
     /// In-memory monotonic grace-period tracker (`T-O6`, `WP-2.2b`). Resets conservatively on
     /// dataset reopen.
     gc_tracker: Mutex<GcTracker>,
