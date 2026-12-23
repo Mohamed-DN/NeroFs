@@ -49,6 +49,8 @@ erased directory itself in snapshots of its parent (ADR-0014 D9 row 13).
 | `Q` | Quota usage and limits | Residual (row 1) | Per dataset, uid and gid: totals of bytes and inodes, under `K_ds`; the uid or gid itself is in the key, in clear |
 | `P` | Protocol state | Not defined yet | Reserved (Phase 3/5); names must be under `K_d` (ADR-0014 D6) |
 | `U` | Dedup index | Not defined yet | Reserved (Phase 5); layout is `domain_id`, keyed tag |
+| `J` | State that nothing else can rebuild | Not defined yet | Reserved (3A.4); names, paths and persons must be under `K_d` |
+| `Y` | Indexes that a scan can rebuild | Not defined yet | Reserved (3A.4); names and links must be under `K_d` |
 
 ## VFS journal record kinds
 
