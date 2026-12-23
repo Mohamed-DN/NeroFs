@@ -37,8 +37,10 @@ mod wp24c;
 mod wp25a;
 mod wp25a_limits;
 mod wp25d;
+mod wp25d_crash;
 mod wp25d_domains;
 mod wp25d_erase;
+mod wp25d_roll;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -25,14 +25,13 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_journal::{Journal, Record as JournalRecord};
 use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
-use nerofs_metadata::erase::{
-    DEFAULT_ERASE_DELAY_NS, EraseAction, EraseJob, EraseState, MAX_ERASE_DOMAINS,
-};
+use nerofs_metadata::erase::{DEFAULT_ERASE_DELAY_NS, EraseJob, EraseState, MAX_ERASE_DOMAINS};
 use nerofs_metadata::schema::{
     DomainKind, DomainRecord, DomainState, FileType, FormatRecord, INCOMPAT_ERASE_DOMAINS,
     InodeRecord, carved_key, checkpoint_key, decode_carved_lsn, decode_data_lsn,
 };
 
+use super::erase_keys::{HolderRetry, retry_at};
 use super::ops::{bump, corrupt, dir_inode, touch_dir};
 use super::overlay::{
     Kv, effect_kvs, find_entry_of, get_domain, get_domain_root, get_domains, get_erase_job,
@@ -66,7 +65,7 @@ impl KeyStoreHandle {
 
     /// [`Self::lock`] for a change of the store, which it refuses after a write in doubt until it was
     /// opened again.
-    fn lock_for_change(&self) -> Result<MutexGuard<'_, dyn DomainKeyStore + 'static>> {
+    pub(super) fn lock_for_change(&self) -> Result<MutexGuard<'_, dyn DomainKeyStore + 'static>> {
         let mut store = self.lock()?;
         if store.needs_reopen() {
             store.reopen()?;
@@ -151,12 +150,27 @@ pub struct EraseFailure {
 /// What one call of [`Vfs::advance_erases`] did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EraseProgress {
-    /// The jobs that moved, in their new state.
+    /// The jobs that took a step, as they are now.
     pub moved: Vec<EraseJob>,
-    /// The jobs that could not take a step that is due.
+    /// The jobs that could not take a step that is due. If the key store could not be copied after a roll,
+    /// or keeps an old epoch that no job waits for, the last rolled job stands for it.
     pub failed: Vec<EraseFailure>,
     /// When the next step is due, in nanoseconds since the Unix epoch, if one is planned.
     pub next_at_ns: Option<u64>,
+}
+
+impl EraseProgress {
+    pub(super) fn wake_at(&mut self, at_ns: u64) {
+        self.next_at_ns = self.next_at_ns.into_iter().chain([at_ns]).min();
+    }
+
+    pub(super) fn fail(&mut self, id: Lsn, error: &Error) {
+        self.failed.push(EraseFailure {
+            id,
+            kind: error.kind(),
+            message: error.message().to_owned(),
+        });
+    }
 }
 
 /// `root` and every domain nested in it that is not sealed yet, by the domain table.
@@ -496,7 +510,7 @@ where
     S: DataStore + 'static,
 {
     /// The keys, for a dataset that can have erase domains.
-    fn domain_keys(&self) -> Result<(&DatasetCrypto, &KeyStoreHandle)> {
+    pub(super) fn domain_keys(&self) -> Result<(&DatasetCrypto, &KeyStoreHandle)> {
         match (&self.inner.crypto, &self.inner.options.key_store) {
             (Some(crypto), Some(store)) if self.inner.data.uses_carve_cursor() => {
                 Ok((crypto, store))
@@ -603,7 +617,7 @@ where
     }
 
     /// The wall clock in nanoseconds since the Unix epoch.
-    fn now_ns(&self) -> u64 {
+    pub(super) fn now_ns(&self) -> u64 {
         u64::try_from(self.inner.clock.now().as_unix_nanos()).unwrap_or(0)
     }
 
@@ -696,7 +710,7 @@ where
     }
 
     /// Serializes everything that changes the key store.
-    fn lock_erases(&self) -> Result<MutexGuard<'_, ()>> {
+    pub(super) fn lock_erases(&self) -> Result<MutexGuard<'_, HolderRetry>> {
         self.inner.erase_lock.lock().map_err(|_| poisoned("erase"))
     }
 
@@ -706,7 +720,8 @@ where
     ///
     /// # Errors
     ///
-    /// `Unsupported` as for [`Self::set_directory_domain`]; engine errors.
+    /// `Unsupported` as for [`Self::set_directory_domain`]; engine errors; errors of the key store and its
+    /// key holder, because a store in doubt after a failed write is opened again first.
     pub fn unused_keys(&self) -> Result<Vec<DomainId>> {
         let (_, store) = self.domain_keys()?;
         let _one_at_a_time = self.lock_erases()?;
@@ -751,40 +766,44 @@ where
     /// `Unsupported` as for [`Self::set_directory_domain`]; `ReadOnly`; whatever made the dataset fail.
     pub fn advance_erases(&self) -> Result<EraseProgress> {
         self.domain_keys()?;
-        let _one_at_a_time = self.lock_erases()?;
+        let mut retry = self.lock_erases()?;
         self.inner.failures.check_mutable()?;
+        self.take_due_steps(&mut retry)
+    }
+
+    pub(super) fn take_due_steps(&self, retry: &mut HolderRetry) -> Result<EraseProgress> {
         let mut progress = EraseProgress::default();
-        for mut job in self.list_erases()? {
-            let before = job.state;
+        let before = self.list_erases()?;
+        let mut jobs = before.clone();
+        for job in &mut jobs {
             loop {
-                let step = match job.next_action(self.now_ns(), 0, false) {
-                    EraseAction::Seal => self.seal_erase(job.id),
-                    EraseAction::DeleteKeys => self.delete_keys(&job).map(Some),
-                    EraseAction::WaitUntil(at) => {
-                        let next = progress.next_at_ns.map_or(at, |next| next.min(at));
-                        progress.next_at_ns = Some(next);
+                let step = match job.state {
+                    EraseState::Requested if self.now_ns() < job.not_before_ns => {
+                        progress.wake_at(job.not_before_ns);
                         break;
                     }
-                    // Not wired yet: a job whose keys are deleted stays where it is.
+                    EraseState::Requested => self.seal_erase(job.id),
+                    EraseState::Sealed => self.delete_keys(job).map(Some),
                     _ => break,
                 };
                 match step {
-                    Ok(Some(next)) => job = next,
+                    Ok(Some(next)) => *job = next,
                     Ok(None) => break,
                     Err(e) => {
                         self.inner.failures.check_mutable()?;
-                        progress.failed.push(EraseFailure {
-                            id: job.id,
-                            kind: e.kind(),
-                            message: e.message().to_owned(),
-                        });
+                        progress.fail(job.id, &e);
+                        progress.wake_at(retry_at(self.now_ns()));
                         break;
                     }
                 }
             }
-            if job.state != before {
-                progress.moved.push(job);
-            }
+        }
+        // Last, so that one roll serves all of them.
+        self.destroy_old_keys(&mut jobs, retry, &mut progress)?;
+        let moved = jobs.into_iter().zip(&before);
+        progress.moved = moved.filter(|(a, b)| a != *b).map(|(a, _)| a).collect();
+        for job in &progress.moved {
+            tracing::info!(erase = %job.id, domain = %job.root, state = ?job.state, "erase advanced");
         }
         Ok(progress)
     }
@@ -803,17 +822,21 @@ where
             .lock_for_change()?
             .delete_domain_keys(&job.domains, job.seal_lsn, self.now_ns())?;
         crypto.erase_domain_keys(&job.domains)?;
-        let job = {
+        self.log_erase_step(job.keys_deleted(self.now_ns())?)
+    }
+
+    /// Logs `job`, a step after the seal, and makes it durable.
+    pub(super) fn log_erase_step(&self, job: EraseJob) -> Result<EraseJob> {
+        {
             let lock = self.begin()?;
-            let step = self.with_view(|v| {
-                let job = job.keys_deleted(self.now_ns())?;
-                let rows = rows_after(v, &job, Some(crypto))?;
-                Ok(EraseStep { job, rows })
-            })?;
-            let job = step.job.clone();
+            let crypto = self.inner.crypto.as_deref();
+            let rows = self.with_view(|v| rows_after(v, &job, crypto))?;
+            let step = EraseStep {
+                job: job.clone(),
+                rows,
+            };
             self.log(&lock, Record::EraseProgress(step))?;
-            job
-        };
+        }
         self.make_durable()?;
         Ok(job)
     }

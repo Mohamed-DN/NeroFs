@@ -33,6 +33,37 @@ pub const DEFAULT_ERASE_DELAY_NS: u64 = 24 * 60 * 60 * 1_000_000_000;
 pub const MAX_ROLL_WINDOW_NS: u64 = 24 * 60 * 60 * 1_000_000_000;
 /// Version of the residual table (ADR-0014 D9) that receipts written by this binary refer to.
 pub const RESIDUAL_TABLE_VERSION: u8 = 1;
+
+/// What an erase never removes, as receipts of the given version state it (ADR-0014 D9).
+///
+/// # Errors
+///
+/// [`ErrorKind::UnsupportedFormat`] for a version that this binary does not know.
+pub fn residual_table(version: u8) -> Result<&'static str> {
+    match version {
+        RESIDUAL_TABLE_VERSION => Ok(RESIDUALS_1),
+        _ => Err(Error::new(
+            ErrorKind::UnsupportedFormat,
+            "the receipt refers to a residual table that this version does not know",
+        )),
+    }
+}
+
+const RESIDUALS_1: &str = "\
+1. Metadata remnants and backups: sizes, times, modes, owners, link counts and ACLs.
+2. Local and remote tiers: number, length and place of the encrypted chunks, domain id, key epoch, object times.
+3. Metadata: the shape of the tree, and name lengths rounded up to 32 bytes.
+4. Parent directory: the name of the erased directory itself.
+5. Flash, old object versions, locked objects, backups: the encrypted bytes, which no key opens once the state is Destroyed.
+6. Clients: caches, offline files and copies that users made, in plain.
+7. Server: process memory, swap, hibernation images and core dumps may hold plain data and keys.
+8. Page cache of the operating system: encrypted data only.
+9. Logs, traces and records that were exported before the erase.
+10. Key holder: its own backups and its deletion delay. That it destroys what it confirms is assumed.
+11. Replicas: none exist in this version.
+12. Before the erase, physical space figures could hint at equal content inside the domain.
+";
+
 /// Longest key holder kind in a receipt, in bytes.
 pub const MAX_HOLDER_KIND_LEN: usize = 64;
 /// Longest key holder detail in a receipt, in bytes.
@@ -186,25 +217,6 @@ impl EraseState {
             _ => Err(corrupt("unknown erase state")),
         }
     }
-}
-
-/// What the caller has to do next for a job. See [`EraseJob::next_action`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EraseAction {
-    /// Nothing before this time (nanoseconds since the Unix epoch).
-    WaitUntil(u64),
-    /// Check holds again, then log the `ERASE` record.
-    Seal,
-    /// Checkpoint past the seal, then delete the domain keys.
-    DeleteKeys,
-    /// Roll the wrapping key.
-    RollKeys,
-    /// Ask the key holder again for the confirmations that are still missing.
-    ConfirmDestroy,
-    /// Remove rows and chunks.
-    Purge,
-    /// Nothing is left to do.
-    Finished,
 }
 
 /// One erase: its progress and, in the end, its receipt.
@@ -365,6 +377,9 @@ impl EraseJob {
 
     /// Records the roll from `old_wek` to `new_wek` and the holder's answer.
     ///
+    /// A key that came back with an old key store and was deleted again needs a later roll, which
+    /// replaces the first one here.
+    ///
     /// `confirmed` must mean that **every** domain of the job is destroyed according to the key store,
     /// not that one destroy receipt was positive.
     ///
@@ -373,8 +388,8 @@ impl EraseJob {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidArgument`] in any other state than [`EraseState::KeysDeleted`], after an
-    /// earlier roll, for epochs that do not increase, or for an empty `holder_kind`.
+    /// [`ErrorKind::InvalidArgument`] in any other state than [`EraseState::KeysDeleted`], for
+    /// epochs that do not increase, also over an earlier roll, or for an empty `holder_kind`.
     pub fn rolled(
         &self,
         now_ns: u64,
@@ -388,10 +403,7 @@ impl EraseJob {
             EraseState::KeysDeleted,
             "the wrapping key is rolled only after the keys are deleted",
         )?;
-        if self.new_wek != NO_WEK {
-            return Err(invalid("this erase was already served by a roll"));
-        }
-        if new_wek == NO_WEK {
+        if new_wek <= self.new_wek {
             return Err(invalid("a roll has a new wrapping epoch"));
         }
         let mut next = self.clone();
@@ -490,50 +502,6 @@ impl EraseJob {
         ]
         .into_iter()
         .any(|next| next.is_ok_and(|next| next == *self))
-    }
-
-    /// What to do next at `now_ns`.
-    ///
-    /// `roll_window_ns` is how long key rolls may be batched; it is capped at
-    /// [`MAX_ROLL_WINDOW_NS`]. `holder_can_confirm` is the key holder's capability: without it the
-    /// job ends after the roll and the purge, still in [`EraseState::KeysDeleted`].
-    ///
-    /// A due roll comes before the purge. If the roll fails, the caller may purge first: that needs
-    /// no key holder.
-    #[must_use]
-    pub fn next_action(
-        &self,
-        now_ns: u64,
-        roll_window_ns: u64,
-        holder_can_confirm: bool,
-    ) -> EraseAction {
-        match self.state {
-            EraseState::Requested if now_ns < self.not_before_ns => {
-                EraseAction::WaitUntil(self.not_before_ns)
-            }
-            EraseState::Requested => EraseAction::Seal,
-            EraseState::Cancelled => EraseAction::Finished,
-            EraseState::Sealed => EraseAction::DeleteKeys,
-            EraseState::KeysDeleted => {
-                let rolled = self.new_wek != NO_WEK;
-                let roll_due = self
-                    .keys_deleted_at_ns
-                    .saturating_add(roll_window_ns.min(MAX_ROLL_WINDOW_NS));
-                if !rolled && now_ns >= roll_due {
-                    EraseAction::RollKeys
-                } else if self.purged_at_ns == 0 {
-                    EraseAction::Purge
-                } else if !rolled {
-                    EraseAction::WaitUntil(roll_due)
-                } else if holder_can_confirm {
-                    EraseAction::ConfirmDestroy
-                } else {
-                    EraseAction::Finished
-                }
-            }
-            EraseState::Destroyed if self.purged_at_ns == 0 => EraseAction::Purge,
-            EraseState::Destroyed => EraseAction::Finished,
-        }
     }
 
     /// Encodes the job (all integers big-endian).
@@ -771,6 +739,7 @@ mod tests {
     const NESTED: DomainId = DomainId::from_bytes([0x10; 16]);
     const W1: WekEpoch = WekEpoch::new(1);
     const W2: WekEpoch = WekEpoch::new(2);
+    const W3: WekEpoch = WekEpoch::new(3);
 
     fn requested() -> EraseJob {
         EraseJob::request(Lsn::new(50), ROOT, 1_000, 100).unwrap()
@@ -910,7 +879,6 @@ mod tests {
         assert_eq!((job.requested_at_ns, job.sealed_at_ns), (900, 5_000));
         // The containing domain, although the nested one has the lower id.
         assert_eq!((job.root, job.domains[0]), (ROOT, NESTED));
-        assert_eq!(job.next_action(0, 0, true), EraseAction::DeleteKeys);
         assert_eq!(kind(job.cancel(5_001)), ErrorKind::InvalidArgument);
         for domains in [vec![], vec![NESTED]] {
             assert_eq!(
@@ -950,10 +918,6 @@ mod tests {
         assert_eq!(
             kind(cancelled.seal(Lsn::new(60), 2_000, vec![ROOT])),
             ErrorKind::InvalidArgument
-        );
-        assert_eq!(
-            cancelled.next_action(u64::MAX, 0, true),
-            EraseAction::Finished
         );
     }
 
@@ -1084,62 +1048,37 @@ mod tests {
     }
 
     #[test]
-    fn actions_with_a_confirming_holder() {
-        let job = requested();
-        assert_eq!(
-            job.next_action(1_099, 0, true),
-            EraseAction::WaitUntil(1_100)
-        );
-        assert_eq!(job.next_action(1_100, 0, true), EraseAction::Seal);
-        assert_eq!(sealed().next_action(0, 0, true), EraseAction::DeleteKeys);
-
-        let job = deleted();
-        assert_eq!(job.next_action(1_200, 0, true), EraseAction::RollKeys);
-        // Inside the batching window the purge can already run.
-        assert_eq!(job.next_action(1_249, 50, true), EraseAction::Purge);
-        assert_eq!(job.next_action(1_250, 50, true), EraseAction::RollKeys);
-        let purged = job.purged(1_210).unwrap();
-        assert_eq!(
-            purged.next_action(1_249, 50, true),
-            EraseAction::WaitUntil(1_250)
-        );
-        // A configured window above the limit is cut to the limit.
-        assert_eq!(
-            purged.next_action(1_250, u64::MAX, true),
-            EraseAction::WaitUntil(1_200 + MAX_ROLL_WINDOW_NS)
-        );
-
-        let waiting = purged.rolled(1_300, W1, W2, false, "k", "timeout").unwrap();
-        assert_eq!(
-            waiting.next_action(1_300, 0, true),
-            EraseAction::ConfirmDestroy
-        );
+    fn a_later_confirmation_keeps_the_epochs_of_the_roll() {
+        let waiting = deleted().rolled(1_300, W1, W2, false, "k", "timeout");
+        let waiting = waiting.unwrap();
+        assert_eq!(waiting.destroyed_at_ns, 0);
         let done = waiting.confirm_destroyed(1_400, "gone").unwrap();
-        // Other erases may have rolled further; the receipt keeps its own epochs.
         assert_eq!((done.old_wek, done.new_wek), (W1, W2));
         assert_eq!(done.state, EraseState::Destroyed);
         assert_eq!(done.destroyed_at_ns, 1_400);
-        assert_eq!(done.next_action(1_400, 0, true), EraseAction::Finished);
-        // One roll per job, and a confirmation only after it and only once.
+        // A confirmation comes only after a roll and only once.
         for refused in [
-            waiting.rolled(1_400, W2, WekEpoch::new(3), true, "k", "gone"),
             deleted().confirm_destroyed(1_400, "gone"),
             done.confirm_destroyed(1_500, "gone"),
+            done.rolled(1_500, W2, W3, true, "k", "gone"),
         ] {
             assert_eq!(kind(refused), ErrorKind::InvalidArgument);
         }
     }
 
+    /// A key that came back with an old key store and was deleted again needs another roll.
     #[test]
-    fn a_holder_that_cannot_confirm_caps_the_receipt() {
-        let rolled = deleted()
-            .rolled(1_300, W1, W2, false, "local-sealed-file", "unconfirmed")
-            .unwrap();
-        assert_eq!(rolled.next_action(1_300, 0, false), EraseAction::Purge);
-        let end = rolled.purged(1_400).unwrap();
-        assert_eq!(end.next_action(u64::MAX, 0, false), EraseAction::Finished);
-        assert_eq!(end.state, EraseState::KeysDeleted);
-        assert_eq!(end.destroyed_at_ns, 0);
+    fn a_job_can_be_rolled_again_but_only_further() {
+        let first = deleted().rolled(1_300, W1, W2, false, "k", "timeout");
+        let first = first.unwrap();
+        let second = first.rolled(1_400, W2, W3, true, "k", "gone").unwrap();
+        assert_eq!((second.old_wek, second.new_wek), (W2, W3));
+        assert_eq!(second.state, EraseState::Destroyed);
+        assert!(second.is_step_after(&first));
+        assert_eq!(
+            kind(first.rolled(1_400, W1, W2, true, "k", "gone")),
+            ErrorKind::InvalidArgument
+        );
     }
 
     #[test]
