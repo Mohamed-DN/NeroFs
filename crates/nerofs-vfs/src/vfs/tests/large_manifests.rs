@@ -88,7 +88,18 @@ fn medium_fs() -> Option<(MutexGuard<'static, ()>, std::ffi::OsString)> {
         let note = "SKIPPED: set NEROFS_VFS_MEDIUM_FS_DIR to a file system of 512 MiB";
         writeln!(std::io::stderr(), "{note}").unwrap();
     }
-    Some((TURN.lock().unwrap_or_else(PoisonError::into_inner), dir?))
+    let dir = dir?;
+    // On a larger one, such as the disk below a mount that is gone, they would fill that.
+    let mut df = std::process::Command::new("df");
+    let df = df.args(["-k", "--output=size"]).arg(&dir).output().unwrap();
+    let text = String::from_utf8(df.stdout).unwrap();
+    let kib: u64 = text.lines().last().unwrap().trim().parse().unwrap();
+    assert!(
+        kib <= 1 << 20,
+        "{} has {kib} KiB, not 512 MiB",
+        dir.display()
+    );
+    Some((TURN.lock().unwrap_or_else(PoisonError::into_inner), dir))
 }
 
 /// Files whose chunk lists look as many separate small writes would leave them.
