@@ -385,6 +385,8 @@ async fn what_the_server_says_is_text_and_every_page_is_closed() {
                 && !policy.contains("unsafe")
         );
         assert_eq!(r["x-content-type-options"], "nosniff");
+        // With `no-referrer` a browser sends `Origin: null`, and no form would ever be accepted.
+        assert_eq!(r["referrer-policy"], "same-origin");
         assert_eq!(
             r["cache-control"] == "no-store",
             !path.starts_with("/assets")
