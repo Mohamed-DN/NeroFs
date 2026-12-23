@@ -539,11 +539,17 @@ impl PackBackend for SimObject {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LocatedChunk {
     pack_id: u64,
     offset: u64,
     length: u32,
+}
+
+/// Where a lookup found a chunk: in memory, or in a sealed pack.
+enum Found {
+    Pending(Vec<u8>),
+    Sealed(LocatedChunk),
 }
 
 /// Summary of one sealed local `NFPK` pack exposed to GC and compaction (`WP-2.2b`).
@@ -665,6 +671,24 @@ impl<B: PackBackend> LocalTier<B> {
             .map_err(|_| Error::new(ErrorKind::Io, "LocalTier lock poisoned"))
     }
 
+    /// Makes every later pack id greater than `pack_id`.
+    ///
+    /// Local and remote packs share one id space. After local packs are lost, ids derived from the
+    /// surviving files alone would reuse those of remote packs, and a drain would skip the new
+    /// packs as already uploaded (`INV-5`).
+    ///
+    /// # Errors
+    ///
+    /// `NoSpace` if the id space is exhausted; lock poison errors.
+    pub fn reserve_pack_ids_through(&self, pack_id: u64) -> Result<()> {
+        let next = pack_id
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::NoSpace, "pack id space exhausted"))?;
+        let mut st = self.lock()?;
+        st.next_pack_id = st.next_pack_id.max(next);
+        Ok(())
+    }
+
     /// Room on the host file system under the packs; see [`PackBackend::host_room`].
     ///
     /// # Errors
@@ -683,24 +707,6 @@ impl<B: PackBackend> LocalTier<B> {
     /// As [`Self::stage_chunk`], except `NoSpace` for the configured limit.
     pub fn stage_acknowledged_chunk(&self, envelope: Vec<u8>) -> Result<ChunkAddress> {
         self.stage(envelope, u64::MAX)
-    }
-
-    /// Makes every later pack id greater than `pack_id`.
-    ///
-    /// Local and remote packs share one id space. After local packs are lost, ids derived from the
-    /// surviving files alone would reuse those of remote packs, and a drain would skip the new
-    /// packs as already uploaded (`INV-5`).
-    ///
-    /// # Errors
-    ///
-    /// `NoSpace` if the id space is exhausted; lock poison errors.
-    pub fn reserve_pack_ids_through(&self, pack_id: u64) -> Result<()> {
-        let next = pack_id
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::NoSpace, "pack id space exhausted"))?;
-        let mut st = self.lock()?;
-        st.next_pack_id = st.next_pack_id.max(next);
-        Ok(())
     }
 
     /// Stages one `NFCE` envelope into the pending pack buffer, enforcing `max_bytes`.
@@ -859,24 +865,48 @@ impl<B: PackBackend> LocalTier<B> {
     ///
     /// `Corrupt` if present locally but truncated, missing its pack, or failing BLAKE3 check.
     pub fn get_chunk_if_present(&self, address: ChunkAddress) -> Result<Option<Vec<u8>>> {
-        let loc = {
-            let st = self.lock()?;
-            if let Some(env) = st.pending.get(&address) {
-                let got = chunk_address(env);
-                if !ct_eq(got.as_bytes(), address.as_bytes()) {
-                    return Err(Error::new(
-                        ErrorKind::Corrupt,
-                        "pending chunk envelope digest mismatch (INV-6)",
-                    ));
-                }
-                return Ok(Some(env.clone()));
-            }
-            let Some(&loc) = st.chunks.get(&address) else {
+        let mut failed: Option<(LocatedChunk, Error)> = None;
+        loop {
+            let Some(loc) = self.locate(address, failed.take())? else {
                 return Ok(None);
             };
-            loc
+            match loc {
+                Found::Pending(env) => return Ok(Some(env)),
+                // The pack is read without the lock, so compaction may move the chunk and remove
+                // the pack meanwhile. Only a failure at a place the index still names is damage.
+                Found::Sealed(loc) => match self.read_located(loc, address) {
+                    Ok(env) => return Ok(Some(env)),
+                    Err(e) => failed = Some((loc, e)),
+                },
+            }
+        }
+    }
+
+    /// Looks `address` up. If the index still names the place where the last read failed, that
+    /// failure is returned.
+    fn locate(
+        &self,
+        address: ChunkAddress,
+        failed: Option<(LocatedChunk, Error)>,
+    ) -> Result<Option<Found>> {
+        let st = self.lock()?;
+        if let Some(env) = st.pending.get(&address) {
+            let got = chunk_address(env);
+            if !ct_eq(got.as_bytes(), address.as_bytes()) {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "pending chunk envelope digest mismatch (INV-6)",
+                ));
+            }
+            return Ok(Some(Found::Pending(env.clone())));
+        }
+        let Some(&loc) = st.chunks.get(&address) else {
+            return Ok(None);
         };
-        self.read_located(loc, address).map(Some)
+        match failed {
+            Some((at, e)) if at == loc => Err(e),
+            _ => Ok(Some(Found::Sealed(loc))),
+        }
     }
 
     /// Reads one sealed envelope and verifies `BLAKE3(envelope) == address` (`INV-6`).
@@ -1343,6 +1373,69 @@ mod tests {
         backend.crash(SimObjectCrashMode::PowerLoss).unwrap();
         assert_eq!(backend.list_packs().unwrap(), vec![2]);
         assert_eq!(backend.read_pack(2).unwrap(), b"synced-data");
+    }
+
+    /// Runs `hook` once, just before a pack is read.
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    #[derive(Clone, Default)]
+    struct Hooked {
+        inner: SimObject,
+        hook: std::sync::Arc<Mutex<Option<Hook>>>,
+    }
+
+    impl PackBackend for Hooked {
+        fn list_packs(&self) -> Result<Vec<u64>> {
+            self.inner.list_packs()
+        }
+        fn write_pack(&self, pack_id: u64, bytes: &[u8]) -> Result<()> {
+            self.inner.write_pack(pack_id, bytes)
+        }
+        fn read_pack(&self, pack_id: u64) -> Result<Vec<u8>> {
+            self.inner.read_pack(pack_id)
+        }
+        fn read_pack_range(&self, pack_id: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
+            let hook = self.hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            self.inner.read_pack_range(pack_id, offset, len)
+        }
+        fn remove_pack(&self, pack_id: u64) -> Result<()> {
+            self.inner.remove_pack(pack_id)
+        }
+        fn sync_pack(&self, pack_id: u64) -> Result<()> {
+            self.inner.sync_pack(pack_id)
+        }
+        fn sync_dir(&self) -> Result<()> {
+            self.inner.sync_dir()
+        }
+    }
+
+    #[test]
+    fn read_follows_a_chunk_that_compaction_moves() {
+        let backend = Hooked::default();
+        let tier = LocalTier::open(backend.clone(), DS, 64 << 10, 1024).unwrap();
+        let tier = std::sync::Arc::new(tier);
+        let a = tier.stage_chunk(vec![0x11; 400]).unwrap();
+        tier.stage_chunk(vec![0x22; 400]).unwrap();
+        tier.sync().unwrap();
+        let old = tier.pack_ids().unwrap();
+        let mover = std::sync::Arc::clone(&tier);
+        let packs = old.clone();
+        *backend.hook.lock().unwrap() = Some(Box::new(move || {
+            let live = BTreeSet::from([a]);
+            mover.stage_compacted_pack(&packs, &live).unwrap().unwrap();
+            mover.remove_packs(&packs).unwrap();
+        }));
+        assert_eq!(tier.get_chunk(a).unwrap(), vec![0x11; 400]);
+        assert!(backend.hook.lock().unwrap().is_none());
+        assert_ne!(tier.pack_ids().unwrap(), old);
+
+        // Real damage is still reported, and only once per place.
+        let pack = tier.pack_ids().unwrap()[0];
+        backend.inner.remove_pack(pack).unwrap();
+        assert_eq!(tier.get_chunk(a).unwrap_err().kind(), ErrorKind::Corrupt);
     }
 
     #[test]

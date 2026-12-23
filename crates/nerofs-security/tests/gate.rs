@@ -196,6 +196,7 @@ impl Fabric for Liar {
         ZoneInfo {
             name: Arc::from("unknown"),
             trusted: true,
+            identity: nerofs_security::Identity::Claimed,
         }
     }
 }

@@ -63,7 +63,7 @@ Open points on M1 scope (found while breaking it down):
 | ID | What is needed | Blocks |
 |---|---|---|
 | B-OWN-01 | `NeroFS_Architecture_and_Vision.pdf` (status §3.1) | Possible revision of Phase 0 decisions; Phase 0 exit |
-| B-OWN-02 | NeroNet interface docs and repository (§3.2) | Phase 4; I-08, I-16 (NeroNet source), I-28; `NERONET_INTEGRATION.md` §5 |
+| B-OWN-02 | NeroNet interface docs and repository (§3.2): received 2026-12-22, identity built | Phase 4; I-08, I-16 (NeroNet source), I-28; `NERONET_INTEGRATION.md` §5 |
 | B-OWN-03 | License direction: open source / open-core / source-available (§3.3, D7) | First public code commit, accepting contributions, `THIRD_PARTY_NOTICES.md` policy |
 | B-OWN-04 | Lab authorization: which Proxmox VM(s), storage, network (§3.4) | B-M1-28, B-M1-23 (dm-flakey part), B-M1-29 deployment, spike S-02, A8 |
 | B-OWN-05 | Hardware inventory of the Lenovo servers: CPU, RAM, disks, NICs (§3.5) | B-M1-28 and `BENCHMARK_STRATEGY.md` plan |

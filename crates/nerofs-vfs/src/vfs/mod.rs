@@ -49,7 +49,10 @@ mod overlay;
 mod perm;
 mod profile;
 mod quota;
+mod read;
 mod recovery;
+mod restore;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 
@@ -64,6 +67,7 @@ use nerofs_core::time::{Clock, MonoInstant, Timestamp};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_journal::{GroupCommit, JournalOptions, RecoveryReport};
+use nerofs_metadata::cow::SnapshotSet;
 use nerofs_metadata::engine::MetadataEngine;
 use nerofs_metadata::schema::InodeRecord;
 use nerofs_storage::object::gc::GcTracker;
@@ -84,8 +88,13 @@ pub use nerofs_metadata::schema::{
     XattrNamespace, fold_name_key, is_smb_representable, smb_map_private_use,
     smb_unmap_private_use, validate_utf16_name,
 };
+pub use nerofs_metadata::snapshot::{
+    HoldMode, SnapshotOrigin, SnapshotRecord, SnapshotRoot, SnapshotState,
+};
 pub use profile::{CasefoldCollision, ProfilePreflightReport};
 pub use quota::{QuotaMismatch, QuotaStatus};
+pub use restore::{RestoreError, RestoreOptions, RestoreReport};
+pub use snapshot::{MAX_LIVE_SNAPSHOTS, SnapshotSpaceReport, SnapshotVerifyReport, SnapshotView};
 
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataSpace, DataStore};
@@ -102,6 +111,8 @@ pub const ID_BLOCK: u64 = 1024;
 /// The reservation limit written by INIT: no id is reserved yet, so the first create appends
 /// an ALLOC (ids start at 2, the root is 1).
 pub const INIT_LIMIT: u64 = 2;
+/// Bits of the stored change counter; the reported value has the restore epoch above them.
+pub(crate) const CHANGE_BITS: u32 = 48;
 
 /// How the applier runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,7 +377,9 @@ pub struct Attr {
 }
 
 impl Attr {
-    fn new(ino: InodeId, r: &InodeRecord) -> Self {
+    /// The reported change value holds the restore epoch above [`CHANGE_BITS`]: a restore rolls the
+    /// stored counter back, and a client must not see an old value again with other content.
+    fn new(ino: InodeId, r: &InodeRecord, restore_epoch: u32) -> Self {
         Self {
             ino,
             file_type: r.file_type,
@@ -376,7 +389,7 @@ impl Attr {
             size: r.size,
             nlink: r.nlink,
             generation: r.generation,
-            change: r.change,
+            change: (u64::from(restore_epoch) << CHANGE_BITS) | r.change,
             parent: r.parent,
             atime: r.atime,
             mtime: r.mtime,
@@ -503,6 +516,12 @@ struct ApplierState {
     bytes_since_checkpoint: u64,
     /// Monotonic time of the last checkpoint.
     last_checkpoint: MonoInstant,
+    /// The snapshots stored in the engine (`WP-2.5c`).
+    snapshots: SnapshotSet,
+    /// Cleanup of a deleted snapshot was committed lazily and may still be lost.
+    cleanup_uncommitted: bool,
+    /// With these snapshots every row that is left to clean up is too large for the room there is.
+    cleanup_waits: Option<SnapshotSet>,
 }
 
 /// Wake-up and stop signals of the applier thread.
@@ -536,6 +555,8 @@ struct Inner<E, D: JournalDir, S> {
     profile: AtomicU8,
     /// Quota accounting is on (`INCOMPAT_QUOTA`, `WP-2.5a`); changes under the mutation lock.
     quota: AtomicBool,
+    /// The applier's [`ApplierState::snapshots`], for admission: it cannot wait for the applier.
+    snapshots: RwLock<SnapshotSet>,
     /// Space admission (OQ-5).
     space: Mutex<admit::SpaceBudget>,
     /// Schema v2 cryptographic context (`None` for unencrypted datasets, `WP-2.1b`).
@@ -545,6 +566,9 @@ struct Inner<E, D: JournalDir, S> {
     overlay: RwLock<Overlay>,
     /// Mirror of the overlay's pending bytes, read without the overlay lock.
     pending_bytes: AtomicU64,
+    /// How often this dataset was restored from a snapshot (`WP-2.5c` §7.1). A restore closes the
+    /// dataset, so the value never changes while it is open.
+    restore_epoch: u32,
     /// Boot counter of this open: the engine key `E` after the bump of this open (R-MB3-14).
     boot: u64,
     /// LSN of the last appended record.
@@ -598,6 +622,15 @@ where
 {
     fn lock_applier(&self) -> Result<MutexGuard<'_, ApplierState>> {
         self.applier.lock().map_err(|_| poisoned("applier"))
+    }
+
+    /// Records the snapshots that a commit left in the engine.
+    fn set_snapshots(&self, st: &mut ApplierState, set: SnapshotSet) -> Result<()> {
+        if st.snapshots != set {
+            *self.snapshots.write().map_err(|_| poisoned("snapshots"))? = set.clone();
+            st.snapshots = set;
+        }
+        Ok(())
     }
 
     fn lock_control(&self) -> Result<MutexGuard<'_, Control>> {

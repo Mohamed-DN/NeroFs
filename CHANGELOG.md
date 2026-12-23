@@ -431,3 +431,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   days. Each user finds only their own, in the share `NAME-deleted`; the oldest go earlier when the disk is nearly
   full. New commands `keep-deleted DAYS|off` and `empty-deleted NAME`. On by default, also after an upgrade once
   `install` and `start` are run again. Tags of deleted files are not kept.
+- 2026-12-22 — NeroNet identity (`nerofs-server`, `nerofs-security`, `nerofs-nfs`, `nerofs-core`): with the new
+  `[neronet]` table, the NeroNet node on the host says which person a connecting device stands for, and that
+  person's configured uid, gid and groups replace whatever the client claims. Unknown, unassigned and
+  forwarding devices are refused, and so is everybody while the node does not answer. Open connections end when
+  their device is removed. The zone's listeners accept from the tunnel's interface only (Linux). Off by default.

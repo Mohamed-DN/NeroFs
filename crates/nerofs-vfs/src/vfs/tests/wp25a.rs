@@ -17,6 +17,7 @@ use nerofs_core::durability::Durability;
 use nerofs_core::id::{InodeId, Lsn};
 use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_journal::dir::JournalDir;
+use nerofs_metadata::cow::{CowTxn, SnapshotSet};
 use nerofs_metadata::engine::{Commit, MetadataEngine, ReadTxn, WriteTxn};
 use nerofs_metadata::mem::MemEngine;
 use nerofs_metadata::schema::{
@@ -187,7 +188,7 @@ impl Shadow {
                     None => self.usage.remove(&subject),
                 };
             }
-            let mut w = self.engine.write().unwrap();
+            let mut w = CowTxn::new(self.engine.write().unwrap(), SnapshotSet::default());
             apply_engine(&mut w, &p.record, crypto).unwrap();
             w.commit(Commit::Lazy).unwrap();
             self.seen = p.lsn;
@@ -439,7 +440,7 @@ fn stored_rows_round_trip_and_differences_are_reported() {
         v.create(&root(), ROOT, b"f", 0o644).unwrap();
         let shadow = Shadow::new(&v, crypto.clone());
         let put = |kvs: &[super::super::overlay::Kv]| {
-            let mut w = shadow.engine.write().unwrap();
+            let mut w = CowTxn::new(shadow.engine.write().unwrap(), SnapshotSet::default());
             apply_kvs(&mut w, kvs).unwrap();
             w.commit(Commit::Lazy).unwrap();
         };
