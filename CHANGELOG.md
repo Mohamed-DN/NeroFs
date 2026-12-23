@@ -599,3 +599,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   the room on the three disks, the state of the backups and the shares.
 - 2026-12-23 — Web console on a public name (`nerofs-console`, `[public]` in `console.toml`): a second door for a Cloudflare tunnel, off
   unless asked for. From outside nobody can invite, change roles or remove somebody.
+- 2026-12-23 — Alerts through NeroNet (`nerofs-server`, `nerofs-api`): `sudo nerofs alerts neronet on` sends the list of what needs the
+  owner to the NeroNet node on the same machine, at each change and once a minute. Off until somebody turns it on. Names do not
+  leave the server; the command shows which made-up id stands for which dataset.

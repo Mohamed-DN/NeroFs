@@ -3,6 +3,8 @@
 > Status: **identity and removal implemented** (2026-12-22, `[neronet]` in `CONFIGURATION.md`); discovery, automount,
 > path and trust level are not. The interface is NeroNet's whois socket, `docs/WHOIS.md` in
 > <https://github.com/Mohamed-DN/neronet-proxy>, protocol version 1. NeroNet's CI runs both programs together.
+> The alerts of `nerofs status` can go to NeroNet's administrators through a second socket of the node, off until somebody turns it on:
+> `sudo nerofs alerts neronet on` (`OPERATIONS.md`, `plan/phase-3/ALERTS.md` section 5).
 
 ## 1. Principles
 

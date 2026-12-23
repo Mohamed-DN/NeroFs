@@ -7,7 +7,7 @@
 //! One thread looks at the state every [`TICK`] and keeps the list of open [`Alert`]s. It never waits
 //! for a disk: questions about free space, and the file that remembers the list over a restart, are
 //! left to threads of their own, one at a time for each. Nothing in the data path waits for this
-//! module, and nothing leaves the server from here.
+//! module, and nothing leaves the server from here; `alerts_neronet` sends the list if the owner wants it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -43,6 +43,8 @@ const MANY_ERRORS: u64 = 10;
 const UNASKED: Duration = Duration::from_secs(3600);
 /// How long a look waits for the disks to say how much is free. One that hangs is not asked again.
 const SPACE_WAIT: Duration = Duration::from_millis(100);
+/// After this long the list counts as whole, even if a disk has never answered.
+const SETTLE: Duration = Duration::from_secs(60);
 /// How long the start and the stop of the thread wait for the state file.
 const FILE_WAIT: Duration = Duration::from_secs(1);
 /// Largest state file that is read.
@@ -66,7 +68,7 @@ const GIB: u64 = 1 << 30;
 /// How much an alert matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Severity {
-    /// Good to know. Never sent to a phone.
+    /// Good to know. Whoever delivers it must not ring for it.
     Notice,
     /// Becomes urgent if nobody acts.
     Warning,
@@ -537,7 +539,7 @@ fn load(path: &Path) -> Vec<Stored> {
 }
 
 /// The first `most` bytes of a regular file.
-fn read_small(path: &Path, most: u64) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_small(path: &Path, most: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -556,7 +558,7 @@ fn read_small(path: &Path, most: u64) -> std::io::Result<Vec<u8>> {
 }
 
 /// Replaces the state file.
-fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut dirs = std::fs::DirBuilder::new();
     dirs.recursive(true);
     let mut options = std::fs::OpenOptions::new();
@@ -582,7 +584,7 @@ fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Seconds since 1970; 0 for anything before.
-fn unix_time(t: SystemTime) -> i64 {
+pub(crate) fn unix_time(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
@@ -675,6 +677,8 @@ struct Dir {
     last: Option<Space>,
     /// How many answers were errors, and whether the last one was.
     errors: (u64, bool),
+    /// It has said something, whatever it was.
+    answered: bool,
 }
 
 impl Dir {
@@ -711,6 +715,7 @@ impl Dir {
         if let Some(answer) = answer {
             self.errors = (self.errors.0 + u64::from(answer.is_err()), answer.is_err());
             self.last = answer.ok().flatten();
+            self.answered = true;
         }
     }
 }
@@ -818,6 +823,8 @@ struct Look {
     facts: Arc<[Facts]>,
     /// By the wall clock; 0 before the first look.
     at: i64,
+    /// Not everything has been asked yet: what an earlier run knew may be missing.
+    early: bool,
 }
 
 /// What a look learned about a dataset besides its alerts, for whoever shows it.
@@ -861,6 +868,13 @@ impl OpenAlerts {
         self.look().at
     }
 
+    /// Both of the above, from the same look, for whoever tells others what is over. The time is 0 until
+    /// everything was asked once.
+    pub(crate) fn look_at(&self) -> (Arc<[Alert]>, i64) {
+        let look = self.look();
+        (look.alerts, if look.early { 0 } else { look.at })
+    }
+
     fn look(&self) -> Look {
         self.0
             .lock()
@@ -875,14 +889,15 @@ impl OpenAlerts {
 
     #[cfg(test)]
     pub(crate) fn set(&self, alerts: Vec<Alert>, at: i64) {
-        self.publish(alerts, Vec::new(), at);
+        self.publish(alerts, Vec::new(), at, false);
     }
 
-    fn publish(&self, alerts: Vec<Alert>, facts: Vec<Facts>, at: i64) {
+    fn publish(&self, alerts: Vec<Alert>, facts: Vec<Facts>, at: i64, early: bool) {
         let look = Look {
             alerts: alerts.into(),
             facts: facts.into(),
             at,
+            early,
         };
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = look;
     }
@@ -1026,6 +1041,15 @@ impl Watcher {
         self.backups = backups;
     }
 
+    /// Whether something was not asked yet. A disk that does not answer is waited for only so long.
+    fn early(&self, now: Duration) -> bool {
+        let mut dirs = self.datasets.iter().flat_map(|d| &d.dirs);
+        now < SETTLE
+            && (self.earlier.running.is_some()
+                || self.backups == Backups::NotYet
+                || dirs.any(|d| !d.answered))
+    }
+
     fn publish(&self, now: Duration, wall: i64) {
         let ids: HashMap<_, _> = self.datasets.iter().map(|d| (&d.name, d.id)).collect();
         let full = |dataset: &Arc<str>| {
@@ -1068,7 +1092,8 @@ impl Watcher {
                 _ => None,
             },
         });
-        self.open.publish(alerts, facts.collect(), wall);
+        self.open
+            .publish(alerts, facts.collect(), wall, self.early(now));
     }
 
     fn save(&mut self, now: Duration) {
@@ -1170,6 +1195,7 @@ impl Alerts {
                                 question: Aside::new(),
                                 last: None,
                                 errors: (0, false),
+                                answered: false,
                             })
                             .into()
                     }),
@@ -1727,6 +1753,7 @@ mod tests {
             question: Aside::new(),
             last: None,
             errors: (0, false),
+            answered: false,
         });
         let mut w = Watcher::new(vec![d], None, OpenAlerts::default());
         let found = (0..100).any(|n| {
@@ -1859,6 +1886,7 @@ mod tests {
             question: Aside::new(),
             last: None,
             errors: (0, false),
+            answered: false,
         };
         let (_owed, blocked) = channel::<()>();
         d.question.start(S(15), move || {
@@ -1881,11 +1909,27 @@ mod tests {
             question: Aside::new(),
             last: None,
             errors: (0, false),
+            answered: false,
         };
         while !matches!(d.answer(S(1)), SpaceAnswer::Known(s) if s.total > 0) {
             d.ask(S(1));
             d.listen(S(1), Instant::now() + S(1));
         }
         assert!(space_of(Path::new("/does/not/exist")).is_err());
+    }
+
+    /// A list that goes to others must not leave out what an earlier run knew.
+    #[test]
+    fn the_first_list_for_others_waits_until_everything_was_asked() {
+        let open = OpenAlerts::default();
+        let mut w = Watcher::new(Vec::new(), None, open.clone());
+        w.backups = Backups::NotYet;
+        w.publish(S(15), 9);
+        assert_eq!((open.last_look(), open.look_at().1), (9, 0));
+        w.publish(SETTLE, 10);
+        assert_eq!(open.look_at().1, 10);
+        w.backups = Backups::NoNote;
+        w.publish(S(15), 11);
+        assert_eq!(open.look_at().1, 11);
     }
 }
