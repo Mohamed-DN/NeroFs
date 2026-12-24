@@ -171,6 +171,19 @@ fn small_dir() -> Option<std::path::PathBuf> {
     dir
 }
 
+/// As [`small_dir`], for a test whose few files fill 16 MiB but not much more.
+fn tiny_dir() -> Option<std::path::PathBuf> {
+    let dir = small_dir()?;
+    let place = tempfile::tempdir_in(&dir).unwrap();
+    let engine = redb_engine::open(place.path()).unwrap();
+    let total = engine.host_room().unwrap().unwrap().total_bytes;
+    if total > 32 << 20 {
+        println!("SKIPPED: {total} bytes are too many for this test");
+        return None;
+    }
+    Some(dir)
+}
+
 /// Whatever is changed while a snapshot is live, the copies end in `NoSpace` and not in a dataset
 /// that has failed or cannot be opened. The snapshot is whole, and deleting it lets the rest of the
 /// changes through.
@@ -692,7 +705,7 @@ fn many_removed_open_files_never_keep_the_dataset_closed() {
 /// both snapshots can still be deleted.
 #[test]
 fn a_large_row_that_cannot_move_waits() {
-    let Some(base) = small_dir() else { return };
+    let Some(base) = tiny_dir() else { return };
     let disk = Disk::new(&base);
     let v = disk.open();
     let big = v.create(&root(), ROOT, b"big", 0o600).unwrap().ino;
@@ -768,7 +781,7 @@ type Shown = BTreeMap<Vec<u8>, u32>;
 /// when it was taken.
 #[test]
 fn random_histories_with_little_room() {
-    let Some(base) = small_dir() else { return };
+    let Some(base) = tiny_dir() else { return };
     let seeds = env_count("NEROFS_SNAP_SPACE_SEEDS", 6);
     let mut counts = BTreeMap::<&str, [u32; 2]>::new();
     for seed in 0..seeds {

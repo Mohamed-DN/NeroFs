@@ -6,7 +6,7 @@
 //! (brief §5.3, §5.4).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use nerofs_core::ErrorKind;
@@ -928,6 +928,15 @@ fn a_changed_root_is_noticed_after_an_erase() {
     v.close().unwrap();
 }
 
+/// Tells the other threads of a test to end, also when the one that has it fails.
+struct StopAtEnd<'a>(&'a AtomicBool);
+
+impl Drop for StopAtEnd<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Everything at once, with the applier thread: a writer, garbage collection, snapshots that come and
 /// go, and one erase after the other.
 #[test]
@@ -947,12 +956,18 @@ fn erases_among_writers_snapshots_and_gc() {
         v.set_quota_accounting(true).unwrap();
         let stop = AtomicBool::new(false);
         let running = || !stop.load(Ordering::SeqCst);
+        // On a busy machine the collections fall behind, and a writer without a limit would fill the store.
+        let allowed = AtomicU32::new(0);
         let mut erased = Vec::new();
         let kept = std::thread::scope(|t| {
+            let stop = StopAtEnd(&stop);
             let writer = t.spawn(|| {
                 let dir = mkdir(&v, ROOT, b"writer");
                 let mut kept = VecDeque::new();
                 for i in 0_u32.. {
+                    while running() && i >= allowed.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     if !running() {
                         break;
                     }
@@ -994,6 +1009,7 @@ fn erases_among_writers_snapshots_and_gc() {
                 }
             });
             for n in 0..6_u8 {
+                allowed.fetch_add(80, Ordering::SeqCst);
                 let dir = mkdir(&v, ROOT, &[b'e', b'0' + n]);
                 let domain = v.set_directory_domain(&admin(), dir).unwrap();
                 for k in 0..12 {
@@ -1006,7 +1022,7 @@ fn erases_among_writers_snapshots_and_gc() {
                 erased.extend(seal(&v, domain).domains);
                 assert_eq!(v.advance_erases().unwrap().failed, []);
             }
-            stop.store(true, Ordering::SeqCst);
+            drop(stop);
             writer.join().unwrap()
         });
         v.checkpoint().unwrap();
