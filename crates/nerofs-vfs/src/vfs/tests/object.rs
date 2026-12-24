@@ -614,10 +614,10 @@ fn many_small_edits_of_a_chunk_do_not_fill_the_tier() {
             let s = v.statfs().unwrap();
             s.total_bytes - s.free_bytes
         };
-        assert!(used < 5 << 20, "{used} bytes for two copies of 1 MiB");
+        assert!(used < 3 << 20, "{used} bytes for two copies of 1 MiB");
         // Go on, with a checkpoint each time, until superseded chunks do fill the tier.
         let mut refused = false;
-        for (i, byte) in want.iter_mut().enumerate().take(400) {
+        for (i, byte) in want.iter_mut().enumerate().take(4000) {
             match v.write(&root(), f, i as u64, &[9], Durability::LocalDurable) {
                 Ok(_) => *byte = 9,
                 Err(e) => {
@@ -906,9 +906,12 @@ fn object_manifest_larger_than_one_metadata_value() {
         let open = |s: &ObjStack| s.open_with_data(crypto.clone(), u64::MAX).unwrap();
         let (f, step, end) = manifest_at_the_limit(&s, crypto.as_ref(), MAX_PROTECTED_VALUE);
 
-        // Each write turns a hole into a chunk.
+        // Each write turns a hole into a chunk, or part of one. Each punch, elsewhere, splits one.
         let fill = |v: &ObjVfs, holes: std::ops::Range<u64>| {
             for i in holes {
+                for at in [1000, 2000] {
+                    v.punch_hole(&root(), f, (at + i) * step + 2000, 1).unwrap();
+                }
                 v.write(&root(), f, i * step - 1, b"x", Durability::LocalDurable)
                     .unwrap();
             }

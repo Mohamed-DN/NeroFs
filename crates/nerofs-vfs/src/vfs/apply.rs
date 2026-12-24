@@ -1470,7 +1470,7 @@ where
 /// durably, so the host sync comes first; the journal records up to C are the only other copy of
 /// that state, so they are retired only after both the host data and the engine state are
 /// durable. Nothing runs while the dataset is failed (§4.6). Skipped when `K` already is C
-/// and scrub has nothing to store.
+/// and neither scrub nor a collection has anything to store.
 ///
 /// # Errors
 ///
@@ -1484,7 +1484,11 @@ where
 {
     inner.failures.check_mutable()?;
     let c = st.applied;
-    if c == st.checkpoint && c == st.carved && !inner.scrub.is_dirty() {
+    if c == st.checkpoint
+        && c == st.carved
+        && !inner.scrub.is_dirty()
+        && !inner.data.has_chunks_to_give_up()
+    {
         return Ok(());
     }
     let fail = |cause: FailureCause, e: Error| {
@@ -1493,7 +1497,7 @@ where
     };
     inner
         .data
-        .sync_dirty()
+        .sync_dirty_beside(&|| Ok(inner.promised_bytes()))
         .map_err(|e| fail(FailureCause::DataPlane, e))?;
     // Without a word on the room they stay in memory.
     let room = inner

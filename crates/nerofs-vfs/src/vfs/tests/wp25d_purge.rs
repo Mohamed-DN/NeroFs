@@ -1026,3 +1026,56 @@ fn erases_among_writers_snapshots_and_gc() {
         s.open().close().unwrap();
     }
 }
+
+/// The keys of a domain are gone and its files are not purged yet. A collection in a nearly full tier
+/// leaves them as they are, and the erase goes on.
+#[test]
+fn a_collection_in_a_full_tier_leaves_a_domain_without_keys_alone() {
+    let mut t = Setup::new(0x25D_0901);
+    t.window = Duration::ZERO;
+    let gc = GcPolicy {
+        grace_period: Duration::ZERO,
+        ..GcPolicy::default()
+    };
+    let mut rng = SeededRng::new(0x25D_0902);
+    let v = t.open();
+    let dir = mkdir(&v, ROOT, b"secret");
+    let domain = v.set_directory_domain(&admin(), dir).unwrap();
+    let mut noise = |len: usize| {
+        let mut bytes = vec![0; len];
+        rng.fill_bytes(&mut bytes).unwrap();
+        bytes
+    };
+    let other = put_file(&v, ROOT, b"other", &noise(4096));
+    let f = put_file(&v, dir, b"f", &[]);
+    for mib in 0..11 {
+        v.write(
+            &root(),
+            f,
+            mib << 20,
+            &noise(1 << 20),
+            Durability::LocalDurable,
+        )
+        .unwrap();
+    }
+    v.checkpoint().unwrap();
+    let mut refused = false;
+    for i in 0..4000u64 {
+        let off = (i * 7919 % (11 * 256)) * 4096;
+        let done = v.write(&root(), f, off, &noise(4096), Durability::LocalDurable);
+        refused |= done.is_err();
+        if i % 256 == 255 {
+            v.checkpoint().unwrap();
+        }
+    }
+    assert!(refused);
+    let job = seal(&v, domain);
+    v.delete_keys(&job).unwrap();
+    v.run_gc(&gc).unwrap();
+    assert!(v.failures().is_empty(), "{:?}", v.failures());
+    v.advance_erases().unwrap();
+    v.run_gc(&gc).unwrap();
+    v.write(&root(), other, 0, &noise(4096), Durability::LocalDurable)
+        .unwrap();
+    assert_eq!(state_of(&v, domain), DomainState::Purged);
+}

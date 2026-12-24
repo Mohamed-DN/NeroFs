@@ -1618,7 +1618,8 @@ fn deleting_a_snapshot_frees_a_full_tier() {
 /// Three bytes of a file, and its size.
 type Look = ([Vec<u8>; 3], u64);
 
-/// A file in so many pieces that its manifest needs two metadata rows: snapshots keep, show, move,
+/// A file in so many pieces that its manifest needs two metadata rows (each punch splits a chunk, a
+/// write alone joins its neighbours): snapshots keep, show, move,
 /// check and restore both together.
 #[test]
 fn a_manifest_in_two_rows_is_kept_whole() {
@@ -1635,6 +1636,9 @@ fn a_manifest_in_two_rows_is_kept_whole() {
         };
         let fill = |v: &ObjVfs, holes: std::ops::Range<u64>| {
             for i in holes {
+                for at in [1000, 2000] {
+                    v.punch_hole(&root(), f, (at + i) * step + 2000, 1).unwrap();
+                }
                 write(v, i * step - 1, b"x");
             }
         };
@@ -1728,6 +1732,9 @@ fn a_restore_stopped_within_a_manifest_is_completed() {
     let v = open(&s).unwrap();
     let fill = |holes: std::ops::Range<u64>| {
         for i in holes {
+            for at in [1000, 2000] {
+                v.punch_hole(&root(), f, (at + i) * step + 2000, 1).unwrap();
+            }
             v.write(&root(), f, i * step - 1, b"x", Durability::LocalDurable)
                 .unwrap();
         }
