@@ -271,7 +271,7 @@ where
                     // The rows that are left are found again by then.
                     return Err(Error::new(
                         ErrorKind::NoSpace,
-                        "the metadata has too little room to remove erased rows while it is being read",
+                        "the metadata has too little room to remove erased rows now, or while it is being read",
                     ));
                 }
                 waited += 1;

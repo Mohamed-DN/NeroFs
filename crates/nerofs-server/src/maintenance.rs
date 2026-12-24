@@ -73,6 +73,7 @@ pub(crate) struct Maintenance {
     /// Makes the S3 store refuse further requests (see `StoppableRemote`).
     stopping: Arc<AtomicBool>,
     snapshots: Option<Shown>,
+    collects: bool,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -151,6 +152,7 @@ impl Maintenance {
     ) -> Result<Self> {
         let signal = Arc::new(Signal::default());
         let snapshots = schedule.snapshots.as_ref().map(Snapshots::shown);
+        let collects = schedule.gc.is_some();
         let (name, theirs) = (dataset.to_owned(), Arc::clone(&signal));
         let thread = std::thread::Builder::new()
             .name("nerofs-maint".to_owned())
@@ -164,8 +166,14 @@ impl Maintenance {
             signal,
             stopping,
             snapshots,
+            collects,
             thread: Some(thread),
         })
+    }
+
+    /// Whether unused data is collected at all.
+    pub(crate) const fn collects(&self) -> bool {
+        self.collects
     }
 
     /// What the snapshot schedule says about itself, if there is one.

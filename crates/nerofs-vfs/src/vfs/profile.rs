@@ -317,6 +317,7 @@ where
         }
         // Flush and apply pending overlay records under the mutation lock before rebuilding
         // index C inside the write txn (I-2; lock order is acyclic: applier never locks mutation).
+        self.require_checkpoint_room()?;
         self.make_durable()?;
         self.run_checkpoint(true)?;
         self.log_profile(&lock, from, target)?;
@@ -333,6 +334,7 @@ where
     pub(super) fn rebuild_casefold_index(&self) -> Result<()> {
         let lock = self.begin_long()?;
         let profile = self.profile();
+        self.require_checkpoint_room()?;
         self.make_durable()?;
         self.run_checkpoint(true)?;
         self.log_profile(&lock, profile, profile)
@@ -386,7 +388,6 @@ where
                 format,
             },
         )?;
-        self.make_durable()?;
-        self.run_checkpoint(true)
+        self.settle_logged()
     }
 }

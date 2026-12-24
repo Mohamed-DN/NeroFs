@@ -1715,6 +1715,24 @@ fn remote_faults_during_a_remote_repair_lose_nothing() {
     }
 }
 
+/// The record that lets an empty active segment be sealed may be the last one before a crash. The files that
+/// are there were made before it, and must not be taken for some that the journal knows nothing about.
+#[test]
+fn a_crash_after_the_record_that_seals_an_empty_segment() {
+    for power in [false, true] {
+        let mut env = Env::new(false, false);
+        let v = env.open().unwrap();
+        env.add(&v, "f", 30_000);
+        flush(&v);
+        v.reserve_ids(&mut v.begin().unwrap()).unwrap();
+        drop(v);
+        env.crash(power, 7);
+        let v = env.open().unwrap();
+        env.check_files(&v, "opened again");
+        env.add(&v, "g", 100);
+    }
+}
+
 #[test]
 fn crash_while_a_journal_segment_is_retired() {
     for power in [false, true] {

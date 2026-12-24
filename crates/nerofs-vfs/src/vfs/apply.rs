@@ -29,6 +29,7 @@ use nerofs_metadata::schema::{
 };
 use nerofs_metadata::snapshot::{HoldMode, RO_COMPAT_SNAPSHOTS, SnapshotRecord, SnapshotState};
 
+use super::admit::exhausted;
 use super::overlay::{
     DataOp, Pending, data_ops, decode_cookie_entry, effect_kvs, engine_effects, get_casefold_entry,
     get_dirent, get_domain, get_domain_root, get_domains, get_erase_job, get_inode, has_entries,
@@ -1484,11 +1485,7 @@ where
 {
     inner.failures.check_mutable()?;
     let c = st.applied;
-    if c == st.checkpoint
-        && c == st.carved
-        && !inner.scrub.is_dirty()
-        && !inner.data.has_chunks_to_give_up()
-    {
+    if !has_work(inner, st) {
         return Ok(());
     }
     let fail = |cause: FailureCause, e: Error| {
@@ -1515,10 +1512,60 @@ where
     st.carved = c;
     retire_applied(inner, st)?;
     inner.checkpoints.fetch_add(1, Ordering::SeqCst);
+    st.checkpoint_waits = false;
     st.bytes_since_checkpoint = 0;
     st.last_checkpoint = inner.clock.monotonic();
     inner.scrub.stored(c, &*inner.clock);
     Ok(())
+}
+
+/// As [`checkpoint`], but puts it off while others have filled the file system of the metadata to the last
+/// bytes. A checkpoint that fails there would stop the dataset; without one the journal keeps everything.
+/// It is not put off for ever: see `maybe_checkpoint`.
+///
+/// # Errors
+///
+/// `NoSpace` if it is put off: the dataset goes on. Else as [`checkpoint`].
+pub(crate) fn checkpoint_if_room<E, D, S>(
+    inner: &Inner<E, D, S>,
+    st: &mut ApplierState,
+) -> Result<()>
+where
+    E: MetadataEngine,
+    D: JournalDir,
+    S: DataStore,
+{
+    inner.failures.check_mutable()?;
+    if inner.options.space_admission
+        && has_work(inner, st)
+        // A disk that does not say is not taken for full.
+        && matches!(inner.engine.host_room(), Ok(Some(host)) if exhausted(host))
+    {
+        st.last_checkpoint = inner.clock.monotonic();
+        if !std::mem::replace(&mut st.checkpoint_waits, true) {
+            tracing::warn!(
+                "the disk of the metadata is full to the last bytes; the journal keeps the changes for now, make room there soon"
+            );
+        }
+        return Err(Error::new(
+            ErrorKind::NoSpace,
+            "the file system of the metadata is full to the last bytes",
+        ));
+    }
+    checkpoint(inner, st)
+}
+
+/// Whether a checkpoint now would store anything.
+fn has_work<E, D, S>(inner: &Inner<E, D, S>, st: &ApplierState) -> bool
+where
+    E: MetadataEngine,
+    D: JournalDir,
+    S: DataStore,
+{
+    st.applied != st.checkpoint
+        || st.applied != st.carved
+        || inner.scrub.is_dirty()
+        || inner.data.has_chunks_to_give_up()
 }
 
 /// Step 3 of the checkpoint: retires the journal segments that nothing needs any more.

@@ -106,7 +106,7 @@ pub use profile::{CasefoldCollision, ProfilePreflightReport};
 pub use quota::{QuotaMismatch, QuotaStatus};
 pub use restore::{RestoreError, RestoreOptions, RestoreReport};
 pub use schedule::{
-    Expired, Expiry, MAX_SCHEDULED_SNAPSHOTS, ScheduleReport, SnapshotSchedule, Taken,
+    CLOCK_SLACK, Expired, Expiry, MAX_SCHEDULED_SNAPSHOTS, ScheduleReport, SnapshotSchedule, Taken,
 };
 pub use snapshot::{MAX_LIVE_SNAPSHOTS, SnapshotSpaceReport, SnapshotVerifyReport, SnapshotView};
 
@@ -541,8 +541,10 @@ struct ApplierState {
     drained: Lsn,
     /// Payload bytes applied since the last checkpoint.
     bytes_since_checkpoint: u64,
-    /// Monotonic time of the last checkpoint.
+    /// Monotonic time of the last checkpoint, or of the last time that one was put off.
     last_checkpoint: MonoInstant,
+    /// The log says that checkpoints wait for room; not again until one was made.
+    checkpoint_waits: bool,
     /// The snapshots stored in the engine (`WP-2.5c`).
     snapshots: SnapshotSet,
     /// Steps of a cleanup were committed that an engine which falls back to its older commit would lose.
@@ -1023,7 +1025,13 @@ where
             left = now;
         }
         self.stop_thread();
-        result
+        match result {
+            // Nothing can come after it, so it is tried all the same: the next open has less to do.
+            Err(e) if e.kind() == ErrorKind::NoSpace && !self.inner.failures.any() => {
+                applier::last_checkpoint(&self.inner)
+            }
+            result => result,
+        }
     }
 
     /// Counters since open (checkpoints and retired journal segments).
@@ -1037,6 +1045,9 @@ where
 
     /// Applies what is durable (everything, with `force_sync`) and checkpoints: on the applier
     /// thread when there is one (the caller waits), else on the caller's thread.
+    ///
+    /// `NoSpace`, with nothing failed, if the file system of the metadata is full to the last bytes and there
+    /// is something to store ([`apply::checkpoint_if_room`]).
     fn run_checkpoint(&self, force_sync: bool) -> Result<()> {
         if self.thread.is_none() {
             return applier::checkpoint_now(&self.inner, force_sync);
@@ -1066,6 +1077,21 @@ where
                 .wait_timeout(c, Duration::from_millis(10))
                 .map_err(|_| poisoned("applier control"))?
                 .0;
+        }
+    }
+
+    /// Makes everything logged durable, applies it and checkpoints. That the checkpoint is put off for lack of
+    /// room is no error: what was logged counts, and whoever logged it must go on accordingly.
+    fn settle_logged(&self) -> Result<()> {
+        // `NoSpace` promises callers that nothing was changed.
+        let failed = |e: Error| match e.kind() {
+            ErrorKind::NoSpace => Error::new(ErrorKind::Io, e.message().to_owned()),
+            _ => e,
+        };
+        self.make_durable().map_err(failed)?;
+        match self.run_checkpoint(true) {
+            Err(e) if e.kind() == ErrorKind::NoSpace && !self.inner.failures.any() => Ok(()),
+            result => result.map_err(failed),
         }
     }
 
