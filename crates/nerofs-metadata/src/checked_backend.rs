@@ -852,7 +852,7 @@ impl<M: Medium> CowView<M> {
         Ok(())
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> IoResult<()> {
+    pub(crate) fn write(&self, offset: u64, data: &[u8]) -> IoResult<()> {
         let end = offset.checked_add(data.len() as u64).ok_or_else(past_end)?;
         let mut state = lock(&self.state);
         state.len = state.len.max(end);
@@ -1111,6 +1111,8 @@ pub(crate) mod testing {
         pub(crate) set_len: AtomicBool,
         /// The change that brings [`Self::changes`] to this number fails, if it is not zero.
         pub(crate) fail_at: AtomicUsize,
+        /// A write that fails stores nothing: the file is as a process killed before it leaves it.
+        pub(crate) lose_write: AtomicBool,
         pub(crate) panic_on_read: AtomicBool,
         /// The next this many reads return one flipped bit.
         pub(crate) flip_reads: AtomicUsize,
@@ -1202,7 +1204,9 @@ pub(crate) mod testing {
         fn write(&self, offset: u64, data: &[u8]) -> IoResult<()> {
             self.faults.writes.fetch_add(1, Ordering::SeqCst);
             if self.faults.fails(&self.faults.write) {
-                self.file.write(offset, &data[..data.len() / 2])?;
+                if !self.faults.lose_write.load(Ordering::SeqCst) {
+                    self.file.write(offset, &data[..data.len() / 2])?;
+                }
                 return Err(BackendError::from(io::Error::other("injected write error")));
             }
             self.file.write(offset, data)

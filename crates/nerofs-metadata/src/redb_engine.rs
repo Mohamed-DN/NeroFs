@@ -45,8 +45,8 @@ use nerofs_core::id::Lsn;
 use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 use redb::{
-    CompactionMode, Database, Durability, ReadOnlyTable, ReadableDatabase, ReadableTable,
-    ReadableTableMetadata, TableDefinition,
+    CompactionMode, Database, DatabaseError, Durability, ReadOnlyTable, ReadableDatabase,
+    ReadableTable, ReadableTableMetadata, RepairSession, TableDefinition,
 };
 
 use crate::batch::{Backend, Batch, BatchEngine, Snapshot, lsn_conflict};
@@ -541,16 +541,7 @@ fn check_on_view<M: Medium>(
         if !view.over_limit() || health.check().is_err() {
             return Ok(false);
         }
-        if options.open_if_inconclusive {
-            return Ok(true);
-        }
-        Err(Error::new(
-            ErrorKind::InvalidConfig,
-            format!(
-                "the check of the metadata file is inconclusive: it needs more than {} bytes of memory; raise the limit",
-                options.check_memory_bytes
-            ),
-        ))
+        inconclusive_open(options).map(|()| true)
     };
     let unverified = OpenReport {
         unclean: stored.unclean(),
@@ -562,7 +553,23 @@ fn check_on_view<M: Medium>(
     if inconclusive(view.as_ref())? {
         return Ok(unverified);
     }
-    let rolled_back = stored.rolled_back(&recovered?)?;
+    let rolled_back = stored.rolled_back(&recovered?);
+    // Two commits with the same user data: whichever redb takes, nothing is lost.
+    let same = stored.slot(true).1 == stored.slot(false).1;
+    if !stored.unclean() && !stored.in_order() && !same {
+        match closed_at_other_slot(file, health, options)? {
+            None => {
+                return inconclusive_open(options).map(|()| unverified);
+            }
+            Some(true) => {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "metadata file header names an older commit as the newest; the file was not changed",
+                ));
+            }
+            Some(false) => {}
+        }
+    }
     if stored.two_phase() {
         let view = CowView::new(Arc::clone(file), options.check_memory_bytes);
         let checked = run_on_view(&view, health, options, false);
@@ -576,6 +583,70 @@ fn check_on_view<M: Medium>(
         rolled_back,
         ..unverified
     })
+}
+
+/// Whether a file may be opened although its check needs more memory than it may use.
+fn inconclusive_open(options: &RedbOptions) -> Result<()> {
+    if options.open_if_inconclusive {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::InvalidConfig,
+        format!(
+            "the check of the metadata file is inconclusive: it needs more than {} bytes of memory; raise the limit",
+            options.check_memory_bytes
+        ),
+    ))
+}
+
+/// Whether a file that is marked as closed was closed at the commit that its header does not name as
+/// the newest; `None` if the check ran out of memory.
+///
+/// The flag byte of the header has no checksum: one flipped bit in a cleanly closed file selects the
+/// older commit. But redb also leaves a file marked as closed whose newest commit is not named yet:
+/// while it repairs a file after a crash it clears the mark first and then commits, so a process
+/// killed in between leaves such a file without any damage. Only a commit written by a close has the
+/// allocator state that redb opens a file with, without a repair.
+fn closed_at_other_slot<M: Medium>(
+    file: &Arc<CheckedFile<M>>,
+    health: &Health,
+    options: &RedbOptions,
+) -> Result<Option<bool>> {
+    let other = || -> Result<_> {
+        let view = CowView::new(Arc::clone(file), options.check_memory_bytes);
+        let mut flags = [0u8];
+        view.read(Header::FLAGS as u64, &mut flags).map_err(map)?;
+        flags[0] ^= Header::PRIMARY;
+        view.write(Header::FLAGS as u64, &flags).map_err(map)?;
+        Ok(view)
+    };
+    // All pages first: redb may abort the process on a damaged allocator state.
+    let view = other()?;
+    let intact = run_on_view(&view, health, options, true);
+    health.check()?;
+    if view.over_limit() {
+        return Ok(None);
+    }
+    if intact.is_err() {
+        return Ok(Some(false));
+    }
+    let view = other()?;
+    let opened = Health::default().guarded(|| {
+        let opened = Database::builder()
+            .set_cache_size(options.cache_bytes.min(VIEW_CACHE_BYTES))
+            .set_repair_callback(RepairSession::abort)
+            .create_with_backend(ViewBackend(Arc::clone(&view)));
+        match opened {
+            Ok(_) => Ok(true),
+            Err(DatabaseError::RepairAborted) => Ok(false),
+            Err(e) => Err(map(e)),
+        }
+    });
+    health.check()?;
+    if view.over_limit() {
+        return Ok(None);
+    }
+    opened.map(Some)
 }
 
 /// Opens the view with redb, checks it and returns the recovered file header. With `verify_first`
@@ -648,25 +719,20 @@ impl Header {
         (u64::from_le_bytes(id), root)
     }
 
-    /// Whether `recovered` holds other user data than the newest commit named in this header.
-    ///
-    /// redb falls back to the older slot without telling the caller, and its flag byte has no
-    /// checksum: one flipped bit in a cleanly closed file selects the older commit. Every commit
-    /// has a higher id than the one it replaces, so in such a file the primary is always newer.
-    fn rolled_back(&self, recovered: &Self) -> Result<bool> {
-        let (id, root) = self.slot(true);
-        let (other_id, other_root) = self.slot(false);
-        // Both ids are 0 in a file that never had a commit.
-        let in_order = id > other_id || (id == 0 && other_id == 0);
-        if !in_order && !self.unclean() {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
-                "metadata file header names an older commit as the newest; the file was not changed",
-            ));
-        }
+    /// Whether the primary slot holds the newest commit. Every commit has a higher id than the one it
+    /// replaces; both ids are 0 in a file that never had one.
+    fn in_order(&self) -> bool {
+        let ((id, _), (other, _)) = (self.slot(true), self.slot(false));
+        id > other || (id == 0 && other == 0)
+    }
+
+    /// Whether `recovered` holds other user data than the newest commit named in this header: redb
+    /// falls back to the older slot without telling the caller.
+    fn rolled_back(&self, recovered: &Self) -> bool {
+        let ((_, root), (_, other)) = (self.slot(true), self.slot(false));
         let (_, now) = recovered.slot(true);
-        let newest = in_order && root == now;
-        Ok(!newest && !(root == now && other_root == now))
+        let newest = self.in_order() && root == now;
+        !newest && !(root == now && other == now)
     }
 }
 
@@ -1142,6 +1208,7 @@ mod tests {
     };
     use nerofs_core::ErrorKind;
     use nerofs_core::id::Lsn;
+    use nerofs_core::rand::{Rng, SeededRng};
     use std::ops::Bound;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1641,25 +1708,155 @@ mod tests {
     }
 
     /// The flag byte of the file header has no checksum: one flipped bit selects the older commit.
+    /// Its pages may have been written over since, or it may be whole. It may also hold the same.
     #[test]
-    fn a_flipped_primary_bit_in_a_clean_file_is_refused() {
+    fn a_flipped_primary_bit_in_a_clean_file_loses_nothing() {
+        for (rows, last, refused) in [
+            (0u32, Commit::Lazy, Some("damaged")),
+            (400, Commit::Lazy, Some("names an older commit")),
+            (0, Commit::Checkpoint, None),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            {
+                let e = open(d.path()).unwrap();
+                for (lsn, mode) in [(1, Commit::Checkpoint), (2, last)] {
+                    let mut w = e.write().unwrap();
+                    for row in (0..rows).filter(|_| lsn == 1) {
+                        w.put(&row.to_be_bytes(), &[7; 512]).unwrap();
+                    }
+                    w.put(b"k", &[lsn]).unwrap();
+                    w.set_applied_lsn(Lsn::new(lsn.into())).unwrap();
+                    w.commit(mode).unwrap();
+                }
+            }
+            let path = d.path().join(super::FILE_NAME);
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[Header::FLAGS] ^= Header::PRIMARY;
+            std::fs::write(&path, &bytes).unwrap();
+            let opened = open(d.path());
+            let Some(refused) = refused else {
+                let e = opened.unwrap();
+                assert!(!e.open_report().rolled_back);
+                assert_eq!(e.read().unwrap().applied_lsn().unwrap(), Lsn::new(2));
+                assert_eq!(e.read().unwrap().get(b"k").unwrap(), Some(vec![2]));
+                continue;
+            };
+            let e = opened.unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+            assert!(e.to_string().contains(refused), "{refused}: {e}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    /// After a crash a process opens the file, changes nothing and is killed while it closes it, and
+    /// the next one is killed too: every moment of both.
+    #[test]
+    fn a_killed_close_and_a_killed_repair_are_no_damage() {
         let d = tempfile::tempdir().unwrap();
+        let (start, path) = (d.path().join("start"), d.path().join("file"));
         {
             let e = open(d.path()).unwrap();
-            for (lsn, mode) in [(1, Commit::Checkpoint), (2, Commit::Lazy)] {
+            for lsn in 1..=2u8 {
                 let mut w = e.write().unwrap();
                 w.put(b"k", &[lsn]).unwrap();
                 w.set_applied_lsn(Lsn::new(lsn.into())).unwrap();
-                w.commit(mode).unwrap();
+                w.commit(Commit::Checkpoint).unwrap();
+            }
+            std::fs::copy(d.path().join(super::FILE_NAME), &start).unwrap();
+        }
+        // Whether the process came to its end; it is killed at the given change of the file.
+        let killed_at = |change: usize| {
+            let (file, faults) = FaultyFile::open(&path);
+            faults.lose_write.store(true, Ordering::SeqCst);
+            faults.fail_at.store(change, Ordering::SeqCst);
+            match super::open_on(file, &RedbOptions::default(), None) {
+                Ok(b) => drop(b),
+                Err(e) => assert_eq!(e.kind(), ErrorKind::Io, "change {change}: {e}"),
+            }
+            faults.changes() < change
+        };
+        let mut looked_flipped = 0;
+        for first in 1.. {
+            std::fs::copy(&start, &path).unwrap();
+            let ended = killed_at(first);
+            let between = std::fs::read(&path).unwrap();
+            for second in 1.. {
+                std::fs::write(&path, &between).unwrap();
+                let ended = killed_at(second);
+                let mut header = Header::EMPTY;
+                header
+                    .0
+                    .copy_from_slice(&std::fs::read(&path).unwrap()[..320]);
+                looked_flipped += u32::from(!header.unclean() && !header.in_order());
+                let (b, _) = faulty_at(&path, &RedbOptions::default(), None);
+                let applied = b.snapshot().unwrap().applied_lsn().unwrap();
+                assert_eq!(applied, Lsn::new(2), "changes {first} and {second}");
+                if ended {
+                    break;
+                }
+            }
+            if ended {
+                break;
             }
         }
+        println!("{looked_flipped} files named an older commit");
+        assert!(looked_flipped > 0);
+    }
+
+    /// A process may be killed again and again, also while it repairs what the last one left. redb
+    /// then leaves a file that says it was closed cleanly and names the older of two commits as the
+    /// newest, which is no damage: the file opens, with everything that was acknowledged.
+    #[test]
+    fn a_file_opens_after_any_series_of_kills() {
+        let d = tempfile::tempdir().unwrap();
         let path = d.path().join(super::FILE_NAME);
-        let mut bytes = std::fs::read(&path).unwrap();
-        bytes[Header::FLAGS] ^= Header::PRIMARY;
-        std::fs::write(&path, &bytes).unwrap();
-        let e = open(d.path()).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        drop(open(d.path()).unwrap());
+        let mut rng = SeededRng::new(0x6b69_6c6c);
+        let (mut acknowledged, mut tried, mut looked_flipped) = (0u64, 0u64, 0);
+        for round in 0..1_500 {
+            let mut header = Header::EMPTY;
+            header
+                .0
+                .copy_from_slice(&std::fs::read(&path).unwrap()[..320]);
+            looked_flipped += u32::from(!header.unclean() && !header.in_order());
+            let (file, faults) = FaultyFile::open(&path);
+            faults.lose_write.store(true, Ordering::SeqCst);
+            // Every fourth process ends in good order.
+            if round % 4 != 3 {
+                let change = usize::try_from(1 + rng.next_u64().unwrap() % 30).unwrap();
+                faults.fail_at.store(change, Ordering::SeqCst);
+            }
+            let b = match super::open_on(file, &RedbOptions::default(), None) {
+                Ok(b) => b,
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::Io, "round {round}: {e}");
+                    continue;
+                }
+            };
+            let snapshot = b.snapshot().unwrap();
+            let found = snapshot.applied_lsn().unwrap().get();
+            assert!(
+                (acknowledged..=tried).contains(&found),
+                "round {round}: {found}, not {acknowledged} to {tried}"
+            );
+            if found > 0 {
+                let value = snapshot.get(b"k").unwrap();
+                assert_eq!(value, Some(found.to_be_bytes().to_vec()), "round {round}");
+            }
+            drop(snapshot);
+            acknowledged = found;
+            for _ in 0..rng.next_u64().unwrap() % 3 {
+                tried = acknowledged + 1;
+                let batch = put(b"k", &tried.to_be_bytes());
+                let (from, to) = (Lsn::new(acknowledged), Lsn::new(tried));
+                if b.apply(&batch, from, to, Commit::Checkpoint).is_err() {
+                    break;
+                }
+                acknowledged = tried;
+            }
+        }
+        println!("{looked_flipped} files named an older commit, {acknowledged} commits");
+        assert!(looked_flipped > 0);
     }
 
     /// After a crash redb falls back to the older commit when the newest one is damaged. The state

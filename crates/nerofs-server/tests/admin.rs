@@ -1212,18 +1212,26 @@ fn a_job_is_found_after_others_and_nothing_starts_once_the_stop_gave_up() {
     channel.call("PUT", "/v1/datasets/slow/quota-accounting", ON);
     // A connection from before the stop, whose request comes after the server stopped waiting.
     let mut open = UnixStream::connect(&channel.socket).unwrap();
+    // They are accepted in turn, so once this one is answered the server has the other.
+    channel.call("GET", "/v1/status", "");
+    let socket = channel.socket.clone();
     let late = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(600));
+        // The server takes its socket away once it no longer waits, and then ends what is open.
+        while UnixStream::connect(&socket).is_ok() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let request = "POST /v1/datasets/other/quota-check HTTP/1.1\r\nHost: x\r\n\r\n";
         let _ = open.write_all(request.as_bytes());
         let mut answer = String::new();
         let _ = open.read_to_string(&mut answer);
         answer
     });
-    assert!(!channel.stop(Duration::from_millis(300)));
+    let waited = channel.stop(Duration::from_millis(300));
     let answer = late.join().unwrap();
-    assert!(answer.contains("503"), "{answer}");
+    // Before anything can fail: the slow dataset would hold up the end of the test.
     slow.release();
+    assert!(!waited);
+    assert!(answer.contains("503"), "{answer}");
 }
 
 #[test]
