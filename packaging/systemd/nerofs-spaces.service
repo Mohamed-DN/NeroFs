@@ -12,11 +12,15 @@ After=network-online.target nerofs.service nerosmb-spaces.socket
 ConditionPathExists=/etc/nerofs-spaces/token
 
 [Service]
+# So that "connect" hears of it when this cannot be started.
+Type=exec
 ExecStart=/usr/sbin/nerofs-spaces run
 Restart=always
 RestartSec=10s
 # A user that exists only while it runs. What it may do comes from the group alone.
+# Its name cannot be that of the group, which exists already.
 DynamicUser=yes
+User=nerofs-orders
 SupplementaryGroups=nerofs-spaces
 LoadCredential=address:/etc/nerofs-spaces/address
 LoadCredential=token:/etc/nerofs-spaces/token

@@ -62,7 +62,7 @@ def code(value):
 # --- this machine ------------------------------------------------------------------------------
 
 def nerofs(method, path, body=None):
-    """One request to the socket for spaces. A refusal is Refused; no answer is an OSError or HTTPException."""
+    """One request to the socket for spaces, where bytes are written as text. A refusal is Refused; no answer is an OSError or HTTPException."""
     connection = http.client.HTTPConnection("localhost")
     connection.sock = socket.socket(socket.AF_UNIX)
     connection.sock.settimeout(60)
@@ -77,7 +77,9 @@ def nerofs(method, path, body=None):
     if reply.status >= 500:
         raise OSError(f"NeroFS answers {reply.status}")
     if reply.status >= 300:
-        raise Refused(code(answer.get("error", {}).get("code")))
+        refusal = answer["error"]
+        log(f"NeroFS says: {refusal['message'][:300]}")
+        raise Refused(code(refusal["code"]))
     return answer
 
 
@@ -209,7 +211,7 @@ def tell_bridge(number=None):
 
 def make(record, order, new):
     name, size = order["name"], order["size_gib"]
-    answer = nerofs("POST", "", {"name": name, "space_limit": size * GIB})
+    answer = nerofs("POST", "", {"name": name, "space_limit": str(size * GIB)})
     number = answer["space"]["id"]
     # It was there already. That is this order's own work only if a run of it was cut short, never somebody else's.
     if not answer["changed"] and (new or record.spaces.get(str(number), name) != name):
@@ -225,7 +227,7 @@ def make(record, order, new):
 
 
 def limit(record, order, new):
-    nerofs("PATCH", f"/{order['name']}", {"id": order["number"], "space_limit": order["size_gib"] * GIB})
+    nerofs("PATCH", f"/{order['name']}", {"id": order["number"], "space_limit": str(order["size_gib"] * GIB)})
     log(f"the space {order['name']} ({order['number']}) has {order['size_gib']} GiB")
     return {"done": True}
 
@@ -296,8 +298,8 @@ def handle(record, neronet, order):
 def report(record, neronet):
     """How full the spaces are that came from an order. Others are not told."""
     neronet.request("PUT", "/spaces", {"spaces": [
-        {"number": s["id"], "name": s["name"], "open": s["open"], "used_bytes": s["space_used"],
-         **({"size_gib": s["space_limit"] // GIB} if s["space_limit"] % GIB == 0 else {})}
+        {"number": s["id"], "name": s["name"], "open": s["open"], "used_bytes": int(s["space_used"]),
+         **({"size_gib": int(s["space_limit"]) // GIB} if int(s["space_limit"]) % GIB == 0 else {})}
         for s in nerofs("GET", "")["spaces"] if record.owns(s["name"], s["id"])]})
 
 

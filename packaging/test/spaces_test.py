@@ -100,7 +100,10 @@ class World:
 
     def on_nerofs(self, method, path, body, headers):
         if self.down:
-            return 503, {"error": {"code": "stopping"}}
+            return 503, {"error": {"code": "stopping", "message": "it stops"}}
+        # As the server: a number of bytes is text (crates/nerofs-api).
+        if body and not isinstance(body.get("space_limit", ""), str):
+            return 400, {"error": {"code": "bad_request", "message": "bytes must be a string of decimal digits"}}
         name = path.removeprefix("/v1/spaces").strip("/").split("/")[0]
         if method == "GET":
             return 200, {"spaces": self.spaces}
@@ -108,8 +111,8 @@ class World:
             for space in self.spaces:
                 if space["name"] == body["name"]:
                     return (200, {"space": space, "changed": False}) if space["open"] else \
-                        (409, {"error": {"code": "name_closed"}})
-            space = {"name": body["name"], "id": 1900000000 + len(self.spaces), "open": True, "space_used": 0,
+                        (409, {"error": {"code": "name_closed", "message": "a closed space has it"}})
+            space = {"name": body["name"], "id": 1900000000 + len(self.spaces), "open": True, "space_used": "0",
                      "space_limit": body["space_limit"]}
             self.spaces.append(space)
             return 201, {"space": space, "changed": True}
@@ -153,7 +156,7 @@ class Orders(unittest.TestCase):
     def test_the_life_of_a_space(self):
         w = self.world
         self.assertEqual(w.turn(order("make", "anna", size=5)), {"done": True, "number": 1900000000})
-        self.assertEqual(w.spaces[0]["space_limit"], 5 * GIB)
+        self.assertEqual(w.spaces[0]["space_limit"], str(5 * GIB))
         self.assertEqual(w.turn(order("limit", "anna", 1900000000, 7)), {"done": True})
         self.assertEqual(w.reports[-1], [
             {"number": 1900000000, "name": "anna", "open": True, "used_bytes": 0, "size_gib": 7}])
@@ -201,12 +204,12 @@ class Orders(unittest.TestCase):
         self.assertEqual(w.turn(), {"done": True, "number": 1900000000})
         # Cut short after the space was made, before that was written down.
         w.record.begin("spo-make-ben")
-        w.spaces.append({"name": "ben", "id": 1900000007, "open": True, "space_used": 0, "space_limit": 5 * GIB})
+        w.spaces.append({"name": "ben", "id": 1900000007, "open": True, "space_used": "0", "space_limit": str(5 * GIB)})
         self.assertEqual(w.turn(order("make", "ben", size=5)), {"done": True, "number": 1900000007})
 
     def test_what_root_made_is_not_neronets(self):
         w = self.world
-        w.spaces.append({"name": "root-made", "id": 1900000005, "open": True, "space_used": 9, "space_limit": 5 * GIB})
+        w.spaces.append({"name": "root-made", "id": 1900000005, "open": True, "space_used": "9", "space_limit": str(5 * GIB)})
         self.assertEqual(w.turn(order("make", "root-made", size=5)), {"done": False, "refusal": "name_taken"})
         for n, kind in enumerate(("close", "limit", "first-password")):
             self.assertEqual(w.turn(order(kind, "root-made", 1900000005, 5 if kind == "limit" else None)),
