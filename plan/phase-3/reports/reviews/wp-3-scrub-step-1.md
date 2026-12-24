@@ -33,7 +33,18 @@ The four High findings are solved. New ones, all corrected afterwards:
 | N4 | The way to build the name index did not say what to do when the switch back is refused | Added |
 | N5 | A start time noted by a clock that was ahead stayed | Test `a_start_noted_by_a_clock_that_was_ahead_is_put_right` |
 
-The corrections of round 2 were not reviewed a third time.
+## Round 3, commit 2e45685: small changes needed
+
+A third agent read the corrections of round 2 and the merge of `main`, which lost nothing. All corrected afterwards:
+
+| ID | Finding | What was done |
+|---|---|---|
+| R1 | N1 came back after a restart: whose findings did not fit was not stored | A mark in the row of the part. `damage_outside_the_list_counts_for_its_part` now goes over a restart |
+| R2 | N2 was left when the last chunk of the only pack is bad too | The disk is also asked for the end and some chunks of a pack; wrong bytes count as an answer. Test `a_bad_end_of_the_only_pack_is_damage` |
+| R3 | N5 was solved at the start only | Corrected whenever the state is read |
+| R4 | Low: the log at the end of a pass left out what did not fit; text of `scrub stop`; last step of the runbook | Corrected |
+
+The reviewer saw `bad_requests_are_refused_and_do_no_harm` (older than this work, it waits a fixed 200 ms) fail once and pass in 9 later runs. The cause was not proven.
 
 ## Open
 

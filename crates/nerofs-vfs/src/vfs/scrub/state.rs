@@ -29,7 +29,7 @@ use nerofs_metadata::scrub_rows::{
 use super::super::admit::METADATA_PAGES;
 use super::super::overlay::Kv;
 use super::super::poisoned;
-use super::{ScrubMetrics, ScrubRates};
+use super::{CLOCK_IS_SET, ScrubMetrics, ScrubRates};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
 
@@ -41,6 +41,9 @@ pub(super) const UNDECIDED: u8 = 2;
 pub(super) const CACHED: u8 = 4;
 /// The target keeps nothing to compare with.
 pub(super) const UNVERIFIABLE: u8 = 8;
+
+/// Findings of the target did not fit into the list, and no later pass has kept all of its own.
+const LOST: u8 = 16;
 
 /// Pause of a target after a failed step; it doubles with each one, up to [`LAST_RETRY`].
 const FIRST_RETRY: Duration = Duration::from_secs(60);
@@ -234,6 +237,15 @@ impl ScrubState {
         self.failed.get(&target).copied()
     }
 
+    /// A start in the future comes from a clock that was ahead: nothing would be late until then.
+    pub(super) fn correct_start(&mut self, now: Timestamp) {
+        let ahead = self.watch.enabled_since.is_some_and(|t| t > now);
+        if ahead && now.secs() >= CLOCK_IS_SET {
+            self.watch.enabled_since = Some(now);
+            self.touch(ScrubKey::Watch);
+        }
+    }
+
     /// The owner does not want to wait.
     pub(super) fn retry_now(&mut self) {
         self.failed.clear();
@@ -276,6 +288,7 @@ impl ScrubState {
         } else if self.findings.len() >= MAX_FINDINGS {
             self.repair.overflow = self.repair.overflow.saturating_add(1);
             self.lost.insert(id.target);
+            self.target(id.target).flags |= LOST;
             if self.losing.insert(id.target) {
                 self.news.push((id, None));
             }
@@ -334,20 +347,19 @@ impl ScrubState {
         let row = self.target(target);
         row.cursor = Some(at);
         row.started = Some(now);
-        row.flags = 0;
+        row.flags &= LOST;
         row.repairs = 0;
     }
 
     /// Drops what the pass that just ended did not see any more. Once every target that lost findings had
     /// a pass that kept all of its own, none is missing.
     pub(super) fn prune(&mut self, target: ScrubTarget, pass_start: Timestamp) {
-        if !self.losing.contains(&target)
-            && self.lost.remove(&target)
-            && self.lost.is_empty()
-            && self.repair.overflow > 0
-        {
-            self.repair.overflow = 0;
-            self.touch(ScrubKey::Repair);
+        if !self.losing.contains(&target) && self.lost.remove(&target) {
+            self.target(target).flags &= !LOST;
+            if self.lost.is_empty() && self.repair.overflow > 0 {
+                self.repair.overflow = 0;
+                self.touch(ScrubKey::Repair);
+            }
         }
         let gone: Vec<FindingId> = self
             .findings
@@ -517,8 +529,13 @@ impl<D: JournalDir> ScrubRuntime<D> {
             }
         }
         if st.repair.overflow > 0 {
-            // Nobody knows whose they were. A pass that goes on may have lost some before the restart.
-            st.lost = st.findings.keys().map(|id| id.target).collect();
+            let marked = st.targets.iter().filter(|(_, row)| row.flags & LOST != 0);
+            st.lost = marked.map(|(&target, _)| target).collect();
+            if st.lost.is_empty() {
+                // The mark was not stored: nobody knows whose they were.
+                st.lost = st.findings.keys().map(|id| id.target).collect();
+            }
+            // A pass that goes on may have lost some before the restart.
             let unfinished = st.targets.iter().filter(|(_, row)| row.cursor.is_some());
             st.losing = unfinished.map(|(&target, _)| target).collect();
         }

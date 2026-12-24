@@ -3210,9 +3210,26 @@ fn damage_outside_the_list_counts_for_its_part() {
     let v = env.open().unwrap();
     v.pretend_damage(MAX_FINDINGS).unwrap();
     v.pretend_damage_of(ScrubTarget::Manifests, 1).unwrap();
-    let status = v.scrub_status(&ScrubSchedule::NEVER).unwrap();
-    let lists = status.iter().find(|s| s.target == ScrubTarget::Manifests);
-    assert_eq!(lists.unwrap().open_findings, 1);
+    let open = |v: &ObjVfs| -> Vec<(ScrubTarget, u64)> {
+        let status = v.scrub_status(&ScrubSchedule::NEVER).unwrap();
+        let some = status.iter().filter(|s| s.open_findings > 0);
+        some.map(|s| (s.target, s.open_findings)).collect()
+    };
+    let expected = [
+        (ScrubTarget::LocalPacks, MAX_FINDINGS as u64),
+        (ScrubTarget::Manifests, 1),
+    ];
+    assert_eq!(open(&v), expected);
+    v.checkpoint().unwrap();
+    drop(v);
+    let v = env.open().unwrap();
+    assert_eq!(open(&v), expected);
+    // A pass that keeps all of its own ends it.
+    env.clock.advance(DAY);
+    env.scrub(&v, ScrubTarget::LocalPacks);
+    assert_eq!(open(&v), [(ScrubTarget::Manifests, 1)]);
+    env.scrub(&v, ScrubTarget::Manifests);
+    assert_eq!(open(&v), []);
 }
 
 #[test]
@@ -3224,8 +3241,27 @@ fn a_start_noted_by_a_clock_that_was_ahead_is_put_right() {
     env.clock
         .set_wall(wall(real.checked_add(DAY * 365).unwrap()));
     v.watch_scrub(true, false).unwrap();
+    // Also while it runs.
     env.clock.set_wall(wall(real));
-    v.watch_scrub(true, false).unwrap();
     let health = v.scrub_health(&ScrubSchedule::default()).unwrap();
     assert!(health.enabled_since <= Some(env.clock.now()));
+    env.clock.advance(DAY * 100);
+    let health = v.scrub_health(&ScrubSchedule::default()).unwrap();
+    assert!(health.late_at.unwrap() < env.clock.now());
+}
+
+/// The beginning and the last chunk of the only pack are bad: nothing intact comes after the failure, but
+/// the disk still answers for the rest.
+#[test]
+fn a_bad_end_of_the_only_pack_is_damage() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    env.add(&v, "f", 3000);
+    // The header twice, the chunk twice, and the header once more when the disk is asked.
+    for _ in 0..5 {
+        env.packs.queue_read_fault(SimReadFault::Io).unwrap();
+    }
+    let report = env.scrub(&v, ScrubTarget::LocalPacks);
+    assert_eq!(report.outcome, ScrubOutcome::Damaged);
+    assert_eq!(report.open_findings, 2);
 }

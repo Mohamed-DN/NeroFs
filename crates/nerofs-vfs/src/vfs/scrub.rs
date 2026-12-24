@@ -261,7 +261,7 @@ pub struct ScrubReport {
     pub completed: Option<Timestamp>,
     /// Bytes read since the dataset was opened.
     pub bytes_read: u64,
-    /// Findings of this target that are not repaired.
+    /// Findings of this target that are not repaired. Those that did not fit into the list count as one.
     pub open_findings: usize,
     /// Whether every read went past the page cache as far as the system can tell. The cache of the
     /// drive itself is out of reach.
@@ -722,6 +722,7 @@ where
             .filter(|&t| self.check_target(t).is_ok())
             .collect();
         self.inner.scrub.with(|st| {
+            st.correct_start(now);
             let counts = |row: &FindingRow| {
                 let confirmed = matches!(
                     row.class,
@@ -788,9 +789,8 @@ where
         let now = self.inner.clock.now();
         self.inner.scrub.with(|st| {
             st.auto_repair = auto_repair;
-            let is_set = |t: &Timestamp| t.secs() >= CLOCK_IS_SET;
-            // A stored time ahead of the clock is wrong, unless the clock is the one that is not set.
-            let known = |t: &Timestamp| is_set(t) && (*t <= now || !is_set(&now));
+            st.correct_start(now);
+            let known = |t: &Timestamp| t.secs() >= CLOCK_IS_SET;
             let since = enabled.then(|| st.watch.enabled_since.filter(known).unwrap_or(now));
             if since != st.watch.enabled_since {
                 st.watch.enabled_since = since;
@@ -1022,7 +1022,8 @@ where
                     .findings
                     .iter()
                     .filter(|(id, f)| id.target == target && f.state != FindingState::Repaired)
-                    .count(),
+                    .count()
+                    + usize::from(st.lost.contains(&target)),
                 cache_bypassed: row.flags & CACHED == 0,
             }
         })

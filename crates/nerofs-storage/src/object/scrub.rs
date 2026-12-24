@@ -398,18 +398,27 @@ impl<B: PackBackend> LocalTier<B> {
         Ok(step)
     }
 
-    /// Whether the disk returns the beginning of any of a few packs, `near` among them.
+    /// Whether the disk returns the beginning, the end or a chunk of any of a few packs, `near` among them.
     fn disk_answers(&self, near: u64) -> Result<bool> {
         let last = self.last_pack_id()?;
         for from in [near, 0, last / 2, last] {
             let Some(StoredPack::Sealed(pack)) = self.stored_pack(from, last)? else {
                 continue;
             };
-            let read = self
-                .backend()
-                .read_pack_range_uncached(pack.pack_id, 0, PACK_HEADER_LEN);
-            if !matches!(read, Err(e) if e.kind() == ErrorKind::Io) {
-                return Ok(true);
+            let end = pack.byte_len.saturating_sub(PACK_FOOTER_LEN as u64);
+            let mut places = vec![(0, PACK_HEADER_LEN), (end, PACK_FOOTER_LEN)];
+            // More than one, because a chunk may be what is damaged.
+            let (first, middle) = (pack.spans.first(), pack.spans.get(pack.spans.len() / 2));
+            for (_, offset, length) in first.into_iter().chain(middle).chain(pack.spans.last()) {
+                places.push((*offset, (*length as usize).min(PACK_HEADER_LEN)));
+            }
+            for (offset, len) in places {
+                let read = self
+                    .backend()
+                    .read_pack_range_uncached(pack.pack_id, offset, len);
+                if !matches!(read, Err(e) if e.kind() == ErrorKind::Io) {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
@@ -468,7 +477,10 @@ impl<B: PackBackend> LocalTier<B> {
                 // GC or compaction removed the pack while it was being read.
                 return Ok(None);
             }
-            if failure.cause == ErrorKind::Io && reads.unanswered.get().is_none() {
+            if failure.cause != ErrorKind::Io {
+                // Wrong bytes are an answer too.
+                reads.unanswered.set(None);
+            } else if reads.unanswered.get().is_none() {
                 let place = (pack.pack_id, item, findings.len());
                 reads.unanswered.set(Some(place));
             }

@@ -557,6 +557,7 @@ If the switch back is refused because of names that differ only by case, somebod
 1. Remove `index-repair.toml`, set `profile = "posix"` in `/etc/nerofs/nerofs.toml` and start the service.
 2. Rename one of the two names in the message, from a client. Both files are whole.
 3. Stop the service, run the command with `--to mixed` (or `windows`) and `/etc/nerofs/nerofs.toml`, set the old `profile` there again and start the service.
+   Then run `sudo nerofs scrub start main`.
 
 **Journal.** Nothing to do. The server has stored what it describes elsewhere and removes the damaged part. `scrub status` says when something was last repaired.
 

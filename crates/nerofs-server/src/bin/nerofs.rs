@@ -1223,7 +1223,8 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
                 "The check of dataset {dataset} is stopped. {again}: sudo nerofs scrub start {dataset}\n"
             );
             if reply.known.s3_bytes.is_some() {
-                text.push_str("A full read of S3 begun with --s3-full goes on only when you ask for it again.\n");
+                text.push_str("A full read of S3 begun with --s3-full goes on only when you ask for it again, or \
+                               when remote_full_interval_days is set.\n");
             }
             Ok(Output::new(reply.all, text, false))
         }
