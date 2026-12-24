@@ -4,9 +4,10 @@
 # Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 #
 # Saves photos and a video over a slow line in the ways Apple's programs do it.
-# Usage: macos-save.sh SERVER_PORT USERS_FILE FOLDER_WITH_PICTURES LABEL
+# Usage: macos-save.sh SERVER_PORT USERS_FILE FOLDER_WITH_PICTURES LABEL [COMMAND_AFTER_THE_FIRST_PHOTO...]
 set -uo pipefail
 port="$1" users="$2" media="$3" label="$4"
+shift 4
 here="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"
 log="$work/messages"
@@ -54,6 +55,7 @@ step 'new folder' mkdir "$to"
 photo="$media/IMG_1.JPG"
 xattr -w com.apple.FinderInfo "$(printf 'JPEGogle%024d' 0)" "$photo"; xattr -w com.apple.metadata:_kMDItemUserTags tag "$photo"; head -c 3000 /dev/urandom > "$photo/..namedfork/rsrc"
 step 'photo with cp' cp -p "$photo" "$to/cp.jpg"
+[[ $# -eq 0 ]] || "$@"
 step 'photo as a coordinated save' "$work/save" "$photo" "$to/coordinated.jpg"
 step 'the same name again' "$work/save" "$photo" "$to/coordinated.jpg"
 step 'video as a coordinated save' "$work/save" "$media/IMG_6.MOV" "$to/video.mov"

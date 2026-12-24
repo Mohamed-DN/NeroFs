@@ -160,18 +160,12 @@ jobs:
           sips -s format jpeg -s formatOptions best "$f" --out media/IMG_1.JPG > /dev/null
           ffmpeg -loglevel error -f lavfi -i testsrc2=s=1920x1080:d=8 -c:v libx264 -b:v 20M -tag:v avc1 media/IMG_6.MOV; ls -la media
           vm/ssh "smbd -V; testparm -sv /etc/nerosmb/smb.conf 2>/dev/null | grep -iE 'lease|multi ch'; sed -i 's/log level = 1 auth_audit:3/log level = 1 auth_audit:3 smb2:10/' /etc/nerosmb/smb.conf"
-          for l in now nodirlease noleases fruit; do
-            case $l in
-              nodirlease) c="sed -i 's/^    smb ports = 445/&\n    smb3 directory leases = no/' /etc/nerosmb/smb.conf" ;;
-              noleases) c="sed -i 's/^    smb ports = 445/&\n    smb2 leases = no/' /etc/nerosmb/smb.conf" ;;
-              fruit) c="sed -i '/smb2 leases/d' /etc/nerosmb/smb.conf; sed -i 's/streams_depot fileid/fruit streams_depot fileid/; s/^    fileid:algorithm = fsname/&\n    fruit:metadata = stream\n    fruit:resource = stream\n    fruit:zero_file_id = no\n    fruit:nfs_aces = no\n    fruit:convert_adouble = no\n    readdir_attr:aapl_max_access = no/' /etc/nerosmb/share.conf /etc/nerosmb/deleted.conf" ;;
-              *) c=true ;;
-            esac
-            vm/ssh "$c; systemctl reset-failed; systemctl restart nerosmb" || true
-            t=$(vm/ssh "date '+%Y-%m-%d %H:%M:%S'")
-            packaging/smb-bridge/test/macos-save.sh 4450 vm/users media $l || true
-            vm/ssh "journalctl -u nerosmb --since '$t' --no-pager -o cat | grep -oE 'opcode\[[A-Z0-9_]+\]|going async|status\[NT[A-Z_]+\]|lease break[a-z ]*' | sort | uniq -c | sort -rn | head -22" || true
-          done
+          off="sed -i 's/multi channel support = yes/multi channel support = no/' /etc/nerosmb/smb.conf; systemctl reset-failed; systemctl restart nerosmb"
+          on="sed -i 's/multi channel support = no/multi channel support = yes/' /etc/nerosmb/smb.conf; systemctl reset-failed; systemctl restart nerosmb"
+          vm/ssh "$on"; packaging/smb-bridge/test/macos-save.sh 4450 vm/users media on || true
+          packaging/smb-bridge/test/macos-save.sh 4450 vm/users media on-then-off vm/ssh "$off" || true
+          vm/ssh "grep multi /etc/nerosmb/smb.conf"
+          packaging/smb-bridge/test/macos-save.sh 4450 vm/users media off || true
       - name: client checks
         run: packaging/smb-bridge/test/macos-client.sh 127.0.0.1:4450 vm/users "vm/ssh systemctl restart nerosmb"
       - name: logs
