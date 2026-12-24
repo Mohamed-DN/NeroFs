@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use nerofs_core::config::{MAX_SCHEDULED_SNAPSHOTS, SnapshotsConfig};
-use nerofs_core::time::{Clock, MonoInstant};
+use nerofs_core::time::{Clock, MonoInstant, Timestamp};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_vfs::vfs::{
-    Expired, Expiry, MAX_LIVE_SNAPSHOTS, ScheduleReport, SnapshotOrigin, SnapshotSchedule,
-    SnapshotState, Taken,
+    CLOCK_SLACK, Expired, Expiry, MAX_LIVE_SNAPSHOTS, ScheduleReport, SnapshotOrigin,
+    SnapshotRecord, SnapshotSchedule, SnapshotState, Taken,
 };
 
 use crate::datasets::ObjectVfs;
@@ -60,6 +60,7 @@ pub(crate) struct Shown {
     clock: Arc<dyn Clock>,
     start: MonoInstant,
     expires: bool,
+    pub(crate) schedule: SnapshotSchedule,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -73,6 +74,32 @@ struct Results {
     /// The end of the last run.
     ran: Option<MonoInstant>,
     dated: Option<Arc<str>>,
+}
+
+impl SnapshotSample {
+    /// The same at `now` beside the snapshots that are there: what was in the way at the last run may be deleted
+    /// since, and then the next one like it is.
+    fn beside(mut self, live: &[SnapshotRecord], now: Timestamp) -> Self {
+        use SnapshotTrouble as Why;
+        let full = live.len() >= MAX_LIVE_SNAPSHOTS;
+        let latest = now.secs().saturating_add(CLOCK_SLACK);
+        let ahead = live
+            .iter()
+            .filter(|s| s.origin == SnapshotOrigin::Schedule && s.created.secs() > latest)
+            .max_by_key(|s| s.created);
+        // None is removed then, whatever else the last run found.
+        self.dated = ahead.map(|s| s.name.as_str().into());
+        self.trouble = match self.trouble {
+            Some(Why::FullPaused | Why::FullForNow | Why::Full) if !full => None,
+            Some(Why::FullWrongDate | Why::WrongDate) if ahead.is_none() => None,
+            Some(Why::FullWrongDate) if !full => Some(Why::WrongDate),
+            other => other,
+        };
+        if self.trouble.is_none() && ahead.is_some() && self.expires {
+            self.trouble = Some(Why::WrongDate);
+        }
+        self
+    }
 }
 
 impl Results {
@@ -89,6 +116,11 @@ impl Results {
 }
 
 impl Shown {
+    /// See [`SnapshotSample::beside`].
+    pub(crate) fn beside(&self, live: &[SnapshotRecord]) -> SnapshotSample {
+        self.get().beside(live, self.clock.now())
+    }
+
     pub(crate) fn get(&self) -> SnapshotSample {
         let Results {
             success,
@@ -199,7 +231,8 @@ impl SnapshotTrouble {
                 "the dataset has as many snapshots as it can have, and the schedule needs all of its own"
             }
             Self::TooSoon => {
-                "one is due, but two were taken in the last hour already; is the clock of this machine right?"
+                "one is due, but two were taken in the last hour already; were some deleted, or does the clock of this \
+                 machine jump?"
             }
             Self::Erasing => {
                 "one is due, but a directory is being erased; it goes on when its keys are deleted"
@@ -220,28 +253,27 @@ impl SnapshotTrouble {
     }
 
     /// For the owner, in the place of what the alert says in general: what is wrong and what to do.
-    /// `dated` is the snapshot with the latest date.
-    pub(crate) fn explain(self, dated: Option<&str>) -> (&'static str, String) {
+    /// `dated` is the snapshot of `dataset` with the latest date.
+    pub(crate) fn explain(self, dataset: &str, dated: Option<&str>) -> (&'static str, String) {
         const LOG: &str = "Read why in the server's log: journalctl -u nerofs";
         let clock = || {
-            let which = dated.map_or_else(String::new, |name| {
-                format!(" The latest date is that of {name} (UTC).")
-            });
+            let name = dated.unwrap_or("NAME");
             format!(
-                "Check date and time of this machine (timedatectl).{which} If they are right, that snapshot was \
-                 taken while they were wrong, and removal goes on when its date has come: \
-                 docs/CONFIGURATION.md, Snapshots"
+                "Check date and time of this machine (timedatectl). If they are right, a snapshot was taken while they \
+                 were wrong, and removal waits until its date has come. Delete it: \
+                 sudo nerofs snapshot delete {dataset} {name}"
             )
         };
+        let list =
+            format!("You can also delete some yourself: sudo nerofs snapshot list {dataset}");
         match self {
             Self::FullPaused => (
                 "it has as many snapshots as it can have, so no new one is taken, and removing old ones is \
                  switched off",
-                "Look at the dataset in the server's configuration. With expire = true under [dataset.snapshots] and \
+                format!("Look at the dataset in the server's configuration. With expire = true under [dataset.snapshots] and \
                  gc_interval_secs above 0 old ones go for good, two an hour, from an hour after the restart on, as far as the numbers \
                  there do not need them. If \
-                 you switched this off after restoring a backup, first check that your files are all there"
-                    .to_owned(),
+                 you switched this off after restoring a backup, first check that your files are all there. {list}"),
             ),
             Self::FullWrongDate => (
                 "it has as many snapshots as it can have, so no new one is taken, and no old one is removed \
@@ -250,9 +282,8 @@ impl SnapshotTrouble {
             ),
             Self::Full => (
                 "it has as many snapshots as it can have, so no new one is taken",
-                "Set lower numbers under [dataset.snapshots] in the server's configuration and restart the server. \
-                 Old ones then go for good, two an hour, from an hour after the restart on"
-                    .to_owned(),
+                format!("Set lower numbers under [dataset.snapshots] in the server's configuration and restart the server. \
+                 Old ones then go for good, two an hour, from an hour after the restart on. {list}"),
             ),
             Self::FullForNow => (
                 "it has as many snapshots as it can have, so no new one is taken until an old one is removed",
@@ -261,8 +292,10 @@ impl SnapshotTrouble {
                     .to_owned(),
             ),
             Self::TooSoon => (
-                "snapshots are due far too often, as with a clock that jumps",
-                "Check date and time of this machine (timedatectl)".to_owned(),
+                "a snapshot is due, but two were taken in the last hour already",
+                "If the newest ones were deleted, just wait: it goes on by itself within an hour. If not, check date \
+                 and time of this machine (timedatectl): its clock may jump"
+                    .to_owned(),
             ),
             Self::Erasing => (
                 "no snapshot is taken, because a secure erase is not finished",
@@ -274,10 +307,10 @@ impl SnapshotTrouble {
             ),
             Self::NoRoom => (
                 "snapshots cannot be taken or removed, because there is no room",
-                "df shows whether a disk is full: that of journal_dir, metadata_dir or data_dir. Enlarge it, or \
-                 remove other things on it. Never delete anything inside these directories by hand. If none is, \
-                 look at local_capacity_gib in the server's configuration"
-                    .to_owned(),
+                format!("df shows whether a disk is full: that of journal_dir, metadata_dir or data_dir. Enlarge it, or \
+                 remove other things on it; at 0 free nothing else helps. With a little room, deleting the oldest snapshots \
+                 helps too: sudo nerofs snapshot list {dataset}. Never delete anything inside these directories by hand. If \
+                 none is full, look at local_capacity_gib in the server's configuration"),
             ),
             Self::Failed => ("snapshots cannot be taken or removed", LOG.to_owned()),
         }
@@ -302,9 +335,10 @@ fn judge(taken: Taken, expired: Expired, spare: bool) -> Verdict {
         (Taken::ListFull, Expired::WrongClock) => Verdict::Obstacle(Why::FullWrongDate),
         (Taken::ListFull, _) if spare => Verdict::Obstacle(Why::FullForNow),
         (Taken::ListFull, _) => Verdict::Obstacle(Why::Full),
-        (Taken::TooSoon, _) => Verdict::Obstacle(Why::TooSoon),
         (Taken::Erasing, _) => Verdict::Obstacle(Why::Erasing),
+        // Two in one hour follow from a wrong clock, and that ends by itself.
         (_, Expired::WrongClock) => Verdict::Obstacle(Why::WrongDate),
+        (Taken::TooSoon, _) => Verdict::Obstacle(Why::TooSoon),
         (Taken::New(_) | Taken::NotDue | Taken::Unchanged, Expired::Done | Expired::Paused) => {
             Verdict::Good
         }
@@ -316,13 +350,14 @@ impl Snapshots {
     /// opened for the first time.
     pub(crate) fn new(config: &SnapshotsConfig, collects: bool, clock: Arc<dyn Clock>) -> Self {
         let expires = config.expire && collects;
+        let schedule = SnapshotSchedule {
+            hourly: config.hourly,
+            daily: config.daily,
+            weekly: config.weekly,
+            monthly: config.monthly,
+        };
         Self {
-            schedule: SnapshotSchedule {
-                hourly: config.hourly,
-                daily: config.daily,
-                weekly: config.weekly,
-                monthly: config.monthly,
-            },
+            schedule,
             expiry: if expires {
                 Expiry::Allowed
             } else {
@@ -333,6 +368,7 @@ impl Snapshots {
                 start: clock.monotonic(),
                 clock,
                 expires,
+                schedule,
             },
             announced: false,
             obstacle: None,
@@ -517,7 +553,7 @@ mod tests {
     use nerofs_core::ErrorKind;
     use nerofs_core::id::{DatasetId, InodeId};
     use nerofs_core::principal::Principal;
-    use nerofs_core::time::{ManualClock, Timestamp};
+    use nerofs_core::time::ManualClock;
 
     use super::*;
 
@@ -722,5 +758,49 @@ mod tests {
         assert_eq!(sample.failing, Duration::ZERO);
         assert_eq!(sample.quiet, Duration::ZERO);
         vfs.close().unwrap();
+    }
+
+    /// Who deletes what was in the way is not told to delete it again.
+    #[test]
+    fn what_was_in_the_way_may_be_gone() {
+        use SnapshotTrouble as Why;
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(20_000 * 86_400 * 1_000_000_000));
+        let vfs = dataset(dir.path(), &clock);
+        let now = clock.now();
+        let of = |name: &str, hours: i64| SnapshotRecord {
+            name: name.to_owned(),
+            origin: SnapshotOrigin::Schedule,
+            created: Timestamp::new(now.secs() + hours * 3600, 0).unwrap(),
+            ..vfs.list_snapshots().unwrap()[0].clone()
+        };
+        vfs.create_snapshot("mine").unwrap();
+        let after = |trouble, live: &[SnapshotRecord]| {
+            let sample = SnapshotSample {
+                trouble,
+                dated: Some("gone".into()),
+                expires: true,
+                ..SnapshotSample::default()
+            };
+            let sample = sample.beside(live, now);
+            (sample.trouble, sample.dated.map(|d| d.to_string()))
+        };
+        let few = [of("old", -5), of("new", 1)];
+        let full = vec![of("old", -5); MAX_LIVE_SNAPSHOTS];
+        for why in [Why::Full, Why::FullPaused, Why::FullForNow] {
+            assert_eq!(after(Some(why), &few), (None, None));
+            assert_eq!(after(Some(why), &full), (Some(why), None));
+        }
+        for why in [Why::WrongDate, Why::FullWrongDate] {
+            assert_eq!(after(Some(why), &few), (None, None));
+            assert_eq!(after(Some(why), &full), (None, None));
+        }
+        assert_eq!(after(Some(Why::NoRoom), &few), (Some(Why::NoRoom), None));
+        // One of several is gone: the next one is as much in the way.
+        let ahead = [of("old", -5), of("far", 900), of("near", 2)];
+        for why in [None, Some(Why::WrongDate), Some(Why::FullWrongDate)] {
+            let far = Some("far".to_owned());
+            assert_eq!(after(why, &ahead), (Some(Why::WrongDate), far));
+        }
     }
 }

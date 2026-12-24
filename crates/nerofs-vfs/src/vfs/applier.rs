@@ -24,7 +24,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::MetadataEngine;
 
-use super::apply::{apply_batch, checkpoint};
+use super::apply::{apply_batch, checkpoint, checkpoint_if_room};
 use super::snapshot::cleanup_once;
 use super::{ApplierState, FailureCause, Inner, poisoned};
 use crate::data::DataStore;
@@ -179,12 +179,16 @@ where
         .clock
         .monotonic()
         .saturating_duration_since(st.last_checkpoint);
-    if st.bytes_since_checkpoint >= inner.options.checkpoint_bytes
-        || elapsed >= inner.options.checkpoint_interval
-    {
+    // Then it is made also without room: changes that wait take room as well.
+    let must = st.bytes_since_checkpoint >= inner.options.checkpoint_bytes;
+    if must || elapsed >= inner.options.checkpoint_interval {
         let _work = inner.applying.begin();
-        // The error is already recorded as a failure cause of the dataset.
-        let _ = checkpoint(inner, st);
+        // The error is already recorded as a failure cause of the dataset, or it was put off.
+        let _ = if must {
+            checkpoint(inner, st)
+        } else {
+            checkpoint_if_room(inner, st)
+        };
     }
 }
 
@@ -240,7 +244,7 @@ where
 ///
 /// # Errors
 ///
-/// As [`step`] and [`checkpoint`].
+/// As [`step`] and [`checkpoint_if_room`].
 pub(crate) fn checkpoint_now<E, D, S>(inner: &Inner<E, D, S>, force_sync: bool) -> Result<()>
 where
     E: MetadataEngine,
@@ -251,7 +255,21 @@ where
     let target = newest_pending(inner, &st)?;
     while step(inner, &mut st, force_sync)? > 0 && st.applied < target {}
     let _work = inner.applying.begin();
-    checkpoint(inner, &mut st)
+    checkpoint_if_room(inner, &mut st)
+}
+
+/// The checkpoint of a clean shutdown, after the thread has applied everything.
+///
+/// # Errors
+///
+/// As [`checkpoint`].
+pub(crate) fn last_checkpoint<E, D, S>(inner: &Inner<E, D, S>) -> Result<()>
+where
+    E: MetadataEngine,
+    D: JournalDir,
+    S: DataStore,
+{
+    checkpoint(inner, &mut *inner.lock_applier()?)
 }
 
 /// Marks the thread as ended when it returns or unwinds; an exit that was not asked for fails

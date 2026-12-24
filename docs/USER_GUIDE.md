@@ -21,7 +21,7 @@ explains mounting, everyday use, security and troubleshooting for both.
 > - **Experimental:** object mode, encryption, S3 copies and garbage collection (section 13), and names
 >   that are not case-sensitive (`profile`). Off unless you configure them.
 > - **What does not:** file locking (no NLM/NSM, so clients mount with `nolock`), NFSv4, SMB, WebDAV,
->   SFTP, serving files over the S3 protocol, snapshots, a management UI. Section 10 has the
+>   SFTP, serving files over the S3 protocol, getting files back from a snapshot, a management UI. Section 10 has the
 >   full list.
 > - **In the code, but not reachable from the server yet:** ACLs and extended attributes. No
 >   configuration key turns them on.
@@ -459,12 +459,13 @@ The authoritative list is in [`PROTOCOL_COMPATIBILITY.md`](PROTOCOL_COMPATIBILIT
 - **Write durability.** `UNSTABLE` writes are acknowledged before they reach the disk; `COMMIT`,
   `fsync` and synchronous writes make them durable. After a server restart clients resend writes
   they had not committed.
-- **Snapshots are not usable yet.** A dataset in object mode can take them by schedule
-  ([`[dataset.snapshots]`](CONFIGURATION.md)), but nothing can list, open or delete them so far. Quotas work: see [the command `nerofs`](OPERATIONS.md#57-the-command-nerofs). ACLs and extended
+- **Snapshots only prepare for now.** A dataset in object mode can take them by command and by schedule
+  ([`[dataset.snapshots]`](CONFIGURATION.md)), and a command lists and deletes them, but nothing can open one or bring files back from it so far. Quotas work: see [the command `nerofs`](OPERATIONS.md#57-the-command-nerofs). ACLs and extended
   attributes are not reachable over NFSv3.
 - **With snapshots:** while one exists and the metadata disk
   is nearly full, any change can fail with "no space left on device", even deleting a file, because the
-  snapshot keeps what the change replaces. No command can delete one yet, so keep room on that disk.
+  snapshot keeps what the change replaces. Deleting a snapshot still works then and makes room, the oldest most reliably
+  ([how](OPERATIONS.md#57-the-command-nerofs)).
 - **Secure erase is for developers so far.** An encrypted dataset in object mode can make a directory unreadable for
   good, in every snapshot and backup too, but only through the library. Whoever offers it must know that it does not
   reach copies outside that directory. A recycle bin, such as `.nerosmb-deleted` of the SMB bridge, must lie inside the
@@ -713,7 +714,7 @@ A write fails with `No space left on device` when the data would not fit in `loc
 host file systems of `data_dir`, `journal_dir` and `metadata_dir`, where the server keeps up to 64 MiB
 free. Writes also leave up to 64 MiB of `local_capacity_gib` and of the disk of `data_dir` to garbage collection. Everything that was accepted stays safe, and the server can be stopped and started as usual.
 
-- Removing files always works. Cutting a file short may be refused when the disk of `metadata_dir` or `journal_dir`
+- Removing files works, except with snapshots on a nearly full metadata disk (section 10). Cutting a file short may be refused when the disk of `metadata_dir` or `journal_dir`
   is full. Remove a file instead.
 - Overwriting needs room for the new data, twice on the disk of `data_dir` until it is stored for good. What was
   replaced uses space until garbage collection has removed it.

@@ -169,7 +169,7 @@ cannot append, delete returns `ReadOnly`, as every mutation does then, and nothi
 
 **Full local tier.** WP-2.5a refuses a write that does not fit before it is acknowledged, and replay may
 exceed the configured limit, so a full dataset opens and its snapshots can be deleted
-(`deleting_a_snapshot_frees_a_full_tier`). A create needs room; a delete is never refused for space.
+(`deleting_a_snapshot_frees_a_full_tier`). A create needs room; a delete is refused only when others have used up the reserve too (since 2026-12-24; before, its checkpoint could then stop the dataset).
 
 **Full metadata device.** While a snapshot is live, the first change of an old row also copies it, so
 even `unlink` and `chmod` take room, and WP-2.5a never refuses those. Such a change can now return
