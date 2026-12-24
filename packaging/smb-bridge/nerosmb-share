@@ -53,7 +53,8 @@ case "$#:${1:-}" in
         # spaces have 40 % together, and the shared folder has its 25 %: that is never reached from here.
         mapfile -t devices < <(mounts_below "$2")
         for device in "${devices[@]}"; do
-            set_limit "$device" $((400000 / ${#devices[@]}))
+            # One that was just unmounted must not keep the others from theirs.
+            set_limit "$device" $((400000 / ${#devices[@]})) || true
         done
         ;;
     *) usage ;;
