@@ -911,7 +911,8 @@ fn checkpoint<E: MetadataEngine, S: DataStore>(
     snapshots: &SnapshotSet,
 ) -> Result<()> {
     let applied = engine.read()?.applied_lsn()?;
-    data.sync_dirty()?;
+    // The rest of the journal may need all the room there is.
+    data.sync_dirty_beside(&|| Ok(u64::MAX))?;
     write_checkpoint_with_carve(engine, data, applied, Vec::new(), snapshots.clone())
 }
 
@@ -1502,7 +1503,9 @@ where
             )
         };
         if start.checkpoint != last || start.carved != last {
-            data.sync_dirty()?;
+            // Everything is applied. A dataset that never gets to another checkpoint before it is opened
+            // again must still give up old chunks.
+            data.sync_dirty_beside(&|| Ok(options.min_free_bytes))?;
             write_checkpoint_with_carve(&*engine, &*data, last, Vec::new(), snapshots.clone())?;
             let retire_floor = if options.retain_journal_until_drained {
                 last.min(drained)
@@ -1555,6 +1558,7 @@ where
             restore_epoch,
             overlay: RwLock::new(Overlay::default()),
             pending_bytes: AtomicU64::new(0),
+            held_bytes: AtomicU64::new(0),
             last_lsn: AtomicU64::new(last.get()),
             last_change: AtomicU64::new(0),
             ids_refused: AtomicBool::new(false),
@@ -1755,6 +1759,7 @@ where
             restore_epoch,
             overlay: RwLock::new(overlay),
             pending_bytes: AtomicU64::new(pending),
+            held_bytes: AtomicU64::new(0),
             last_lsn: AtomicU64::new(last.get()),
             last_change: AtomicU64::new(0),
             ids_refused: AtomicBool::new(false),

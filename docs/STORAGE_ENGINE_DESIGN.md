@@ -71,16 +71,38 @@ flowchart LR
 | Stage | Design | Default *(tune)* |
 |---|---|---|
 | Chunking | Normalized FastCDC on carve (never on the write path), 256-entry gear table derived via BLAKE3 keyed XOF from epoch-invariant **`K_d.cdc`** (public seed when unencrypted); `chunk_policy_id` stored per manifest and chunk | Policy 0: min 1 MiB / avg 4 MiB / max 16 MiB; Policy 1 (small-file): 64 KiB / 256 KiB / 1 MiB; Policy 3: fixed 64 KiB; Policy 4: whole file |
+| Carve pass | Once per checkpoint and file (`nerofs-vfs::carve`): all staged edits are folded, then each new byte is written once, with the rest of its 64 KiB block if that is in the local tier. What an edit leaves alone stays a `Slice` of the old chunk; once a file uses less than half of a local chunk, that remainder is written anew too. So a file holds at most about twice its data in local chunks. Everything beyond the new bytes is optional and has to fit: above 7/8 of the tier it is also held to 1 MiB and four times the new bytes for each file and checkpoint, and old chunks are given up already below 3/4 used, so that a collection can free space. New chunks never cross a multiple of 1 MiB, more for files with above 256 GiB of data; blocks grow too once a file has over 2^18 extents | 64 KiB block, 1 MiB window *(tune)* |
 | Chunk id (address) | **Ciphertext-addressed**: `BLAKE3-256(NFCE_envelope)` (SHA-256 in FIPS builds). Reveals nothing about plaintext and is verifiable **without any key** (`ADR-0014` D3) | Always on |
 | Plaintext tag & dedup | `BLAKE3-keyed(K_d.tag, plaintext)` stored **inside** the `NFCE` ciphertext and in the `K_ds`-encrypted manifest (`M`). Dedup is **off** in Phase 2 (`Q2-07`); prefix `U` (`domain_id ‖ tag`) is reserved for domain-scoped dedup in Phase 5 | Dedup off (`Q2-07`) |
 | Compression | Header byte frozen in `NFCE` (`compression = 0` = none only in Phase 2 per `Q2-12`); codecs deferred to Phase 5 | `0` (none, `Q2-12`) |
 | Encryption at rest | `NFCE` (84-byte header) with AES-256-GCM via `aws-lc-rs`, fresh 32-byte salt per chunk deriving a unique `(key, nonce)` via HKDF-SHA256 from `K_d.data` (epoch-bound). **Local tier encrypted too.** Journal payloads are decrypted in process during carve, re-chunked under `K_d.cdc`, and re-encrypted with fresh salts (`Q2-30`) | Per dataset (immutable at creation, `ADR-0014` D1) |
 | Local pack files (`NFPK`) | Immutable versioned packs (`nerofs-storage::object::pack`): 86-byte header (`NFPK`, stamp, `dataset_id`, `pack_id`, BLAKE3 header hash) + raw `NFCE` envelopes + sorted 48-byte-entry index + 64-byte footer (`NKPF`, BLAKE3 over `index ‖ footer[0..32]`) | Target 16 MiB packs *(tune)* |
-| Manifests (`NFMF`) | Stored under `M ‖ ino ‖ 0` (wrapped in `NFMV` under `K_ds.metadata` when encrypted). One above 1 MiB − 8 KiB continues under `M ‖ ino ‖ offset`, in pieces of that size keyed by their offset in the stored value (pieces of 16 MiB, written before, are read and replaced); older versions refuse such a dataset. From 2^20 extents on, a file takes no more edits (`FileTooLarge`): about 1 TiB in writes of 1 MiB, 4 GiB in writes of 4 KiB, until the carve pass joins small writes. 84-byte header + strictly contiguous `Hole` / `Chunk` extents covering `[0..file_size)` with **zero gaps** (`INV-3`). Keyless BLAKE3 `merkle_root` covers identity and `(offset, len, kind, address)` (`I-01`) | Always on |
+| Manifests (`NFMF`) | Stored under `M ‖ ino ‖ 0` (wrapped in `NFMV` under `K_ds.metadata` when encrypted). One above 1 MiB − 8 KiB continues under `M ‖ ino ‖ offset`, in pieces of that size keyed by their offset in the stored value (pieces of 16 MiB, written before, are read and replaced); older versions refuse such a dataset. From 2^20 extents on, a file takes no more edits (`FileTooLarge`): the carve pass keeps files far below that, unless most of their extents are holes. 84-byte header + strictly contiguous `Hole` / `Chunk` extents covering `[0..file_size)` with **zero gaps** (`INV-3`). Keyless BLAKE3 `merkle_root` covers identity and `(offset, len, kind, address)` (`I-01`) | Always on |
 | Local tier (`LocalTier`) | Size-bounded pack store (`PackBackend` trait, `FsPackBackend`, `SimObject` with `B-P2-10` kill semantics). When full, returns `ErrorKind::NoSpace` (never drops). Sticky-failed (`INV-2`) on I/O errors | Size-bounded |
 | Remote tier | S3-compatible via `RemoteStore` (`crates/nerofs-storage/src/object/remote.rs`), `S3RemoteStore` behind feature `s3` on `object_store =0.14.3` (`rustls` + `aws-lc-rs`, zero OpenSSL/`ring`), `NFRO` 104-byte self-describing footer (`I-04`/`TM-RP-02`), `RemoteBridge`, bounded LRU `ChunkReadCache` + `SeqTracker` prefetch, metadata cursor `W` (`PREFIX_DRAINED`) + `O ‖ pack_id` (`PREFIX_REMOTE_PACK`), `Record::RemoteCommit` (`0x0170`), `Durability::RemoteDurable`, offline mode with `ErrorKind::Unavailable` → `NFS3ERR_JUKEBOX` | Implemented and Tested (`WP-2.2a`) |
 | Verification (`INV-6`) | Keyless (scrub/GC/pack read): `BLAKE3(envelope) == address` + pack hashes + manifest `merkle_root`. With key (`ObjectData::read_at`): AEAD open + `(dataset_id, domain_id, key_epoch)` AAD + `keyed_tag(pt) == inner.tag == manifest.tag` + `plain_len`. Always fails closed (`Corrupt`, never zero-fill) | Always on |
 | Recovery cursors | Three cursors: `applied`, `K` (checkpoint), and `V` (carved, `PREFIX_CARVED = b'V'`). Checkpoint carves and fsyncs packs **before** committing manifests + `V` (`INV-5`). Recovery replays from `min(K, V) + 1`; journal retires strictly below `min(K, V) + 1` | Always on |
+
+**Known limits of object mode:**
+
+- A file of 2^20 extents or more takes no more edits (`FileTooLarge`). In practice only files made of
+  very many small pieces with holes between them get there.
+- The manifest of a file is written whole at each checkpoint that finds an edit of it: up to about
+  45 MB for a file at the 2^18 to 2^19 extents that random edits lead to.
+- What was overwritten, punched or cut off stays inside the old chunk while the file still uses at
+  least half of it (any part of it, if the chunk is only on the remote), also through collection and
+  drain. It is encrypted like the rest and goes with an erase of its domain.
+- The bound of twice the data does not hold for chunks that are only on the remote, nor for
+  damaged ones. Files edited while the local tier was more than 7/8 full can be left in small
+  pieces, which are joined where a later edit touches their block. Each takes about 250 bytes besides
+  its data, so a tier that is nearly full of live data still fills up under small overwrites. Collections
+  empty packs of which less than 7/8 is used; with more than about three quarters of live data they may
+  find none, and then writes are refused until something is removed. Old chunks that a snapshot or an equal
+  file still uses whole count as live data here.
+- Versions from before manifests could exceed 16 MiB refuse a dataset with such a manifest and call it
+  corrupt. The current version opens it.
+- A dataset that an older version could no longer open because of such a file may need more local
+  capacity for its first start: each failed start left an unused pack behind.
 
 **Crypto-erase (`ADR-0014`):** Destroying a domain's `K_d` (plus rolling the dataset wrapping-epoch
 key `WEK_n` inside the key holder) renders all chunks, names, and symlinks of that domain unreadable
@@ -154,6 +176,11 @@ verify and reclaim storage cleanly. *(Residual limits are tracked in `ADR-0014`.
   - Copy-before-delete compaction (`LocalTier::stage_compacted_pack`, `INV-5`/`INV-6` BLAKE3 check,
     in-memory `chunks` rebuild in `remove_packs`), remote upload + `HEAD`/footer verification before
     `Record::RemoteGc` and before deleting superseded remote packs.
+  - In a nearly full store (`Vfs::empty_packs`), packs of which files use less than 7/8 are emptied, the least used
+    first: files write the parts they use of partly used chunks anew, the other chunks are copied, and the
+    pack is removed. Up to 16 rounds of at most 64 MiB each, as long as each leaves less stored than before. Chunks that
+    a snapshot or a hold keeps, that another file uses whole, or whose domain has no key any more are copied
+    whole.
   - Remote reconcile lists `packs/<dataset_hex_32>/` (`page_len == 0` pagination termination):
     reclaims `NFRO` orphans after grace, surfaces `reconcile_missing_remote_packs` without silent
     deletion, leaves unrecognized keys untouched.
@@ -207,9 +234,17 @@ and not yet applied.
 
 - Each file system under a store keeps a reserve of 1/16 of its size, at most 64 MiB, and 1/16 of
   its file slots, at most 1 024. Removals and most attribute changes are never refused and may use it.
-- In Virtual Object Mode an overwrite needs room for the whole chunks it cuts, until the old ones are
-  collected. The configured limit of the local tier is checked at this point only; data that was
-  acknowledged is always stored, also above the limit.
+- In Virtual Object Mode a write needs room for its new bytes and their framing, on the host twice until
+  everything is settled. The second time is for a checkpoint that is cut short after its packs were
+  written: the next open stores the same edits once more, sealed anew or cut otherwise. This covers one
+  such interruption, not several in a row on a disk that stays full.
+- Writes there also leave 1/16 of the tier and of the host, at most 64 MiB and at least 20 MiB (or 1/8 if that is
+  less), to collections, which have to copy what is still used before they can free a pack. Removals may use
+  that room. The host is asked for its size at each write.
+- What the carve pass stores beyond the new bytes has to fit when it runs: it takes at most half of what the
+  host has left after the reserve, `min_free_bytes`, all changes that wait to be applied, copies of packs under way
+  and the new bytes twice, and leaves the room of collections alone. The configured limit of the local tier is
+  checked at admission only; data that was acknowledged is always stored, also above the limit.
 - Free space is asked from the host at least once a second, and for every change below 1 GiB. Other
   programs and other datasets on the same file system can still take the space in between; then the
   dataset turns read-only as for any store failure. `min_free_bytes` keeps more room for them.
@@ -219,7 +254,6 @@ and not yet applied.
   large ones need it in one piece; large extended attributes, access lists and symlink targets are
   refused until the dataset is opened again, which compacts the file. The search for that room, and
   the compaction, read the whole file; the start and the end of a compaction are logged.
-- Small writes that wait for the applier are merged per chunk before they are stored, so each chunk
-  is made again once. Around a chunk that cannot be read the merged write is split; over it only the
-  written bytes are stored.
+- Punches and truncates store no data, but a punch can cut a write that waits in two. They are counted
+  and not refused for that; when nothing is left they bring the next checkpoint forward.
 

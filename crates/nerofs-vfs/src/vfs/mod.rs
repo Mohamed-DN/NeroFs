@@ -601,6 +601,8 @@ struct Inner<E, D: JournalDir, S> {
     overlay: RwLock<Overlay>,
     /// Mirror of the overlay's pending bytes, read without the overlay lock.
     pending_bytes: AtomicU64,
+    /// Room set aside for copies of packs ([`Vfs::hold_space`]), read without the lock of the budget.
+    held_bytes: AtomicU64,
     /// How often this dataset was restored from a snapshot (`WP-2.5c` §7.1). A restore closes the
     /// dataset, so the value never changes while it is open.
     restore_epoch: u32,
@@ -736,6 +738,16 @@ where
     D: JournalDir,
     S: DataStore,
 {
+    /// Room on the host of the data store that a checkpoint must leave: for changes that are logged and
+    /// not applied, for copies of packs, and what the options keep for others.
+    fn promised_bytes(&self) -> u64 {
+        let pending = self.pending_bytes.load(Ordering::SeqCst);
+        let held = self.held_bytes.load(Ordering::SeqCst);
+        pending
+            .saturating_add(held)
+            .saturating_add(self.options.min_free_bytes)
+    }
+
     fn lock_applier(&self) -> Result<MutexGuard<'_, ApplierState>> {
         self.applier.lock().map_err(|_| poisoned("applier"))
     }

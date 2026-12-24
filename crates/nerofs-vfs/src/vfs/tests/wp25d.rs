@@ -219,8 +219,8 @@ fn a_lost_manifest_is_reported_and_no_key_is_guessed() {
     data.sync_dirty().unwrap();
 }
 
-/// An edit that cuts a chunk carves the part it keeps again. That part gets the newest key of the
-/// file's own domain, although the older key, under which the chunk was stored, still works.
+/// An edit that leaves less than half of a chunk carves that part again. It gets the newest key of
+/// the file's own domain, although the older key, under which the chunk was stored, still works.
 #[test]
 fn what_an_edit_keeps_of_a_chunk_gets_the_newest_key_of_its_domain() {
     type Edit = fn(&ObjectData<SimObject>, InodeId);
@@ -229,8 +229,7 @@ fn what_an_edit_keeps_of_a_chunk_gets_the_newest_key_of_its_domain() {
             data.truncate(id, 100_003, ApplyMode::Steady).unwrap();
         }),
         ("punch", |data, id| {
-            data.punch_hole(id, 50_001, 1_001, ApplyMode::Steady)
-                .unwrap();
+            data.punch_hole(id, 11, 100_000, ApplyMode::Steady).unwrap();
         }),
         ("write", |data, id| {
             data.write_at(id, 50_001, b"changed", ApplyMode::Steady)
@@ -276,7 +275,7 @@ fn what_an_edit_keeps_of_a_chunk_gets_the_newest_key_of_its_domain() {
         }
         match what {
             "truncate" => body.truncate(100_003),
-            "punch" => body[50_001..51_002].fill(0),
+            "punch" => body[11..100_011].fill(0),
             _ => body[50_001..50_008].copy_from_slice(b"changed"),
         }
         assert_eq!(data.read_at(id, 0, body.len()).unwrap(), body, "{what}");

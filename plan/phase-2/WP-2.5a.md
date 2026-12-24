@@ -165,8 +165,9 @@ does not open again. The rule is now (`vfs/admit.rs`, `STORAGE_ENGINE_DESIGN.md`
   rests on real figures.
 - Room inside the metadata file counts for small rows only, because large ones need it in one piece.
   The file is compacted at open when its file system is nearly full.
-- Object plane: an overwrite counts the whole chunks it cuts. Data that was acknowledged is stored even
-  above the configured tier limit. Small writes are merged per chunk before they are stored.
+- Object plane: a write counts its new bytes and their framing, twice on the host, and leaves some room to
+  collections (WP-2.6); what the carve pass stores beyond that has to fit when it runs. Data that was acknowledged is stored even above the configured tier
+  limit.
 
 - `VfsOptions::space_admission: bool` (default `true`) and `min_free_bytes: u64` (default 0).
 - The host is asked again after 1 s on `Clock::monotonic()`, and for every change below 1 GiB.

@@ -275,28 +275,27 @@ impl<B: PackBackend> ScrubData for ObjectData<B> {
         live_now: &LiveNow<'_>,
         reserved: &ReservedBytes<'_>,
     ) -> Result<PackEvacuation> {
-        if let Some(remote) = &self.remote {
-            return remote.repair_local_pack(
+        let done = if let Some(remote) = &self.remote {
+            remote.repair_local_pack(
                 &self.tier,
                 self.dataset_id,
                 pack_id,
                 live,
                 live_now,
                 reserved,
-            );
+            )
+        } else if self.quarantined()?.iter().any(|q| q.pack_id == pack_id) {
+            self.tier
+                .salvage_pack(pack_id, None, live, &NoRepairSource, live_now, reserved)
+        } else {
+            self.tier
+                .evacuate_pack(pack_id, live, &NoRepairSource, live_now, reserved)
+        };
+        // The carve pass may try the chunks again that it found damaged.
+        if let Ok(mut damaged) = self.damaged.lock() {
+            damaged.clear();
         }
-        if self.quarantined()?.iter().any(|q| q.pack_id == pack_id) {
-            return self.tier.salvage_pack(
-                pack_id,
-                None,
-                live,
-                &NoRepairSource,
-                live_now,
-                reserved,
-            );
-        }
-        self.tier
-            .evacuate_pack(pack_id, live, &NoRepairSource, live_now, reserved)
+        done
     }
 
     fn repair_remote(
