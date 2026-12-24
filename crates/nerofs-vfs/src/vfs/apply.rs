@@ -1496,7 +1496,15 @@ where
         .data
         .sync_dirty()
         .map_err(|e| fail(FailureCause::DataPlane, e))?;
-    let scrub_rows = inner.scrub.take_rows(inner.crypto.as_deref());
+    // Without a word on the room they stay in memory.
+    let room = inner
+        .scrub
+        .is_dirty()
+        .then(|| inner.engine.host_room().ok());
+    let scrub_rows = room.flatten().map_or_else(Vec::new, |host| {
+        let room = super::admit::scrub_room(host);
+        inner.scrub.take_rows(inner.crypto.as_deref(), room)
+    });
     let snapshots = st.snapshots.clone();
     write_checkpoint_with_carve(&*inner.engine, &*inner.data, c, scrub_rows, snapshots)
         .map_err(|e| fail(FailureCause::Engine, e))?;
@@ -1507,6 +1515,7 @@ where
     st.checkpoint_waits = false;
     st.bytes_since_checkpoint = 0;
     st.last_checkpoint = inner.clock.monotonic();
+    inner.scrub.stored(c, &*inner.clock);
     Ok(())
 }
 
@@ -1529,7 +1538,8 @@ where
     inner.failures.check_mutable()?;
     if inner.options.space_admission
         && has_work(inner, st)
-        && inner.engine.host_room()?.is_some_and(exhausted)
+        // A disk that does not say is not taken for full.
+        && matches!(inner.engine.host_room(), Ok(Some(host)) if exhausted(host))
     {
         st.last_checkpoint = inner.clock.monotonic();
         if !std::mem::replace(&mut st.checkpoint_waits, true) {

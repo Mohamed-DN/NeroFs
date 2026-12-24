@@ -27,7 +27,9 @@ use nerofs_metadata::schema::{
     PREFIX_CASEFOLD, PREFIX_MANIFEST, PREFIX_REMOTE_PACK, SemanticProfile, inode_key, manifest_key,
     parse_manifest_key, seal_meta_value,
 };
-use nerofs_metadata::scrub_rows::{FindingRow, PREFIX_SCRUB, ScrubStateRow};
+use nerofs_metadata::scrub_rows::{
+    FindingRow, MAX_FINDINGS, PREFIX_SCRUB, ScrubKey, ScrubStateRow,
+};
 use nerofs_metadata::snapshot::{PREFIX_PRESERVED, preserved_key};
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::damage::RawDamage;
@@ -51,14 +53,15 @@ use crate::crypto::DatasetCrypto;
 use crate::data::{DataStore, SimData};
 use crate::data_object::ObjectData;
 use crate::vfs::scrub::{
-    FindingClass, FindingItem, FindingState, RepairAction, RepairPolicy, RepairReport, ScrubBudget,
-    ScrubOutcome, ScrubPolicy, ScrubRates, ScrubReport, ScrubSchedule, ScrubTarget,
+    FindingClass, FindingItem, FindingState, RepairAction, RepairPolicy, RepairReport, RowRoom,
+    ScrubBudget, ScrubOutcome, ScrubPolicy, ScrubRates, ScrubReport, ScrubSchedule, ScrubTarget,
 };
 use crate::vfs::{ApplierMode, EraseOptions, FailureCause, SetAttr, Vfs, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
 /// A byte of the first envelope of a pack.
 const FIRST_CHUNK: usize = 90;
+const DAY: Duration = Duration::from_secs(24 * 3600);
 
 type ObjVfs = Vfs<MemEngine, SimDir, ObjectData<SimObject>>;
 
@@ -1501,7 +1504,6 @@ fn steps_keep_to_the_rate() {
 
 #[test]
 fn nothing_runs_by_itself_and_the_schedule_reports_what_is_late() {
-    const DAY: Duration = Duration::from_secs(24 * 3600);
     let mut env = Env::new(false, true);
     let v = env.open().unwrap();
     env.add(&v, "f", 3000);
@@ -2781,4 +2783,708 @@ fn crash_during_a_repair_for_a_snapshot() {
             target
         });
     }
+}
+
+/// Runs what is due until nothing is left, and returns the errors on the way.
+fn run_due(v: &ObjVfs, clock: &ManualClock, schedule: &ScrubSchedule) -> Vec<ErrorKind> {
+    let mut errors = Vec::new();
+    for _ in 0..1000 {
+        match v.scrub_due_step(schedule, ScrubBudget::default()) {
+            Ok(None) => return errors,
+            Ok(Some(step)) => clock.advance(step.retry_after.unwrap_or_default()),
+            Err(e) => errors.push(e.kind()),
+        }
+    }
+    panic!("the pass does not end: {errors:?}");
+}
+
+#[test]
+fn without_a_schedule_only_what_is_asked_for_runs() {
+    let mut env = Env::new(false, true);
+    let v = env.open().unwrap();
+    env.add(&v, "f", 3000);
+    v.drain_remote().unwrap();
+    let never = ScrubSchedule::NEVER;
+    let done = |v: &ObjVfs| -> Vec<ScrubTarget> {
+        let status = v.scrub_status(&never).unwrap();
+        assert!(status.iter().all(|s| !s.overdue && !s.due));
+        let ended = status.iter().filter(|s| s.completed.is_some());
+        ended.map(|s| s.target).collect()
+    };
+    assert!(run_due(&v, &env.clock, &never).is_empty());
+    assert_eq!(done(&v), []);
+
+    v.request_scrub(false).unwrap();
+    assert!(run_due(&v, &env.clock, &never).is_empty());
+    let first = done(&v);
+    assert_eq!(first.len(), 5, "{first:?}");
+    assert!(!first.contains(&ScrubTarget::RemoteDeep));
+    env.clock.advance(DAY * 1000);
+    assert!(run_due(&v, &env.clock, &never).is_empty());
+
+    v.request_scrub(true).unwrap();
+    assert!(run_due(&v, &env.clock, &never).is_empty());
+    assert_eq!(done(&v).len(), 6);
+    assert_eq!(v.scrub_health(&never).unwrap().late_at, None);
+
+    let local = Env::new(false, false).open().unwrap();
+    assert_eq!(
+        local.request_scrub(true).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+}
+
+#[test]
+fn a_check_is_late_two_intervals_after_the_last_pass_or_the_start() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    env.add(&v, "f", 3000);
+    let schedule = ScrubSchedule {
+        local: Some(DAY * 30),
+        ..ScrubSchedule::NEVER
+    };
+    let health = |v: &ObjVfs| v.scrub_health(&schedule).unwrap();
+    assert_eq!(health(&v).late_at, None, "not switched on");
+    let start = env.clock.now();
+    v.watch_scrub(true, false).unwrap();
+    let on = health(&v);
+    assert_eq!(on.enabled_since, Some(start));
+    assert_eq!(on.late_at, start.checked_add(DAY * 60));
+    assert_eq!(on.last_complete, None);
+
+    // The start is stored.
+    v.checkpoint().unwrap();
+    drop(v);
+    env.clock.advance(DAY * 10);
+    let v = env.open().unwrap();
+    v.watch_scrub(true, false).unwrap();
+    assert_eq!(health(&v).late_at, start.checked_add(DAY * 60));
+
+    run_due(&v, &env.clock, &schedule);
+    let done = health(&v);
+    let last = done.last_complete.unwrap();
+    assert!(last > start);
+    assert_eq!(done.late_at, last.checked_add(DAY * 60));
+
+    // Off and on again: a new start.
+    v.watch_scrub(false, false).unwrap();
+    assert_eq!(health(&v).enabled_since, None);
+}
+
+/// A clock that was a year ahead for a while puts nothing off, hides nothing and starts nothing twice.
+#[test]
+fn a_clock_that_jumps_neither_stops_nor_repeats_the_check() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    env.add(&v, "f", 3000);
+    let schedule = ScrubSchedule {
+        local: Some(DAY * 30),
+        ..ScrubSchedule::NEVER
+    };
+    v.watch_scrub(true, false).unwrap();
+    let year = 365 * 24 * 3600 * 1_000_000_000;
+    let set = |by: i128| {
+        let at = env.clock.now().as_unix_nanos() + by;
+        env.clock.set_wall(at.try_into().unwrap());
+    };
+    set(year);
+    run_due(&v, &env.clock, &schedule);
+    set(-year);
+    let now = env.clock.now();
+    let status = v.scrub_status(&schedule).unwrap();
+    assert!(status.iter().all(|s| s.due), "{status:?}");
+    let late_at = v.scrub_health(&schedule).unwrap().late_at.unwrap();
+    assert!(late_at > now && late_at <= now.checked_add(DAY * 60).unwrap());
+    run_due(&v, &env.clock, &schedule);
+    let status = v.scrub_status(&schedule).unwrap();
+    assert!(status.iter().all(|s| !s.due), "{status:?}");
+}
+
+#[test]
+fn damage_counts_at_once_if_nobody_repairs_and_after_a_day_otherwise() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    let (_, pack) = env.add(&v, "f", 3000);
+    env.damage(pack, FIRST_CHUNK);
+    env.scrub(&v, ScrubTarget::LocalPacks);
+    let schedule = ScrubSchedule::default();
+    let open = |v: &ObjVfs| v.scrub_health(&schedule).unwrap().open_damage;
+    v.watch_scrub(true, false).unwrap();
+    assert_eq!(open(&v), 1);
+    v.watch_scrub(true, true).unwrap();
+    assert_eq!(open(&v), 0);
+    env.clock.advance(DAY);
+    assert_eq!(open(&v), 1);
+    assert_eq!(repair(&v).unrepairable, 1);
+    assert_eq!(open(&v), 1);
+    let health = v.scrub_health(&schedule).unwrap();
+    assert_eq!(health.last_repaired, None);
+    assert!(!health.findings_lost && !health.repair_stopped);
+}
+
+/// Findings that did not fit are an alert until a pass has seen everything again.
+#[test]
+fn lost_findings_are_forgotten_after_a_pass_that_keeps_all() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    env.add(&v, "f", 3000);
+    let lost = |v: &ObjVfs| {
+        let health = v.scrub_health(&ScrubSchedule::default()).unwrap();
+        health.findings_lost
+    };
+    v.pretend_damage(MAX_FINDINGS).unwrap();
+    assert!(!lost(&v));
+    v.pretend_damage(MAX_FINDINGS + 1).unwrap();
+    assert!(lost(&v));
+    env.scrub(&v, ScrubTarget::Metadata);
+    assert!(lost(&v), "another pass says nothing about it");
+    v.checkpoint().unwrap();
+    drop(v);
+    let v = env.open().unwrap();
+    assert!(lost(&v));
+    env.clock.advance(DAY);
+    assert_eq!(env.scrub(&v, ScrubTarget::LocalPacks).open_findings, 0);
+    assert!(!lost(&v));
+    v.checkpoint().unwrap();
+    drop(v);
+    assert!(!lost(&env.open().unwrap()));
+}
+
+/// A disk that answers nothing is not damage to each pack. The other targets are checked meanwhile, and
+/// the pass goes on once the disk is back.
+#[test]
+fn a_silent_disk_stops_the_pass_without_findings() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    for i in 0..5 {
+        env.add(&v, &format!("f{i}"), 3000);
+    }
+    let schedule = ScrubSchedule::default();
+    let silent = |v: &ObjVfs| v.scrub_health(&schedule).unwrap().disk_silent;
+    for _ in 0..200 {
+        env.packs.queue_read_fault(SimReadFault::Io).unwrap();
+    }
+    v.request_scrub(false).unwrap();
+    let mut errors = 0;
+    for _ in 0..12 {
+        match v.scrub_due_step(&schedule, ScrubBudget::default()) {
+            Err(e) => {
+                assert_eq!(e.kind(), ErrorKind::Io);
+                errors += 1;
+            }
+            // The first pause after an error is a minute; only the packs are left.
+            Ok(step) => {
+                if let Some(wait) = step.unwrap().retry_after {
+                    env.clock.advance(wait.min(Duration::from_secs(5)));
+                }
+            }
+        }
+    }
+    assert_eq!(errors, 1);
+    assert!(silent(&v));
+    assert!(v.scrub_findings(None, 10).unwrap().is_empty());
+    let status = v.scrub_status(&schedule).unwrap();
+    for s in status {
+        let packs = s.target == ScrubTarget::LocalPacks;
+        assert_eq!(s.completed.is_none(), packs, "{s:?}");
+        assert_eq!(s.in_progress, packs);
+    }
+    env.packs.crash(SimObjectCrashMode::ProcessKill).unwrap();
+    assert!(run_due(&v, &env.clock, &schedule).is_empty());
+    assert!(!silent(&v));
+    assert!(v.scrub_findings(None, 10).unwrap().is_empty());
+
+    // One bad pack on a disk that works is damage.
+    for _ in 0..2 {
+        env.packs.queue_read_fault(SimReadFault::Io).unwrap();
+    }
+    v.request_scrub(false).unwrap();
+    let small = ScrubBudget {
+        max_bytes: 1,
+        ..ScrubBudget::default()
+    };
+    env.clock.advance(DAY);
+    let step = v.scrub_step(ScrubTarget::LocalPacks, small).unwrap();
+    assert_eq!(step.new_findings, 1);
+    assert!(!silent(&v));
+}
+
+/// The place of a pass must not be stored without what it found: a restart would skip it.
+#[test]
+fn a_pass_is_stored_only_together_with_its_findings() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    let (_, pack) = env.add(&v, "f", 3000);
+    env.damage(pack, FIRST_CHUNK);
+    env.scrub(&v, ScrubTarget::LocalPacks);
+    env.scrub(&v, ScrubTarget::Metadata);
+    let take = |findings, state| {
+        let room = RowRoom { findings, state };
+        let rows = v.inner.scrub.take_rows(None, room);
+        let keys = rows.iter().map(|(key, _)| ScrubKey::decode(key).unwrap());
+        keys.collect::<Vec<_>>()
+    };
+    assert_eq!(take(0, false), []);
+    assert_eq!(take(0, true), [ScrubKey::State(ScrubTarget::Metadata)]);
+    let rest = take(1 << 20, true);
+    assert_eq!(rest.len(), 2, "{rest:?}");
+    assert!(matches!(rest[0], ScrubKey::Finding(_)));
+    assert_eq!(rest[1], ScrubKey::State(ScrubTarget::LocalPacks));
+    assert_eq!(take(u64::MAX, true), []);
+}
+
+/// A disk that dies after it answered some reads: only what was damaged before is a finding, and the pass
+/// goes on at the first item without an answer.
+#[test]
+fn a_disk_that_dies_during_a_step_is_not_damage_either() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    let (_, bad) = env.add(&v, "f0", 3000);
+    for i in 1..20 {
+        env.add(&v, &format!("f{i}"), 3000);
+    }
+    env.damage(bad, FIRST_CHUNK);
+    let schedule = ScrubSchedule::default();
+    let health = |v: &ObjVfs| v.scrub_health(&schedule).unwrap();
+    let one = ScrubBudget {
+        max_bytes: 1,
+        ..ScrubBudget::default()
+    };
+    let step = |budget| {
+        env.clock.advance(DAY);
+        v.scrub_step(ScrubTarget::LocalPacks, budget)
+    };
+    while step(one).unwrap().new_findings == 0 {}
+    for good_first in [false, true] {
+        // One read is answered, or none.
+        if good_first {
+            for _ in 0..3 {
+                let nothing = SimReadFault::FlipByte { offset: 0, xor: 0 };
+                env.packs.queue_read_fault(nothing).unwrap();
+            }
+        }
+        for _ in 0..500 {
+            env.packs.queue_read_fault(SimReadFault::Io).unwrap();
+        }
+        let e = step(ScrubBudget::default()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Io);
+        assert!(health(&v).disk_silent);
+        assert_eq!(health(&v).open_damage, 1, "good_first={good_first}");
+        env.packs.crash(SimObjectCrashMode::ProcessKill).unwrap();
+    }
+    while step(ScrubBudget::default()).unwrap().complete.is_none() {}
+    assert!(!health(&v).disk_silent);
+    assert_eq!(health(&v).open_damage, 1);
+}
+
+/// An unfinished full read of the S3 store ends with the wish for it, because it can cost money.
+#[test]
+fn an_unfinished_remote_pass_needs_the_schedule_or_the_owner() {
+    let mut env = Env::new(false, true);
+    let v = env.open().unwrap();
+    for i in 0..3 {
+        env.add(&v, &format!("f{i}"), 3000);
+    }
+    v.drain_remote().unwrap();
+    let one = ScrubBudget {
+        max_bytes: 1,
+        max_objects: 1,
+    };
+    let deep = |v: &ObjVfs, schedule: &ScrubSchedule| {
+        let status = v.scrub_status(schedule).unwrap();
+        let s = status
+            .into_iter()
+            .find(|s| s.target == ScrubTarget::RemoteDeep);
+        let s = s.unwrap();
+        (s.in_progress, s.due)
+    };
+    let never = ScrubSchedule::NEVER;
+    v.request_scrub(true).unwrap();
+    v.scrub_step(ScrubTarget::RemoteDeep, one).unwrap();
+    assert_eq!(deep(&v, &never), (true, true));
+    v.cancel_remote_deep().unwrap();
+    assert_eq!(deep(&v, &never), (true, false));
+    v.request_scrub(false).unwrap();
+    assert_eq!(deep(&v, &never), (true, false));
+    assert_eq!(deep(&v, &ScrubSchedule::default()), (true, true));
+    v.request_scrub(true).unwrap();
+    v.checkpoint().unwrap();
+    drop(v);
+    let v = env.open().unwrap();
+    assert_eq!(
+        deep(&v, &never),
+        (true, false),
+        "nobody asks after a restart"
+    );
+    v.request_scrub(true).unwrap();
+    assert!(run_due(&v, &env.clock, &never).is_empty());
+    assert_eq!(deep(&v, &never), (false, false));
+}
+
+/// What it finds could not be stored, so a restart would read and pay again.
+#[test]
+fn a_full_remote_read_waits_while_findings_have_no_room() {
+    let mut env = Env::new(false, true);
+    let v = env.open().unwrap();
+    env.add(&v, "f", 3000);
+    v.drain_remote().unwrap();
+    v.pretend_damage(1).unwrap();
+    let take = |findings| {
+        let room = RowRoom {
+            findings,
+            state: true,
+        };
+        v.inner.scrub.take_rows(None, room);
+    };
+    let deep = || v.scrub_step(ScrubTarget::RemoteDeep, ScrubBudget::default());
+    take(0);
+    let step = deep().unwrap();
+    assert!(step.retry_after.is_some() && step.bytes_read == 0);
+    take(1 << 20);
+    assert!(deep().unwrap().complete.is_some());
+}
+
+/// Damage seen by a clock that was ahead must not stay when it is gone.
+#[test]
+fn a_finding_of_a_clock_that_was_ahead_ends_with_the_damage() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    let (_, pack) = env.add(&v, "f", 3000);
+    let year = 365 * 24 * 3600 * 1_000_000_000;
+    let set = |by: i128| {
+        let at = env.clock.now().as_unix_nanos() + by;
+        env.clock.set_wall(at.try_into().unwrap());
+    };
+    set(year);
+    env.damage(pack, FIRST_CHUNK);
+    env.scrub(&v, ScrubTarget::LocalPacks);
+    set(-year);
+    assert_eq!(env.scrub(&v, ScrubTarget::LocalPacks).open_findings, 1);
+    // The same change again puts the byte right.
+    env.damage(pack, FIRST_CHUNK);
+    assert_eq!(env.scrub(&v, ScrubTarget::LocalPacks).open_findings, 0);
+}
+
+#[test]
+fn a_clock_that_is_not_set_makes_no_check_late() {
+    let env = Env::new(false, false);
+    let v = env.open().unwrap();
+    let real = env.clock.now();
+    let schedule = ScrubSchedule::default();
+    env.clock.set_wall(0);
+    v.watch_scrub(true, false).unwrap();
+    env.clock.set_wall(real.as_unix_nanos().try_into().unwrap());
+    let health = v.scrub_health(&schedule).unwrap();
+    assert!(health.late_at.unwrap() > env.clock.now());
+    v.watch_scrub(true, false).unwrap();
+    let health = v.scrub_health(&schedule).unwrap();
+    assert!(health.enabled_since >= Some(real));
+}
+
+/// The way of docs/OPERATIONS.md, section 5.10, until the server repairs the index by itself.
+#[test]
+fn a_switch_of_the_profile_and_back_puts_the_name_index_right() {
+    let mut env = Env::new(false, false);
+    env.profile = SemanticProfile::Mixed;
+    let v = env.open().unwrap();
+    for name in ["Alpha", "Beta"] {
+        env.add(&v, name, 100);
+    }
+    let mut n = 0;
+    env.edit_rows(PREFIX_CASEFOLD, |_, row| {
+        n += 1;
+        (n > 1).then_some(row)
+    });
+    assert_eq!(env.scrub(&v, ScrubTarget::NameIndex).open_findings, 1);
+    // The file is in the listing, but nobody can open it by any name.
+    for name in ["Alpha", "alpha"] {
+        let e = v.lookup(&root(), ROOT, name.as_bytes()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{name}");
+    }
+    v.switch_profile(SemanticProfile::Posix).unwrap();
+    v.switch_profile(SemanticProfile::Mixed).unwrap();
+    assert_eq!(env.scrub(&v, ScrubTarget::NameIndex).open_findings, 0);
+    assert!(v.lookup(&root(), ROOT, b"alpha").is_ok());
+}
+
+/// The only pack has a bad sector at its beginning: the disk answers for the rest of it.
+#[test]
+fn a_bad_header_of_the_only_pack_is_damage() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    env.add(&v, "f", 3000);
+    for _ in 0..2 {
+        env.packs.queue_read_fault(SimReadFault::Io).unwrap();
+    }
+    let nothing = SimReadFault::FlipByte { offset: 0, xor: 0 };
+    env.packs.queue_read_fault(nothing).unwrap();
+    for _ in 0..20 {
+        env.packs.queue_read_fault(SimReadFault::Io).unwrap();
+    }
+    let report = env.scrub(&v, ScrubTarget::LocalPacks);
+    assert_eq!(report.outcome, ScrubOutcome::Damaged);
+    assert_eq!(report.open_findings, 1);
+}
+
+/// Damage that did not fit into the list is not taken for repaired.
+#[test]
+fn damage_outside_the_list_counts_for_its_part() {
+    let env = Env::new(false, false);
+    let v = env.open().unwrap();
+    v.pretend_damage(MAX_FINDINGS).unwrap();
+    v.pretend_damage_of(ScrubTarget::Manifests, 1).unwrap();
+    let open = |v: &ObjVfs| -> Vec<(ScrubTarget, u64)> {
+        let status = v.scrub_status(&ScrubSchedule::NEVER).unwrap();
+        let some = status.iter().filter(|s| s.open_findings > 0);
+        some.map(|s| (s.target, s.open_findings)).collect()
+    };
+    let expected = [
+        (ScrubTarget::LocalPacks, MAX_FINDINGS as u64),
+        (ScrubTarget::Manifests, 1),
+    ];
+    assert_eq!(open(&v), expected);
+    v.checkpoint().unwrap();
+    drop(v);
+    let v = env.open().unwrap();
+    assert_eq!(open(&v), expected);
+    // A pass that keeps all of its own ends it.
+    env.clock.advance(DAY);
+    env.scrub(&v, ScrubTarget::LocalPacks);
+    assert_eq!(open(&v), [(ScrubTarget::Manifests, 1)]);
+    env.scrub(&v, ScrubTarget::Manifests);
+    assert_eq!(open(&v), []);
+}
+
+#[test]
+fn a_start_noted_by_a_clock_that_was_ahead_is_put_right() {
+    let env = Env::new(false, false);
+    let v = env.open().unwrap();
+    let real = env.clock.now();
+    let wall = |t: nerofs_core::time::Timestamp| i64::try_from(t.as_unix_nanos()).unwrap();
+    env.clock
+        .set_wall(wall(real.checked_add(DAY * 365).unwrap()));
+    v.watch_scrub(true, false).unwrap();
+    // Also while it runs.
+    env.clock.set_wall(wall(real));
+    let since = || {
+        let health = v.scrub_health(&ScrubSchedule::default()).unwrap();
+        health.enabled_since.unwrap()
+    };
+    // Not at once: it may be the clock that is wrong now, until it is set.
+    assert!(since() > env.clock.now());
+    env.clock.advance(Duration::from_secs(3600));
+    assert!(since() <= env.clock.now());
+    env.clock.advance(DAY * 100);
+    let health = v.scrub_health(&ScrubSchedule::default()).unwrap();
+    assert!(health.late_at.unwrap() < env.clock.now());
+}
+
+/// The beginning and the last chunk of the only pack are bad: nothing intact comes after the failure, but
+/// the disk still answers for the rest.
+#[test]
+fn a_bad_end_of_the_only_pack_is_damage() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    env.add(&v, "f", 3000);
+    // The header twice, the chunk twice, and the header once more when the disk is asked.
+    for _ in 0..5 {
+        env.packs.queue_read_fault(SimReadFault::Io).unwrap();
+    }
+    let report = env.scrub(&v, ScrubTarget::LocalPacks);
+    assert_eq!(report.outcome, ScrubOutcome::Damaged);
+    assert_eq!(report.open_findings, 2);
+}
+
+/// Snapshots come and go, by hand and by schedule, while everything is checked beside writers, garbage
+/// collection and uploads: nothing intact is taken for damage, and nobody waits for ever.
+#[test]
+fn a_scrub_beside_snapshots_finds_nothing_that_is_not_there() {
+    let mut env = Env::new(true, true);
+    env.capacity = 1 << 30;
+    let v = env.open_as(ApplierMode::Thread).unwrap();
+    v.set_scrub_rates(ScrubRates {
+        local_bytes_per_sec: u64::MAX,
+        remote_bytes_per_sec: u64::MAX,
+    })
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    let running = || !stop.load(Ordering::SeqCst);
+    let fine = |v: &ObjVfs, when: &str| {
+        assert!(v.failures().is_empty(), "{when}: {:?}", v.failures());
+        let found = v.scrub_findings(None, 10).unwrap();
+        assert!(found.is_empty(), "{when}: {found:?}");
+    };
+    let mut passes = 0;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while running() {
+                v.run_gc(&eager()).unwrap();
+                v.drain_remote().unwrap();
+            }
+        });
+        s.spawn(|| {
+            while running() {
+                for target in [
+                    ScrubTarget::LocalPacks,
+                    ScrubTarget::RemoteShallow,
+                    ScrubTarget::RemoteDeep,
+                    ScrubTarget::Manifests,
+                    ScrubTarget::Journal,
+                ] {
+                    scrub(&v, &env.clock, target);
+                    fine(&v, &format!("{target:?}"));
+                }
+                passes += 1;
+            }
+        });
+        s.spawn(|| {
+            let schedule = crate::vfs::SnapshotSchedule {
+                hourly: 2,
+                daily: 1,
+                weekly: 0,
+                monthly: 0,
+            };
+            let mut kept = Vec::new();
+            for i in 0..40 {
+                kept.push(v.create_snapshot(&format!("s{i}")).unwrap().snapshot_id);
+                env.clock.advance(Duration::from_secs(1800));
+                v.run_snapshot_schedule(&schedule, crate::vfs::Expiry::Allowed)
+                    .unwrap();
+                if kept.len() > 3 {
+                    v.delete_snapshot(kept.remove(0)).unwrap();
+                }
+            }
+            for id in kept {
+                assert!(v.verify_snapshot(id, true).unwrap().is_clean());
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        let mut i = 0u32;
+        while running() {
+            let name = format!("w{}", i % 7);
+            match v.create(&root(), ROOT, name.as_bytes(), 0o644) {
+                Ok(a) => {
+                    let bytes = vec![(i % 9) as u8 + 1; 12_000];
+                    v.write(&root(), a.ino, 0, &bytes, Durability::LocalDurable)
+                        .unwrap();
+                }
+                Err(_) => v.unlink(&root(), ROOT, name.as_bytes()).map(drop).unwrap(),
+            }
+            i += 1;
+        }
+    });
+    assert!(passes > 0);
+    fine(&v, "at the end");
+    v.close().unwrap();
+    let v = env.open().unwrap();
+    env.scrub(&v, ScrubTarget::Manifests);
+    env.scrub(&v, ScrubTarget::LocalPacks);
+    fine(&v, "after a restart");
+}
+
+/// A disk that died, with a pack that was cut or lost before: the length and the absence of a file are
+/// known without the disk and say nothing about whether it works.
+#[test]
+fn a_dead_disk_with_one_damaged_pack_is_still_silent() {
+    for lost in [false, true] {
+        let mut env = Env::new(false, false);
+        let v = env.open().unwrap();
+        let packs: Vec<u64> = (0..8)
+            .map(|i| env.add(&v, &format!("f{i}"), 3000).1)
+            .collect();
+        if lost {
+            env.packs.delete_pack_raw(packs[1]).unwrap();
+        } else {
+            let cut = RawDamage::Truncate { len: 200 };
+            assert!(env.packs.inject(packs[1], &cut).unwrap());
+        }
+        for _ in 0..500 {
+            env.packs.queue_read_fault(SimReadFault::Io).unwrap();
+        }
+        let step = v.scrub_step(ScrubTarget::LocalPacks, ScrubBudget::default());
+        assert_eq!(step.unwrap_err().kind(), ErrorKind::Io, "lost={lost}");
+        let health = v.scrub_health(&ScrubSchedule::default()).unwrap();
+        assert!(health.disk_silent && health.open_damage == 0, "lost={lost}");
+        env.packs.crash(SimObjectCrashMode::ProcessKill).unwrap();
+        env.clock.advance(DAY);
+        let report = env.scrub(&v, ScrubTarget::LocalPacks);
+        assert_eq!(report.outcome, ScrubOutcome::Damaged, "lost={lost}");
+        let found = v.scrub_findings(None, 100).unwrap();
+        assert!(!found.is_empty());
+        for f in found {
+            let bad = match f.id.item {
+                FindingItem::Pack(p) | FindingItem::Chunk(p, _) => p,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(bad, packs[1], "lost={lost}");
+        }
+    }
+}
+
+/// With a restart in every pass, as with a backup each night, the mark still ends.
+#[test]
+fn lost_findings_end_although_every_pass_is_interrupted() {
+    let mut env = Env::new(false, false);
+    let mut v = env.open().unwrap();
+    for i in 0..3 {
+        env.add(&v, &format!("f{i}"), 3000);
+    }
+    v.pretend_damage(MAX_FINDINGS + 1).unwrap();
+    let small = ScrubBudget {
+        max_bytes: 1,
+        ..ScrubBudget::default()
+    };
+    for pass in 0..2 {
+        env.clock.advance(DAY);
+        v.scrub_step(ScrubTarget::LocalPacks, small).unwrap();
+        v.checkpoint().unwrap();
+        drop(v);
+        v = env.open().unwrap();
+        let report = env.scrub(&v, ScrubTarget::LocalPacks);
+        assert_eq!(report.open_findings, 0, "pass {pass}");
+        let health = v.scrub_health(&ScrubSchedule::default()).unwrap();
+        assert!(!health.findings_lost, "pass {pass}");
+    }
+}
+
+/// The number of lost findings was stored, but neither a finding nor whose they were: a round of
+/// checks ends it.
+#[test]
+fn lost_findings_without_an_owner_end_after_a_round() {
+    let mut env = Env::new(false, false);
+    let v = env.open().unwrap();
+    env.add(&v, "f", 3000);
+    v.pretend_damage(MAX_FINDINGS + 1).unwrap();
+    let room = RowRoom {
+        findings: 0,
+        state: true,
+    };
+    let rows = v.inner.scrub.take_rows(None, room);
+    drop(v);
+    let mut w = env.engine.write().unwrap();
+    for (key, value) in rows {
+        w.put(&key, &value.unwrap()).unwrap();
+    }
+    w.commit(Commit::Checkpoint).unwrap();
+    let v = env.open().unwrap();
+    let lost = |v: &Vfs<_, _, _>| {
+        let health = v.scrub_health(&ScrubSchedule::default()).unwrap();
+        health.findings_lost
+    };
+    // Also with a restart after each target.
+    let mut v = v;
+    for target in [
+        ScrubTarget::LocalPacks,
+        ScrubTarget::Manifests,
+        ScrubTarget::Journal,
+        ScrubTarget::Metadata,
+    ] {
+        assert!(lost(&v), "{target:?}");
+        env.clock.advance(DAY);
+        env.scrub(&v, target);
+        v.checkpoint().unwrap();
+        drop(v);
+        v = env.open().unwrap();
+    }
+    assert!(!lost(&v));
 }

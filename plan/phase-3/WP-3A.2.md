@@ -17,9 +17,9 @@ socket later.
 | Status, space, quotas | Yes | Work on plain files |
 | Snapshots, garbage collection | No | They need object mode, which no configuration key turns on yet |
 | Erase of a directory | No | It needs object mode, encryption and a key store |
-| Scrub and repair | No | WP-2.5b is not merged |
+| Scrub | Yes, since step 1 of `WP-3-SCRUB.md` | Repair of file data and the list of damaged files come with its later steps |
 
-A command that cannot work is not offered. `nerofs erase`, `scrub` and `gc` answer with one sentence that says why and
+A command that cannot work is not offered. `nerofs erase` and `gc` answer with one sentence that says why and
 what to use instead (for old versions: `nerofs-backup`), exit status 1, and are not in the help text.
 
 ## 2. Steps
@@ -30,7 +30,7 @@ what to use instead (for old versions: `nerofs-backup`), exit status 1, and are 
 | B | `snapshot list, create, delete` (done); `verify, space`; `gc run` | Object mode in the server |
 | C | `snapshot restore` | B, and a dataset that can leave and rejoin the exports while the server runs (3A.8, item 2) |
 | D | `erase protect, list, request, cancel, receipt`, and the task that calls `advance_erases` | Encryption and a key store in the server; the purge of WP-2.5d |
-| E | `scrub`, `repair` | WP-2.5b |
+| E | `scrub`, `repair` | WP-2.5b. Its plan is `WP-3-SCRUB.md` |
 
 Each step is its own pull request with tests on a real dataset and a running server.
 

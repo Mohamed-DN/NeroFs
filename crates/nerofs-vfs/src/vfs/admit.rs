@@ -38,6 +38,7 @@ use nerofs_metadata::schema::{InodeRecord, manifest_range, xattr_range};
 use super::overlay::{
     DataOp, Kv, as_ref, data_ops, engine_effects, record_kvs, unreadable_leftovers,
 };
+use super::scrub::RowRoom;
 use super::{Vfs, poisoned, quota};
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataEdit, DataStore};
@@ -445,6 +446,21 @@ pub(super) fn metadata_room<E: MetadataEngine>(engine: &E) -> Result<u64> {
     Ok(Side::new(engine.host_room()?).bytes)
 }
 
+/// What a checkpoint may store of scrub. Findings are never refused, and there can be many at once: they
+/// leave a second reserve free for what is written to the dataset, and take little at a time.
+pub(super) fn scrub_room(host: Option<HostRoom>) -> RowRoom {
+    let side = Side::new(host);
+    RowRoom {
+        findings: if side.device.is_none() {
+            u64::MAX
+        } else {
+            let spare = side.bytes.saturating_sub(side.reserve);
+            (spare / OVERDRAFT_PART).min(side.reserve / FLOOR_PART)
+        },
+        state: !side.exhausted,
+    }
+}
+
 /// Refuses a restore that adds up to `growth` if it does not fit beside the reserve. Half of what is
 /// free inside the engine counts for the small rows, as in [`Vfs::look_inside`]. A restore that adds next
 /// to nothing may use the reserve, like removing files: it is a way to get room back.
@@ -845,6 +861,14 @@ where
         // The file may grow although there is room inside it, so that room counts only while the host
         // has half the reserve left. Without it, replaying the journal could fail.
         let usable = meta.is_some_and(|m| m.avail_bytes >= m.reserve_bytes() / 2);
+        let scrub = Need {
+            meta: self
+                .inner
+                .scrub
+                .waiting_room()?
+                .min(scrub_room(meta).findings),
+            ..Need::default()
+        };
         let room = Room {
             data: data.saturating_sub(self.inner.options.min_free_bytes),
             host: Side::new(self.inner.data.host_room()?),
@@ -852,7 +876,7 @@ where
             meta: Side::new(meta),
             inside: if usable { budget.room.inside } else { 0 },
         };
-        Ok(room.without(unsettled.and(budget.held)))
+        Ok(room.without(unsettled.and(budget.held).and(scrub)))
     }
 
     /// Counts what the metadata engine can use again without taking more from its file system: its

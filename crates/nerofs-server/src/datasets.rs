@@ -64,6 +64,7 @@ use nerofs_vfs::{
 
 use crate::maintenance::{Maintenance, Schedule};
 use crate::metrics::{DatasetSample, HealthSource};
+use crate::scrub::{self, Scrub, ScrubThread, ScrubView};
 use crate::snapshots::{Shown, SnapshotSample, Snapshots};
 use crate::storage::{self, StoppableRemote, StorageServices, check_services};
 
@@ -101,6 +102,8 @@ pub struct OpenDataset {
     keys: Arc<HandleKeys>,
     plane: Plane,
     maintenance: Option<Maintenance>,
+    /// `None` for offline commands.
+    scrub: Option<ScrubThread>,
     /// Keeps other processes out of the directories while anything uses the dataset.
     locks: Arc<DirLocks>,
 }
@@ -880,6 +883,8 @@ impl OpenDataset {
             ..VfsOptions::default()
         };
         let mut maintenance = None;
+        // What the open finds is logged with the name.
+        let opening = tracing::error_span!("open", dataset = %cfg.name).entered();
         let plane = if object {
             let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
             let (vfs, stopping) = Self::open_object(
@@ -928,6 +933,7 @@ impl OpenDataset {
         if object {
             storage::end_first_start(&cfg.metadata_dir)?;
         }
+        drop(opening);
         tracing::info!(
             dataset = %cfg.name,
             id = %id,
@@ -950,16 +956,24 @@ impl OpenDataset {
                 "the dataset is not encrypted: whoever can read the bucket can read its files"
             );
         }
+        let locks = Arc::new(DirLocks {
+            _data: data_lock,
+            _journal: journal_lock,
+        });
+        let scrub = background
+            .then(|| match &plane {
+                Plane::Native(vfs) => scrub::start(&cfg.name, vfs, &locks, &cfg.scrub, &mut OsRng),
+                Plane::Object(vfs) => scrub::start(&cfg.name, vfs, &locks, &cfg.scrub, &mut OsRng),
+            })
+            .transpose()?;
         Ok(Self {
             name: cfg.name.clone(),
             id,
             keys,
             plane,
             maintenance,
-            locks: Arc::new(DirLocks {
-                _data: data_lock,
-                _journal: journal_lock,
-            }),
+            scrub,
+            locks,
         })
     }
 
@@ -1110,21 +1124,27 @@ impl OpenDataset {
         if let Some(m) = &self.maintenance {
             m.request_stop();
         }
+        if let Some(s) = &self.scrub {
+            s.0.request_stop();
+        }
     }
 
     /// The health view of the dataset (the metrics endpoint).
     #[must_use]
     pub fn health(&self) -> Arc<dyn HealthSource> {
+        let scrub = self.scrub.as_ref().map(|s| Arc::clone(&s.0));
         match &self.plane {
             Plane::Native(vfs) => Arc::new(RealHealth {
                 id: self.id,
                 vfs: Arc::downgrade(vfs),
+                scrub,
                 snapshots: None,
                 collects: None,
             }),
             Plane::Object(vfs) => Arc::new(RealHealth {
                 id: self.id,
                 vfs: Arc::downgrade(vfs),
+                scrub,
                 snapshots: self.maintenance.as_ref().and_then(Maintenance::snapshots),
                 collects: self.maintenance.as_ref().map(Maintenance::collects),
             }),
@@ -1155,6 +1175,8 @@ impl OpenDataset {
             locks: Arc::downgrade(&self.locks),
             shown,
             collects: self.maintenance.as_ref().is_some_and(Maintenance::collects),
+            scrub: self.scrub.as_ref().map(|s| Arc::clone(&s.0)),
+            contents: matches!(self.plane, Plane::Object(_)),
         })
     }
 
@@ -1168,6 +1190,9 @@ impl OpenDataset {
     pub fn close(mut self) -> Result<()> {
         if let Some(m) = self.maintenance.take() {
             m.stop();
+        }
+        if let Some(s) = self.scrub.take() {
+            s.0.stop();
         }
         match self.plane {
             Plane::Native(vfs) => close(&self.name, vfs),
@@ -1207,6 +1232,9 @@ fn switch<S: DataStore + 'static>(vfs: &AnyVfs<S>, target: SemanticProfile) -> R
             .take(SHOWN_NAMES)
             .map(|n| format!("{:?}", String::from_utf8_lossy(n)))
             .collect();
+        if names.is_empty() {
+            return e;
+        }
         Error::new(
             e.kind(),
             format!("{}; rename first: {}", e.message(), names.join(", ")),
@@ -1219,6 +1247,7 @@ fn switch<S: DataStore + 'static>(vfs: &AnyVfs<S>, target: SemanticProfile) -> R
 struct RealHealth<S: DataStore + 'static> {
     id: DatasetId,
     vfs: Weak<AnyVfs<S>>,
+    scrub: Option<Arc<Scrub>>,
     snapshots: Option<Shown>,
     collects: Option<bool>,
 }
@@ -1244,6 +1273,7 @@ impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
             recovery_truncated_bytes: vfs.recovery_report().truncated_bytes,
             live_snapshots: vfs.live_snapshot_count(),
             collects: self.collects,
+            scrub: self.scrub.as_ref().and_then(|s| s.sample()),
             snapshots: self.snapshots.as_ref().map(Shown::get),
         })
     }
@@ -1303,6 +1333,25 @@ pub trait AdminDataset: Send + Sync + 'static {
     ///
     /// As there.
     fn verify_quotas(&self) -> Result<Vec<QuotaMismatch>>;
+    /// The check of the stored data.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable`.
+    fn scrub(&self) -> Result<ScrubView>;
+    /// Begins a check of everything now, of the objects in the S3 store in full if `remote_full`, or goes on
+    /// with the one that was stopped. It does not wait for its end.
+    ///
+    /// # Errors
+    ///
+    /// `ReadOnly` if the dataset has failed; `Unsupported` for `remote_full` without an S3 store.
+    fn start_scrub(&self, remote_full: bool) -> Result<()>;
+    /// Stops the check for a day, or until it is started.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable`.
+    fn pause_scrub(&self) -> Result<()>;
     /// The usable snapshots, and what the schedule makes of them.
     ///
     /// # Errors
@@ -1355,6 +1404,9 @@ struct VfsAdmin<S: DataStore + 'static> {
     /// The snapshot schedule, if it has one.
     shown: Option<Shown>,
     collects: bool,
+    scrub: Option<Arc<Scrub>>,
+    /// Whether file data has checksums.
+    contents: bool,
 }
 
 impl<S: DataStore + 'static> VfsAdmin<S> {
@@ -1368,6 +1420,16 @@ impl<S: DataStore + 'static> VfsAdmin<S> {
             ));
         };
         f(&vfs)
+    }
+
+    fn with_scrub<T>(&self, f: impl FnOnce(&AnyVfs<S>, &Scrub) -> Result<T>) -> Result<T> {
+        self.with(|vfs| match &self.scrub {
+            Some(scrub) => f(vfs, scrub),
+            None => Err(Error::new(
+                ErrorKind::Unavailable,
+                "nothing checks this dataset",
+            )),
+        })
     }
 }
 
@@ -1444,6 +1506,18 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
 
     fn delete_snapshot(&self, id: u64) -> Result<()> {
         self.with(|vfs| vfs.delete_snapshot(id))
+    }
+
+    fn scrub(&self) -> Result<ScrubView> {
+        self.with_scrub(|vfs, scrub| scrub.view(vfs, self.contents))
+    }
+
+    fn start_scrub(&self, remote_full: bool) -> Result<()> {
+        self.with_scrub(|vfs, scrub| scrub.begin(vfs, remote_full))
+    }
+
+    fn pause_scrub(&self) -> Result<()> {
+        self.with_scrub(|vfs, scrub| scrub.pause(vfs))
     }
 }
 

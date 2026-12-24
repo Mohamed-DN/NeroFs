@@ -31,7 +31,7 @@ use nerofs_metadata::schema::SemanticProfile;
 use nerofs_metadata::schema::{QuotaLimits, QuotaSubject, QuotaUsage};
 use nerofs_metadata::snapshot::HoldMode;
 use nerofs_server::{
-    AdminChannel, AdminDataset, NfsStack, ScheduleNow, SnapshotSample, SnapshotsNow,
+    AdminChannel, AdminDataset, NfsStack, ScheduleNow, ScrubView, SnapshotSample, SnapshotsNow,
 };
 use nerofs_vfs::vfs::{
     QuotaMismatch, QuotaStatus, SnapshotOrigin, SnapshotRecord, SnapshotSchedule, SnapshotState,
@@ -559,6 +559,174 @@ fn hostile_callers_do_not_disturb_the_shares() {
     assert_eq!(server.stop(), 0);
 }
 
+/// The check of the stored data of `main`.
+fn scrub_of(server: &Server, exit: i32) -> Value {
+    server.json("scrub status main", exit)["datasets"]["main"].clone()
+}
+
+/// Starts a check and waits until every part was checked after `since`.
+fn scrub_all(server: &Server, exit: i32) -> Value {
+    let before = scrub_of(server, exit);
+    let ended = |s: &Value| -> Vec<i64> {
+        let checks = s["checks"].as_array().unwrap().iter();
+        checks
+            .map(|c| c["completed_at"].as_i64().unwrap_or(0))
+            .collect()
+    };
+    let old = ended(&before);
+    // The times are in whole seconds.
+    std::thread::sleep(Duration::from_millis(1100));
+    server.run("scrub start main", 0);
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let out = server.nerofs("scrub status main --output json");
+        let now: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let now = now["datasets"]["main"].clone();
+        let all = ended(&now).iter().zip(&old).all(|(new, old)| new > old);
+        if all && now["activity"] != "running" || now["activity"] == "read_only" {
+            return now;
+        }
+        assert!(Instant::now() < end, "the check does not end: {now}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn check<'a>(scrub: &'a Value, part: &str) -> &'a Value {
+    let checks = scrub["checks"].as_array().unwrap();
+    checks.iter().find(|c| c["part"] == part).unwrap()
+}
+
+/// Overwrites `len` bytes in the middle of the only file in `dir` whose name ends with `suffix`.
+fn damage(dir: &Path, suffix: &str, at: impl FnOnce(u64) -> u64, len: usize) {
+    use std::os::unix::fs::FileExt;
+    let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+    let mut found: Vec<PathBuf> = entries
+        .filter(|p| p.to_string_lossy().ends_with(suffix))
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let path = found.remove(0);
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    let size = file.metadata().unwrap().len();
+    file.write_all_at(&vec![0xA5; len], at(size)).unwrap();
+    file.sync_all().unwrap();
+}
+
+#[test]
+fn the_stored_data_is_checked_on_request_and_the_result_stays() {
+    let dir = private_dir();
+    let server = Server::start(dir.path());
+    server.run("quota on main --yes", 0);
+    let first = scrub_of(&server, 0);
+    assert_eq!(first["activity"], "idle");
+    assert_eq!(first["enabled"], true);
+    assert_eq!(first["contents_checked"], false);
+    assert_eq!(first["interval_days"], 30);
+    assert_eq!(check(&first, "metadata")["completed_at"], Value::Null);
+    let text = server.run("scrub status", 0);
+    assert!(text.contains("not checked yet"), "{text}");
+    let refused = server.json("scrub start main --s3-full --yes", 1);
+    assert_eq!(refused["error"]["code"], "no_s3");
+
+    let done = scrub_all(&server, 0);
+    assert_eq!(done["damaged"], 0);
+    assert_eq!(check(&done, "data")["result"], "not_checkable");
+    for part in ["metadata", "journal"] {
+        let result = &check(&done, part)["result"];
+        // A file system without direct reads leaves it open whether the disk itself was read.
+        assert!(result == "intact" || result == "unclear", "{part}: {done}");
+    }
+    assert_eq!(server.audit("scrub_start").len(), 2);
+
+    let text = server.run("scrub stop main", 0);
+    assert!(text.contains("in a day"), "{text}");
+    let stopped = scrub_of(&server, 0);
+    assert_eq!(stopped["activity"], "stopped");
+    assert!(stopped["resumes_in_seconds"].as_u64().unwrap() > 86_000);
+    server.run("scrub start main", 0);
+    assert_ne!(scrub_of(&server, 0)["activity"], "stopped");
+    let (status, _) = call(
+        &server.socket,
+        "POST",
+        "/v1/datasets/main/scrub/start",
+        "{\"fast\": true}",
+    );
+    assert_eq!(status, 400);
+    assert_eq!(server.stop(), 0);
+
+    let server = Server::start(dir.path());
+    let kept = scrub_of(&server, 0);
+    assert_ne!(check(&kept, "metadata")["completed_at"], Value::Null);
+    assert_eq!(server.stop(), 0);
+}
+
+#[test]
+fn a_check_that_is_switched_off_runs_only_on_request() {
+    let dir = private_dir();
+    let server = Server::start_with(
+        dir.path(),
+        "unlimited",
+        "[dataset.scrub]\nenabled = false\n",
+    );
+    let off = scrub_of(&server, 0);
+    assert_eq!(
+        (&off["activity"], &off["enabled"]),
+        (&json!("off"), &json!(false))
+    );
+    scrub_all(&server, 0);
+    let end = Instant::now() + Duration::from_secs(20);
+    while scrub_of(&server, 0)["activity"] != "off" {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(server.stop(), 0);
+}
+
+/// The journal is repaired from what is known, so nothing is left to do.
+#[test]
+fn damage_in_the_journal_is_found_and_retired() {
+    let dir = private_dir();
+    let server = Server::start(dir.path());
+    server.run("quota on main --yes", 0);
+    for i in 1..50 {
+        server.run(&format!("quota set main --user {i} --files 9"), 0);
+    }
+    damage(&dir.path().join("j"), ".nerojrnl", |_| 200, 16);
+    let done = scrub_all(&server, 0);
+    assert_eq!(done["damaged"], 0, "{done}");
+    assert_ne!(done["last_repaired_at"], Value::Null, "{done}");
+    assert_eq!(server.json("quota show main --user 7", 0)["files_limit"], 9);
+    assert_eq!(server.stop(), 0);
+    let server = Server::start(dir.path());
+    assert_eq!(
+        server.json("quota show main --user 49", 0)["files_limit"],
+        9
+    );
+    assert_ne!(scrub_of(&server, 0)["last_repaired_at"], Value::Null);
+    assert_eq!(server.stop(), 0);
+}
+
+#[test]
+fn damage_in_the_metadata_is_reported_and_stops_writes() {
+    let dir = private_dir();
+    let server = Server::start(dir.path());
+    server.run("quota on main --yes", 0);
+    let blocks = |size: u64| size / 4096;
+    // Whatever block it is: the check knows every one that was written.
+    damage(
+        &dir.path().join("m"),
+        ".redb",
+        |size| blocks(size) / 2 * 4096,
+        4096,
+    );
+    let _ = scrub_all(&server, 0);
+    let found = scrub_of(&server, 4);
+    assert!(found["damaged"].as_u64().unwrap() > 0, "{found}");
+    let text = server.run("scrub status main", 4);
+    assert!(text.contains("damaged and not repaired"), "{text}");
+    assert!(server.run("scrub start main", 1).contains("read-only"));
+    assert!(server.run("status", 4).contains("READ-ONLY"));
+}
+
 /// A dataset whose calls wait until the test lets them go.
 #[derive(Default)]
 struct Slow {
@@ -703,6 +871,15 @@ impl AdminDataset for SlowDataset {
     }
     fn delete_snapshot(&self, _: u64) -> Result<()> {
         panic!("a bug");
+    }
+    fn scrub(&self) -> Result<ScrubView> {
+        panic!("not asked here")
+    }
+    fn start_scrub(&self, _: bool) -> Result<()> {
+        panic!("not asked here")
+    }
+    fn pause_scrub(&self) -> Result<()> {
+        panic!("not asked here")
     }
 }
 

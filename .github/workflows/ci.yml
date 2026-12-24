@@ -70,6 +70,13 @@ jobs:
       - run: rustup toolchain install
       - run: cargo build --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+      # Needs a small file system; without one the test does nothing.
+      - run: |
+          sudo mkdir /mnt/nerofs-small
+          sudo mount -t tmpfs -o size=24m,mode=1777 tmpfs /mnt/nerofs-small
+          cargo test -p nerofs-vfs --lib --locked findings_never_fill_the_metadata
+        env:
+          NEROFS_VFS_SMALL_FS_DIR: /mnt/nerofs-small
       # The storage suite and the VFS real-file tests again on the io_uring backend (R-1.7b-8):
       # a runner that refuses io_uring fails here rather than skipping.
       - run: cargo test -p nerofs-storage --features io-uring --locked

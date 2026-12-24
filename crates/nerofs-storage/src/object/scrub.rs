@@ -149,6 +149,11 @@ pub struct ScrubStep {
     /// Whether every local read bypassed the page cache as far as the backend can tell. If not, the
     /// medium itself was not checked.
     pub cache_bypassed: bool,
+    /// The disk of the local packs answers no read any more, so the errors say nothing about single packs.
+    /// The cursor stands at the first item that was not answered, and there is no finding from there on.
+    pub disk_silent: bool,
+    /// Items that were read and are intact.
+    pub intact: u64,
 }
 
 impl ScrubStep {
@@ -159,6 +164,8 @@ impl ScrubStep {
             bytes_read: 0,
             paused: false,
             cache_bypassed: true,
+            disk_silent: false,
+            intact: 0,
         }
     }
 }
@@ -169,6 +176,9 @@ struct Failure {
     cause: ErrorKind,
     /// Bytes of the second read, if it returned any.
     image: Option<Vec<u8>>,
+    /// One of the reads returned bytes. An error is no sign that the disk works: a wrong length or a
+    /// missing file is known without it.
+    answered: bool,
 }
 
 /// Reads and checks an item, twice if the first time fails. `Ok(None)` means clean.
@@ -210,6 +220,7 @@ fn confirm(
     Ok(Some(Failure {
         verdict,
         cause,
+        answered: first.is_ok() || second.is_ok(),
         image: second.ok(),
     }))
 }
@@ -272,6 +283,9 @@ struct LocalReads<'a, B> {
     backend: &'a B,
     bytes: Cell<u64>,
     bypassed: Cell<bool>,
+    intact: Cell<u64>,
+    /// The first item with an I/O error after the last intact one, and the number of findings before it.
+    unanswered: Cell<Option<(u64, u64, usize)>>,
 }
 
 impl<B: PackBackend> LocalReads<'_, B> {
@@ -331,6 +345,8 @@ impl<B: PackBackend> LocalTier<B> {
             backend: self.backend(),
             bytes: Cell::new(0),
             bypassed: Cell::new(true),
+            intact: Cell::new(0),
+            unanswered: Cell::new(None),
         };
         while let Some(at) = step.cursor {
             let Some(stored) = self.stored_pack(at.next_pack_id, at.last_pack_id)? else {
@@ -370,7 +386,46 @@ impl<B: PackBackend> LocalTier<B> {
         }
         step.bytes_read = reads.bytes.get();
         step.cache_bypassed = reads.bypassed.get();
+        step.intact = reads.intact.get();
+        // The disk may also have died after it answered some reads of this step.
+        if let Some((next_pack_id, next_item, before)) = reads.unanswered.get()
+            && !self.disk_answers(next_pack_id)?
+        {
+            step.cursor = Some(ScrubCursor {
+                next_pack_id,
+                next_item,
+                ..cursor
+            });
+            step.findings.truncate(before);
+            step.disk_silent = true;
+        }
         Ok(step)
+    }
+
+    /// Whether the disk returns the beginning, the end or a chunk of any of a few packs, `near` among them.
+    fn disk_answers(&self, near: u64) -> Result<bool> {
+        let last = self.last_pack_id()?;
+        for from in [near, 0, last / 2, last] {
+            let Some(StoredPack::Sealed(pack)) = self.stored_pack(from, last)? else {
+                continue;
+            };
+            let end = pack.byte_len.saturating_sub(PACK_FOOTER_LEN as u64);
+            let mut places = vec![(0, PACK_HEADER_LEN), (end, PACK_FOOTER_LEN)];
+            // More than one, because a chunk may be what is damaged.
+            let (first, middle) = (pack.spans.first(), pack.spans.get(pack.spans.len() / 2));
+            for (_, offset, length) in first.into_iter().chain(middle).chain(pack.spans.last()) {
+                places.push((*offset, (*length as usize).min(PACK_HEADER_LEN)));
+            }
+            for (offset, len) in places {
+                let read = self
+                    .backend()
+                    .read_pack_range_uncached(pack.pack_id, offset, len);
+                if read.is_ok() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Checks the items of one pack from `first_item` on. Returns the next item if the budget ran
@@ -417,11 +472,21 @@ impl<B: PackBackend> LocalTier<B> {
                 )?,
             };
             let Some(failure) = failure else {
+                reads.intact.set(reads.intact.get().saturating_add(1));
+                // The disk has answered after the failure, which is then about one place.
+                reads.unanswered.set(None);
                 continue;
             };
             if self.sealed_pack(pack.pack_id)?.is_none() {
                 // GC or compaction removed the pack while it was being read.
                 return Ok(None);
+            }
+            if failure.answered {
+                // Wrong bytes are an answer too.
+                reads.unanswered.set(None);
+            } else if failure.cause == ErrorKind::Io && reads.unanswered.get().is_none() {
+                let place = (pack.pack_id, item, findings.len());
+                reads.unanswered.set(Some(place));
             }
             findings.push(ScrubFinding {
                 tier: ScrubTier::Local,
