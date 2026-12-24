@@ -153,6 +153,7 @@ jobs:
           mkdir vm && tar -C vm -xzf image.tar.gz && chmod 600 vm/key
           packaging/smb-bridge/test/run-vm.sh vm tcg,thread=multi
       - name: TRIAL one server under two addresses
+        timeout-minutes: 11
         run: |
           mkdir media; n=0
           for f in /System/Library/Desktop\ Pictures/*.heic; do
@@ -161,6 +162,7 @@ jobs:
           vm/ssh "sed -i 's/log level = 1 auth_audit:3/log level = 1 auth_audit:3 smb2:10/' /etc/nerosmb/smb.conf; systemctl restart nerosmb"
           mkdir m; mount_smbfs -N "//$(sed -n 1p vm/users)@127.0.0.1:4450/NeroFS" m; cp -R media m/two-ways; umount m
           packaging/smb-bridge/test/macos-two-ways.sh 4450 vm/users two-ways || true
+          vm/ssh "journalctl -u nerosmb --no-pager -o short-iso | grep -E 'opcode.SMB2_OP|status.NT|guid|started' | grep -v 'OP_READ\|OP_WRITE\|read.c\|write.c' | cut -c12-19,40-210 | tail -n 400" || true
       - name: client checks
         run: packaging/smb-bridge/test/macos-client.sh 127.0.0.1:4450 vm/users "vm/ssh systemctl restart nerosmb"
       - name: logs

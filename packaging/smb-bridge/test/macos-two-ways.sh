@@ -39,29 +39,28 @@ way "$home" home.log
 way "$away" away.log
 sleep 1
 
-echo "== only the second address"
-step 'mount' away.log mnt a "$away"
-step 'list' away.log ls -l@ "$work/a/$folder"
-step 'read all' away.log read_all a
-umount "$work/a"
+first_dead() { # label, command before the second mount...
+    local label="$1" m="$1-away"
+    shift
+    echo "== $label"
+    step 'mount home' home.log mnt "$label-home" "$home"
+    step 'list at home' home.log ls -l@ "$work/$label-home/$folder"
+    [[ "$label" == alive ]] || kill -STOP "${pids[0]}"
+    "$@"
+    step 'mount away' away.log mnt "$m" "$away"
+    step 'list away' away.log ls -l@ "$work/$m/$folder"
+    step 'read all away' away.log read_all "$m"
+    kill -CONT "${pids[0]}"
+    sleep 25
+    for d in "$m" "$label-home"; do step "umount $d" home.log umount -f "$work/$d"; done
+}
+# shellcheck disable=SC2317  # called through "first_dead"
+rename() { vm/ssh "sed -i '/netbios name/d; s/^    server role.*/&\n    netbios name = $1/' /etc/nerosmb/smb.conf; systemctl reset-failed; systemctl restart nerosmb"; sleep 2; }
 
-echo "== both addresses, both alive"
-step 'mount home' home.log mnt h "$home"
-step 'list at home' home.log ls -l@ "$work/h/$folder"
-step 'mount away' away.log mnt b "$away"
-step 'list away' away.log ls -l@ "$work/b/$folder"
-step 'read all away' away.log read_all b
-mount | grep smbfs
-umount "$work/b"
-
-echo "== the first address is dead (it accepts nothing and answers nothing)"
-kill -STOP "${pids[0]}"
-step 'mount away' away.log mnt c "$away"
-step 'list away' away.log ls -l@ "$work/c/$folder"
-step 'read all away' away.log read_all c
-mount | grep smbfs
-smbutil statshares -a | head -n 60
-kill -CONT "${pids[0]}"
-kill "${pids[@]}"
-umount -f "$work"/[a-c] "$work/h" 2>/dev/null
+first_dead alive true
+first_dead dead-other-name rename OTHERNAME
+first_dead dead-same-name true
+first_dead dead-same-name-restarted vm/ssh systemctl restart nerosmb
+first_dead dead-other-name-again rename THIRDNAME
+{ kill "${pids[@]}"; } 2>/dev/null
 exit 0
