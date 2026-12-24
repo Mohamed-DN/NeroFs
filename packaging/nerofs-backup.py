@@ -1374,6 +1374,18 @@ def prove(source, args):
         raise Failure(f"{e}{stale}") from e
 
 
+def memory_directory():
+    """A directory whose files are never on a disk, where only the caller can exchange what the caller makes."""
+    for place in ("/run", "/dev/shm"):
+        kind = subprocess.run(
+            ["findmnt", "--noheadings", "--first-only", "--output", "FSTYPE", "--target", place],
+            capture_output=True, text=True, check=False,
+        ).stdout.strip()
+        if kind == "tmpfs" and os.access(place, os.W_OK | os.X_OK):
+            return place
+    raise Failure("the drill of an encrypted dataset needs /run or /dev/shm in memory, so that its keys reach no disk")
+
+
 def toml_lines(table):
     # A JSON string, integer or boolean is also one of TOML.
     return [f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in table.items()]
@@ -1418,7 +1430,12 @@ def run_drill(source, args):
     need_space(
         workdir, sum(parts[p]["room"] for parts in manifest["datasets"].values() for p in PARTS), "this drill"
     )
-    with tempfile.TemporaryDirectory(prefix="nerofs-drill-", dir=workdir) as scratch:
+    with contextlib.ExitStack() as directories:
+        scratch = directories.enter_context(tempfile.TemporaryDirectory(prefix="nerofs-drill-", dir=workdir))
+        # What a disk held can be found on it later, and the workdir may be on the backup disk.
+        key_directory = directories.enter_context(
+            tempfile.TemporaryDirectory(prefix="nerofs-drill-", dir=memory_directory())
+        ) if holders else None
         lines = ["config_version = 2"]
         for number, d in enumerate(saved):
             lines.append("[[dataset]]")
@@ -1430,9 +1447,11 @@ def run_drill(source, args):
         if owner is not None:
             # Root keeps the directory that holds the configuration; the owner only passes through.
             os.chmod(scratch, 0o711)
+            if key_directory is not None:
+                os.chmod(key_directory, 0o711)
         for d in saved:
             if d["name"] in holders:
-                own = Path(scratch) / d["key_holder"]
+                own = Path(key_directory) / d["key_holder"]
                 make_directory(own, owner)
                 lines.append("[[key_holder]]")
                 holder, _ = holders[d["name"]]

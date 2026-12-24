@@ -373,8 +373,12 @@ pub(crate) fn note(config: &Config, cfg: &DatasetConfig) -> Option<String> {
             holder.name
         ),
         Ok(dir) => {
-            let prepared = KeyCopyPlace::new(dir).is_prepared();
-            match fit(dir, &others(config, holder)).and(prepared) {
+            let (place, others) = (dir.to_owned(), others(config, holder));
+            let look = move || {
+                fit(&place, &others)?;
+                KeyCopyPlace::new(place).is_prepared()
+            };
+            match without_waiting_for_ever(&Arc::default(), START_PATIENCE, look) {
                 Ok(true) => return None,
                 Ok(false) => format!("copy_dir {} is not prepared, or not mounted", dir.display()),
                 Err(e) => e.message().to_owned(),

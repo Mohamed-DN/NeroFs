@@ -729,7 +729,9 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(sorted(holder), ["dir", "kek_file", "kind", "name"])
         self.assertEqual(holder["name"], config["dataset"][0]["key_holder"])
         self.assertEqual(holder["kek_file"], "/none/kek")
-        self.assertTrue(holder["dir"].startswith(str(self.work)), holder["dir"])
+        # Never on a disk, and gone afterwards.
+        self.assertRegex(holder["dir"], "^(/run|/dev/shm)/nerofs-drill-")
+        self.assertFalse(Path(holder["dir"]).parent.exists())
 
         self.answer(root_key_checked=1_700_000_000)
         result = self.drill(backup)
