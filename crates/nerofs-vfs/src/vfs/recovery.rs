@@ -1503,7 +1503,9 @@ where
             )
         };
         if start.checkpoint != last || start.carved != last {
-            data.sync_dirty_beside(&|| Ok(u64::MAX))?;
+            // Everything is applied. A dataset that never gets to another checkpoint before it is opened
+            // again must still give up old chunks.
+            data.sync_dirty_beside(&|| Ok(options.min_free_bytes))?;
             write_checkpoint_with_carve(&*engine, &*data, last, Vec::new(), snapshots.clone())?;
             let retire_floor = if options.retain_journal_until_drained {
                 last.min(drained)

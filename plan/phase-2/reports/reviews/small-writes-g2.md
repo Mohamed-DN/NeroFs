@@ -33,7 +33,13 @@ simulated remote: 539 674 reads checked, 2 634 collections, no wrong block. It a
 file with a long list of chunks was refused for want of room for data; it is now refused only if that
 list has no room.
 
-**Runs (cloud container, not the lab), on the merge:** `nerofs-storage` 75, `nerofs-vfs` 494 and 2 tests
-passed. Clippy with warnings denied: clean.
+The fix of I-7 was checked again and approved: on simulated disks of 512 MiB to 8 GiB, 45 of 45 runs with
+an applier thread and default options kept the reserve, and all datasets opened again with the right bytes. Two of its
+minor findings were fixed after that: a dataset that only ever reached the checkpoint at the end of a
+recovery never gave up old chunks, and one test did not show what it needs. One stays: a write is admitted
+shortly before the checkpoint can see it. That is one record at most, which the reserve covers.
+
+**Already so before this change:** until the next checkpoint, new bytes that lie over a damaged chunk are
+not readable (`Corrupt`), although they are kept.
 
 **Not covered:** a real disk or S3 store.

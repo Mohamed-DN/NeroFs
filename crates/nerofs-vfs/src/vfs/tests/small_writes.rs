@@ -269,6 +269,43 @@ fn a_tier_filled_to_two_thirds_takes_overwrites_for_ever() {
     check(&v, f, &want, "after the overwrites");
 }
 
+/// The same when no checkpoint runs but the one at the end of each recovery.
+#[test]
+fn a_tier_takes_overwrites_also_when_it_is_only_ever_reopened() {
+    let mib = 26;
+    let s = ObjStack::new(40 << 20, ChunkPolicy::DefaultFastCdc);
+    let open = || s.open_with_data(None, u64::MAX).unwrap().0;
+    let gc = GcPolicy {
+        grace_period: Duration::ZERO,
+        compaction_dead_ratio_pct: 10,
+        ..GcPolicy::default()
+    };
+    let mut rng = SeededRng::new(14);
+    let mut v = open();
+    let f = v.create(&root(), ROOT, b"f", 0o600).unwrap().ino;
+    let mut want = noise(&mut rng, mib * MIB);
+    for (i, part) in want.chunks(MIB as usize).enumerate() {
+        let off = i as u64 * MIB;
+        v.write(&root(), f, off, part, Durability::LocalDurable)
+            .unwrap();
+        v.checkpoint().unwrap();
+    }
+    for round in 0..30 {
+        for _ in 0..256 {
+            let off = below(&mut rng, mib * MIB / 4096) * 4096;
+            let bytes = noise(&mut rng, 4096);
+            v.write(&root(), f, off, &bytes, Durability::LocalDurable)
+                .unwrap_or_else(|e| panic!("round {round}: {e}"));
+            want[off as usize..][..4096].copy_from_slice(&bytes);
+        }
+        drop(v);
+        v = open();
+        v.run_gc(&gc).unwrap();
+        v.run_gc(&gc).unwrap();
+    }
+    check(&v, f, &want, "after the overwrites");
+}
+
 /// One byte written to a file of many half-used chunks does not take the room of the writes after it.
 #[test]
 fn a_small_edit_leaves_room_in_a_nearly_full_tier() {
@@ -513,8 +550,7 @@ fn a_checkpoint_leaves_the_room_of_waiting_writes() {
     });
 }
 
-/// What the options keep free for others is not used for what can wait, nor is the room of a copy that
-/// is being written.
+/// What the options keep free for others is not used for what can wait.
 #[test]
 fn a_checkpoint_leaves_what_is_kept_for_others() {
     let kept = 45 * MIB;
@@ -527,6 +563,11 @@ fn a_checkpoint_leaves_what_is_kept_for_others() {
         let host = disk.host_room().unwrap().unwrap();
         assert!(host.avail_bytes >= kept + host.reserve_bytes(), "{host:?}");
     });
+}
+
+/// Nor is the room of a copy of a pack that is being written.
+#[test]
+fn a_checkpoint_leaves_the_room_of_a_copy() {
     with_optional_work(50 * MIB, manual_options(), |v, _, disk| {
         let copy = v.hold_space(40 * MIB).unwrap();
         v.checkpoint().unwrap();
