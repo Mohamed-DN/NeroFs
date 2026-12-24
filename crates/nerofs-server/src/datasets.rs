@@ -1219,6 +1219,9 @@ fn switch<S: DataStore + 'static>(vfs: &AnyVfs<S>, target: SemanticProfile) -> R
             .take(SHOWN_NAMES)
             .map(|n| format!("{:?}", String::from_utf8_lossy(n)))
             .collect();
+        if names.is_empty() {
+            return e;
+        }
         Error::new(
             e.kind(),
             format!("{}; rename first: {}", e.message(), names.join(", ")),

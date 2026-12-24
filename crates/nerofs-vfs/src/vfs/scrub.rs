@@ -715,14 +715,14 @@ where
     ///
     /// Lock errors.
     pub fn scrub_health(&self, schedule: &ScrubSchedule) -> Result<ScrubHealth> {
-        let now = self.inner.clock.now();
+        let (now, mono) = (self.inner.clock.now(), self.inner.clock.monotonic());
         let targets: Vec<ScrubTarget> = ScrubTarget::ALL
             .iter()
             .copied()
             .filter(|&t| self.check_target(t).is_ok())
             .collect();
         self.inner.scrub.with(|st| {
-            st.correct_start(now);
+            st.correct_start(now, mono);
             let counts = |row: &FindingRow| {
                 let confirmed = matches!(
                     row.class,
@@ -789,7 +789,6 @@ where
         let now = self.inner.clock.now();
         self.inner.scrub.with(|st| {
             st.auto_repair = auto_repair;
-            st.correct_start(now);
             let known = |t: &Timestamp| t.secs() >= CLOCK_IS_SET;
             let since = enabled.then(|| st.watch.enabled_since.filter(known).unwrap_or(now));
             if since != st.watch.enabled_since {

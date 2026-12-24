@@ -46,6 +46,18 @@ A third agent read the corrections of round 2 and the merge of `main`, which los
 
 The reviewer saw `bad_requests_are_refused_and_do_no_harm` (older than this work, it waits a fixed 200 ms) fail once and pass in 9 later runs. The cause was not proven.
 
+## Round 4, commit 49a1238: small changes needed
+
+A fourth agent read the corrections of round 3 and the merge with the scheduled snapshots, which lost nothing. All corrected afterwards. The new tests fail without the corrections:
+
+| ID | Finding | What was done |
+|---|---|---|
+| S1 | A disk that died gave false damage when one pack had been cut or lost before (from R2) | Only bytes that were returned count as an answer. Test `a_dead_disk_with_one_damaged_pack_is_still_silent` |
+| S2 | With a restart in every pass, "findings lost" never ended | The pass that lost some has its own mark. Test `lost_findings_end_although_every_pass_is_interrupted` |
+| S3 | "Findings lost" never ended when only their number had been stored | It ends after a pass of each part. Test `lost_findings_without_an_owner_end_after_a_round` |
+| S4 | Low: a clock that was behind for a moment made a check late at once (from R3) | The start is corrected after one hour. Test `a_start_noted_by_a_clock_that_was_ahead_is_put_right` |
+| S5 | Low: a mark without a number stayed; a refused profile change named no files but asked to rename them | Corrected |
+
 ## Open
 
 - M4 on a cold hard disk (WP-2.6), M6 (step 2).

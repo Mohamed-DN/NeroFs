@@ -176,6 +176,9 @@ struct Failure {
     cause: ErrorKind,
     /// Bytes of the second read, if it returned any.
     image: Option<Vec<u8>>,
+    /// One of the reads returned bytes. An error is no sign that the disk works: a wrong length or a
+    /// missing file is known without it.
+    answered: bool,
 }
 
 /// Reads and checks an item, twice if the first time fails. `Ok(None)` means clean.
@@ -217,6 +220,7 @@ fn confirm(
     Ok(Some(Failure {
         verdict,
         cause,
+        answered: first.is_ok() || second.is_ok(),
         image: second.ok(),
     }))
 }
@@ -416,7 +420,7 @@ impl<B: PackBackend> LocalTier<B> {
                 let read = self
                     .backend()
                     .read_pack_range_uncached(pack.pack_id, offset, len);
-                if !matches!(read, Err(e) if e.kind() == ErrorKind::Io) {
+                if read.is_ok() {
                     return Ok(true);
                 }
             }
@@ -477,10 +481,10 @@ impl<B: PackBackend> LocalTier<B> {
                 // GC or compaction removed the pack while it was being read.
                 return Ok(None);
             }
-            if failure.cause != ErrorKind::Io {
+            if failure.answered {
                 // Wrong bytes are an answer too.
                 reads.unanswered.set(None);
-            } else if reads.unanswered.get().is_none() {
+            } else if failure.cause == ErrorKind::Io && reads.unanswered.get().is_none() {
                 let place = (pack.pack_id, item, findings.len());
                 reads.unanswered.set(Some(place));
             }

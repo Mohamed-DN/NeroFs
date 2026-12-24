@@ -44,6 +44,11 @@ pub(super) const UNVERIFIABLE: u8 = 8;
 
 /// Findings of the target did not fit into the list, and no later pass has kept all of its own.
 const LOST: u8 = 16;
+/// The pass that runs is one that lost findings.
+const LOSING: u8 = 32;
+/// A clock that is behind the stored start for this long is right, and the start is wrong. A clock that is
+/// not right yet after a boot is set sooner.
+const CLOCK_SETTLES: Duration = Duration::from_secs(3600);
 
 /// Pause of a target after a failed step; it doubles with each one, up to [`LAST_RETRY`].
 const FIRST_RETRY: Duration = Duration::from_secs(60);
@@ -110,6 +115,8 @@ pub(super) struct ScrubState {
     pub(super) findings: BTreeMap<FindingId, FindingRow>,
     pub(super) repair: RepairStateRow,
     pub(super) watch: WatchRow,
+    /// Since when the clock is behind the stored start.
+    ahead: Option<MonoInstant>,
     /// Repair is not left to the owner: new damage has a while before it counts.
     pub(super) auto_repair: bool,
     /// Asked for by the owner, whatever the schedule says, and not completed yet.
@@ -238,9 +245,14 @@ impl ScrubState {
     }
 
     /// A start in the future comes from a clock that was ahead: nothing would be late until then.
-    pub(super) fn correct_start(&mut self, now: Timestamp) {
+    pub(super) fn correct_start(&mut self, now: Timestamp, mono: MonoInstant) {
         let ahead = self.watch.enabled_since.is_some_and(|t| t > now);
-        if ahead && now.secs() >= CLOCK_IS_SET {
+        if !ahead || now.secs() < CLOCK_IS_SET {
+            self.ahead = None;
+            return;
+        }
+        let since = *self.ahead.get_or_insert(mono);
+        if mono.saturating_duration_since(since) >= CLOCK_SETTLES {
             self.watch.enabled_since = Some(now);
             self.touch(ScrubKey::Watch);
         }
@@ -288,7 +300,7 @@ impl ScrubState {
         } else if self.findings.len() >= MAX_FINDINGS {
             self.repair.overflow = self.repair.overflow.saturating_add(1);
             self.lost.insert(id.target);
-            self.target(id.target).flags |= LOST;
+            self.target(id.target).flags |= LOST | LOSING;
             if self.losing.insert(id.target) {
                 self.news.push((id, None));
             }
@@ -355,7 +367,7 @@ impl ScrubState {
     /// a pass that kept all of its own, none is missing.
     pub(super) fn prune(&mut self, target: ScrubTarget, pass_start: Timestamp) {
         if !self.losing.contains(&target) && self.lost.remove(&target) {
-            self.target(target).flags &= !LOST;
+            self.target(target).flags &= !(LOST | LOSING);
             if self.lost.is_empty() && self.repair.overflow > 0 {
                 self.repair.overflow = 0;
                 self.touch(ScrubKey::Repair);
@@ -528,16 +540,45 @@ impl<D: JournalDir> ScrubRuntime<D> {
                 }
             }
         }
+        let marked = |st: &ScrubState, mark: u8| -> BTreeSet<ScrubTarget> {
+            let rows = st.targets.iter().filter(|(_, row)| row.flags & mark != 0);
+            rows.map(|(&target, _)| target).collect()
+        };
         if st.repair.overflow > 0 {
-            let marked = st.targets.iter().filter(|(_, row)| row.flags & LOST != 0);
-            st.lost = marked.map(|(&target, _)| target).collect();
+            st.lost = marked(&st, LOST);
+            st.losing = marked(&st, LOSING);
             if st.lost.is_empty() {
-                // The mark was not stored: nobody knows whose they were.
-                st.lost = st.findings.keys().map(|id| id.target).collect();
+                // The mark had no room, so nobody knows whose they were.
+                let open = st.findings.iter();
+                let open = open.filter(|(_, row)| row.state != FindingState::Repaired);
+                let mut owners: BTreeSet<_> = open.map(|(id, _)| id.target).collect();
+                if owners.is_empty() {
+                    // Only what is checked by itself in every dataset, or it would never end.
+                    owners.extend([
+                        ScrubTarget::LocalPacks,
+                        ScrubTarget::Journal,
+                        ScrubTarget::Metadata,
+                    ]);
+                    if data.scrub_data().is_some() {
+                        owners.insert(ScrubTarget::Manifests);
+                    }
+                }
+                // Marked now, or each restart would begin again with all of them.
+                for &target in &owners {
+                    let row = st.target(target);
+                    row.flags |= LOST;
+                    if row.cursor.is_some() {
+                        // The pass that goes on may be the one that lost them.
+                        row.flags |= LOSING;
+                        st.losing.insert(target);
+                    }
+                }
+                st.lost = owners;
             }
-            // A pass that goes on may have lost some before the restart.
-            let unfinished = st.targets.iter().filter(|(_, row)| row.cursor.is_some());
-            st.losing = unfinished.map(|(&target, _)| target).collect();
+        } else {
+            for target in marked(&st, LOST | LOSING) {
+                st.target(target).flags &= !(LOST | LOSING);
+            }
         }
         let now = clock.now();
         if let Some(chunks) = data.scrub_data() {
