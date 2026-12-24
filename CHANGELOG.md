@@ -627,3 +627,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   export with `all_squash` shows the limit of its user as the size of the disk.
 - 2026-12-24 — `nerofs alerts neronet` right after a start of the server waits for the setting to be read, 3 seconds at most, instead of
   reporting a problem (exit status 4) that was none.
+- 2026-12-24 — Web console with a shared sign-in (`nerofs-console`, `[login]` in `console.toml`): people can come in through NeroID, or another
+  server for OpenID Connect with the same rules. Off unless asked for and accepted by an owner. Without a group there nobody comes in, nobody
+  becomes an owner from there, and an owner's password here always works.

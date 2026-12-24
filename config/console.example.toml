@@ -25,6 +25,12 @@ networks = ["192.168.1.0/24"]
 # [public]
 # host = "nerofs.example.org"
 
+# One sign-in for several programs, such as NeroID. Read docs/OPERATIONS.md, section 5.12, first. It counts once an
+# owner has accepted its keys in the page.
+# [login]
+# issuer = "https://iam.example.org/oauth2/openid/nerofs"
+# page = "https://nero.local:9443"
+
 # Who the numbers are (`id NAME` on the client).
 # [names]
 # 1000 = "Anna"

@@ -8,10 +8,10 @@
 use maud::{DOCTYPE, Html, html};
 use nerofs_api::DatasetState;
 
+use crate::auth::People;
 use crate::cloth::{self, Spot};
 use crate::model::{
-    Account, Alert, Dataset, Entry, Event, Invitation, PersonUse, Role, Room, Severity, Share,
-    Time, View, Way,
+    Alert, Dataset, Event, PersonUse, Reason, Role, Room, Severity, Share, Time, View, Way,
 };
 use crate::text::Words;
 
@@ -55,6 +55,11 @@ pub(crate) const MARK: Html = Html::from_already_escaped_const(
 );
 
 pub(crate) fn document(w: &Words, title: &str, class: &str, body: Html) -> Html {
+    leading(w, title, class, None, body)
+}
+
+/// The same, for a page that goes on `to` another address by itself.
+pub(crate) fn leading(w: &Words, title: &str, class: &str, to: Option<&str>, body: Html) -> Html {
     html! {
         (DOCTYPE)
         html lang=(w.code()) data-theme=(w.theme.name()) {
@@ -62,6 +67,7 @@ pub(crate) fn document(w: &Words, title: &str, class: &str, body: Html) -> Html 
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 meta name="color-scheme" content="light dark";
+                @if let Some(to) = to { meta http-equiv="refresh" content={ "0;url=" (to) }; }
                 title { (title) " · NeroFS" }
                 link rel="icon" href="/assets/icon.svg" type="image/svg+xml";
                 link rel="preload" href="/assets/familjen.woff2" as="font" type="font/woff2" crossorigin;
@@ -1036,6 +1042,7 @@ fn way_in(w: &Words, way: Way) -> &str {
         Way::Passkey => "passkey",
         Way::NeroNet => "NeroNet",
         Way::PasswordAndCode => w.t("password e codice", "password and code"),
+        Way::Shared => w.t("accesso condiviso", "the shared sign-in"),
     }
 }
 
@@ -1046,10 +1053,14 @@ pub fn people(
     me: &Me,
     server: &str,
     now: Time,
-    accounts: &[Account],
-    open: &[Invitation],
-    log: &[Entry],
+    people: &People,
+    shared: Option<(&str, &str)>,
 ) -> Html {
+    let People {
+        accounts,
+        open,
+        log,
+    } = people;
     let head = html! {
         h1 { @if accounts.len() == 1 { (w.t("Una persona può entrare", "One person can sign in")) } @else { (accounts.len()) " " (w.t("persone possono entrare", "people can sign in")) } }
         p { (w.t("Qui decidi chi apre questa pagina. Chi apre i file lo decidono le cartelle.", "Here you decide who opens this page. Who opens files is decided by the shares.")) }
@@ -1110,6 +1121,10 @@ pub fn people(
                 }
             }
         }
+        @if let Some((name, state)) = shared { section {
+            div.top { h2 { (name) } a.button.quiet href="/people/shared" { (w.t("Gestisci", "Manage")) } }
+            p { (state) }
+        } }
         section {
             h2 { (w.t("Cosa può fare ogni ruolo", "What each role may do")) }
              table.rights {
@@ -1127,7 +1142,7 @@ pub fn people(
             h2 { (w.t("Cosa è successo", "What happened")) }
             ol.log {
                 @for e in log {
-                    li class=[matches!(e.what, Event::Failed(_) | Event::WrongCode(_) | Event::ClosedOutside).then_some("bad")] {
+                    li class=[matches!(e.what, Event::Failed(_) | Event::WrongCode(_) | Event::ClosedOutside | Event::ClosedShared | Event::NotWelcome(_)).then_some("bad")] {
                         time datetime=(Words::iso(e.at)) { (w.moment(e.at, now)) }
                         span { strong { @if e.who.is_empty() { (w.t("Uno sconosciuto", "Somebody unknown")) } @else { (e.who) } } " " (event(w, &e.what)) }
                         span.addr { (e.from) }
@@ -1173,6 +1188,75 @@ fn event(w: &Words, e: &Event) -> String {
                 "can no longer sign in from the internet, until they do at home: somebody knows the password and tries codes",
             )
             .to_owned(),
+        Event::Proved => w
+            .t(
+                "ha confermato con password e codice",
+                "confirmed with password and code",
+            )
+            .to_owned(),
+        Event::Arrived(r) => format!(
+            "{}: {}",
+            w.t(
+                "è entrato per la prima volta con l'accesso condiviso",
+                "came in through the shared sign-in for the first time"
+            ),
+            role(w, *r)
+        ),
+        Event::RoleGiven(r) => format!(
+            "{}: {}",
+            w.t(
+                "ha un altro ruolo dall'accesso condiviso",
+                "has another role from the shared sign-in"
+            ),
+            role(w, *r)
+        ),
+        Event::NotWelcome(why) => format!(
+            "{}: {}",
+            w.t(
+                "non è entrato con l'accesso condiviso",
+                "did not come in through the shared sign-in"
+            ),
+            match why {
+                Reason::NoRole => w.t("lì non ha un ruolo per questa pagina", "no role for this page there"),
+                Reason::NameTaken => w.t("il nome è già di un'altra persona qui", "the name belongs to somebody else here"),
+                Reason::NewKey => w.t("la firma ha una chiave che nessuno ha accettato", "signed with a key that nobody accepted"),
+                Reason::BadToken => w.t("la risposta non era valida", "the answer was not valid"),
+            }
+        ),
+        Event::SharedEnded => w
+            .t(
+                "è uscito, perché l'accesso condiviso non lo conferma più",
+                "was signed out, because the shared sign-in no longer confirms them",
+            )
+            .to_owned(),
+        Event::Connected(theirs) => format!(
+            "{}: {theirs}",
+            w.t(
+                "ha collegato l'accesso condiviso, dove si chiama",
+                "connected the shared sign-in, where they are called"
+            )
+        ),
+        Event::ClosedShared => w
+            .t(
+                "non entra più con l'accesso condiviso, dopo troppi codici sbagliati, finché non usa la password di qui",
+                "cannot use the shared sign-in after too many wrong codes, until they use their password here",
+            )
+            .to_owned(),
+        Event::Disconnected => w
+            .t(
+                "ha scollegato l'accesso condiviso",
+                "disconnected the shared sign-in",
+            )
+            .to_owned(),
+        Event::SharedOn => w
+            .t(
+                "ha acceso l'accesso condiviso e ne ha accettato le chiavi",
+                "turned the shared sign-in on and accepted its keys",
+            )
+            .to_owned(),
+        Event::SharedOff => w
+            .t("ha spento l'accesso condiviso", "turned the shared sign-in off")
+            .to_owned(),
         Event::Invited(who, r) => {
             format!("{} {who}: {}", w.t("ha invitato", "invited"), role(w, *r))
         }
@@ -1216,8 +1300,8 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>) -> Html {
     let body = html! {
         (top(w, me, &v.server, None, &[]))
         main #main { div.head {
-            h1 { @if mine.is_empty() && unsure { (w.t("Non so quanto spazio usi", "I cannot tell how much you use")) } @else if mine.is_empty() { (w.t("Non hai ancora file qui", "You have no files here yet")) } @else { (w.size(used)) " " (w.t("usati", "used")) } }
-            p { (w.t("il tuo spazio su", "your space on")) " " (v.server) }
+            h1 { @if uid.is_none() { (w.t("Il tuo spazio non è ancora scelto", "Your space is not chosen yet")) } @else if mine.is_empty() && unsure { (w.t("Non so quanto spazio usi", "I cannot tell how much you use")) } @else if mine.is_empty() { (w.t("Non hai ancora file qui", "You have no files here yet")) } @else { (w.size(used)) " " (w.t("usati", "used")) } }
+            @if uid.is_none() { p { (w.t("Chiedi a un proprietario di scrivere qui il numero del tuo utente.", "Ask an owner to enter the number of your user here.")) } } @else { p { (w.t("il tuo spazio su", "your space on")) " " (v.server) } }
         } div.body {
             @for (d, p) in &mine {
                 section {

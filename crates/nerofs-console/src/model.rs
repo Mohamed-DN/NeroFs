@@ -225,6 +225,8 @@ pub enum Way {
     NeroNet,
     /// A password and a code from an app.
     PasswordAndCode,
+    /// The shared sign-in of the products of the house.
+    Shared,
 }
 
 /// An invitation nobody has used yet.
@@ -251,6 +253,20 @@ pub struct Entry {
     pub from: String,
 }
 
+/// Why somebody whom the shared sign-in sent did not come in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// It gives them no role here.
+    NoRole,
+    /// Their name belongs to an account that is not connected.
+    NameTaken,
+    /// It signs with a key that no owner accepted.
+    NewKey,
+    /// What it signed is damaged, too old or meant for something else.
+    BadToken,
+}
+
 /// What happened.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -263,6 +279,26 @@ pub enum Event {
     WrongCode(u32),
     /// Too many of those from the internet: the account is closed there until a sign-in at home.
     ClosedOutside,
+    /// Password and code were right once more, before something that matters.
+    Proved,
+    /// The shared sign-in sent somebody for the first time.
+    Arrived(Role),
+    /// The shared sign-in gave another role.
+    RoleGiven(Role),
+    /// The shared sign-in sent somebody who did not come in.
+    NotWelcome(Reason),
+    /// The shared sign-in no longer lets somebody in, so their session ended.
+    SharedEnded,
+    /// Somebody connected their account with the shared sign-in.
+    Connected(String),
+    /// Too many wrong codes after the shared sign-in: only their password opens it again.
+    ClosedShared,
+    /// Somebody took that back.
+    Disconnected,
+    /// An owner turned the shared sign-in on, or accepted its keys anew.
+    SharedOn,
+    /// An owner turned it off.
+    SharedOff,
     /// Somebody was invited.
     Invited(String, Role),
     /// A role was changed.

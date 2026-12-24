@@ -64,6 +64,30 @@ The owner wants the page on a name on the internet too. `[public]` opens a secon
 - **The list of networks is for the port at home.** The public door has none: Cloudflare Access takes its place.
 - **Cloudflare reads along.** It ends the TLS of the browser, so it sees what the page shows, and the password while it is typed. Whoever does not want that leaves `[public]` out and uses NeroNet.
 
+### The shared sign-in
+The owner wants one place for the people of all products of the house, NeroID, and every product must also stand alone. `[login]` names such a server; without the table
+nothing changes. It is OpenID Connect with a code and PKCE, and needs a client with a secret, `ES256`, and renewal tokens.
+
+- **An owner turns it on, in the page.** The configuration only names the server. An owner who signed in with a password *here* sees the hash of its keys (RFC 7638), compares it with
+  what the server itself prints, and confirms with password and code. The keys are kept and never fetched again by themselves: a new one lets nobody in until an owner accepted it. An answer that was on its way when an owner turned it off or accepted other keys does not count. The
+  server's label for a key (`kid`) proves nothing and is not enough.
+- **No group, no access.** Only `nero_nerofs_viewer` and `nero_nerofs_person` count, with the domain of the server. There is no default. The role is applied at each sign-in and each renewal.
+- **Nobody becomes an owner from there.** Who owns the page is decided here, and an owner who comes in that way types the code of the app too. Owners can always use their password here, and
+  the settings of the shared sign-in can only be changed by an owner who did. So a shared sign-in that is broken, or taken over, neither locks the owner out nor decides about itself.
+  For the same reason only an owner with a password session makes or removes owners, and who becomes one signs in again. After 10 wrong codes this way is closed for that account until they sign in with the password.
+- **Accounts meet only while signed in to both.** Somebody new gets an account of their own. If the name exists here, they are refused and told to sign in as before and connect the two on
+  their own page, with password and code. There they prove again who they are (`prompt=login`, and an `auth_time` that is not older than the question), so that
+  nobody connects a session that somebody else left open, and the page says with whom they were connected. Neither a name nor an e-mail address ever connects them. What is stored is the `sub`, which is never given to somebody else.
+- **Whose space it is stays here.** The number of the user is not taken from outside; without one a person sees no space.
+- **A block there works here** after 15 minutes at the latest. Each session keeps its own renewal token, in memory, and asks after 10 minutes, at the next request. A clear no ends the session and
+  leaves the account alone. No answer is forgiven until 15 minutes have passed since the last good one. Requests of one session wait for each other, and the question goes on if the
+  browser leaves, because a renewal token works once. Connected people who are not owners cannot use their password here meanwhile, unless the owner allowed it.
+- **One server, nothing else.** The page connects to the host of the issuer only: TLS 1.3, the authorities of `ca_file`, no redirects, 5 seconds, 64 KiB. Every address in its discovery document has to be on the
+  same host. The signature is checked with `aws-lc-rs`; reading the three parts of a token is our own code, about 60 lines without choices, instead of a library that offers twenty algorithms.
+- **The way back.** The attempt is bound to the browser by a cookie of its own, `SameSite=Lax`, because the browser comes from another site; it works once, for 10 minutes. The cookie of the session stays
+  `Strict`, so the page answers with a page that goes on by itself.
+- **Not at the public door**, which has a sign-in of its own in front and no way to change who comes in.
+
 ### Look
 The first page shows each dataset as a cloth. Its height is the disk, a coloured thread is a piece of somebody's space, time runs to the right, and the nightly backup weaves the threads
 together. A night without one leaves them loose. Orange dots mean "look here", with numbers that stand both in the text and on the cloth, and are used for nothing else. The colours are calm
@@ -83,4 +107,5 @@ on purpose; those of the threads, with the orange, were checked in pairs for col
 - The server keeps its speed for files with the page open. Measured on 2026-12-23 in a container with 4 cores, release build, one NFS client,
   four runs of 1.5 s each, median per second without and with an open page: synced writes of 64 KiB 600 and 614, reads of 64 KiB 1535 and 1569,
   attributes 5336 and 5332. With about 185 questions a second at the view: 596, 1241, 5267.
+- The shared sign-in is tried against a server that errs on purpose: wrong key, audience, issuer, nonce and time, used codes, no group, no answer (tests), and against a real one in a real browser.
 - The page works with a real server in a real browser, and says so when that server stops.
