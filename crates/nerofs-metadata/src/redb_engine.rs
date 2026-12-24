@@ -554,7 +554,9 @@ fn check_on_view<M: Medium>(
         return Ok(unverified);
     }
     let rolled_back = stored.rolled_back(&recovered?);
-    if !stored.unclean() && !stored.in_order() {
+    // Two commits with the same user data: whichever redb takes, nothing is lost.
+    let same = stored.slot(true).1 == stored.slot(false).1;
+    if !stored.unclean() && !stored.in_order() && !same {
         match closed_at_other_slot(file, health, options)? {
             None => {
                 return inconclusive_open(options).map(|()| unverified);
@@ -1706,15 +1708,22 @@ mod tests {
     }
 
     /// The flag byte of the file header has no checksum: one flipped bit selects the older commit.
-    /// Its pages may have been written over since, or it may be whole.
+    /// Its pages may have been written over since, or it may be whole. It may also hold the same.
     #[test]
-    fn a_flipped_primary_bit_in_a_clean_file_is_refused() {
-        for (last, whole) in [(Commit::Lazy, false), (Commit::Checkpoint, true)] {
+    fn a_flipped_primary_bit_in_a_clean_file_loses_nothing() {
+        for (rows, last, refused) in [
+            (0u32, Commit::Lazy, Some("damaged")),
+            (400, Commit::Lazy, Some("names an older commit")),
+            (0, Commit::Checkpoint, None),
+        ] {
             let d = tempfile::tempdir().unwrap();
             {
                 let e = open(d.path()).unwrap();
                 for (lsn, mode) in [(1, Commit::Checkpoint), (2, last)] {
                     let mut w = e.write().unwrap();
+                    for row in (0..rows).filter(|_| lsn == 1) {
+                        w.put(&row.to_be_bytes(), &[7; 512]).unwrap();
+                    }
                     w.put(b"k", &[lsn]).unwrap();
                     w.set_applied_lsn(Lsn::new(lsn.into())).unwrap();
                     w.commit(mode).unwrap();
@@ -1724,15 +1733,74 @@ mod tests {
             let mut bytes = std::fs::read(&path).unwrap();
             bytes[Header::FLAGS] ^= Header::PRIMARY;
             std::fs::write(&path, &bytes).unwrap();
-            let e = open(d.path()).unwrap_err();
+            let opened = open(d.path());
+            let Some(refused) = refused else {
+                let e = opened.unwrap();
+                assert!(!e.open_report().rolled_back);
+                assert_eq!(e.read().unwrap().applied_lsn().unwrap(), Lsn::new(2));
+                assert_eq!(e.read().unwrap().get(b"k").unwrap(), Some(vec![2]));
+                continue;
+            };
+            let e = opened.unwrap_err();
             assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
-            assert_eq!(
-                e.to_string().contains("names an older commit"),
-                whole,
-                "{e}"
-            );
+            assert!(e.to_string().contains(refused), "{refused}: {e}");
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
+    }
+
+    /// After a crash a process opens the file, changes nothing and is killed while it closes it, and
+    /// the next one is killed too: every moment of both.
+    #[test]
+    fn a_killed_close_and_a_killed_repair_are_no_damage() {
+        let d = tempfile::tempdir().unwrap();
+        let (start, path) = (d.path().join("start"), d.path().join("file"));
+        {
+            let e = open(d.path()).unwrap();
+            for lsn in 1..=2u8 {
+                let mut w = e.write().unwrap();
+                w.put(b"k", &[lsn]).unwrap();
+                w.set_applied_lsn(Lsn::new(lsn.into())).unwrap();
+                w.commit(Commit::Checkpoint).unwrap();
+            }
+            std::fs::copy(d.path().join(super::FILE_NAME), &start).unwrap();
+        }
+        // Whether the process came to its end; it is killed at the given change of the file.
+        let killed_at = |change: usize| {
+            let (file, faults) = FaultyFile::open(&path);
+            faults.lose_write.store(true, Ordering::SeqCst);
+            faults.fail_at.store(change, Ordering::SeqCst);
+            match super::open_on(file, &RedbOptions::default(), None) {
+                Ok(b) => drop(b),
+                Err(e) => assert_eq!(e.kind(), ErrorKind::Io, "change {change}: {e}"),
+            }
+            faults.changes() < change
+        };
+        let mut looked_flipped = 0;
+        for first in 1.. {
+            std::fs::copy(&start, &path).unwrap();
+            let ended = killed_at(first);
+            let between = std::fs::read(&path).unwrap();
+            for second in 1.. {
+                std::fs::write(&path, &between).unwrap();
+                let ended = killed_at(second);
+                let mut header = Header::EMPTY;
+                header
+                    .0
+                    .copy_from_slice(&std::fs::read(&path).unwrap()[..320]);
+                looked_flipped += u32::from(!header.unclean() && !header.in_order());
+                let (b, _) = faulty_at(&path, &RedbOptions::default(), None);
+                let applied = b.snapshot().unwrap().applied_lsn().unwrap();
+                assert_eq!(applied, Lsn::new(2), "changes {first} and {second}");
+                if ended {
+                    break;
+                }
+            }
+            if ended {
+                break;
+            }
+        }
+        println!("{looked_flipped} files named an older commit");
+        assert!(looked_flipped > 0);
     }
 
     /// A process may be killed again and again, also while it repairs what the last one left. redb
@@ -1750,8 +1818,7 @@ mod tests {
             header
                 .0
                 .copy_from_slice(&std::fs::read(&path).unwrap()[..320]);
-            looked_flipped +=
-                u32::from(!header.unclean() && header.slot(true).0 < header.slot(false).0);
+            looked_flipped += u32::from(!header.unclean() && !header.in_order());
             let (file, faults) = FaultyFile::open(&path);
             faults.lose_write.store(true, Ordering::SeqCst);
             // Every fourth process ends in good order.
