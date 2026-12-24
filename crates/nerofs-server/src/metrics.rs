@@ -84,6 +84,8 @@ pub struct DatasetSample {
     pub retired_segments: u64,
     /// Bytes recovery cut from the end of the journal when the dataset was opened.
     pub recovery_truncated_bytes: u64,
+    /// Usable snapshots, whoever took them.
+    pub live_snapshots: usize,
     /// The snapshot schedule; `None` without one.
     pub snapshots: Option<SnapshotSample>,
 }

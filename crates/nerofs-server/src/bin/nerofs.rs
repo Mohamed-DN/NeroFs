@@ -15,10 +15,12 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes as Body;
 use hyper::{Method, Request, header};
 use hyper_util::rt::TokioIo;
+use jiff::tz::TimeZone;
 use nerofs_api::{
     Alert, ApiError, Bytes, DEFAULT_SOCKET, DatasetState, DatasetStatus, ErrorReply, Job,
     JobAction, JobState, LimitsPatch, NeroNetAlerts, NeroNetSetting, Quota, QuotaAccounting,
-    QuotaChange, QuotaPage, Status, Subject, Usage,
+    QuotaChange, QuotaPage, Snapshot, SnapshotCreate, SnapshotDelete, SnapshotList, SnapshotOrigin,
+    SnapshotPlan, Status, Subject, Usage,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -32,6 +34,9 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_UNREACHABLE: u8 = 3;
 /// The command worked and found something wrong.
 const EXIT_PROBLEM: u8 = 4;
+
+/// A dataset can have so many more snapshots when the first warning comes.
+const FEW_SNAPSHOTS_LEFT: usize = 16;
 
 /// Longest wait for one answer; the server closes a connection after 60 seconds.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(70);
@@ -53,6 +58,9 @@ Usage: nerofs status [DATASET]
        nerofs quota on | off | check | repair DATASET
        nerofs quota set DATASET (--total | --user UID | --group GID)
                         [--space SIZE|none] [--files NUMBER|none]
+       nerofs snapshot list DATASET
+       nerofs snapshot create DATASET NAME
+       nerofs snapshot delete DATASET NAME [--confirm NAME]
        nerofs alerts neronet [on [--node-socket PATH] | off]
        nerofs --version | --help
 
@@ -67,6 +75,10 @@ Commands:
   quota repair  Count again and correct the numbers. Writing waits, as for `on`
   quota set     Limit space, or the number of files, folders and links. What you leave
                 out stays as it is; `none` removes a limit
+  snapshot list    Every snapshot, who took it and when, and what the schedule does next
+  snapshot create  Keep the dataset as it is now. It is on the same disks, so it is no backup,
+                and no command can open it or bring files back from it yet
+  snapshot delete  Delete one for good, also one of the schedule. Asks for its name first
   alerts neronet
                 Whether what needs you also goes to the NeroNet node on this machine, which
                 can bring it to your phone. No names of files, folders or datasets go there
@@ -75,6 +87,7 @@ Options:
   --total | --user UID | --group GID   The whole dataset, or a user or group by number
   --space SIZE     A number and a unit: 500GB (1000s) or 500GiB (1024s)
   --yes            Do not ask before `quota on` and `quota repair`
+  --confirm NAME   The name of the snapshot once more, to delete it without a question
   --node-socket PATH   Where that node takes alerts (default /run/neronet/storage.sock)
   --output json    Print the server's answer as JSON
   --socket PATH    The admin socket (default /run/nerofs/admin.sock)
@@ -83,12 +96,7 @@ Exit status: 0 done, 1 refused or failed, 2 wrong usage, 3 no server answers or 
 not let you in, 4 the command worked and found a problem.";
 
 /// Commands that people will look for and that cannot work yet, with the reason.
-const NOT_YET: [(&str, &str); 4] = [
-    (
-        "snapshot",
-        "Snapshots have no command yet. A dataset in object mode can take them by schedule, but nothing can \
-         list, open or delete them so far. To be able to go back, make backups: nerofs-backup --help",
-    ),
+const NOT_YET: [(&str, &str); 3] = [
     (
         "erase",
         "Secure erase has no command yet. It needs an encrypted dataset in object mode.",
@@ -108,6 +116,10 @@ enum Action {
     QuotaShow(String, Subject),
     QuotaSet(String, Subject, LimitsPatch),
     QuotaJob(String, JobAction),
+    SnapshotList(String),
+    SnapshotCreate(String, String),
+    /// Dataset, name, and the name once more.
+    SnapshotDelete(String, String, Option<String>),
     NeroNet(Option<NeroNetSetting>),
 }
 
@@ -136,6 +148,7 @@ struct Options {
     patch: LimitsPatch,
     socket: Option<PathBuf>,
     node_socket: Option<String>,
+    confirm: Option<String>,
     json: bool,
     yes: bool,
 }
@@ -203,7 +216,14 @@ fn option<'a>(
     }
     if !matches!(
         name,
-        "--user" | "--group" | "--space" | "--files" | "--output" | "--socket" | "--node-socket"
+        "--user"
+            | "--group"
+            | "--space"
+            | "--files"
+            | "--output"
+            | "--socket"
+            | "--node-socket"
+            | "--confirm"
     ) {
         return Err(format!("unknown option: {}", clean(name)));
     }
@@ -249,6 +269,12 @@ fn option<'a>(
             }
             _ => Err("--output is `text` or `json`".to_owned()),
         },
+        "--confirm" => {
+            if options.confirm.replace(value.to_owned()).is_some() {
+                return twice();
+            }
+            Ok(())
+        }
         "--node-socket" => {
             if options.node_socket.replace(value.to_owned()).is_some() {
                 return twice();
@@ -362,6 +388,25 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
                 clean(verb)
             ));
         }
+        ["snapshot", "list", dataset] => Action::SnapshotList(name(dataset)?),
+        ["snapshot", "create", dataset, new] => {
+            Action::SnapshotCreate(name(dataset)?, (*new).to_owned())
+        }
+        ["snapshot", "delete", dataset, old] => {
+            Action::SnapshotDelete(name(dataset)?, (*old).to_owned(), options.confirm.clone())
+        }
+        ["snapshot", "create" | "delete", _] => {
+            return Err("which snapshot? Give its name after that of the dataset".to_owned());
+        }
+        ["snapshot", verb @ ("list" | "create" | "delete")] => {
+            return Err(format!(
+                "snapshot {verb} needs the name of a dataset; `nerofs status` lists them"
+            ));
+        }
+        ["snapshot"] => return Err("snapshot needs list, create or delete".to_owned()),
+        ["snapshot", verb, ..] if !matches!(*verb, "list" | "create" | "delete") => {
+            return Err(format!("unknown command: snapshot {}", clean(verb)));
+        }
         ["alerts", "neronet"] => Action::NeroNet(None),
         ["alerts", "neronet", verb @ ("on" | "off")] => Action::NeroNet(Some(NeroNetSetting {
             enabled: *verb == "on",
@@ -382,7 +427,7 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         ["alerts", other] => {
             return Err(format!("unknown command: alerts {}", clean(other)));
         }
-        ["status" | "quota" | "alerts", ..] => return Err("too many words".to_owned()),
+        ["status" | "quota" | "snapshot" | "alerts", ..] => return Err("too many words".to_owned()),
         [other, ..] => return Err(format!("unknown command: {}", clean(other))),
     };
     // An option without effect is a misunderstanding, so it is an error.
@@ -390,6 +435,12 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         action,
         Action::QuotaJob(_, JobAction::QuotaOn | JobAction::QuotaRepair)
     );
+    if options.yes && matches!(action, Action::SnapshotDelete(..)) {
+        return Err("--yes does not delete anything; use --confirm NAME".to_owned());
+    }
+    if options.confirm.is_some() && !matches!(action, Action::SnapshotDelete(..)) {
+        return Err("--confirm belongs to `snapshot delete`".to_owned());
+    }
     if options.yes && !asks {
         return Err("--yes belongs to `quota on` and `quota repair`".to_owned());
     }
@@ -828,6 +879,8 @@ const fn doing(action: JobAction) -> &'static str {
         JobAction::QuotaRepair => "correcting the quota numbers (writing waits meanwhile)",
         JobAction::QuotaCheck => "checking the quota numbers",
         JobAction::QuotaOff => "turning quotas off",
+        JobAction::SnapshotCreate => "taking a snapshot",
+        JobAction::SnapshotDelete => "deleting a snapshot",
         JobAction::Unknown => "something this command does not know",
     }
 }
@@ -906,7 +959,10 @@ fn job_text(dataset: &str, job: &Job) -> String {
         }
         JobAction::QuotaOff => format!("Quotas are already off for dataset {dataset}.\n"),
         JobAction::QuotaRepair => format!("Counted again. The numbers of {dataset} are correct.\n"),
-        JobAction::Unknown => "Done.\n".to_owned(),
+        // These have their own text.
+        JobAction::SnapshotCreate | JobAction::SnapshotDelete | JobAction::Unknown => {
+            "Done.\n".to_owned()
+        }
         JobAction::QuotaCheck if result.differences_total == 0 => {
             format!("The numbers of dataset {dataset} are correct.\n")
         }
@@ -933,6 +989,114 @@ fn job_text(dataset: &str, job: &Job) -> String {
             let _ = writeln!(out, "To correct them: sudo nerofs quota repair {dataset}");
             out
         }
+    }
+}
+
+/// `2026-12-24 15:04`, in `zone`.
+fn local(secs: i64, zone: &TimeZone) -> String {
+    jiff::Timestamp::from_second(secs).map_or_else(
+        |_| "at an unknown time".to_owned(),
+        |t| {
+            t.to_zoned_datetime(zone.clone())
+                .strftime("%Y-%m-%d %H:%M")
+                .to_string()
+        },
+    )
+}
+
+const fn by(origin: SnapshotOrigin) -> &'static str {
+    match origin {
+        SnapshotOrigin::Manual => "by hand",
+        SnapshotOrigin::Schedule => "by schedule",
+        SnapshotOrigin::Alarm => "by an alarm",
+        SnapshotOrigin::Backup => "by a backup",
+        SnapshotOrigin::BeforeRestore => "before a restore",
+        SnapshotOrigin::Unknown => "otherwise",
+    }
+}
+
+fn snapshots_text(dataset: &str, list: &SnapshotList, zone: &TimeZone) -> String {
+    let mut out = format!(
+        "Dataset {dataset} has {} of at most {} snapshots.\n",
+        list.snapshots.len(),
+        list.most
+    );
+    match &list.schedule {
+        None => out.push_str("None is taken by schedule.\n"),
+        Some(plan) => plan_text(&mut out, plan, zone),
+    }
+    // The problem says it already.
+    if !list.schedule.as_ref().is_some_and(|s| s.problem.is_some()) {
+        out.push_str(&nearly_full(dataset, list));
+    }
+    if list.snapshots.is_empty() {
+        return out;
+    }
+    let width = list
+        .snapshots
+        .iter()
+        .map(|s| s.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    // Writing to a String cannot fail.
+    let _ = writeln!(out, "\n{:<18}{:<18}Name", "Taken", "How");
+    for s in &list.snapshots {
+        let note = match s.held_until {
+            Some(until) => format!("  has a hold until {}", local(until, zone)),
+            None if s.goes => "  is not needed any more and goes by itself".to_owned(),
+            None => String::new(),
+        };
+        let line = format!(
+            "{:<18}{:<18}{:<width$}{note}",
+            local(s.taken_at, zone),
+            by(s.taken_by),
+            s.name
+        );
+        let _ = writeln!(out, "{}", line.trim_end());
+    }
+    out
+}
+
+fn plan_text(out: &mut String, plan: &SnapshotPlan, zone: &TimeZone) {
+    let kept: Vec<String> = [
+        (plan.hourly, "hours"),
+        (plan.daily, "days"),
+        (plan.weekly, "weeks"),
+        (plan.monthly, "months"),
+    ]
+    .iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    // Writing to a String cannot fail.
+    let _ = writeln!(
+        out,
+        "By schedule: the last snapshot of each of {}.",
+        kept.join(", ")
+    );
+    if !plan.expires {
+        out.push_str("Old ones stay, because of expire = false or gc_interval_secs = 0.\n");
+    }
+    if let Some(next) = plan.next_not_before {
+        let _ = writeln!(
+            out,
+            "The next one: not before {}, and only if something has changed.",
+            local(next, zone)
+        );
+    }
+    let _ = match plan.last_success {
+        Some(at) => writeln!(out, "The schedule was last in order {}.", local(at, zone)),
+        None => writeln!(
+            out,
+            "The schedule has not done all its work since the server started."
+        ),
+    };
+    if let Some(p) = &plan.problem {
+        let _ = writeln!(
+            out,
+            "Problem: {}.\n  What to do: {}",
+            p.message, p.next_step
+        );
     }
 }
 
@@ -1132,6 +1296,18 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
                 .is_some_and(|p| state.known.enabled || p.code == UNREAD);
             Ok(Output::new(state.all, text, problem))
         }
+        Action::SnapshotList(dataset) => {
+            let list = snapshots(&client, dataset).await?;
+            let text = snapshots_text(dataset, &list.known, &TimeZone::system());
+            let problem = list.known.schedule.is_some_and(|s| s.problem.is_some());
+            Ok(Output::new(list.all, text, problem))
+        }
+        Action::SnapshotCreate(dataset, name) => {
+            create_snapshot(&client, dataset, name, invocation).await
+        }
+        Action::SnapshotDelete(dataset, name, confirm) => {
+            delete_snapshot(&client, dataset, name, confirm.as_deref(), invocation).await
+        }
         Action::QuotaJob(dataset, action) => quota_job(&client, dataset, *action, invocation).await,
     }
 }
@@ -1160,7 +1336,7 @@ async fn quota_job(
     let base = format!("/v1/datasets/{dataset}");
     let on = matches!(action, JobAction::QuotaOn);
     let job: Reply<Job> = match action {
-        JobAction::Unknown => {
+        JobAction::SnapshotCreate | JobAction::SnapshotDelete | JobAction::Unknown => {
             return Err(Failure::new(
                 EXIT_FAILURE,
                 "internal",
@@ -1182,15 +1358,170 @@ async fn quota_job(
             client.call(Method::POST, &path, None::<&()>).await?
         }
     };
-    let Reply { known: job, all } = client.wait(dataset, job, invocation.json).await?;
-    if let Some(error) = job.error.clone() {
-        return Err(Failure {
-            exit: EXIT_FAILURE,
-            error,
-        });
-    }
+    let Reply { known: job, all } = finished(client, dataset, job, invocation).await?;
     let wrong = job.result.as_ref().is_some_and(|r| r.differences_total > 0);
     Ok(Output::new(all, job_text(dataset, &job), wrong))
+}
+
+/// Waits for a job. One that failed is an error.
+async fn finished(
+    client: &Client,
+    dataset: &str,
+    job: Reply<Job>,
+    invocation: &Invocation,
+) -> Result<Reply<Job>, Failure> {
+    let mut job = client.wait(dataset, job, invocation.json).await?;
+    match job.known.error.take() {
+        None => Ok(job),
+        Some(error) => Err(Failure {
+            exit: EXIT_FAILURE,
+            error,
+        }),
+    }
+}
+
+async fn snapshots(client: &Client, dataset: &str) -> Result<Reply<SnapshotList>, Failure> {
+    client
+        .get(&format!("/v1/datasets/{dataset}/snapshots"))
+        .await
+}
+
+async fn create_snapshot(
+    client: &Client,
+    dataset: &str,
+    name: &str,
+    invocation: &Invocation,
+) -> Result<Output, Failure> {
+    let path = format!("/v1/datasets/{dataset}/snapshots");
+    let body = SnapshotCreate {
+        name: name.to_owned(),
+    };
+    let job = client.call(Method::POST, &path, Some(&body)).await?;
+    let job = finished(client, dataset, job, invocation).await?;
+    let mut text = format!(
+        "Snapshot {name} of dataset {dataset} is taken. It stays until you delete it:\n  \
+         sudo nerofs snapshot delete {dataset} {name}\n\
+         Until then the files that you delete or change keep taking up space. It is on the same disks, so it is no \
+         backup, and no command can open it or bring files back from it yet.\n"
+    );
+    // The snapshot is there, so a list that does not come is no failure.
+    if !invocation.json
+        && let Ok(list) = snapshots(client, dataset).await
+    {
+        text.push_str(&nearly_full(dataset, &list.known));
+    }
+    Ok(Output::new(job.all, text, false))
+}
+
+/// A warning, or nothing.
+fn nearly_full(dataset: &str, list: &SnapshotList) -> String {
+    let (n, most) = (
+        list.snapshots.len(),
+        usize::try_from(list.most).unwrap_or(usize::MAX),
+    );
+    if n.saturating_add(FEW_SNAPSHOTS_LEFT) < most {
+        return String::new();
+    }
+    format!(
+        "Warning: dataset {dataset} has {n} snapshots and can have {most}. With no place left none can be taken, also \
+         not by schedule.\n  What to do: delete those that nobody needs.\n"
+    )
+}
+
+async fn delete_snapshot(
+    client: &Client,
+    dataset: &str,
+    name: &str,
+    confirm: Option<&str>,
+    invocation: &Invocation,
+) -> Result<Output, Failure> {
+    let list = snapshots(client, dataset).await?.known;
+    let Some(found) = list.snapshots.iter().find(|s| s.name == name) else {
+        return Err(Failure::new(
+            EXIT_FAILURE,
+            "no_such_snapshot",
+            format!("dataset {dataset} has no snapshot with that name"),
+            format!("Look for the exact name: sudo nerofs snapshot list {dataset}"),
+        ));
+    };
+    let zone = TimeZone::system();
+    // The server would refuse it, but only after the question.
+    if let Some(until) = found.held_until {
+        return Err(Failure::new(
+            EXIT_FAILURE,
+            "held",
+            format!(
+                "this snapshot has a hold and cannot be deleted before {}",
+                local(until, &zone)
+            ),
+            "This command cannot end a hold.",
+        ));
+    }
+    let typed = match confirm {
+        Some(typed) => typed.to_owned(),
+        None => {
+            let mut scheduled = list.snapshots.iter().rev();
+            let newest = scheduled.find(|s| s.taken_by == SnapshotOrigin::Schedule);
+            let again = list.schedule.is_some() && newest.is_some_and(|s| s.id == found.id);
+            ask_for_name(dataset, found, again, &zone)?
+        }
+    };
+    if typed != name {
+        return Err(Failure::new(
+            EXIT_FAILURE,
+            "not_confirmed",
+            "that is not the name of the snapshot; nothing was deleted",
+            "Run the command again if you want to delete it.",
+        ));
+    }
+    let path = format!("/v1/datasets/{dataset}/snapshots/{}", found.id);
+    let body = SnapshotDelete {
+        confirm: format!("{dataset}@{typed}"),
+    };
+    let job = client.call(Method::DELETE, &path, Some(&body)).await?;
+    let job = finished(client, dataset, job, invocation).await?;
+    let text = format!(
+        "Snapshot {name} of dataset {dataset} is deleted.\n\
+         The space that only it held comes back later, when the server collects unused data; never while gc_interval_secs = 0.\n"
+    );
+    Ok(Output::new(job.all, text, false))
+}
+
+/// Says what is lost and has the name typed. `again`: the schedule may take another one at once. `Err` if
+/// nobody can be asked.
+fn ask_for_name(
+    dataset: &str,
+    s: &Snapshot,
+    again: bool,
+    zone: &TimeZone,
+) -> Result<String, Failure> {
+    if !io::stdin().is_terminal() {
+        return Err(Failure::new(
+            EXIT_USAGE,
+            "not_confirmed",
+            "a deleted snapshot cannot be brought back",
+            "If you are sure, give its name once more: --confirm NAME",
+        ));
+    }
+    let mut text = format!(
+        "Snapshot {} of dataset {dataset}, taken {} {}.\n\
+         The files of today stay as they are. What was deleted or changed since, and is in no other snapshot, is lost \
+         for good.\n",
+        s.name,
+        local(s.taken_at, zone),
+        by(s.taken_by)
+    );
+    if again {
+        text.push_str(
+            "It is the newest one of the schedule, which may take another within a minute.\n",
+        );
+    }
+    eprint!("{}Type its name to delete it: ", clean(&text));
+    let _ = io::stderr().flush();
+    let mut answer = String::new();
+    // An error leaves the answer empty, which is no name.
+    let _ = io::stdin().read_line(&mut answer);
+    Ok(answer.trim().to_owned())
 }
 
 /// Prints to standard output. A reader that has seen enough is fine; an answer that is lost is not.
@@ -1273,8 +1604,9 @@ fn main() -> ExitCode {
 #[allow(clippy::unwrap_used, reason = "a failure is a failed test")]
 mod tests {
     use super::{
-        Action, Bytes, DatasetState, JobAction, LimitsPatch, NeroNetSetting, Parsed, Status,
-        Subject, clean, human, json, needs_somebody, parse, size, status_text,
+        Action, Bytes, DatasetState, JobAction, LimitsPatch, NeroNetSetting, Parsed, SnapshotList,
+        Status, Subject, TimeZone, clean, human, json, local, needs_somebody, parse, size,
+        snapshots_text, status_text,
     };
 
     fn args(line: &str) -> Parsed {
@@ -1317,6 +1649,18 @@ mod tests {
         assert_eq!(
             action("quota check main"),
             Action::QuotaJob("main".into(), JobAction::QuotaCheck)
+        );
+        assert_eq!(
+            action("snapshot list main"),
+            Action::SnapshotList("main".into())
+        );
+        assert_eq!(
+            action("snapshot create main before"),
+            Action::SnapshotCreate("main".into(), "before".into())
+        );
+        assert_eq!(
+            action("snapshot delete main old --confirm old"),
+            Action::SnapshotDelete("main".into(), "old".into(), Some("old".into()))
         );
         assert_eq!(action("alerts neronet"), Action::NeroNet(None));
         let setting = |enabled, socket: Option<&str>| {
@@ -1361,6 +1705,15 @@ mod tests {
             ("status --yes=1", "takes no value"),
             ("status --frob", "unknown option: --frob"),
             ("status --output xml", "text"),
+            ("snapshot", "list, create or delete"),
+            ("snapshot frob main", "unknown command: snapshot frob"),
+            ("snapshot list", "name of a dataset"),
+            ("snapshot list main x", "too many words"),
+            ("snapshot create main", "which snapshot"),
+            ("snapshot delete main", "which snapshot"),
+            ("snapshot delete main x --yes", "--confirm NAME"),
+            ("snapshot create main x --confirm x", "belongs to"),
+            ("quota off main --confirm main", "belongs to"),
             ("alerts", "nerofs status"),
             ("alerts mail", "unknown command: alerts mail"),
             ("alerts neronet maybe", "on or off"),
@@ -1377,12 +1730,7 @@ mod tests {
 
     #[test]
     fn what_cannot_work_yet_says_why() {
-        for line in [
-            "snapshot create main --name x",
-            "erase main",
-            "scrub",
-            "gc main",
-        ] {
+        for line in ["erase main", "scrub", "gc main"] {
             assert!(matches!(args(line), Parsed::NotYet(_)), "{line}");
         }
     }
@@ -1439,6 +1787,56 @@ mod tests {
         assert!(needs_somebody(&status, 10_301));
         status.uptime_seconds = 5;
         assert!(!status_text(&status, 10_301).contains("stopped looking"));
+    }
+
+    #[test]
+    fn snapshots_are_listed_in_words() {
+        let taken = |name: &str, by: &str, more: serde_json::Value| {
+            let mut s = json!({"id": "7", "name": name, "taken_at": 1_766_577_840, "taken_by": by});
+            for (key, value) in more.as_object().unwrap() {
+                s[key] = value.clone();
+            }
+            s
+        };
+        let mut list: SnapshotList = serde_json::from_value(json!({
+            "most": 256,
+            "schedule": {
+                "hourly": 24, "daily": 30, "weekly": 0, "monthly": 0, "expires": false,
+                "next_not_before": 1_766_581_200, "last_success": null,
+                "problem": {"code": "x", "message": "a wrong date", "next_step": "look"},
+            },
+            "snapshots": [
+                taken("auto-2025-12-24-1204Z", "schedule", json!({"goes": true})),
+                taken("mine", "manual", json!({})),
+                taken("kept", "robot", json!({"held_until": 1_766_581_200})),
+            ],
+        }))
+        .unwrap();
+        let zone = TimeZone::fixed(jiff::tz::offset(1));
+        let text = snapshots_text("main", &list, &zone);
+        for line in [
+            "Dataset main has 3 of at most 256 snapshots.",
+            "By schedule: the last snapshot of each of 24 hours, 30 days.",
+            "Old ones stay, because of expire = false or gc_interval_secs = 0.",
+            "The next one: not before 2025-12-24 14:00, and only if something has changed.",
+            "The schedule has not done all its work since the server started.",
+            "Problem: a wrong date.",
+            "  What to do: look",
+            "2025-12-24 13:04  by schedule       auto-2025-12-24-1204Z  is not needed any more and goes by itself",
+            "2025-12-24 13:04  by hand           mine",
+            "2025-12-24 13:04  otherwise         kept                   has a hold until 2025-12-24 14:00",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+        list.schedule = None;
+        assert!(!snapshots_text("main", &list, &zone).contains("Warning"));
+        list.most = 19;
+        let text = snapshots_text("main", &list, &zone);
+        assert!(
+            text.contains("None is taken by schedule.\nWarning: dataset main has 3"),
+            "{text}"
+        );
+        assert_eq!(local(i64::MAX, &zone), "at an unknown time");
     }
 
     #[test]

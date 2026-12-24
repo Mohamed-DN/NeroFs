@@ -41,6 +41,8 @@ pub struct Dataset {
     pub metadata: Option<Room>,
     /// Room where the files are.
     pub data: Option<Room>,
+    /// How many snapshots hold deleted files.
+    pub snapshots: u64,
     /// The backup.
     pub backup: Backup,
     /// Why it takes no changes, in the words of the server.

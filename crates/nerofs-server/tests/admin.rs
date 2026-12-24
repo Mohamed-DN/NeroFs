@@ -27,8 +27,8 @@ use nerofs_core::id::{DatasetId, InodeId};
 use nerofs_core::principal::Principal;
 use nerofs_core::{ErrorKind, Result};
 use nerofs_metadata::schema::{QuotaLimits, QuotaSubject, QuotaUsage};
-use nerofs_server::{AdminChannel, AdminDataset, NfsStack};
-use nerofs_vfs::vfs::{QuotaMismatch, QuotaStatus};
+use nerofs_server::{AdminChannel, AdminDataset, NfsStack, SnapshotsNow};
+use nerofs_vfs::vfs::{QuotaMismatch, QuotaStatus, SnapshotRecord};
 use nerofs_vfs::{FailureCause, StatFs};
 use serde_json::{Value, json};
 
@@ -433,12 +433,12 @@ fn without_a_server_the_command_says_what_to_check() {
     let out = nerofs(&socket, "status --output json");
     let body: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["error"]["code"], "unreachable");
-    let out = nerofs(&socket, "snapshot create main");
+    let out = nerofs(&socket, "erase main");
     assert_eq!(out.status.code(), Some(1));
     assert!(
         String::from_utf8(out.stderr)
             .unwrap()
-            .contains("nerofs-backup")
+            .contains("no command yet")
     );
 }
 
@@ -653,6 +653,16 @@ impl AdminDataset for SlowDataset {
                 inodes: 1,
             }),
         }])
+    }
+    fn snapshots(&self) -> Result<SnapshotsNow> {
+        Ok(SnapshotsNow::default())
+    }
+    fn create_snapshot(&self, _: &str) -> Result<SnapshotRecord> {
+        // The channel must turn this into an answer.
+        panic!("a bug");
+    }
+    fn delete_snapshot(&self, _: u64) -> Result<()> {
+        panic!("a bug");
     }
 }
 
@@ -1058,6 +1068,23 @@ fn bad_requests_are_refused_and_do_no_harm() {
             422,
         ),
         ("GET", quotas, "", 409),
+        ("PUT", "/v1/datasets/slow/snapshots", "{}", 405),
+        ("POST", "/v1/datasets/slow/snapshots", "{}", 400),
+        (
+            "POST",
+            "/v1/datasets/slow/snapshots",
+            "{\"name\":\"\"}",
+            422,
+        ),
+        ("GET", "/v1/datasets/slow/snapshots?x=1", "", 400),
+        ("GET", "/v1/datasets/slow/snapshots/1", "", 405),
+        ("DELETE", "/v1/datasets/slow/snapshots/01", "{}", 400),
+        (
+            "DELETE",
+            "/v1/datasets/slow/snapshots/1",
+            "{\"confirm\":\"slow@x\"}",
+            404,
+        ),
     ] {
         let (got, e) = channel.call(method, path, body);
         assert_eq!(got, status, "{method} {path} {body}: {e}");
@@ -1191,6 +1218,12 @@ fn the_view_shows_everything_and_changes_nothing() {
         ("POST", "/v1/datasets/main/quota-check", ""),
         ("POST", "/v1/datasets/main/quota-repair", ""),
         ("DELETE", "/v1/overview", ""),
+        ("POST", "/v1/datasets/main/snapshots", "{\"name\":\"x\"}"),
+        (
+            "DELETE",
+            "/v1/datasets/main/snapshots/1",
+            "{\"confirm\":\"main@x\"}",
+        ),
         ("PUT", "/v1/alerts/neronet", "{\"enabled\":false}"),
         ("HEAD", "/v1/status", ""),
     ] {
@@ -1201,6 +1234,18 @@ fn the_view_shows_everything_and_changes_nothing() {
         );
         assert_eq!(raw(&view, &request).0, 403, "{method} {path}");
     }
+    // Plain files have no snapshots, and it says what to do instead.
+    for (method, body) in [("GET", ""), ("POST", "{\"name\":\"x\"}")] {
+        let path = "/v1/datasets/main/snapshots";
+        let (status, e) = call(&server.socket, method, path, body);
+        assert_eq!(
+            (status, &e["error"]["code"]),
+            (409, &json!("needs_object_mode"))
+        );
+        let step = e["error"]["next_step"].as_str().unwrap();
+        assert!(step.contains("make backups"), "{step}");
+    }
+    assert_eq!(call(&view, "GET", "/v1/datasets/main/snapshots", "").0, 409);
     // Where the alerts go is not for the page.
     assert_eq!(call(&view, "GET", "/v1/alerts/neronet", "").0, 404);
     assert!(server.audit("admin_started").is_empty());

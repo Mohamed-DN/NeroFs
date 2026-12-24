@@ -543,6 +543,16 @@ where
         self.snapshot_records()
     }
 
+    /// How many usable snapshots there are. Waits for no disk.
+    #[must_use]
+    pub fn live_snapshot_count(&self) -> usize {
+        self.inner
+            .snapshots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live_count()
+    }
+
     /// As [`Self::list_snapshots`], for any data store.
     pub(super) fn snapshot_records(&self) -> Result<Vec<SnapshotRecord>> {
         load_snapshot_records(&self.inner.engine.read()?, self.inner.crypto.as_deref())

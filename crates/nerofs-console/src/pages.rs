@@ -199,20 +199,23 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 w.t("Un disco si sta riempiendo", "A disk is filling up")
                     .to_owned(),
                 format!("{left}{when}{then}"),
-                next.to_owned(),
+                format!("{next}{}", held(w, d)),
             )
         }
-        "disk-full" => texts(
-            ("Un disco è pieno", "A disk is full"),
-            (
-                "I file nuovi vengono rifiutati, o lo saranno tra poco.",
-                "New files are refused, or will be soon.",
-            ),
-            (
-                "Togli dalle cartelle condivise quello che non serve, oppure ingrandisci il disco. Mai a mano dentro le cartelle di NeroFS.",
-                "Delete what nobody needs through the shares, or enlarge the disk. Never by hand inside the directories of NeroFS.",
-            ),
-        ),
+        "disk-full" => {
+            let (title, message, next) = texts(
+                ("Un disco è pieno", "A disk is full"),
+                (
+                    "I file nuovi vengono rifiutati, o lo saranno tra poco.",
+                    "New files are refused, or will be soon.",
+                ),
+                (
+                    "Togli dalle cartelle condivise quello che non serve, oppure ingrandisci il disco. Mai a mano dentro le cartelle di NeroFS.",
+                    "Delete what nobody needs through the shares, or enlarge the disk. Never by hand inside the directories of NeroFS.",
+                ),
+            );
+            (title, message, format!("{next}{}", held(w, d)))
+        }
         "backup-late" => {
             let (title, _, next) = texts(
                 ("La copia è in ritardo", "The backup is late"),
@@ -371,6 +374,26 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
         ),
         _ => (a.message.clone(), String::new(), a.next_step.clone()),
     }
+}
+
+/// Why room does not come back when files are deleted, if snapshots hold them.
+fn held(w: &Words, d: &Dataset) -> String {
+    if d.snapshots == 0 {
+        return String::new();
+    }
+    format!(
+        " {} {}. {} sudo nerofs snapshot list {}",
+        w.t(
+            "Quello che togli libera spazio solo quando nessuno snapshot lo tiene più. Snapshot presenti:",
+            "What you delete frees its room only when no snapshot holds it any more. Snapshots now:"
+        ),
+        d.snapshots,
+        w.t(
+            "Con questo comando li vedi, e cancellando i più vecchi lo spazio torna prima:",
+            "This command shows them, and deleting the oldest makes room sooner:"
+        ),
+        d.name
+    )
 }
 
 /// The disks of a dataset that are nearly full: whether it is that of the files, what is on it, its room.

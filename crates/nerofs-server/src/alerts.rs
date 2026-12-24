@@ -71,7 +71,7 @@ const SNAPSHOTS_STOPPED: Duration = Duration::from_secs(86_400);
 /// long after the start or the waking up too. Otherwise one bad moment before the night would be one of a day.
 const SNAPSHOTS_AGAIN: Duration = Duration::from_secs(2 * 3600);
 /// Without a word from the schedule for this long the time begins to count, for example because an upload runs.
-const SNAPSHOTS_QUIET: Duration = Duration::from_secs(3600);
+pub(crate) const SNAPSHOTS_QUIET: Duration = Duration::from_secs(3600);
 /// An upload keeps the schedule waiting for six hours and a half at most, so silence is a trouble only after this.
 pub(crate) const SNAPSHOTS_SILENT: Duration = Duration::from_secs(8 * 3600);
 const _: () =
@@ -939,6 +939,8 @@ pub(crate) struct Facts {
     pub(crate) rooms: Vec<Option<(u64, u64)>>,
     /// Its backup; `None` if nothing is known about backups.
     pub(crate) backup: Option<BackupFacts>,
+    /// How many snapshots it has; `None` if it is closed.
+    pub(crate) live_snapshots: Option<usize>,
     /// Its snapshot schedule, if it is open and has one.
     pub(crate) snapshots: Option<SnapshotSample>,
 }
@@ -1192,33 +1194,33 @@ impl Watcher {
                 since: entry.since,
             })
             .collect();
-        let facts = self.datasets.iter().map(|d| Facts {
-            dataset: Arc::clone(&d.name),
-            rooms: d
-                .dirs
-                .iter()
-                .map(|dir| match dir.answer(now) {
-                    SpaceAnswer::Known(s) => Some((s.total, s.free)),
-                    SpaceAnswer::Waiting(_) | SpaceAnswer::Unknown => None,
-                })
-                .collect(),
-            backup: match &self.backups {
-                Backups::Note(note) => Some(BackupFacts {
-                    checked: note.checked,
-                    max_age: note.max_age,
-                    proven: note
-                        .datasets
-                        .get(&*d.name)
-                        .map(|b| b.proven)
-                        .filter(|t| *t > 0),
-                }),
-                _ => None,
-            },
-            snapshots: d
-                .health
-                .as_ref()
-                .and_then(|h| h.sample())
-                .and_then(|s| s.snapshots),
+        let facts = self.datasets.iter().map(|d| {
+            let sample = d.health.as_ref().and_then(|h| h.sample());
+            Facts {
+                dataset: Arc::clone(&d.name),
+                rooms: d
+                    .dirs
+                    .iter()
+                    .map(|dir| match dir.answer(now) {
+                        SpaceAnswer::Known(s) => Some((s.total, s.free)),
+                        SpaceAnswer::Waiting(_) | SpaceAnswer::Unknown => None,
+                    })
+                    .collect(),
+                backup: match &self.backups {
+                    Backups::Note(note) => Some(BackupFacts {
+                        checked: note.checked,
+                        max_age: note.max_age,
+                        proven: note
+                            .datasets
+                            .get(&*d.name)
+                            .map(|b| b.proven)
+                            .filter(|t| *t > 0),
+                    }),
+                    _ => None,
+                },
+                live_snapshots: sample.as_ref().map(|s| s.live_snapshots),
+                snapshots: sample.and_then(|s| s.snapshots),
+            }
         });
         self.open
             .publish(alerts, facts.collect(), wall, self.early(now));

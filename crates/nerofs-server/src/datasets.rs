@@ -28,7 +28,7 @@ use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, InodeId};
 use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::rand::OsRng;
-use nerofs_core::time::{Clock, SystemClock};
+use nerofs_core::time::{Clock, SystemClock, Timestamp};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::FsDir;
 use nerofs_journal::journal::SEGMENT_SUFFIX;
@@ -54,7 +54,9 @@ use nerofs_storage::object::tier::{
 use nerofs_vfs::data::DataStore;
 use nerofs_vfs::data_native::NativeData;
 use nerofs_vfs::data_object::{DEFAULT_OBJECT_MAX_FILE_SIZE, ObjectData};
-use nerofs_vfs::vfs::{QuotaMismatch, QuotaStatus};
+use nerofs_vfs::vfs::{
+    QuotaMismatch, QuotaStatus, SnapshotRecord, SnapshotSchedule, SnapshotState,
+};
 use nerofs_vfs::{
     Attr, DirPage, FailureCause, FileType, Limits, PathConf, SetAttr, StatFs, Vfs, VfsOptions,
     WriteReply,
@@ -62,7 +64,7 @@ use nerofs_vfs::{
 
 use crate::maintenance::{Maintenance, Schedule};
 use crate::metrics::{DatasetSample, HealthSource};
-use crate::snapshots::{Shown, Snapshots};
+use crate::snapshots::{Shown, SnapshotSample, Snapshots};
 use crate::storage::{self, StoppableRemote, StorageServices, check_services};
 
 /// The metadata engine of the real stack.
@@ -1131,17 +1133,25 @@ impl OpenDataset {
     #[must_use]
     pub fn admin(&self) -> Arc<dyn AdminDataset> {
         match &self.plane {
-            Plane::Native(vfs) => self.admin_of(vfs),
-            Plane::Object(vfs) => self.admin_of(vfs),
+            Plane::Native(vfs) => self.admin_of(vfs, None),
+            Plane::Object(vfs) => {
+                let shown = self.maintenance.as_ref().and_then(Maintenance::snapshots);
+                self.admin_of(vfs, shown)
+            }
         }
     }
 
-    fn admin_of<S: DataStore + 'static>(&self, vfs: &Arc<AnyVfs<S>>) -> Arc<dyn AdminDataset> {
+    fn admin_of<S: DataStore + 'static>(
+        &self,
+        vfs: &Arc<AnyVfs<S>>,
+        shown: Option<Shown>,
+    ) -> Arc<dyn AdminDataset> {
         Arc::new(VfsAdmin {
             name: self.name.clone(),
             id: self.id,
             vfs: Arc::downgrade(vfs),
             locks: Arc::downgrade(&self.locks),
+            shown,
         })
     }
 
@@ -1228,6 +1238,7 @@ impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
             checkpoints: stats.checkpoints,
             retired_segments: stats.retired_segments,
             recovery_truncated_bytes: vfs.recovery_report().truncated_bytes,
+            live_snapshots: vfs.live_snapshot_count(),
             snapshots: self.snapshots.as_ref().map(Shown::get),
         })
     }
@@ -1287,6 +1298,46 @@ pub trait AdminDataset: Send + Sync + 'static {
     ///
     /// As there.
     fn verify_quotas(&self) -> Result<Vec<QuotaMismatch>>;
+    /// The usable snapshots, and what the schedule makes of them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vfs::list_snapshots`].
+    fn snapshots(&self) -> Result<SnapshotsNow>;
+    /// See [`Vfs::create_snapshot`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn create_snapshot(&self, name: &str) -> Result<SnapshotRecord>;
+    /// See [`Vfs::delete_snapshot`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn delete_snapshot(&self, id: u64) -> Result<()>;
+}
+
+/// The answer of [`AdminDataset::snapshots`].
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotsNow {
+    /// The usable ones, the oldest first.
+    pub records: Vec<SnapshotRecord>,
+    /// `None` if none is taken by schedule.
+    pub schedule: Option<ScheduleNow>,
+}
+
+/// The schedule in [`SnapshotsNow`].
+#[derive(Debug, Clone)]
+pub struct ScheduleNow {
+    /// The numbers.
+    pub keeps: SnapshotSchedule,
+    /// See [`Vfs::next_scheduled_snapshot`].
+    pub next: Option<Timestamp>,
+    /// See [`Vfs::expired_snapshots`].
+    pub not_needed: Vec<u64>,
+    /// What the last run left behind.
+    pub sample: SnapshotSample,
 }
 
 struct VfsAdmin<S: DataStore + 'static> {
@@ -1294,6 +1345,8 @@ struct VfsAdmin<S: DataStore + 'static> {
     id: DatasetId,
     vfs: Weak<AnyVfs<S>>,
     locks: Weak<DirLocks>,
+    /// The snapshot schedule, if it has one.
+    shown: Option<Shown>,
 }
 
 impl<S: DataStore + 'static> VfsAdmin<S> {
@@ -1355,6 +1408,33 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
 
     fn verify_quotas(&self) -> Result<Vec<QuotaMismatch>> {
         self.with(|vfs| vfs.verify_quotas())
+    }
+
+    fn snapshots(&self) -> Result<SnapshotsNow> {
+        self.with(|vfs| {
+            let mut records = vfs.list_snapshots()?;
+            records.retain(|s| s.state == SnapshotState::Live);
+            let schedule = self.shown.as_ref().map(|shown| {
+                Ok::<_, Error>(ScheduleNow {
+                    keeps: shown.schedule,
+                    next: vfs.next_scheduled_snapshot(&shown.schedule)?,
+                    not_needed: vfs.expired_snapshots(&shown.schedule)?,
+                    sample: shown.get(),
+                })
+            });
+            Ok(SnapshotsNow {
+                records,
+                schedule: schedule.transpose()?,
+            })
+        })
+    }
+
+    fn create_snapshot(&self, name: &str) -> Result<SnapshotRecord> {
+        self.with(|vfs| vfs.create_snapshot(name))
+    }
+
+    fn delete_snapshot(&self, id: u64) -> Result<()> {
+        self.with(|vfs| vfs.delete_snapshot(id))
     }
 }
 

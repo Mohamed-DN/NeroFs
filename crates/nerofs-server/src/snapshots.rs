@@ -60,6 +60,7 @@ pub(crate) struct Shown {
     clock: Arc<dyn Clock>,
     start: MonoInstant,
     expires: bool,
+    pub(crate) schedule: SnapshotSchedule,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -220,28 +221,27 @@ impl SnapshotTrouble {
     }
 
     /// For the owner, in the place of what the alert says in general: what is wrong and what to do.
-    /// `dated` is the snapshot with the latest date.
-    pub(crate) fn explain(self, dated: Option<&str>) -> (&'static str, String) {
+    /// `dated` is the snapshot of `dataset` with the latest date.
+    pub(crate) fn explain(self, dataset: &str, dated: Option<&str>) -> (&'static str, String) {
         const LOG: &str = "Read why in the server's log: journalctl -u nerofs";
         let clock = || {
-            let which = dated.map_or_else(String::new, |name| {
-                format!(" The latest date is that of {name} (UTC).")
-            });
+            let name = dated.unwrap_or("NAME");
             format!(
-                "Check date and time of this machine (timedatectl).{which} If they are right, that snapshot was \
-                 taken while they were wrong, and removal goes on when its date has come: \
-                 docs/CONFIGURATION.md, Snapshots"
+                "Check date and time of this machine (timedatectl). If they are right, a snapshot was taken while they \
+                 were wrong, and removal waits until its date has come. Delete it: \
+                 sudo nerofs snapshot delete {dataset} {name}"
             )
         };
+        let list =
+            format!("You can also delete some yourself: sudo nerofs snapshot list {dataset}");
         match self {
             Self::FullPaused => (
                 "it has as many snapshots as it can have, so no new one is taken, and removing old ones is \
                  switched off",
-                "Look at the dataset in the server's configuration. With expire = true under [dataset.snapshots] and \
+                format!("Look at the dataset in the server's configuration. With expire = true under [dataset.snapshots] and \
                  gc_interval_secs above 0 old ones go for good, two an hour, from an hour after the restart on, as far as the numbers \
                  there do not need them. If \
-                 you switched this off after restoring a backup, first check that your files are all there"
-                    .to_owned(),
+                 you switched this off after restoring a backup, first check that your files are all there. {list}"),
             ),
             Self::FullWrongDate => (
                 "it has as many snapshots as it can have, so no new one is taken, and no old one is removed \
@@ -250,9 +250,8 @@ impl SnapshotTrouble {
             ),
             Self::Full => (
                 "it has as many snapshots as it can have, so no new one is taken",
-                "Set lower numbers under [dataset.snapshots] in the server's configuration and restart the server. \
-                 Old ones then go for good, two an hour, from an hour after the restart on"
-                    .to_owned(),
+                format!("Set lower numbers under [dataset.snapshots] in the server's configuration and restart the server. \
+                 Old ones then go for good, two an hour, from an hour after the restart on. {list}"),
             ),
             Self::FullForNow => (
                 "it has as many snapshots as it can have, so no new one is taken until an old one is removed",
@@ -274,10 +273,10 @@ impl SnapshotTrouble {
             ),
             Self::NoRoom => (
                 "snapshots cannot be taken or removed, because there is no room",
-                "df shows whether a disk is full: that of journal_dir, metadata_dir or data_dir. Enlarge it, or \
-                 remove other things on it. Never delete anything inside these directories by hand. If none is, \
-                 look at local_capacity_gib in the server's configuration"
-                    .to_owned(),
+                format!("df shows whether a disk is full: that of journal_dir, metadata_dir or data_dir. Enlarge it, or \
+                 remove other things on it, or delete the oldest snapshots: sudo nerofs snapshot list {dataset}. Never \
+                 delete anything inside these directories by hand. If none is full, look at local_capacity_gib in the \
+                 server's configuration"),
             ),
             Self::Failed => ("snapshots cannot be taken or removed", LOG.to_owned()),
         }
@@ -316,13 +315,14 @@ impl Snapshots {
     /// opened for the first time.
     pub(crate) fn new(config: &SnapshotsConfig, collects: bool, clock: Arc<dyn Clock>) -> Self {
         let expires = config.expire && collects;
+        let schedule = SnapshotSchedule {
+            hourly: config.hourly,
+            daily: config.daily,
+            weekly: config.weekly,
+            monthly: config.monthly,
+        };
         Self {
-            schedule: SnapshotSchedule {
-                hourly: config.hourly,
-                daily: config.daily,
-                weekly: config.weekly,
-                monthly: config.monthly,
-            },
+            schedule,
             expiry: if expires {
                 Expiry::Allowed
             } else {
@@ -333,6 +333,7 @@ impl Snapshots {
                 start: clock.monotonic(),
                 clock,
                 expires,
+                schedule,
             },
             announced: false,
             obstacle: None,

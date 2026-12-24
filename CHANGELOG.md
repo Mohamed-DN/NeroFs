@@ -607,3 +607,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-24 — Alert `snapshots-stopped` (`nerofs-server`, `nerofs-console`): says so when snapshots by schedule have not worked for a day,
   or when a dataset has no place for another one. `nerofs status` names the cause and what to do. The disk alerts say when snapshots hold
   what is deleted.
+- 2026-12-24 — `nerofs snapshot list, create, delete` (`nerofs-server`, `nerofs-api`, `nerofs-console`), for datasets in object mode: what
+  there is, who took it and what the schedule does next; deleting asks for the name, and the server compares it with the id. It works on a
+  full disk too, and the disk alerts name it. No command opens a snapshot or brings files back from it yet.

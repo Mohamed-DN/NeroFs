@@ -348,6 +348,9 @@ sudo nerofs quota set main --group 100 --files 200000
 sudo nerofs quota set main --total --space 2TB
 sudo nerofs quota set main --user 1000 --space none    # remove the limit
 sudo nerofs quota check main        # count again and compare; changes nothing
+sudo nerofs snapshot list main      # object mode only: what there is, who took it, what the schedule does next
+sudo nerofs snapshot create main before-update
+sudo nerofs snapshot delete main before-update    # asks for the name before it deletes
 ```
 
 - **`quota on` and `quota repair` count every file, and everybody who writes to the dataset waits until the count is
@@ -360,6 +363,16 @@ sudo nerofs quota check main        # count again and compare; changes nothing
   but its files count in the total.
 - Sizes need a unit: `500GB` is 500 x 1000^3 bytes and `500GiB` is 500 x 1024^3. Listings show GiB, so `500GB` appears as `465.6 GiB`.
 - `quota set` prints the command that puts the old limits back. `quota off` needs all limits removed first.
+- **Snapshots** need a dataset in object mode, which is experimental. A snapshot keeps the whole dataset as it was when it was taken. What a program has not
+  saved yet, or a client still holds in memory, is not in it.
+  - **They only prepare for now:** no command can open one or bring files back from it. They are also on the same disks as the files. So they do not replace backups (section 6).
+  - One that you take stays until you delete it. It keeps the space of everything that is deleted or changed after it. A name has up to 64
+    letters without accents, digits, `-`, `_` and `.`, and does not begin with `auto-`, as those of the schedule do.
+  - `delete` removes any of them for good, also one of the schedule, and asks you to type its name; in a script, add `--confirm NAME`. `--yes` does not
+    help here. Today's files stay as they are. If the newest one of the schedule goes, another may be taken within a minute.
+  - **The disk is full:** `delete` works all the same. Begin with the oldest and wait a few minutes: its space comes back when the server
+    collects unused data (`gc_interval_secs`), and that on the metadata disk sooner.
+  - A dataset can have 256 snapshots; from 240 on the command warns. A new one or a deletion waits while the server collects unused data or counts for quotas.
 - Every change is in the log, with the number of the user who asked: `journalctl -u nerofs --grep admin_`.
 
 **Alerts on your phone through NeroNet.** If a NeroNet node runs on the same machine, it can bring the alerts of `nerofs status` to you:
@@ -384,7 +397,7 @@ sudo nerofs alerts neronet off
 
 For scripts, `--output json` prints the answer as JSON, `--yes` skips the question, and the exit status is 0 done,
 1 refused or failed, 2 wrong usage, 3 no server answers or it does not let you in, 4 a problem was found (`status` when a dataset is not writable or has an urgent alert, or the server no longer looks for alerts, `quota check`
-when numbers are wrong, `alerts neronet` when it is on and NeroNet does not take the list).
+when numbers are wrong, `snapshot list` when the schedule has a problem, `alerts neronet` when it is on and NeroNet does not take the list).
 
 *"no NeroFS server answers"* although the service runs: either the service was not restarted since an upgrade, or
 the configuration comes from an older package and does not have the socket. Add this and restart:
@@ -394,8 +407,7 @@ the configuration comes from an older package and does not have the socket. Add 
 socket = "/run/nerofs/admin.sock"
 ```
 
-Snapshots, secure erase and checking the stored data have no command yet. A dataset in object mode can take snapshots by schedule
-(`CONFIGURATION.md`), but nothing can list, open or delete them so far.
+Restoring a snapshot, secure erase and checking the stored data have no command yet.
 
 ### 5.8 The web console
 

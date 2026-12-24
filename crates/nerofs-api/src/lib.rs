@@ -177,6 +177,9 @@ pub struct Places {
     pub data: Option<Space>,
     /// `None` if the server knows nothing about backups.
     pub backup: Option<BackupState>,
+    /// How many snapshots hold what is changed or deleted since; `None` from a server that does not say.
+    #[serde(default)]
+    pub snapshots: Option<u64>,
 }
 
 /// The backup of a dataset, as the last check of the backups found it.
@@ -417,6 +420,94 @@ pub struct QuotaAccounting {
 #[serde(deny_unknown_fields)]
 pub struct NoOptions {}
 
+/// `GET /v1/datasets/{name}/snapshots`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotList {
+    /// In the order in which they were taken, the oldest first.
+    pub snapshots: Vec<Snapshot>,
+    /// As many as a dataset can have.
+    pub most: u64,
+    /// `None` if none is taken by schedule.
+    pub schedule: Option<SnapshotPlan>,
+}
+
+/// The whole dataset as it was at one moment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// Never given twice in a dataset. Digits, but larger than what a browser can count exactly.
+    pub id: String,
+    /// Its name; no two snapshots of a dataset have the same.
+    pub name: String,
+    /// When it was taken, in seconds since 1970, by the clock of that moment.
+    pub taken_at: i64,
+    /// Who took it.
+    pub taken_by: SnapshotOrigin,
+    /// It cannot be deleted before this time, in seconds since 1970; `None` without a hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_until: Option<i64>,
+    /// The schedule does not need it and removes it in time.
+    #[serde(default)]
+    pub goes: bool,
+}
+
+/// Who took a [`Snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotOrigin {
+    /// A person. It stays until a person deletes it.
+    Manual,
+    /// The schedule.
+    Schedule,
+    /// An alarm.
+    Alarm,
+    /// A backup.
+    Backup,
+    /// A restore, of the state before it.
+    BeforeRestore,
+    /// Something a newer server knows. A server never sends it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The snapshots that are taken by schedule, `[dataset.snapshots]` in the configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotPlan {
+    /// So many hours keep their last one.
+    pub hourly: u32,
+    /// So many days.
+    pub daily: u32,
+    /// So many weeks.
+    pub weekly: u32,
+    /// So many months.
+    pub monthly: u32,
+    /// Whether old ones are removed at all.
+    pub expires: bool,
+    /// None is taken before this time, in seconds since 1970, and none while nothing changes.
+    pub next_not_before: Option<i64>,
+    /// When it last did all it had to; `None` if it has not since the server started.
+    pub last_success: Option<i64>,
+    /// What is in its way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<Problem>,
+}
+
+/// `POST /v1/datasets/{name}/snapshots`: takes one now. The answer is a [`Job`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotCreate {
+    /// 1 to 64 letters without accents, digits, `-`, `_` and `.`, beginning with a letter or digit; not `auto-...`,
+    /// which is how the schedule calls its own.
+    pub name: String,
+}
+
+/// `DELETE /v1/datasets/{name}/snapshots/{id}`. The answer is a [`Job`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotDelete {
+    /// `DATASET@NAME`, so that a wrong id deletes nothing.
+    pub confirm: String,
+}
+
 /// What a [`Job`] does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -429,6 +520,10 @@ pub enum JobAction {
     QuotaRepair,
     /// Counts again and compares.
     QuotaCheck,
+    /// Takes a snapshot.
+    SnapshotCreate,
+    /// Deletes a snapshot.
+    SnapshotDelete,
     /// Something a newer server knows. A server never sends it.
     #[serde(other)]
     Unknown,
@@ -443,6 +538,8 @@ impl JobAction {
             Self::QuotaOff => "quota_off",
             Self::QuotaRepair => "quota_repair",
             Self::QuotaCheck => "quota_check",
+            Self::SnapshotCreate => "snapshot_create",
+            Self::SnapshotDelete => "snapshot_delete",
             Self::Unknown => "unknown",
         }
     }
@@ -487,6 +584,9 @@ pub struct JobResult {
     pub differences: Vec<Difference>,
     /// How many are wrong.
     pub differences_total: u64,
+    /// The snapshot that was taken or deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Snapshot>,
 }
 
 /// A counter that does not match the files.
@@ -512,7 +612,7 @@ pub struct Usage {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a failure is a failed test")]
 mod tests {
-    use super::{Bytes, DatasetState, JobAction, JobState, LimitsPatch, Subject};
+    use super::{Bytes, DatasetState, JobAction, JobState, LimitsPatch, SnapshotOrigin, Subject};
 
     #[test]
     fn a_newer_server_is_still_understood() {
@@ -528,6 +628,10 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<JobState>(new).unwrap(),
             JobState::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<SnapshotOrigin>(new).unwrap(),
+            SnapshotOrigin::Unknown
         );
     }
 

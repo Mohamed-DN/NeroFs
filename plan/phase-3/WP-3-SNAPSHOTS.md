@@ -1,7 +1,7 @@
 # Scheduled snapshots in the server
 
 > Status: **Accepted** (2026-12-23); the numbers in §2 are provisional until the owner has seen them. The part in the library
-> (`Vfs::run_snapshot_schedule`) is on `main` since PR 41, step 1 since PR 59. Step 2 (`snapshots.rs` and `maintenance.rs` in the server) and step 3 (the alert, `alerts.rs`) are **Implemented**. Steps 4 to 6 are open. Builds on `WP-2.5c.md`, ADR-0016 and `WP-2.5d.md` §5.3. The codes and the command follow `ALERTS.md` and `WP-3A.2.md`.
+> (`Vfs::run_snapshot_schedule`) is on `main` since PR 41, step 1 since PR 59. Step 2 (`snapshots.rs` and `maintenance.rs` in the server), step 3 (the alert, `alerts.rs`) and step 4 (`nerofs snapshot list, create, delete`) are **Implemented**. Steps 5 and 6 are open. Builds on `WP-2.5c.md`, ADR-0016 and `WP-2.5d.md` §5.3. The codes and the command follow `ALERTS.md` and `WP-3A.2.md`.
 
 ## 1. What an owner should experience
 
@@ -75,7 +75,7 @@ Added by step 1:
 
 No early deletion on a full disk, not even as an option for now: a client that fills the disk, by mistake or on purpose, could otherwise make
 the server delete the history that would undo it. The alerts `disk-low` and `disk-full` get one more sentence for such a dataset: space of
-deleted files may be held by snapshots, and lower numbers let the oldest go sooner. Once there is a command (step 4), it names that too. The web console does not say it yet.
+deleted files may be held by snapshots, how many there are, whoever took them, and the command that shows them. The web console says the same.
 
 Space comes back after the next garbage collection and its grace time, not at once. The command says that.
 
@@ -133,9 +133,9 @@ unfinished erase, or see the log.
 
 | Command | Shows or does |
 |---|---|
-| `nerofs snapshot list DATASET` | Time in the local zone, name, id, who took it (automatic, by hand, before a restore, backup), hold, "goes next". Above: the schedule, next due time, last error, "54 of 256" |
+| `nerofs snapshot list DATASET` | Time in the local zone, name, who took it (by schedule, by hand, before a restore, by a backup), hold, "goes by itself". Above: the schedule, next due time, what is in its way, "54 of 256". The id is only in the JSON |
 | `nerofs snapshot create DATASET NAME` | By hand; never removed automatically. Warns from 240 on |
-| `nerofs snapshot delete DATASET NAME` | Asks for name and id, also for automatic ones. Says that the schedule may take a new one within a minute |
+| `nerofs snapshot delete DATASET NAME` | Asks for the name, also for automatic ones, and sends it with the id, because a name can come back: the schedule may take a new one within the same minute. Says so |
 | `nerofs snapshot keep DATASET NAME` (step 6) | Turns an automatic one into one that stays. It must not be a hold, because that would block an erase |
 
 People who do not use a terminal get the same from the owner's page later; it uses the same calls.

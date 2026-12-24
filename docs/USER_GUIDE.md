@@ -21,7 +21,7 @@ explains mounting, everyday use, security and troubleshooting for both.
 > - **Experimental:** object mode, encryption, S3 copies and garbage collection (section 13), and names
 >   that are not case-sensitive (`profile`). Off unless you configure them.
 > - **What does not:** file locking (no NLM/NSM, so clients mount with `nolock`), NFSv4, SMB, WebDAV,
->   SFTP, serving files over the S3 protocol, snapshots, a management UI. Section 10 has the
+>   SFTP, serving files over the S3 protocol, getting files back from a snapshot, a management UI. Section 10 has the
 >   full list.
 > - **In the code, but not reachable from the server yet:** ACLs and extended attributes. No
 >   configuration key turns them on.
@@ -459,12 +459,13 @@ The authoritative list is in [`PROTOCOL_COMPATIBILITY.md`](PROTOCOL_COMPATIBILIT
 - **Write durability.** `UNSTABLE` writes are acknowledged before they reach the disk; `COMMIT`,
   `fsync` and synchronous writes make them durable. After a server restart clients resend writes
   they had not committed.
-- **Snapshots are not usable yet.** A dataset in object mode can take them by schedule
-  ([`[dataset.snapshots]`](CONFIGURATION.md)), but nothing can list, open or delete them so far. Quotas work: see [the command `nerofs`](OPERATIONS.md#57-the-command-nerofs). ACLs and extended
+- **Snapshots only prepare for now.** A dataset in object mode can take them by command and by schedule
+  ([`[dataset.snapshots]`](CONFIGURATION.md)), and a command lists and deletes them, but nothing can open one or bring files back from it so far. Quotas work: see [the command `nerofs`](OPERATIONS.md#57-the-command-nerofs). ACLs and extended
   attributes are not reachable over NFSv3.
 - **With snapshots:** while one exists and the metadata disk
   is nearly full, any change can fail with "no space left on device", even deleting a file, because the
-  snapshot keeps what the change replaces. No command can delete one yet, so keep room on that disk.
+  snapshot keeps what the change replaces. Deleting a snapshot works then too and makes room, the oldest most reliably:
+  `sudo nerofs snapshot list DATASET`.
 - **Secure erase is for developers so far.** An encrypted dataset in object mode can make a directory unreadable for
   good, in every snapshot and backup too, but only through the library. Whoever offers it must know that it does not
   reach copies outside that directory. A recycle bin, such as `.nerosmb-deleted` of the SMB bridge, must lie inside the

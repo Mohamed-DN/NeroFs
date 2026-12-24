@@ -1,6 +1,6 @@
 # WP-3A.2: operator commands
 
-> Status: step A **Implemented**, steps B to E **Proposed** (2026-12-23). Decision record: `docs/adr/0020-local-admin-channel.md`.
+> Status: step A **Implemented** (2026-12-23), of step B `snapshot list, create, delete` (2026-12-24, section 9), the rest **Proposed**. Decision record: `docs/adr/0020-local-admin-channel.md`.
 > Code facts are from `main` at `491f808`. An independent review (2026-12-23) found the design sound for step A after the changes that are now in
 > the text; steps B to D have the open points of section 6 to settle first.
 
@@ -10,7 +10,7 @@ An owner can see and change what Phase 2 built, on a running server, without wri
 talks to the server over a local socket. The page for the owner (item 8 of `../ROADMAP-REVIEW-2026-12.md`) will use the same
 socket later.
 
-**What works on `main` today.** The server opens every dataset as plain files, without encryption. So:
+**What worked on `main` when this began.** The server opened every dataset as plain files, without encryption. (Object mode, encryption, snapshots by schedule and garbage collection by itself have come since.) So:
 
 | Feature | Can be offered now? | Why |
 |---|---|---|
@@ -19,7 +19,7 @@ socket later.
 | Erase of a directory | No | It needs object mode, encryption and a key store |
 | Scrub and repair | No | WP-2.5b is not merged |
 
-A command that cannot work is not offered. `nerofs snapshot`, `erase`, `scrub` and `gc` answer with one sentence that says why and
+A command that cannot work is not offered. `nerofs erase`, `scrub` and `gc` answer with one sentence that says why and
 what to use instead (for old versions: `nerofs-backup`), exit status 1, and are not in the help text.
 
 ## 2. Steps
@@ -27,7 +27,7 @@ what to use instead (for old versions: `nerofs-backup`), exit status 1, and are 
 | Step | Content | Needs |
 |---|---|---|
 | **A** (this work package's first pull request) | The channel, `status`, `quota` | Nothing |
-| B | `snapshot list, create, verify, delete, space`; `gc run` | Object mode in the server |
+| B | `snapshot list, create, delete` (done); `verify, space`; `gc run` | Object mode in the server |
 | C | `snapshot restore` | B, and a dataset that can leave and rejoin the exports while the server runs (3A.8, item 2) |
 | D | `erase protect, list, request, cancel, receipt`, and the task that calls `advance_erases` | Encryption and a key store in the server; the purge of WP-2.5d |
 | E | `scrub`, `repair` | WP-2.5b |
@@ -156,3 +156,22 @@ came of it: `reports/reviews/wp-3a.2-step-a.md`.
 
 **Done when** the tests pass in CI, the package test uses `sudo nerofs status` and a quota, `OPERATIONS.md` has a section on it, and the lab has run
 it with a kernel NFS client.
+
+## 9. Step B: snapshots
+
+| Request | Does |
+|---|---|
+| `GET /v1/datasets/{name}/snapshots` | The usable snapshots, the oldest first: id, name, time, who took it, end of a hold, and whether the schedule removes it in time. Also the most there can be, and the schedule: its numbers, whether it removes any, the next one at the earliest, the last good run, what is in its way. The view socket gives it too |
+| `POST /v1/datasets/{name}/snapshots` | `{"name": "before-update"}` takes one. A job |
+| `DELETE /v1/datasets/{name}/snapshots/{id}` | `{"confirm": "main@before-update"}` deletes it. A job |
+
+- **The server compares id and name** (section 6): `not_confirmed` if they do not belong together, `no_such_snapshot`, `held`. An id is never given twice and a
+  snapshot keeps its name, so nothing can change between the comparison and the deletion.
+- Ids are strings: they are positions in the journal and may exceed 2^53.
+- **Names** are letters without accents, digits, `-`, `_` and `.`, at most 64, so that everybody can type them again; not `auto-`, because such a name could
+  keep the schedule from taking its own at that minute. The library allows more, and `delete` takes every name that exists.
+- A dataset of plain files answers `needs_object_mode` and says what to do instead.
+- Both are jobs with two audit lines, one at a time per dataset, because they may wait for a collection or an upload.
+- **On a full disk deleting works.** The test `on_a_full_metadata_disk_a_snapshot_can_be_deleted` (ignored, needs root to mount a small file system) fills the metadata disk under
+  snapshots until NFS refuses to delete files, kills the server, starts it, and deletes snapshots by command until files can be made again.
+- Not in it: opening a snapshot, restoring (step C), `verify`, `space`, and how much room one snapshot would free, which needs a walk over all of its rows.
