@@ -234,18 +234,30 @@ pub struct DirEntry {
 pub struct NativeFile {
     io: IoFile,
     writable: bool,
+    /// Size when it was opened.
+    opened_len: u64,
 }
 
 impl NativeFile {
     /// Wraps a registered file (also used by tests to put a fault-injecting host underneath).
     pub(crate) fn from_io(io: IoFile, writable: bool) -> Self {
-        Self { io, writable }
+        Self {
+            io,
+            writable,
+            opened_len: 0,
+        }
     }
 
     /// The backend registration, for callers that submit requests themselves.
     #[must_use]
     pub fn io(&self) -> &IoFile {
         &self.io
+    }
+
+    /// Its size in bytes when it was opened, 0 for a file that was just created.
+    #[must_use]
+    pub fn opened_len(&self) -> u64 {
+        self.opened_len
     }
 
     /// Whether the file was opened for writing.
@@ -568,7 +580,12 @@ impl NativePlane {
     /// Opens a regular file. The type is checked on an `O_PATH` descriptor before the file is
     /// opened for I/O (so a FIFO or device is never opened, M-2), then the I/O descriptor is
     /// compared by (dev, ino) with the checked one; a mismatch is retried once.
-    fn open_regular(&self, dir: BorrowedFd<'_>, name: &[u8], flags: OFlags) -> Result<OwnedFd> {
+    fn open_regular(
+        &self,
+        dir: BorrowedFd<'_>,
+        name: &[u8],
+        flags: OFlags,
+    ) -> Result<(OwnedFd, u64)> {
         for _ in 0..2 {
             let probe = self.open_at(dir, name, OFlags::PATH, Mode::empty())?;
             let before =
@@ -601,7 +618,7 @@ impl NativePlane {
                     .map_err(|e| errno_error("fcntl", e, Stage::Other))?;
                 rustix::fs::fcntl_setfl(&fd, fl.difference(OFlags::NONBLOCK))
                     .map_err(|e| errno_error("fcntl", e, Stage::Other))?;
-                return Ok(fd);
+                return Ok((fd, u64::try_from(after.st_size).unwrap_or(0)));
             }
         }
         Err(Error::new(
@@ -648,11 +665,12 @@ impl NativePlane {
             Access::Read => OFlags::RDONLY,
             Access::ReadWrite => OFlags::RDWR,
         };
-        let fd = self.open_regular(dir.as_fd(), name, flags)?;
-        Ok(NativeFile::from_io(
-            IoFile::with_latch(std::fs::File::from(fd), Arc::clone(&self.latch)),
-            access == Access::ReadWrite,
-        ))
+        let (fd, opened_len) = self.open_regular(dir.as_fd(), name, flags)?;
+        let io = IoFile::with_latch(std::fs::File::from(fd), Arc::clone(&self.latch));
+        Ok(NativeFile {
+            opened_len,
+            ..NativeFile::from_io(io, access == Access::ReadWrite)
+        })
     }
 
     /// Reads up to `len` bytes at `offset` through the backend.
@@ -744,7 +762,7 @@ impl NativePlane {
     /// As [`NativePlane::open_file`]; other mapped host errors.
     pub fn has_data(&self, path: &RelPath, offset: u64, len: u64) -> Result<bool> {
         let (dir, name) = self.parent(path)?;
-        let fd = self.open_regular(dir.as_fd(), name, OFlags::RDONLY)?;
+        let (fd, _) = self.open_regular(dir.as_fd(), name, OFlags::RDONLY)?;
         match rustix::fs::seek(&fd, SeekFrom::Data(offset)) {
             Ok(at) => Ok(at < offset.saturating_add(len)),
             Err(Errno::NXIO) => Ok(false),
@@ -953,7 +971,7 @@ impl NativePlane {
             check_client_mode(mode, false)?;
         }
         if let Some(size) = attrs.size {
-            let fd = self.open_regular(dir.as_fd(), name, OFlags::WRONLY)?;
+            let (fd, _) = self.open_regular(dir.as_fd(), name, OFlags::WRONLY)?;
             let io = IoFile::with_latch(std::fs::File::from(fd), Arc::clone(&self.latch));
             self.backend.truncate(ctx, &io, size)?.wait()?;
         }
