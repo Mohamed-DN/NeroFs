@@ -621,3 +621,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-24 — Fix (`nerofs-vfs`): a power cut right after the repair of a damaged journal had begun could leave a dataset that refused to open.
 - 2026-12-24 — `nerofs alerts neronet` right after a start of the server waits for the setting to be read, 3 seconds at most, instead of
   reporting a problem (exit status 4) that was none.
+- 2026-12-24 — Fix (`nerofs-metadata`): a server that was stopped hard twice, the second time in the short moment in which it repaired the
+  metadata file after the first, could refuse a sound dataset as damaged. Nothing was lost, but no restart helped. Now it opens.
