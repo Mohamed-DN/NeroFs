@@ -82,7 +82,7 @@ fn the_ceilings_the_names_and_the_ids_hold() {
     }
     for bad in [0, 1000, 10 * GIB + 1, u128::MAX] {
         assert_eq!(code(spaces.create("bruno", bad, false)), "bad_size");
-        assert_eq!(code(spaces.limit("anna", None, bad)), "bad_size");
+        assert_eq!(code(spaces.limit("anna", None, bad, false)), "bad_size");
     }
 
     // The sum of the limits.
@@ -92,10 +92,13 @@ fn the_ceilings_the_names_and_the_ids_hold() {
         "total_reached"
     );
     spaces.create("carla", 5 * GIB, false).unwrap();
-    assert_eq!(code(spaces.limit("carla", None, 6 * GIB)), "total_reached");
-    assert!(spaces.limit("bruno", None, 4 * GIB).unwrap().changed);
-    assert!(!spaces.limit("bruno", None, 4 * GIB).unwrap().changed);
-    spaces.limit("carla", None, 6 * GIB).unwrap();
+    assert_eq!(
+        code(spaces.limit("carla", None, 6 * GIB, false)),
+        "total_reached"
+    );
+    assert!(spaces.limit("bruno", None, 4 * GIB, false).unwrap().changed);
+    assert!(!spaces.limit("bruno", None, 4 * GIB, false).unwrap().changed);
+    spaces.limit("carla", None, 6 * GIB, false).unwrap();
     assert_eq!(spaces.list().unwrap().promised.0, 20 * GIB);
 
     // A closed space still counts, and its name stays taken.
@@ -115,7 +118,7 @@ fn the_ceilings_the_names_and_the_ids_hold() {
         "no_such_space"
     );
     assert_eq!(
-        code(spaces.limit("anna", Some(FIRST + 1), GIB)),
+        code(spaces.limit("anna", Some(FIRST + 1), GIB, false)),
         "no_such_space"
     );
     assert_eq!(code(spaces.open("anna", Some(FIRST))), "name_in_use");
@@ -190,9 +193,62 @@ fn closings_from_the_network_are_slow() {
     }
     assert_eq!(code(spaces.close("anna", None, true)), "too_many_closings");
     assert_eq!(listed(&spaces), [("anna".to_owned(), FIRST, true)]);
+    // Neither does a lowered limit go around that; a higher one is no harm.
+    assert_eq!(
+        code(spaces.limit("anna", None, GIB / 2, true)),
+        "too_many_closings"
+    );
+    assert!(spaces.limit("anna", None, 2 * GIB, true).unwrap().changed);
     // On the file server it always works.
     assert!(spaces.close("anna", None, false).unwrap().changed);
     drop(spaces);
+    stack.close().unwrap();
+}
+
+#[test]
+fn a_limit_from_the_network_leaves_room_to_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let stack = NfsStack::open(&config(dir.path(), "")).unwrap();
+    let spaces = stack.spaces().unwrap();
+    let id = spaces.create("anna", GIB, false).unwrap().space.id;
+    let vfs = Arc::clone(stack.dataset("people").unwrap().vfs().unwrap());
+    let anna = Principal::new(id, id, &[]).unwrap();
+    let root = Principal::root();
+    let mut dir_ino = InodeId::ROOT;
+    for name in [&b"open"[..], b"anna", b"files"] {
+        dir_ino = vfs.lookup(&root, dir_ino, name).unwrap().ino;
+    }
+    let file = vfs.create(&anna, dir_ino, b"film", 0o600).unwrap().ino;
+    let size = SetAttr {
+        size: Some(3 << 20),
+        ..SetAttr::default()
+    };
+    vfs.setattr(&anna, file, size).unwrap();
+
+    assert_eq!(
+        code(spaces.limit("anna", Some(id), 2 << 20, true)),
+        "in_use"
+    );
+    assert_eq!(spaces.list().unwrap().spaces[0].space_limit.0, GIB);
+    for n in 0..5 {
+        let size = GIB - (n + 1) * (1 << 20);
+        assert!(spaces.limit("anna", Some(id), size, true).unwrap().changed);
+    }
+    assert_eq!(
+        code(spaces.limit("anna", Some(id), 4 << 20, true)),
+        "too_many_closings"
+    );
+    assert_eq!(
+        code(spaces.close("anna", Some(id), true)),
+        "too_many_closings"
+    );
+    // Root may do both.
+    let small = spaces
+        .limit("anna", Some(id), 2 << 20, false)
+        .unwrap()
+        .space;
+    assert!(small.space_used > small.space_limit);
+    drop((vfs, spaces));
     stack.close().unwrap();
 }
 

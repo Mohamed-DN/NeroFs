@@ -652,7 +652,8 @@ SMB is not ready: until then they can only be mounted with NFS on the server its
 Nothing is lost, and the next `nerofs space` command looks again.
 
 **The socket for spaces.** With `socket = "/run/nerofs-spaces/spaces.sock"` in `[spaces]`, whoever is in the group `nerofs-spaces` can list, make and close spaces and set their
-limits. It cannot read or delete a file, open a closed space, or give its name away, and it closes at most 5 in an hour. It is for a program that brings orders from elsewhere. Leave it out if you have none.
+limits. It cannot read or delete a file, open a closed space, or give its name away, and it cannot set a limit below what is in use. Closings and lowered limits together
+are at most 5 in an hour. It is for a program that brings orders from elsewhere. Leave it out if you have none.
 
 ## 6. Backup
 

@@ -46,9 +46,10 @@ const MIN_SIZE: u128 = 1 << 20;
 const BYTES_PER_FILE: u128 = 64 * 1024;
 /// So many files are allowed in the smallest space too.
 const MIN_FILES: u64 = 100_000;
-/// Closings through the socket for spaces in [`CLOSING_TIME`]: a fault there must not shut everybody out at once.
-const MAX_CLOSINGS: usize = 5;
-const CLOSING_TIME: Duration = Duration::from_secs(3600);
+/// Closings and lowered limits together, through the socket for spaces, in [`HARM_TIME`]: a fault there must not keep
+/// everybody from their files at once.
+const MAX_HARMS: usize = 5;
+const HARM_TIME: Duration = Duration::from_secs(3600);
 /// Entries of a directory that are read at once.
 const PAGE: u32 = 512;
 /// Names that mean something else on a system, to Samba or to NeroFS.
@@ -314,7 +315,29 @@ impl Known {
 struct Turn {
     /// Whether every open space was offered since the start.
     served: bool,
-    closings: VecDeque<Instant>,
+    harms: VecDeque<Instant>,
+}
+
+impl Turn {
+    /// Counts one closing or lowered limit of the space `name`, or refuses it.
+    fn harm(&mut self, name: &str) -> Result<()> {
+        let now = Instant::now();
+        self.harms.retain(|at| now.duration_since(*at) < HARM_TIME);
+        if self.harms.len() >= MAX_HARMS {
+            return Err(refused(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_closings",
+                format!(
+                    "{MAX_HARMS} spaces were closed or made smaller within an hour, and no more are from here"
+                ),
+                format!(
+                    "On the file server: nerofs space close {name}, or nerofs space limit {name}"
+                ),
+            ));
+        }
+        self.harms.push_back(now);
+        Ok(())
+    }
 }
 
 /// The spaces of the server. It does not keep the dataset open.
@@ -447,17 +470,37 @@ impl Spaces {
         })
     }
 
-    /// Changes the limit of a space. One that holds more keeps it all and can only shrink.
+    /// Changes the limit of a space. One that holds more keeps it all and can only shrink. `slowly`: not below what
+    /// is in use, and no more than five closings and lowered limits in an hour.
     ///
     /// # Errors
     ///
     /// [`SpaceError`].
-    pub fn limit(&self, name: &str, id: Option<u32>, size: u128) -> Result<SpaceChange> {
+    pub fn limit(
+        &self,
+        name: &str,
+        id: Option<u32>,
+        size: u128,
+        slowly: bool,
+    ) -> Result<SpaceChange> {
         self.check_size(size)?;
-        let work = self.begin()?;
+        let mut work = self.begin()?;
         let found = work.known.find(name, id)?;
         let subject = QuotaSubject::User(found.id);
         let changed = found.quota.limits != limits_for(size);
+        if slowly && size < found.size() {
+            let (limits, usage) = (limits_for(size), found.quota.usage);
+            if limits.bytes.is_some_and(|l| l < usage.bytes)
+                || limits.inodes.is_some_and(|l| l < usage.inodes)
+            {
+                return Err(conflict(
+                    "in_use",
+                    "the space holds more than that, and nothing could be written to it any more",
+                    format!("On the file server: nerofs space limit {name} --size SIZE"),
+                ));
+            }
+            work.turn.harm(name)?;
+        }
         if changed {
             if size > found.size() {
                 let others = work.known.promised() - found.size();
@@ -476,7 +519,7 @@ impl Spaces {
         })
     }
 
-    /// Ends the access to a space and keeps its files. `slowly`: no more than five in an hour.
+    /// Ends the access to a space and keeps its files. `slowly`: no more than five, with lowered limits, in an hour.
     ///
     /// # Errors
     ///
@@ -491,18 +534,8 @@ impl Spaces {
                 changed: false,
             });
         }
-        let now = Instant::now();
-        let closings = &mut work.turn.closings;
-        closings.retain(|at| now.duration_since(*at) < CLOSING_TIME);
-        if slowly && closings.len() >= MAX_CLOSINGS {
-            return Err(refused(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too_many_closings",
-                format!(
-                    "{MAX_CLOSINGS} spaces were closed within an hour, and no more are from here"
-                ),
-                format!("On the file server: nerofs space close {name}"),
-            ));
+        if slowly {
+            work.turn.harm(name)?;
         }
         let places = &work.known.places;
         let entry = closed_entry(&found.name, found.id);
@@ -513,9 +546,6 @@ impl Spaces {
             places.closed,
             entry.as_bytes(),
         )?;
-        if slowly {
-            closings.push_back(now);
-        }
         work.exports.remove(&export_name(found.id));
         record("space_closed", found);
         work.dataset.sync()?;

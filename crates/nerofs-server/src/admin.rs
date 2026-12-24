@@ -762,8 +762,9 @@ impl State {
                         subject: name.clone(),
                         values: format!("id={id:?} space_limit={}", wanted.space_limit.0),
                     };
+                    let slowly = door == Door::Spaces;
                     let done = self.change_space(caller, change, move |spaces| {
-                        spaces.limit(&name, id, wanted.space_limit.0)
+                        spaces.limit(&name, id, wanted.space_limit.0, slowly)
                     });
                     Ok(json(StatusCode::OK, &done.await?))
                 }

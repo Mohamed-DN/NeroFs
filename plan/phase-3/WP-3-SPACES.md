@@ -49,12 +49,13 @@ name that dataset, and the zones may hold addresses of this machine only: whoeve
 |---|---|---|
 | `GET /v1/spaces` | yes | yes |
 | `POST /v1/spaces` `{"name","space_limit"}` | yes | yes, but not for the name of a closed space |
-| `PATCH /v1/spaces/{name}` `{"id","space_limit"}` | yes | yes, the id is required |
-| `POST /v1/spaces/{name}/close` `{"id"}` | yes | yes, the id is required; 5 in an hour |
+| `PATCH /v1/spaces/{name}` `{"id","space_limit"}` | yes | yes, the id is required; not below what is in use |
+| `POST /v1/spaces/{name}/close` `{"id"}` | yes | yes, the id is required; 5 in an hour, lowered limits included |
 | `POST /v1/spaces/{name}/open` | yes | refused |
 | Everything else | as before | refused |
 
-`nerofs space list|create|limit|close|open` is the same for root. Making the same space again answers with the one that is there, so an order that is sent twice does no harm.
+`nerofs space list|create|limit|close|open` is the same for root. Making the same space again answers with the one that is there, so an order that is sent twice does no harm. It says `changed: false` then. **The program may take that for success only when it sent this very order before**: otherwise two
+people with the same wish would share a space, and its first password. NeroNet keeps the names of one server unique, closed ones included.
 Every change writes the two audit lines of ADR-0020. `[spaces] socket` is off unless set, in a directory of its own for the group `nerofs-spaces`.
 
 ## 4. The SMB bridge
