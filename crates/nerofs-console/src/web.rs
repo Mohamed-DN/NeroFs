@@ -27,14 +27,16 @@ use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
-use crate::auth::{Came, Denied, Door, Moment, Who, place};
+use crate::auth::{Arrived, Came, Denied, Door, Moment, Who, place};
 use crate::config::Config;
 use crate::forms;
-use crate::model::{Role, View};
+use crate::iam::{Attempt, CODES, Iam, Purpose, Refused, Trouble};
+use crate::model::{Reason, Role, View};
+use crate::oidc::{Claims, Secrets};
 use crate::pages::{self, Me};
 use crate::secret;
 use crate::source::Source;
-use crate::store::Refusal;
+use crate::store::{Link, Refusal};
 use crate::text::{Lang, Theme, Words};
 
 /// Browsers at one time.
@@ -69,6 +71,9 @@ const GATE: HeaderName = HeaderName::from_static("cf-access-jwt-assertion");
 const MAX_FIELDS: usize = 16;
 /// The browser sends a cookie with this prefix only over TLS, and only to the name that set it.
 const COOKIE: &str = "__Host-nerofs";
+/// The cookie of an attempt at the shared sign-in. The browser comes back from another site, so it is not as strict
+/// as the one of the session; it is worth nothing after ten minutes or one use.
+const ATTEMPT: &str = "__Host-nerofs-login";
 /// The cookie of the colours.
 const THEME: &str = "__Host-nerofs-theme";
 /// The browser runs our own files and nothing else.
@@ -82,6 +87,8 @@ pub struct Site {
     config: Config,
     door: Arc<Door>,
     source: Source,
+    /// The shared sign-in, if the configuration names one.
+    iam: Option<Arc<Iam>>,
     /// The requests of each visitor from the internet.
     visitors: Counts,
 }
@@ -101,6 +108,8 @@ struct Visit {
     host: String,
     moment: Moment,
     token: Option<String>,
+    /// The token of an attempt at the shared sign-in.
+    attempt: Option<String>,
 }
 
 fn reply(
@@ -171,7 +180,26 @@ fn with_cookie(mut r: Reply, token: Option<&str>) -> Reply {
         |t| format!("{COOKIE}={t}; {rest}"),
     );
     if let Ok(value) = HeaderValue::from_str(&cookie) {
-        r.headers_mut().insert(header::SET_COOKIE, value);
+        r.headers_mut().append(header::SET_COOKIE, value);
+    }
+    r
+}
+
+/// Sends the browser on to an address that is not ours or not fixed.
+fn lead(to: &str) -> Reply {
+    let mut r = go("/sign-in");
+    if let Ok(to) = HeaderValue::from_str(to) {
+        r.headers_mut().insert(header::LOCATION, to);
+    }
+    r
+}
+
+/// Binds an attempt at the shared sign-in to this browser, or forgets it.
+fn with_attempt(mut r: Reply, token: Option<&str>) -> Reply {
+    let (value, age) = token.map_or(("", 0), |t| (t, 600));
+    let text = format!("{ATTEMPT}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={age}");
+    if let Ok(value) = HeaderValue::from_str(&text) {
+        r.headers_mut().append(header::SET_COOKIE, value);
     }
     r
 }
@@ -284,14 +312,14 @@ fn language(headers: &HeaderMap, otherwise: Lang) -> Lang {
     ours.next().unwrap_or(otherwise)
 }
 
-fn cookie(headers: &HeaderMap) -> Option<String> {
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     let all = headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok());
     let found = all
         .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))?;
+        .find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('='))?;
     Some(found.to_owned())
 }
 
@@ -311,6 +339,15 @@ impl Visit {
             }
             Denied::Busy => (StatusCode::SERVICE_UNAVAILABLE, w.t("Troppi accessi insieme. Riprova tra poco.", "Too many sign-ins at once. Try again soon.")),
             Denied::OnlyHome => (StatusCode::FORBIDDEN, w.t("Da internet questo accesso è chiuso: troppi codici sbagliati con la password giusta. Entra una volta da casa e si riapre. Se non eri tu, qualcuno conosce la tua password.", "From the internet this account is closed: too many wrong codes with the right password. Sign in once at home to open it again. If it was not you, somebody knows your password.")),
+            Denied::OnlyShared => (StatusCode::FORBIDDEN, w.t("Il tuo accesso è collegato: da casa entra con il pulsante dell'accesso condiviso.", "Your account is connected: at home, use the button of the shared sign-in.")),
+            Denied::OnlyLocal => (StatusCode::FORBIDDEN, w.t("Per questo esci ed entra con la password di qui.", "For this, sign out and sign in with your password here.")),
+            Denied::NoRole => (StatusCode::FORBIDDEN, w.t("L'accesso condiviso ti conosce, ma non ti dà un ruolo per questa pagina. Chiedilo a chi lo gestisce.", "The shared sign-in knows you, but gives you no role for this page. Ask whoever manages it.")),
+            Denied::NameTaken => (StatusCode::CONFLICT, w.t("Qui c'è già una persona con il tuo nome. Se sei tu, entra come prima e collega l'accesso condiviso nella tua pagina.", "Somebody with your name is here already. If that is you, sign in as before and connect the shared sign-in on your own page.")),
+            Denied::NewKey => (StatusCode::BAD_GATEWAY, w.t("L'accesso condiviso usa una chiave nuova. Un proprietario deve prima controllarla, entrando con la password di qui.", "The shared sign-in uses a new key. An owner has to check it first, signed in with a password here.")),
+            Denied::NotValid => (StatusCode::BAD_REQUEST, w.t("Questo tentativo non vale più. Ricomincia da qui.", "This attempt no longer counts. Begin again here.")),
+            Denied::Away => (StatusCode::BAD_GATEWAY, w.t("L'accesso condiviso non risponde. Chi ha una password di qui può usarla.", "The shared sign-in does not answer. Whoever has a password here can use it.")),
+            Denied::Refused(Refusal::NoPassword) => (StatusCode::CONFLICT, w.t("Serve prima una password di qui. Sul server si crea un invito con lo stesso nome.", "A password here is needed first. On the server, make an invitation for the same name.")),
+            Denied::Refused(Refusal::Linked) => (StatusCode::CONFLICT, w.t("È già collegato con una persona.", "It is connected with a person already.")),
             Denied::NotAllowed => (StatusCode::FORBIDDEN, w.t("Solo un proprietario può farlo.", "Only an owner can do this.")),
             Denied::NoInvitation => (StatusCode::FORBIDDEN, w.t("Questo invito non vale: è già stato usato, è scaduto o il codice è sbagliato.", "This invitation does not work: it was used, it is too old, or the code is wrong.")),
             Denied::Password => (StatusCode::BAD_REQUEST, w.t("La password deve avere almeno 12 caratteri.", "The password needs at least 12 characters.")),
@@ -322,6 +359,26 @@ impl Visit {
             Denied::Refused(Refusal::Disk(_)) | Denied::Failed => (StatusCode::INTERNAL_SERVER_ERROR, w.t("Non è stato salvato. Il motivo è nel registro del server.", "It was not saved. The log of the server says why.")),
         };
         (status, text.to_owned())
+    }
+
+    /// What is wrong with the shared sign-in.
+    fn trouble(&self, t: Trouble) -> &'static str {
+        let w = &self.words;
+        match t {
+            Trouble::NewKey => w.t("Firma con una chiave che nessuno ha accettato. Leggi le chiavi di adesso e confrontale.", "It signs with a key that nobody accepted. Read the keys of now and compare them."),
+            Trouble::Secret => w.t("Rifiuta questa pagina. Controlla il file con il segreto: il motivo è nel registro del server.", "It refuses this page. Check the file with the secret: the log of the server says why."),
+            Trouble::Silent => w.t("L'ultima volta non ha risposto. Chi è entrato da lì esce dopo 15 minuti.", "It did not answer the last time. Whoever came in from there is signed out after 15 minutes."),
+        }
+    }
+
+    /// How the shared sign-in stands, in one sentence.
+    fn state(&self, iam: &Iam) -> &'static str {
+        let w = &self.words;
+        match (iam.connection(), iam.trouble()) {
+            (None, _) => w.t("È spento.", "It is off."),
+            (Some(_), None) => w.t("È acceso.", "It is on."),
+            (Some(_), Some(t)) => self.trouble(t),
+        }
     }
 
     fn refused(&self, d: &Denied) -> Reply {
@@ -420,8 +477,20 @@ impl Site {
             config,
             door: Arc::new(door),
             source,
+            iam: None,
             visitors: Counts::default(),
         }
+    }
+
+    /// Adds the shared sign-in. It counts only if an owner turned it on.
+    #[must_use]
+    pub fn with_login(mut self, iam: Iam) -> Self {
+        let on = iam.connection();
+        let issuer = on.as_ref().map(|c| c.issuer.as_str());
+        let passwords = on.as_ref().is_some_and(|c| c.passwords);
+        self.door.sharing(issuer, passwords);
+        self.iam = Some(Arc::new(iam));
+        self
     }
 
     /// The server, as this page knows it.
@@ -519,7 +588,8 @@ impl Site {
                 now: Timestamp::now().as_second(),
                 tick: Instant::now(),
             },
-            token: cookie(&head.headers),
+            token: cookie(&head.headers, COOKIE),
+            attempt: cookie(&head.headers, ATTEMPT),
         };
         let path = head.uri.path();
         if head.method == Method::GET {
@@ -563,10 +633,397 @@ impl Site {
 
     async fn who(&self, v: &Visit, active: bool) -> Option<Who> {
         let (door, token, m) = (Arc::clone(&self.door), v.token.clone()?, v.moment);
+        if let Some(iam) = &self.iam {
+            iam.still_welcome(&door, &token, &m).await;
+        }
         apart(move || Ok(door.who(&token, active, &m)))
             .await
             .ok()
             .flatten()
+    }
+
+    /// The shared sign-in, if it is on and this is the door for it. The public door has none: it decides by itself.
+    fn shared(&self, v: &Visit) -> Option<&Arc<Iam>> {
+        let iam = self.iam.as_ref().filter(|_| !v.moment.public)?;
+        iam.connection().map(|_| iam)
+    }
+
+    /// The sign-in page, saying why somebody did not come in.
+    fn back(&self, v: &Visit, d: &Denied) -> Reply {
+        let (status, text) = v.why(d);
+        with_attempt(page(status, self.sign_in(v, Some(&text))), None)
+    }
+
+    /// Whether the browser asked for the page at the address to which it will come back: cookies do not go from
+    /// one name to another.
+    fn at_page(v: &Visit, iam: &Iam) -> bool {
+        iam.login.page.strip_prefix("https://").is_some_and(|p| {
+            let host = v.host.to_ascii_lowercase();
+            host == p
+                || host.strip_suffix(":443").unwrap_or(&host) == p.strip_suffix(":443").unwrap_or(p)
+        })
+    }
+
+    /// Where the browser goes for a new attempt, and the token that binds it.
+    fn set_out(iam: &Iam, purpose: Purpose, m: &Moment) -> Result<(String, String), Denied> {
+        let c = iam.connection().ok_or(Denied::Away)?;
+        let secrets = Secrets::new()?;
+        let to = secrets.address(&c, &iam.login.back());
+        let token = iam.remember(Attempt::Away(purpose, secrets), m.from)?;
+        Ok((to, token))
+    }
+
+    fn start(&self, v: &Visit) -> Reply {
+        let Some(iam) = self.shared(v) else {
+            return go("/sign-in");
+        };
+        if !Self::at_page(v, iam) {
+            return lead(&format!("{}/oidc/start", iam.login.page));
+        }
+        match Self::set_out(iam, Purpose::SignIn, &v.moment) {
+            Ok((to, token)) => with_attempt(lead(&to), Some(&token)),
+            Err(d) => self.back(v, &d),
+        }
+    }
+
+    /// The browser comes back from the shared sign-in.
+    async fn returned(&self, v: &Visit, query: &str) -> Reply {
+        let Some(iam) = self.shared(v) else {
+            return go("/sign-in");
+        };
+        // Whatever comes now, this attempt is over.
+        let attempt = v.attempt.as_deref().and_then(|t| iam.recall(t));
+        let (Some(Attempt::Away(purpose, secrets)), Some(q)) = (attempt, fields(query)) else {
+            return self.back(v, &Denied::NotValid);
+        };
+        let state = field(&q, "state").as_bytes();
+        let same =
+            aws_lc_rs::constant_time::verify_slices_are_equal(state, secrets.state.as_bytes());
+        let theirs = q.get("iss").is_none_or(|i| *i == iam.login.issuer);
+        if same.is_err() || !theirs || q.contains_key("error") || field(&q, "code").is_empty() {
+            return self.back(v, &Denied::NotValid);
+        }
+        let asked = Instant::now();
+        let (claims, refresh) = match iam.exchange(field(&q, "code"), &secrets).await {
+            Ok(came) => came,
+            Err(Refused::Over) => return self.back(v, &Denied::NotValid),
+            Err(Refused::Away) => return self.back(v, &Denied::Away),
+            Err(Refused::Bad(reason)) => {
+                let (door, m) = (Arc::clone(&self.door), v.moment);
+                let noted = move || {
+                    door.refused(reason, &m);
+                    Ok(())
+                };
+                let _ = apart(noted).await;
+                return self.back(
+                    v,
+                    &if reason == Reason::NewKey {
+                        Denied::NewKey
+                    } else {
+                        Denied::NotValid
+                    },
+                );
+            }
+        };
+        let came = self.decide(v, iam, purpose, &claims, &secrets.nonce, &refresh, asked);
+        match came.await {
+            Ok(r) => r,
+            Err(d) => {
+                iam.forget(refresh);
+                self.back(v, &d)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn decide(
+        &self,
+        v: &Visit,
+        iam: &Arc<Iam>,
+        purpose: Purpose,
+        claims: &Claims,
+        nonce: &str,
+        refresh: &str,
+        good: Instant,
+    ) -> Result<Reply, Denied> {
+        let (w, m, door) = (&v.words, v.moment, Arc::clone(&self.door));
+        let link = Link {
+            issuer: iam.login.issuer.clone(),
+            sub: claims.sub.clone(),
+        };
+        let (theirs, issuer) = (claims.clone(), link.issuer.clone());
+        let stay = Iam::stay(link.clone(), nonce.to_owned(), refresh.to_owned(), good);
+        let (name, next) = match purpose {
+            Purpose::SignIn => match apart(move || door.arrive(&theirs, &issuer, &m)).await? {
+                Arrived::In(name) => (name, "/"),
+                Arrived::Code(_) => {
+                    let attempt = Attempt::Code {
+                        link,
+                        nonce: nonce.to_owned(),
+                        refresh: refresh.to_owned(),
+                        good,
+                        left: CODES,
+                    };
+                    let token = iam.remember(attempt, m.from)?;
+                    let html = forms::owner_code(w, self.server(), &iam.login.name, None);
+                    return Ok(with_attempt(page(StatusCode::OK, html), Some(&token)));
+                }
+            },
+            Purpose::Connect(token) => {
+                let own = link.clone();
+                let done = apart(move || {
+                    let ended = door.connect(&token, &theirs, &issuer, &m)?;
+                    Ok(ended.then(|| door.name_of(&own)).flatten())
+                });
+                match done.await? {
+                    Some(name) => (name, "/me"),
+                    None => {
+                        iam.forget(refresh.to_owned());
+                        let title = w.t("Collegato", "Connected");
+                        let html = forms::onward(w, "/me", title);
+                        return Ok(with_attempt(page(StatusCode::OK, html), None));
+                    }
+                }
+            }
+        };
+        self.begin(v, name, stay, next).await
+    }
+
+    /// Begins a session of the shared sign-in, and a page that goes on to `next`.
+    async fn begin(
+        &self,
+        v: &Visit,
+        name: String,
+        stay: crate::auth::Stay,
+        next: &'static str,
+    ) -> Result<Reply, Denied> {
+        let (w, m, door) = (&v.words, v.moment, Arc::clone(&self.door));
+        let token = apart(move || door.begin_shared(&name, stay, &m)).await?;
+        let html = forms::onward(w, next, w.t("Entrato", "Signed in"));
+        let r = with_attempt(page(StatusCode::OK, html), None);
+        Ok(with_cookie(r, Some(&token)))
+    }
+
+    /// The code of the app from an owner whom the shared sign-in sent.
+    async fn owner_code(&self, v: &Visit, form: &Form) -> Reply {
+        let Some(iam) = self.shared(v) else {
+            return go("/sign-in");
+        };
+        let attempt = v.attempt.as_deref().and_then(|t| iam.recall(t));
+        let Some(Attempt::Code {
+            link,
+            nonce,
+            refresh,
+            good,
+            left,
+        }) = attempt
+        else {
+            return self.back(v, &Denied::NotValid);
+        };
+        let (door, m, of) = (Arc::clone(&self.door), v.moment, link.clone());
+        let code = field(form, "code").to_owned();
+        let d = match apart(move || door.owner_code(&of, &code, &m)).await {
+            Ok(name) => {
+                let stay = Iam::stay(link, nonce, refresh.clone(), good);
+                match self.begin(v, name, stay, "/").await {
+                    Ok(r) => return r,
+                    Err(d) => {
+                        iam.forget(refresh);
+                        return self.back(v, &d);
+                    }
+                }
+            }
+            Err(d) => d,
+        };
+        if left > 1 && matches!(d, Denied::Wrong) {
+            let again = Attempt::Code {
+                link,
+                nonce,
+                refresh: refresh.clone(),
+                good,
+                left: left - 1,
+            };
+            if let Ok(token) = iam.remember(again, m.from) {
+                let w = &v.words;
+                let text = w.t(
+                    "Le sei cifre non vanno bene. Usa quelle che l'app mostra adesso.",
+                    "The six digits are wrong. Use those that the app shows now.",
+                );
+                let html = forms::owner_code(w, self.server(), &iam.login.name, Some(text));
+                return with_attempt(page(StatusCode::FORBIDDEN, html), Some(&token));
+            }
+        }
+        iam.forget(refresh);
+        self.back(v, &d)
+    }
+
+    /// One's own page.
+    fn mine(&self, v: &Visit, who: &Who, status: StatusCode, trouble: Option<&str>) -> Reply {
+        let me = Me {
+            name: who.name.clone(),
+            role: who.role,
+        };
+        let mine = forms::Mine {
+            shared: self.shared(v).map(|iam| iam.login.name.as_str()),
+            linked: who.linked,
+            password: who.password,
+            local: !who.shared,
+        };
+        page(
+            status,
+            forms::account(&v.words, &me, self.server(), &mine, trouble),
+        )
+    }
+
+    /// Connects one's own account with the shared sign-in: first password and code, then the way there.
+    async fn connect(&self, v: &Visit, who: &Who, form: &Form) -> Reply {
+        let Some(iam) = self.shared(v) else {
+            return v.missing();
+        };
+        let w = &v.words;
+        if !Self::at_page(v, iam) {
+            let text = format!(
+                "{} {}/me",
+                w.t(
+                    "Per collegarti apri questa pagina al suo indirizzo:",
+                    "To connect, open this page at its own address:"
+                ),
+                iam.login.page
+            );
+            return self.mine(v, who, StatusCode::CONFLICT, Some(&text));
+        }
+        let done = if who.shared || who.linked {
+            Err(Denied::Refused(Refusal::Linked))
+        } else {
+            self.prove(v, who, form).await
+        };
+        let set_out = done.and_then(|()| {
+            let token = v.token.clone().ok_or(Denied::NotValid)?;
+            Self::set_out(iam, Purpose::Connect(token), &v.moment)
+        });
+        match set_out {
+            // Not a redirect: our forms may not lead to another place.
+            Ok((to, token)) => with_attempt(
+                page(StatusCode::OK, forms::onward(w, &to, &iam.login.name)),
+                Some(&token),
+            ),
+            Err(d) => {
+                let (status, text) = v.why(&d);
+                self.mine(v, who, status, Some(&text))
+            }
+        }
+    }
+
+    async fn prove(&self, v: &Visit, who: &Who, form: &Form) -> Result<(), Denied> {
+        let (door, m, by) = (Arc::clone(&self.door), v.moment, who.clone());
+        let (password, code) = (
+            field(form, "password").to_owned(),
+            field(form, "code").to_owned(),
+        );
+        apart(move || door.prove(&by, &password, &code, &m)).await
+    }
+
+    async fn disconnect(&self, v: &Visit, who: &Who, form: &Form) -> Reply {
+        let done = if who.shared {
+            Err(Denied::OnlyLocal)
+        } else {
+            match self.prove(v, who, form).await {
+                Ok(()) => {
+                    let (door, m, by) = (Arc::clone(&self.door), v.moment, who.clone());
+                    apart(move || door.disconnect(&by, &m)).await
+                }
+                Err(d) => Err(d),
+            }
+        };
+        match done {
+            Ok(()) => go("/me"),
+            Err(d) => {
+                let (status, text) = v.why(&d);
+                self.mine(v, who, status, Some(&text))
+            }
+        }
+    }
+
+    /// The settings of the shared sign-in.
+    fn settings(&self, v: &Visit, iam: &Iam, who: &Who, found: bool, d: Option<&Denied>) -> Reply {
+        let (w, on) = (&v.words, iam.connection());
+        let found = found.then(|| iam.found()).flatten();
+        let me = Me {
+            name: who.name.clone(),
+            role: who.role,
+        };
+        let (status, text) = d.map_or((StatusCode::OK, None), |d| {
+            let (status, text) = v.why(d);
+            (status, Some(text))
+        });
+        let shown = forms::Shared {
+            name: &iam.login.name,
+            on: on.as_deref(),
+            found: found.as_ref(),
+            trouble: iam.trouble().filter(|_| on.is_some()).map(|t| v.trouble(t)),
+        };
+        page(
+            status,
+            forms::shared(w, &me, self.server(), v.moment.now, &shown, text.as_deref()),
+        )
+    }
+
+    /// Changes the settings of the shared sign-in. For an owner who came in with a password here.
+    async fn set_shared(&self, v: &Visit, who: &Who, path: &str, form: &Form) -> Reply {
+        let Some(iam) = &self.iam else {
+            return v.missing();
+        };
+        if who.role != Role::Owner {
+            return v.refused(&Denied::NotAllowed);
+        }
+        if who.shared {
+            return v.refused(&Denied::OnlyLocal);
+        }
+        if path == "/people/shared/look" {
+            return match iam.look().await {
+                Ok(_) => self.settings(v, iam, who, true, None),
+                Err(e) => {
+                    tracing::warn!("the shared sign-in cannot be used: {e}");
+                    self.settings(v, iam, who, false, Some(&Denied::Away))
+                }
+            };
+        }
+        let on = path == "/people/shared/on";
+        let mark = field(form, "mark").to_owned();
+        if on && (field(form, "same") != "yes" || !iam.shown(&mark)) {
+            return self.settings(v, iam, who, true, Some(&Denied::NotValid));
+        }
+        let passwords = field(form, "passwords") == "yes";
+        let done = match self.prove(v, who, form).await {
+            Ok(()) => {
+                let (iam, door, m, by) = (
+                    Arc::clone(iam),
+                    Arc::clone(&self.door),
+                    v.moment,
+                    who.clone(),
+                );
+                apart(move || {
+                    door.turned(&by, on, &m)?;
+                    let changed = if on {
+                        iam.accept(&mark, passwords, &by.name, &m)
+                    } else {
+                        iam.turn_off().map(|()| true)
+                    };
+                    if !changed.map_err(Refusal::Disk)? {
+                        return Err(Denied::NotValid);
+                    }
+                    let issuer = on.then_some(iam.login.issuer.as_str());
+                    door.sharing(issuer, passwords);
+                    Ok(())
+                })
+                .await
+            }
+            Err(d) => Err(d),
+        };
+        match done {
+            Ok(()) => go("/people/shared"),
+            Err(d) => self.settings(v, iam, who, on, Some(&d)),
+        }
     }
 
     /// From the internet it says nothing about how to begin.
@@ -574,13 +1031,20 @@ impl Site {
         let new = !v.moment.public && self.door.is_new();
         // Nor the name of the machine.
         let server = if v.moment.public { "" } else { self.server() };
-        forms::sign_in(&v.words, server, new, trouble)
+        let shared = self.shared(v).map(|iam| iam.login.name.as_str());
+        forms::sign_in(&v.words, server, new, shared, trouble)
     }
 
     async fn show(&self, v: &Visit, path: &str, query: &str) -> Reply {
         let w = &v.words;
         match path {
-            "/welcome" | "/people/invite" if v.moment.public => return v.only_home(),
+            "/welcome" | "/people/invite" | "/people/shared" | "/oidc/start" | "/oidc/callback"
+                if v.moment.public =>
+            {
+                return v.only_home();
+            }
+            "/oidc/start" => return self.start(v),
+            "/oidc/callback" => return self.returned(v, query).await,
             "/sign-in" => return page(StatusCode::OK, self.sign_in(v, None)),
             "/welcome" => return page(StatusCode::OK, forms::welcome(w, self.server(), None)),
             _ => {}
@@ -600,7 +1064,11 @@ impl Site {
         };
         let seen = |all: bool| who.role != Role::Person || !all;
         match path {
-            "/me" => page(StatusCode::OK, forms::account(w, &me, self.server())),
+            "/me" => self.mine(v, &who, StatusCode::OK, None),
+            "/people/shared" if who.role == Role::Owner => match &self.iam {
+                Some(iam) => self.settings(v, iam, &who, false, None),
+                None => v.missing(),
+            },
             "/people/invite" if who.role == Role::Owner => {
                 page(StatusCode::OK, forms::invite(w, &me, self.server(), None))
             }
@@ -620,15 +1088,19 @@ impl Site {
                             &me,
                             self.server(),
                             v.moment.now,
-                            &p.accounts,
-                            &p.open,
-                            &p.log,
+                            &p,
+                            self.iam
+                                .as_deref()
+                                .filter(|_| !v.moment.public)
+                                .map(|iam| (iam.login.name.as_str(), v.state(iam))),
                         ),
                     ),
                     Err(d) => v.refused(&d),
                 }
             }
-            "/people" | "/people/invite" | "/person" => v.refused(&Denied::NotAllowed),
+            "/people" | "/people/invite" | "/people/shared" | "/person" => {
+                v.refused(&Denied::NotAllowed)
+            }
             "/" | "/space" | "/shares" | "/copies" | "/pulse" => {
                 let view = self.source.view().await;
                 if path == "/pulse" {
@@ -699,7 +1171,17 @@ impl Site {
         if v.moment.public
             && matches!(
                 path,
-                "/welcome" | "/join" | "/people/invite" | "/people/role" | "/people/remove"
+                "/welcome"
+                    | "/join"
+                    | "/oidc/code"
+                    | "/me/connect"
+                    | "/me/disconnect"
+                    | "/people/invite"
+                    | "/people/role"
+                    | "/people/remove"
+                    | "/people/shared/look"
+                    | "/people/shared/on"
+                    | "/people/shared/off"
             )
         {
             return v.only_home();
@@ -741,6 +1223,7 @@ impl Site {
                 };
             }
             "/join" => return self.join(v, form).await,
+            "/oidc/code" => return self.owner_code(v, &form).await,
             _ => {}
         }
         let Some(who) = self.who(v, true).await else {
@@ -753,13 +1236,22 @@ impl Site {
         let name = field(&form, "name").to_owned();
         let (by, about) = (who.clone(), name.clone());
         let done = match path {
+            "/me/connect" => return self.connect(v, &who, &form).await,
+            "/me/disconnect" => return self.disconnect(v, &who, &form).await,
+            "/people/shared/look" | "/people/shared/on" | "/people/shared/off" => {
+                return self.set_shared(v, &who, path, &form).await;
+            }
             "/sign-out" => {
                 let token = v.token.clone().unwrap_or_default();
-                let _ = apart(move || {
+                let stay = apart(move || {
+                    let stay = door.stay(&token, &m);
                     door.sign_out(&token, &m);
-                    Ok(())
+                    Ok(stay)
                 })
                 .await;
+                if let (Some(iam), Ok(Some(stay))) = (&self.iam, stay) {
+                    iam.forget(stay.turn.lock().await.refresh.clone());
+                }
                 return with_cookie(go("/sign-in"), None);
             }
             "/me/colours" => return with_theme(go("/me"), Theme::named(field(&form, "theme"))),
@@ -802,7 +1294,7 @@ impl Site {
         };
         match done {
             Ok(()) => go("/people"),
-            Err(d @ (Denied::Name | Denied::Refused(Refusal::LastOwner))) => {
+            Err(d @ (Denied::Name | Denied::Refused(Refusal::LastOwner | Refusal::NoPassword))) => {
                 let (status, text) = v.why(&d);
                 self.person(v, &who, &me, &name, status, Some(&text)).await
             }
@@ -1122,11 +1614,11 @@ mod tests {
         }
         let h = |v| HeaderMap::from_iter([(header::COOKIE, HeaderValue::from_static(v))]);
         assert_eq!(
-            cookie(&h("a=b; __Host-nerofs=xyz; c=d")).as_deref(),
+            cookie(&h("a=b; __Host-nerofs=xyz; c=d"), COOKIE).as_deref(),
             Some("xyz")
         );
         assert_eq!(
-            cookie(&h("nerofs=1; __Host-nerofs2=2; x__Host-nerofs=3")),
+            cookie(&h("nerofs=1; __Host-nerofs2=2; x__Host-nerofs=3"), COOKIE),
             None
         );
     }

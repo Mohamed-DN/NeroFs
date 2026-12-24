@@ -6,6 +6,7 @@
 //! Usage: `cargo run -p nerofs-console --example preview -- DIR`
 
 use nerofs_api::DatasetState;
+use nerofs_console::auth::People;
 use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
 use nerofs_console::text::{Lang, Theme, Words};
@@ -177,7 +178,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut calm = v.clone();
     calm.datasets.truncate(1);
     calm.shares.truncate(2);
-    let accounts = [
+    let accounts = vec![
         Account {
             name: "Mohamed".into(),
             role: Role::Owner,
@@ -203,12 +204,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             sessions: 0,
         },
     ];
-    let invitations = [Invitation {
+    let open = vec![Invitation {
         name: "Sara".into(),
         role: Role::Person,
         until: NOW + DAY - 6000,
     }];
-    let log = [
+    let log = vec![
         Entry {
             at: NOW - 120,
             who: "Mohamed".into(),
@@ -240,6 +241,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             from: "192.168.1.24".into(),
         },
     ];
+    let people = People {
+        accounts,
+        open,
+        log,
+    };
     let me = Me {
         name: "Mohamed".into(),
         role: Role::Owner,
@@ -264,12 +270,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("copies", pages::copies(&w, &me, &v)),
             (
                 "people",
-                pages::people(&w, &me, &v.server, v.now, &accounts, &invitations, &log),
+                pages::people(
+                    &w,
+                    &me,
+                    &v.server,
+                    v.now,
+                    &people,
+                    Some(("NeroID", w.t("È acceso.", "It is on."))),
+                ),
             ),
             ("own", pages::own(&w, &anna, &v, Some(own.uid))),
             (
                 "sign-in",
-                nerofs_console::forms::sign_in(&w, &v.server, false, None),
+                nerofs_console::forms::sign_in(&w, &v.server, false, Some("NeroID"), None),
             ),
         ] {
             std::fs::write(dir.join(format!("{name}-{code}.html")), page.into_string())?;

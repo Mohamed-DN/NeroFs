@@ -34,14 +34,26 @@ pub struct Account {
     pub role: Role,
     /// Whose space is theirs.
     pub uid: Option<u32>,
-    /// The stored form of the password.
-    pub password: String,
+    /// The stored form of the password. Without one they come in only through the shared sign-in.
+    pub password: Option<String>,
     /// The secret of the authenticator app.
-    pub app: AppSecret,
+    pub app: Option<AppSecret>,
     /// The last code that counted.
     pub app_step: i64,
     /// Their last sign-in.
     pub last_seen: Option<Time>,
+    /// Who they are at the shared sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Link>,
+}
+
+/// Somebody at a shared sign-in. Both together, and nothing else, say who it is: names and addresses change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    /// Who signs.
+    pub issuer: String,
+    /// Their number there.
+    pub sub: String,
 }
 
 /// An invitation that nobody has used yet.
@@ -75,6 +87,10 @@ pub enum Refusal {
     Taken,
     /// The page would have no owner.
     LastOwner,
+    /// An owner, or somebody who disconnects, needs a password of their own here.
+    NoPassword,
+    /// This person of the shared sign-in, or this account, is connected already.
+    Linked,
     /// Too many.
     Full,
     /// The disk did not take it.
@@ -169,7 +185,7 @@ impl Store {
     pub fn open(dir: &Path) -> io::Result<Self> {
         check_dir(dir)?;
         let all: Everything = read(&dir.join("accounts.json"))?.unwrap_or_default();
-        if all.version > 1 {
+        if all.version > 2 {
             return Err(io::Error::other(
                 "accounts.json was written by a newer version",
             ));
@@ -287,6 +303,21 @@ impl Store {
             invitations: self.all.invitations.clone(),
         };
         f(&mut next)?;
+        // An older version would drop what it does not know, so it must not read this.
+        if next
+            .accounts
+            .iter()
+            .any(|a| a.link.is_some() || a.password.is_none())
+        {
+            next.version = 2;
+        }
+        if next
+            .accounts
+            .iter()
+            .any(|a| a.role == Role::Owner && a.password.is_none())
+        {
+            return Err(Refusal::NoPassword);
+        }
         let owned = |e: &Everything| e.accounts.iter().any(|a| a.role == Role::Owner);
         if owned(&self.all) && !owned(&next) {
             return Err(Refusal::LastOwner);
@@ -419,6 +450,88 @@ impl Store {
         })
     }
 
+    /// The account that is connected with `link`.
+    #[must_use]
+    pub fn linked(&self, link: &Link) -> Option<&Account> {
+        let mut all = self.all.accounts.iter();
+        all.find(|a| a.link.as_ref() == Some(link))
+    }
+
+    /// Connects the account `name` with somebody at the shared sign-in, or disconnects it.
+    ///
+    /// # Errors
+    ///
+    /// `Unknown`, `Linked`, `NoPassword` if nothing would be left to sign in with, `Disk`.
+    pub fn link(&mut self, name: &str, link: Option<Link>, entry: Entry) -> Result<(), Refusal> {
+        if link.as_ref().is_some_and(|l| self.linked(l).is_some()) {
+            return Err(Refusal::Linked);
+        }
+        self.change(entry, |all| {
+            let mut all = all.accounts.iter_mut();
+            let a = all.find(|a| same(&a.name, name)).ok_or(Refusal::Unknown)?;
+            match (&a.link, &link) {
+                (Some(_), Some(_)) => return Err(Refusal::Linked),
+                (None, None) => return Err(Refusal::Unknown),
+                (Some(_), None) if a.password.is_none() => return Err(Refusal::NoPassword),
+                _ => a.link = link,
+            }
+            Ok(())
+        })
+    }
+
+    /// Lets in somebody whom the shared sign-in sent for the first time.
+    ///
+    /// # Errors
+    ///
+    /// `Taken` if the name has an account or an invitation, `Linked`, `Full`, `Disk`.
+    pub fn arrive(
+        &mut self,
+        name: &str,
+        role: Role,
+        link: Link,
+        entry: Entry,
+    ) -> Result<(), Refusal> {
+        let invited = self.open_invitations(entry.at);
+        if self.account(name).is_some() || invited.iter().any(|i| same(&i.name, name)) {
+            return Err(Refusal::Taken);
+        }
+        if self.linked(&link).is_some() {
+            return Err(Refusal::Linked);
+        }
+        let at = entry.at;
+        self.change(entry, |all| {
+            if all.accounts.len() >= MOST {
+                return Err(Refusal::Full);
+            }
+            all.accounts.push(Account {
+                name: name.to_owned(),
+                role,
+                uid: None,
+                password: None,
+                app: None,
+                app_step: 0,
+                last_seen: Some(at),
+                link: Some(link),
+            });
+            Ok(())
+        })
+    }
+
+    /// Notes a sign-in through the shared sign-in.
+    ///
+    /// # Errors
+    ///
+    /// `Unknown`, `Disk`.
+    pub fn seen(&mut self, name: &str, entry: Entry) -> Result<(), Refusal> {
+        let at = entry.at;
+        self.change(entry, |all| {
+            let mut all = all.accounts.iter_mut();
+            let a = all.find(|a| same(&a.name, name)).ok_or(Refusal::Unknown)?;
+            a.last_seen = Some(at);
+            Ok(())
+        })
+    }
+
     /// Gives somebody another role.
     ///
     /// # Errors
@@ -513,10 +626,11 @@ mod tests {
             name: name.into(),
             role,
             uid: None,
-            password: "p".into(),
-            app: AppSecret::new().unwrap(),
+            password: Some("p".into()),
+            app: Some(AppSecret::new().unwrap()),
             app_step: 0,
             last_seen: None,
+            link: None,
         }
     }
 
@@ -557,6 +671,61 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_belongs_to_one_account_and_an_older_version_does_not_read_it() {
+        let d = dir();
+        let mut s = with_owner(d.path());
+        let written = || std::fs::read_to_string(d.path().join("accounts.json")).unwrap();
+        assert!(written().contains("\"version\":1") && !written().contains("link"));
+        let link = |sub: &str| Link {
+            issuer: "i".into(),
+            sub: sub.into(),
+        };
+        s.link("ada", Some(link("1")), entry(2)).unwrap();
+        assert!(written().contains("\"version\":2"));
+        let arrive =
+            |s: &mut Store, name: &str, role, sub| s.arrive(name, role, link(sub), entry(3));
+        assert!(matches!(
+            arrive(&mut s, "Bob", Role::Viewer, "1"),
+            Err(Refusal::Linked)
+        ));
+        assert!(matches!(
+            arrive(&mut s, "ADA", Role::Viewer, "2"),
+            Err(Refusal::Taken)
+        ));
+        assert!(matches!(
+            arrive(&mut s, "Bob", Role::Owner, "2"),
+            Err(Refusal::NoPassword)
+        ));
+        s.invite(invitation("Eva", Role::Viewer), entry(3)).unwrap();
+        assert!(matches!(
+            arrive(&mut s, "eva", Role::Viewer, "2"),
+            Err(Refusal::Taken)
+        ));
+        arrive(&mut s, "Bob", Role::Viewer, "2").unwrap();
+        // Nobody without a password of their own is an owner, and nobody loses the only way in.
+        let owner = s.set_role("Bob", Role::Owner, None, entry(4));
+        assert!(matches!(owner, Err(Refusal::NoPassword)));
+        assert!(matches!(
+            s.link("Bob", None, entry(4)),
+            Err(Refusal::NoPassword)
+        ));
+        assert!(matches!(
+            s.link("Ada", Some(link("3")), entry(4)),
+            Err(Refusal::Linked)
+        ));
+        assert!(matches!(
+            s.link("Ada", Some(link("2")), entry(4)),
+            Err(Refusal::Linked)
+        ));
+        let s2 = Store::open(d.path()).unwrap();
+        assert_eq!(s2.linked(&link("2")).unwrap().name, "Bob");
+        s.link("Ada", None, entry(5)).unwrap();
+        assert!(s.linked(&link("1")).is_none());
+        s.remove("Bob", entry(6)).unwrap();
+        assert!(written().contains("\"version\":1"));
+    }
+
+    #[test]
     fn the_command_on_the_server_lets_a_locked_out_owner_in_again() {
         let d = dir();
         let mut s = with_owner(d.path());
@@ -567,12 +736,12 @@ mod tests {
         leave_invitation(d.path(), &again).unwrap();
         let i = s.invitation("again", 5).unwrap();
         let new = Account {
-            password: "new".into(),
+            password: Some("new".into()),
             ..account("Ada", Role::Owner)
         };
         s.join(&i, new, entry(5)).unwrap();
         assert_eq!(s.accounts().len(), 1);
-        assert_eq!(s.account("ADA").unwrap().password, "new");
+        assert_eq!(s.account("ADA").unwrap().password.as_deref(), Some("new"));
     }
 
     #[test]

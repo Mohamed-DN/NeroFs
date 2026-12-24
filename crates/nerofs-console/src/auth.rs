@@ -11,12 +11,13 @@ use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::model::{self, Entry, Event, Role, Time, Way};
+use crate::model::{self, Entry, Event, Reason, Role, Time, Way};
+use crate::oidc::Claims;
 use crate::secret::{self, AppSecret, MAX_PASSWORD, MIN_PASSWORD, fingerprint};
-use crate::store::{Account, Invitation, Refusal, Store};
+use crate::store::{Account, Invitation, Link, Refusal, Store};
 
 /// A session without a request ends after this time.
 const IDLE: Duration = Duration::from_secs(3600);
@@ -62,6 +63,20 @@ pub enum Denied {
     Busy,
     /// Somebody who knows the password guessed too many codes: from the internet this account is closed.
     OnlyHome,
+    /// Password and code are right, but this account is connected and comes in through the shared sign-in.
+    OnlyShared,
+    /// The shared sign-in sent somebody without a role here.
+    NoRole,
+    /// The name of somebody from the shared sign-in belongs to an account that is not connected.
+    NameTaken,
+    /// The shared sign-in signs with a key that no owner accepted.
+    NewKey,
+    /// This session came through the shared sign-in, and here one with a password is needed.
+    OnlyLocal,
+    /// What came back from the shared sign-in does not belong to this browser and this attempt.
+    NotValid,
+    /// The shared sign-in does not answer, or not to us.
+    Away,
     /// Their role does not allow it.
     NotAllowed,
     /// The invitation does not exist, was used, or is too old.
@@ -97,6 +112,41 @@ pub struct Who {
     pub role: Role,
     /// Whose space is theirs.
     pub uid: Option<u32>,
+    /// Whether this session came through the shared sign-in.
+    pub shared: bool,
+    /// Whether the account is connected with it.
+    pub linked: bool,
+    /// Whether the account has a password here.
+    pub password: bool,
+}
+
+/// What keeps a session of the shared sign-in going. It has to ask there again and again.
+pub struct Stay {
+    /// Who it is there.
+    pub link: Link,
+    /// It comes back in each answer.
+    pub nonce: String,
+    /// Whoever holds this is the only one who asks: a token that is used twice ends the session there.
+    pub turn: Arc<tokio::sync::Mutex<Held>>,
+}
+
+/// The token for the next question.
+pub struct Held {
+    /// Works once. Only in memory, never in a log.
+    pub refresh: String,
+    /// The last answer that let them stay.
+    pub good: Instant,
+    /// The last question.
+    pub tried: Instant,
+}
+
+/// What becomes of somebody whom the shared sign-in sent.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Arrived {
+    /// They are in, under this name.
+    In(String),
+    /// This account is an owner's. The shared sign-in alone does not open it: the code of the app has to follow.
+    Code(String),
 }
 
 /// Somebody who just signed in.
@@ -147,6 +197,8 @@ struct Session {
     name: String,
     /// It works only at the door where it began, so that what is stolen outside is worth nothing at home.
     public: bool,
+    /// `None` after a password here.
+    stay: Option<Arc<Stay>>,
     began: Instant,
     seen: Instant,
 }
@@ -185,6 +237,8 @@ pub struct Door {
     waiting_outside: AtomicUsize,
     /// Whether nobody has ever come in.
     new: AtomicBool,
+    /// Whether connected people, except owners, have to use the shared sign-in.
+    only_shared: Mutex<Option<String>>,
     /// Checked when there is no such account, so that a wrong name takes as long as a wrong password.
     nobody: String,
 }
@@ -267,6 +321,7 @@ impl Door {
             hashing: Mutex::new(()),
             waiting: AtomicUsize::new(0),
             waiting_outside: AtomicUsize::new(0),
+            only_shared: Mutex::new(None),
             nobody: secret::hash_password(&secret::token().map_err(failed)?).map_err(failed)?,
         })
     }
@@ -328,7 +383,7 @@ impl Door {
     ///
     /// # Errors
     ///
-    /// `Wrong` for any mistake, `Wait`, `Busy`, `OnlyHome`, `Failed`.
+    /// `Wrong` for any mistake, `Wait`, `Busy`, `OnlyHome`, `OnlyShared`, `Failed`.
     pub fn sign_in(
         &self,
         name: &str,
@@ -337,13 +392,37 @@ impl Door {
         m: &Moment,
     ) -> Result<Came, Denied> {
         let attempt = self.try_from(m)?;
-        let came = self.check(name, password, code, m, &attempt);
-        if !matches!(came, Err(Denied::Wrong | Denied::OnlyHome)) {
+        let event = Event::SignedIn(Way::PasswordAndCode);
+        let right = self.check(name, password, code, m, &attempt, event);
+        if !matches!(right, Err(Denied::Wrong | Denied::OnlyHome)) {
             attempt.does_not_count();
         }
-        came
+        let (name, mut inside) = right?;
+        let token = secret::token()?;
+        let wrong = inside.wrong_codes.remove(&name);
+        inside.begin(&name, &token, None, m);
+        Ok(Came {
+            token,
+            known: wrong.is_some_and(|n| n >= WORTH_TELLING),
+        })
     }
 
+    /// Asks somebody who is signed in for password and code once more.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sign_in`].
+    pub fn prove(&self, by: &Who, password: &str, code: &str, m: &Moment) -> Result<(), Denied> {
+        let attempt = self.try_from(m)?;
+        let right = self.check(&by.name, password, code, m, &attempt, Event::Proved);
+        if !matches!(right, Err(Denied::Wrong | Denied::OnlyHome)) {
+            attempt.does_not_count();
+        }
+        right.map(drop)
+    }
+
+    /// The name of the account whose password and code these are. Still locked, so that nothing about it changes
+    /// before the session begins.
     fn check(
         &self,
         name: &str,
@@ -351,16 +430,18 @@ impl Door {
         code: &str,
         m: &Moment,
         attempt: &Try<'_>,
-    ) -> Result<Came, Denied> {
+        event: Event,
+    ) -> Result<(String, MutexGuard<'_, Inside>), Denied> {
         let account = lock(&self.inside).store.account(name).cloned();
         let stored = account
             .as_ref()
-            .map_or(self.nobody.as_str(), |a| a.password.as_str());
+            .and_then(|a| a.password.as_deref())
+            .unwrap_or(&self.nobody);
         let fits = password.len() <= MAX_PASSWORD
             && self.hashed(m.public, || secret::password_fits(password, stored))?;
         let step = account
             .as_ref()
-            .and_then(|a| a.app.accepts(code, m.now, a.app_step));
+            .and_then(|a| a.app.as_ref()?.accepts(code, m.now, a.app_step));
         if let (Some(a), true) = (&account, fits) {
             lock(&self.inside).password_was_right(&a.name, step.is_some(), attempt, m)?;
         }
@@ -376,30 +457,247 @@ impl Door {
             }
             return Err(Denied::Wrong);
         };
-        let token = secret::token()?;
         let mut inside = lock(&self.inside);
         // The account may have changed while the password was checked.
-        if inside
-            .store
-            .account(name)
-            .is_none_or(|now| now.password != account.password)
-        {
-            return Err(Denied::Wrong);
+        let now = inside.store.account(name);
+        let now = now.filter(|now| now.password == account.password);
+        let now = now.ok_or(Denied::Wrong)?;
+        if event != Event::Proved && self.has_to_share(now) {
+            return Err(Denied::OnlyShared);
         }
-        match inside.store.signed_in(
-            &account.name,
-            step,
-            m.entry(&account.name, Event::SignedIn(Way::PasswordAndCode)),
-        ) {
+        let entry = m.entry(&account.name, event);
+        match inside.store.signed_in(&account.name, step, entry) {
             Err(Refusal::Unknown) => return Err(Denied::Wrong),
             other => other?,
         }
-        let wrong = inside.wrong_codes.remove(&account.name);
-        inside.begin(&account.name, &token, m);
-        Ok(Came {
-            token,
-            known: wrong.is_some_and(|n| n >= WORTH_TELLING),
-        })
+        Ok((account.name.clone(), inside))
+    }
+
+    /// Otherwise somebody who was blocked at the shared sign-in would still come in here.
+    fn has_to_share(&self, a: &Account) -> bool {
+        let issuer = a.link.as_ref().map(|l| &l.issuer);
+        a.role != Role::Owner && issuer.is_some() && lock(&self.only_shared).as_ref() == issuer
+    }
+
+    /// Says which shared sign-in is on, if any, and whether the people connected with it may still use their
+    /// password. Sessions that would no longer begin like this end.
+    pub fn sharing(&self, issuer: Option<&str>, passwords: bool) {
+        *lock(&self.only_shared) = issuer.filter(|_| !passwords).map(str::to_owned);
+        let mut inside = lock(&self.inside);
+        let Inside {
+            store, sessions, ..
+        } = &mut *inside;
+        sessions.retain(|_, s| match (&s.stay, store.account(&s.name)) {
+            (_, None) => false,
+            (Some(stay), Some(_)) => issuer == Some(stay.link.issuer.as_str()),
+            (None, Some(a)) => !self.has_to_share(a),
+        });
+    }
+
+    /// Notes that an owner turned the shared sign-in on or off. Only somebody who came in with a password here
+    /// may: otherwise the shared sign-in could decide about itself.
+    ///
+    /// # Errors
+    ///
+    /// `NotAllowed`, `OnlyLocal`, `Refused`.
+    pub fn turned(&self, by: &Who, on: bool, m: &Moment) -> Result<(), Denied> {
+        let mut inside = lock(&self.inside);
+        inside.owner(by)?;
+        if by.shared {
+            return Err(Denied::OnlyLocal);
+        }
+        let what = if on {
+            Event::SharedOn
+        } else {
+            Event::SharedOff
+        };
+        Ok(inside
+            .store
+            .note(m.entry(&by.name, what))
+            .map_err(Refusal::Disk)?)
+    }
+
+    /// Decides about somebody whom the shared sign-in sent.
+    ///
+    /// # Errors
+    ///
+    /// `NoRole`, `NameTaken`, `Refused`.
+    pub fn arrive(&self, claims: &Claims, issuer: &str, m: &Moment) -> Result<Arrived, Denied> {
+        let link = Link {
+            issuer: issuer.to_owned(),
+            sub: claims.sub.clone(),
+        };
+        let mut inside = lock(&self.inside);
+        let account = inside.store.linked(&link).cloned();
+        let theirs = Some(claims.name.as_str()).filter(|n| good_name(n));
+        let name = account.as_ref().map(|a| a.name.as_str()).or(theirs);
+        let Some(role) = claims.role else {
+            inside.not_welcome(name.unwrap_or_default(), Reason::NoRole, m)?;
+            return Err(Denied::NoRole);
+        };
+        let Some(account) = account else {
+            // Never connected by the name: whoever gives themselves this name there would get the account.
+            let name = theirs.ok_or(Denied::NameTaken)?;
+            let entry = m.entry(name, Event::Arrived(role));
+            return match inside.store.arrive(name, role, link, entry) {
+                Ok(()) => Ok(Arrived::In(name.to_owned())),
+                Err(Refusal::Taken) => {
+                    inside.not_welcome(name, Reason::NameTaken, m)?;
+                    Err(Denied::NameTaken)
+                }
+                Err(e) => Err(e.into()),
+            };
+        };
+        if account.role == Role::Owner {
+            return Ok(Arrived::Code(account.name));
+        }
+        inside.given(&account.name, role, m)?;
+        let entry = m.entry(&account.name, Event::SignedIn(Way::Shared));
+        inside.store.seen(&account.name, entry)?;
+        Ok(Arrived::In(account.name))
+    }
+
+    /// Notes that what the shared sign-in signed was refused.
+    pub fn refused(&self, reason: Reason, m: &Moment) {
+        if let Err(e) = lock(&self.inside).not_welcome("", reason, m) {
+            tracing::error!("the log cannot be written: {e:?}");
+        }
+    }
+
+    /// The code of the app for an owner whom the shared sign-in sent.
+    ///
+    /// # Errors
+    ///
+    /// `Wrong`, `Wait`, `Refused`.
+    pub fn owner_code(&self, link: &Link, code: &str, m: &Moment) -> Result<String, Denied> {
+        let attempt = self.try_from(m)?;
+        let mut inside = lock(&self.inside);
+        let account = inside.store.linked(link).cloned().ok_or(Denied::NotValid)?;
+        let step = account.app.as_ref();
+        let step = step.and_then(|a| a.accepts(code, m.now, account.app_step));
+        let Some(step) = step else {
+            let entry = m.entry(&account.name, Event::Failed(attempt.mistakes()));
+            inside.store.note(entry).map_err(Refusal::Disk)?;
+            return Err(Denied::Wrong);
+        };
+        let entry = m.entry(&account.name, Event::SignedIn(Way::Shared));
+        inside.store.signed_in(&account.name, step, entry)?;
+        drop(inside);
+        attempt.does_not_count();
+        Ok(account.name)
+    }
+
+    /// Begins a session that lasts as long as the shared sign-in agrees: the token for their cookie.
+    ///
+    /// # Errors
+    ///
+    /// `NotValid` if the account changed meanwhile, `Failed`.
+    pub fn begin_shared(&self, name: &str, stay: Stay, m: &Moment) -> Result<String, Denied> {
+        let token = secret::token()?;
+        let mut inside = lock(&self.inside);
+        let account = inside.store.account(name);
+        if account.is_none_or(|a| a.link.as_ref() != Some(&stay.link)) {
+            return Err(Denied::NotValid);
+        }
+        inside.begin(name, &token, Some(Arc::new(stay)), m);
+        Ok(token)
+    }
+
+    /// What keeps this session going, if it came through the shared sign-in.
+    #[must_use]
+    pub fn stay(&self, token: &str, m: &Moment) -> Option<Arc<Stay>> {
+        let inside = lock(&self.inside);
+        let session = inside.sessions.get(&fingerprint(token.as_bytes()))?;
+        let lives = session.public == m.public && session.lives(m.tick);
+        session.stay.clone().filter(|_| lives)
+    }
+
+    /// Applies what the shared sign-in says about somebody who stays.
+    ///
+    /// # Errors
+    ///
+    /// `Refused`.
+    pub fn stays(&self, link: &Link, role: Role, m: &Moment) -> Result<(), Denied> {
+        let mut inside = lock(&self.inside);
+        let Some(account) = inside.store.linked(link).cloned() else {
+            return Ok(());
+        };
+        if account.role != Role::Owner {
+            inside.given(&account.name, role, m)?;
+        }
+        Ok(())
+    }
+
+    /// Ends a session because the shared sign-in no longer agrees. The account stays as it is.
+    pub fn shared_ended(&self, token: &str, m: &Moment) {
+        let mut inside = lock(&self.inside);
+        if let Some(s) = inside.sessions.remove(&fingerprint(token.as_bytes())) {
+            let entry = m.entry(&s.name, Event::SharedEnded);
+            if let Err(e) = inside.store.note(entry) {
+                tracing::error!("the log cannot be written: {e}");
+            }
+        }
+    }
+
+    /// Connects the account of the session `token` with somebody at the shared sign-in. `true` if from now on
+    /// they come in only there: then their sessions here ended.
+    ///
+    /// # Errors
+    ///
+    /// `NotValid` if the session is over or is not one with a password, `NoRole`, `Refused`.
+    pub fn connect(
+        &self,
+        token: &str,
+        claims: &Claims,
+        issuer: &str,
+        m: &Moment,
+    ) -> Result<bool, Denied> {
+        let mut inside = lock(&self.inside);
+        let session = inside.sessions.get(&fingerprint(token.as_bytes()));
+        let session = session.filter(|s| s.lives(m.tick) && s.stay.is_none() && !s.public);
+        let name = session.ok_or(Denied::NotValid)?.name.clone();
+        if claims.role.is_none() {
+            inside.not_welcome(&name, Reason::NoRole, m)?;
+            return Err(Denied::NoRole);
+        }
+        let link = Link {
+            issuer: issuer.to_owned(),
+            sub: claims.sub.clone(),
+        };
+        inside
+            .store
+            .link(&name, Some(link), m.entry(&name, Event::Connected))?;
+        let ended = inside
+            .store
+            .account(&name)
+            .is_some_and(|a| self.has_to_share(a));
+        if ended {
+            inside.end(&name);
+        }
+        Ok(ended)
+    }
+
+    /// The name of the account that is connected with `link`.
+    #[must_use]
+    pub fn name_of(&self, link: &Link) -> Option<String> {
+        let inside = lock(&self.inside);
+        inside.store.linked(link).map(|a| a.name.clone())
+    }
+
+    /// Takes the connection back. Their sessions from there end.
+    ///
+    /// # Errors
+    ///
+    /// `Refused(NoPassword)` if there is no other way in.
+    pub fn disconnect(&self, by: &Who, m: &Moment) -> Result<(), Denied> {
+        let mut inside = lock(&self.inside);
+        inside
+            .store
+            .link(&by.name, None, m.entry(&by.name, Event::Disconnected))?;
+        inside
+            .sessions
+            .retain(|_, s| s.name != by.name || s.stay.is_none());
+        Ok(())
     }
 
     /// Who has this token. `active` is false for a request that the page makes by itself: that does not
@@ -414,12 +712,21 @@ impl Door {
         if active {
             session.seen = m.tick;
         }
-        let name = session.name.clone();
+        let (name, stay) = (session.name.clone(), session.stay.clone());
         let a = inside.store.account(&name)?;
+        if stay
+            .as_ref()
+            .is_some_and(|s| a.link.as_ref() != Some(&s.link))
+        {
+            return None;
+        }
         Some(Who {
             name: a.name.clone(),
             role: a.role,
             uid: a.uid,
+            shared: stay.is_some(),
+            linked: a.link.is_some(),
+            password: a.password.is_some(),
         })
     }
 
@@ -576,10 +883,11 @@ impl Door {
             name: invitation.name.clone(),
             role: invitation.role,
             uid: invitation.uid,
-            password: hash,
-            app,
+            password: Some(hash),
+            app: Some(app),
             app_step: step,
             last_seen: Some(m.now),
+            link: None,
         };
         let mut inside = lock(&self.inside);
         inside.store.join(
@@ -592,7 +900,7 @@ impl Door {
         // Whoever was signed in under this name before is not the one who has the new password.
         inside.end(&invitation.name);
         inside.wrong_codes.remove(&invitation.name);
-        inside.begin(&invitation.name, &token, m);
+        inside.begin(&invitation.name, &token, None, m);
         Ok(token)
     }
 
@@ -610,7 +918,14 @@ impl Door {
             name: a.name.clone(),
             role: a.role,
             uid: a.uid,
-            ways: vec![Way::PasswordAndCode],
+            ways: [
+                a.password.is_some().then_some(Way::PasswordAndCode),
+                a.link.is_some().then_some(Way::Shared),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|w| *w != Way::PasswordAndCode || !self.has_to_share(a))
+            .collect(),
             last_seen: a.last_seen,
             sessions: sessions(&a.name),
         });
@@ -715,7 +1030,28 @@ impl Inside {
         noted.1 <= MAX_NOTED
     }
 
-    fn begin(&mut self, name: &str, token: &str, m: &Moment) {
+    /// Notes somebody whom the shared sign-in sent and who did not come in.
+    fn not_welcome(&mut self, name: &str, reason: Reason, m: &Moment) -> Result<(), Denied> {
+        let entry = m.entry(name, Event::NotWelcome(reason));
+        if self.takes_note(m.tick) {
+            self.store.note(entry).map_err(Refusal::Disk)?;
+        } else {
+            tracing::warn!("not welcome: \"{name}\", {reason:?}, from {}", entry.from);
+        }
+        Ok(())
+    }
+
+    /// The role that the shared sign-in gives. The number of the user stays: that one is given only here.
+    fn given(&mut self, name: &str, role: Role, m: &Moment) -> Result<(), Denied> {
+        let Some(a) = self.store.account(name).filter(|a| a.role != role) else {
+            return Ok(());
+        };
+        let uid = a.uid;
+        let entry = m.entry(name, Event::RoleGiven(role));
+        Ok(self.store.set_role(name, role, uid, entry)?)
+    }
+
+    fn begin(&mut self, name: &str, token: &str, stay: Option<Arc<Stay>>, m: &Moment) {
         self.sessions.retain(|_, s| s.lives(m.tick));
         let mut theirs: Vec<_> = self
             .sessions
@@ -733,6 +1069,7 @@ impl Inside {
             Session {
                 name: name.to_owned(),
                 public: m.public,
+                stay,
                 began: m.tick,
                 seen: m.tick,
             },
@@ -788,7 +1125,8 @@ mod tests {
                 .account(name)
                 .unwrap()
                 .app
-                .clone();
+                .clone()
+                .unwrap();
             digits(&app, m.now)
         }
 
@@ -997,7 +1335,10 @@ mod tests {
             Who {
                 name: "Bob".into(),
                 role: Role::Person,
-                uid: Some(1001)
+                uid: Some(1001),
+                shared: false,
+                linked: false,
+                password: true,
             }
         );
         h.door.remove(&ada, "Bob", &m).unwrap();
