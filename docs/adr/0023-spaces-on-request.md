@@ -33,13 +33,16 @@ to one user, so neither limits nor rights per person work through it.
   checks every order against it, whoever sends it. When the shared login is in use, NeroNet reads the same right from a group there; nothing changes in NeroFS.
 - **NeroFS fetches its orders.** A small program beside it asks NeroNet over HTTPS. No door is opened on the file server, and NeroNet holds
   no credential for it. One file server or many, NeroFS or another kind of service: each has a program like this with a token of its own.
-- That program reaches NeroFS through **a socket that can only list, make, close and open spaces and set their limits**. It cannot name a path, read a file
+- That program reaches NeroFS through **a socket that can only list, make and close spaces and set their limits**. It cannot name a path, read a file
   or delete anything.
+- **Over the network a password is made once, for a new and empty space.** A new password for a space that had one, and opening a closed space, are done on
+  the file server only.
 - **Closing a space ends the access and keeps the files.** Only root deletes, by hand.
 
 ## Consequences
-- Whoever takes over NeroNet can make spaces up to the ceiling, close them, and get a new password for one, which opens the files in it. So a new
-  password ends the old one, is told to the person, and can be switched off on the file server. Other shares stay out of reach.
+- Whoever takes over NeroNet can make spaces up to the ceiling and close them, which is a nuisance and loses nothing. It cannot get into a space that is
+  in use. What it can see are the first passwords that pass through it while it is taken over.
+- A person who forgot the password needs the owner, until there is a way to prove who they are to the file server itself.
 - Everybody's spaces share one journal, one state and one snapshot schedule. Bringing back a whole dataset would take everybody back; files
   have to be brought back one by one.
 - A taken-over Samba can read all spaces, as it can read the whole share today.

@@ -14,7 +14,7 @@ person ── asks ──> NeroNet: who may, yes or no, the record
               nerofs-spaces (own user, no rights on files)
                 │                                 │
      spaces socket of NeroFS             socket of the SMB bridge
-   make, close, open, limit, list      account, password, share
+   make, close, limit, list      account, first password, share
 ```
 
 ## 2. The space in NeroFS
@@ -46,7 +46,8 @@ name that dataset. Inside it, made by the server:
 | `GET /v1/spaces` | yes | yes |
 | `POST /v1/spaces` `{"name","size"}` | yes | yes |
 | `PATCH /v1/spaces/{name}` `{"size"}` | yes | yes |
-| `POST /v1/spaces/{name}/close` and `/open` | yes | yes |
+| `POST /v1/spaces/{name}/close` | yes | yes |
+| `POST /v1/spaces/{name}/open` | yes | refused |
 | Everything else | as before | refused |
 
 `nerofs space list|create|limit|close|open` is the same for root. Making the same space again answers with the one that is there, so an order that is sent twice does no harm.
@@ -55,9 +56,10 @@ Every change writes the two audit lines of ADR-0020. `[spaces] socket` is off un
 ## 4. The SMB bridge
 
 - One mount for each space (`space-anna`), one share `[anna]`, one account `anna` that is let into this share only. The shared folder `NeroFS` and its users stay as they are.
-- Root's part is one program behind a socket, for the group `nerofs-spaces`. It takes four words: `sync`, `password NAME`, `lock NAME`, `status`. Which spaces exist it asks NeroFS, not the caller. It touches only
+- Root's part is one program behind a socket, for the group `nerofs-spaces`. It takes three words: `sync`, `first-password NAME`, `status`. Which spaces exist it asks NeroFS, not the caller. It touches only
   accounts that it made itself for a space.
-- A new space does not restart Samba, so nobody's copy is cut off. `lock` and closing end the sessions of that one person.
+- `first-password` works once for each space, and only while its folder is empty. Later ones are made by root: `nerofs-smb-bridge add-user` for the shared folder, and the same kind of command for a space.
+- A new space does not restart Samba, so nobody's copy is cut off. Closing ends the sessions of that one person.
 - Deleted files stay for the time of the bridge, inside the space and its limit; when less than a tenth of the space is free, they go earlier.
 
 ## 5. NeroNet
@@ -66,8 +68,8 @@ Every change writes the two audit lines of ADR-0020. `[spaces] socket` is off un
 - **The right** `spaces.create` belongs to administrators, or is given to a person or group **with a number of spaces and a total size**. Within it the order goes out at once; beyond it, or without the
   right, it waits for a yes. The person who asks cannot say yes unless they are an administrator.
 - **Only signed-in members of the organization** can ask. There is no page for strangers and no link that creates one. Each has at most 3 open requests, 10 a day.
-- **Orders** are fetched by the provider (`make`, `limit`, `close`, `open`, `password`), done once each by their id, and answered with done or a reason in plain words.
-- **The password** is made on the file server when the person presses *Show my password*, passes through NeroNet's memory once, and is stored and logged nowhere. Pressing again makes a new one and ends the old one.
+- **Orders** are fetched by the provider (`make`, `limit`, `close`, `first-password`), done once each by their id, and answered with done or a reason in plain words.
+- **The first password** is made on the file server when the person presses *Show my password*, passes through NeroNet's memory once, and is stored and logged nowhere. It is shown once. A lost one is replaced by the owner on the file server.
 - When somebody leaves the organization, their spaces are closed. Every request, answer, order and result is in NeroNet's record.
 - The page of the space: name, room used, `smb://HOST/anna` with a copy button, and the steps for iPhone, Windows and Mac.
 
@@ -76,7 +78,7 @@ Every change writes the two audit lines of ADR-0020. `[spaces] socket` is off un
 | Danger | Answer |
 |---|---|
 | A stranger asks | Only signed-in members can |
-| NeroNet is taken over | Ceiling on the file server; no delete, no read, no path in any order; other shares out of reach. It can get a password for a space (ADR-0023) |
+| NeroNet is taken over | Ceiling on the file server; no delete, no read, no path, no password for a space that is in use, no opening of a closed one. It sees first passwords that pass while it lasts |
 | The token is stolen | It fetches orders for one provider only. It cannot make one, approve one or list people; it is revoked on the page |
 | `nerofs-spaces` is taken over | No capability, no files. The same as above |
 | A name leads somewhere else | One checked alphabet, no slash or dot; the server builds every path itself |
