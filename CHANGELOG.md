@@ -628,5 +628,7 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-24 — Spaces in the SMB bridge (`packaging/smb-bridge`), Experimental: each space is a share of its own, with an account that opens nothing else, made
   without a restart. `nerofs-smb-bridge space-password` and `replace-space-passwords` give passwords; a program in the group `nerofs-spaces` gets the first one of a new, empty space
   and no other. New keys `shown_uid` and `shown_gid` in `[spaces]`: whom the clients of a space are told as its owner.
+- 2026-12-24 — `nerofs-spaces` (`packaging/spaces`), Experimental: brings the orders for spaces from NeroNet, does them and tells the result. It asks; nobody connects to the file
+  server. It touches only spaces that it made. Tested against stand-ins, not yet with NeroNet itself.
 - 2026-12-24 — `nerofs alerts neronet` right after a start of the server waits for the setting to be read, 3 seconds at most, instead of
   reporting a problem (exit status 4) that was none.

@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+"""Brings the orders for spaces from NeroNet to NeroFS and the SMB bridge (docs/OPERATIONS.md, section 5.12).
+
+It asks NeroNet for what waits, does it, and tells the result: NeroNet never connects to this machine. It runs without
+rights of its own, in the group nerofs-spaces: it can make a space, change its limit, close it, and pass on the first
+password of an empty one. It cannot read a file, delete anything, or open a closed space.
+
+  nerofs-spaces connect ADDRESS   root: asks for the token that NeroNet showed, and starts the service
+  nerofs-spaces disconnect        root: stops it and forgets the token; the spaces stay
+  nerofs-spaces run               the service
+"""
+import getpass
+import http.client
+import ipaddress
+import json
+import os
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.parse
+
+SETTINGS = "/etc/nerofs-spaces"
+ADDRESS = SETTINGS + "/address"
+TOKEN = SETTINGS + "/token"
+SERVER_CONF = "/etc/nerofs/nerofs.toml"
+SERVICE = "nerofs-spaces.service"
+# Where the packaged directory for it is; [spaces] socket must say the same.
+SERVER_SOCKET = os.environ.get("NEROFS_SPACES_SOCKET", "/run/nerofs-spaces/spaces.sock")
+BRIDGE_SOCKET = os.environ.get("NEROFS_BRIDGE_SOCKET", "/run/nerosmb-spaces.sock")
+API = "/api/spaces/provider"
+GIB = 1024 ** 3
+MOST_BYTES = 1024 * 1024
+WAIT = 3
+REPORT_EVERY = 60
+# NeroNet gives an order at most a day. A finished one that comes back later is still known.
+KEEP_FINISHED = 90 * 86400
+TOKEN_FORM = re.compile(r"nfs_[A-Za-z0-9_-]{43}")
+ORDER_FORM = re.compile(r"[A-Za-z0-9_-]{1,64}")
+NAME_FORM = re.compile(r"[a-z][a-z0-9-]{0,18}[a-z0-9]")
+CODE_FORM = re.compile(r"[a-z_]{1,32}")
+
+
+class Refused(Exception):
+    """NeroFS or the bridge said no. The text is a code."""
+
+
+def log(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def code(value):
+    return value if isinstance(value, str) and CODE_FORM.fullmatch(value) else "failed"
+
+
+# --- this machine ------------------------------------------------------------------------------
+
+def nerofs(method, path, body=None):
+    """One request to the socket for spaces. A refusal is Refused; no answer is an OSError or HTTPException."""
+    connection = http.client.HTTPConnection("localhost")
+    connection.sock = socket.socket(socket.AF_UNIX)
+    connection.sock.settimeout(60)
+    try:
+        connection.sock.connect(SERVER_SOCKET)
+        data = None if body is None else json.dumps(body)
+        connection.request(method, "/v1/spaces" + path, data, {"Content-Type": "application/json"} if data else {})
+        reply = connection.getresponse()
+        answer = json.loads(reply.read(4 * MOST_BYTES))
+    finally:
+        connection.close()
+    if reply.status >= 500:
+        raise OSError(f"NeroFS answers {reply.status}")
+    if reply.status >= 300:
+        raise Refused(code(answer.get("error", {}).get("code")))
+    return answer
+
+
+def bridge(request):
+    """One request to the SMB bridge, which can take a while when it makes accounts and mounts."""
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(300)
+        connection.connect(BRIDGE_SOCKET)
+        connection.sendall(json.dumps(request).encode() + b"\n")
+        answer = b""
+        while len(answer) < 4 * MOST_BYTES and (piece := connection.recv(65536)):
+            answer += piece
+    reply = json.loads(answer)
+    if reply.get("ok") is not True:
+        raise Refused(code(reply.get("reason")))
+    return reply
+
+
+# --- NeroNet -----------------------------------------------------------------------------------
+
+def parse_address(text):
+    """(host, port, whether with TLS). Without TLS only to this machine itself, for tests and a proxy beside it."""
+    url = urllib.parse.urlsplit(text)
+    if url.scheme not in ("https", "http") or not url.hostname or url.path not in ("", "/") or url.query \
+            or url.fragment or url.username or url.password:
+        raise ValueError("the address looks like https://neronet.example.org")
+    if url.scheme == "http":
+        try:
+            here = ipaddress.ip_address(url.hostname).is_loopback
+        except ValueError:
+            here = False
+        if not here:
+            raise ValueError("the address must begin with https://")
+    return url.hostname, url.port or (443 if url.scheme == "https" else 80), url.scheme == "https"
+
+
+class NeroNet:
+    def __init__(self, address, token):
+        self.host, self.port, self.tls = parse_address(address)
+        if not TOKEN_FORM.fullmatch(token):
+            raise ValueError("this is not a token for a file server")
+        self.token = token
+
+    def request(self, method, path, body=None):
+        """The answer, or None if it is empty. Redirects are not followed: the token is for this address only."""
+        if self.tls:
+            connection = http.client.HTTPSConnection(self.host, self.port, timeout=20,
+                                                     context=ssl.create_default_context())
+        else:
+            connection = http.client.HTTPConnection(self.host, self.port, timeout=20)
+        try:
+            headers = {"Authorization": f"Bearer {self.token}", "Accept": "application/json"}
+            data = None
+            if body is not None:
+                data = json.dumps(body)
+                headers["Content-Type"] = "application/json"
+            connection.request(method, API + path, data, headers)
+            reply = connection.getresponse()
+            answer = reply.read(MOST_BYTES + 1)
+        finally:
+            connection.close()
+        if len(answer) > MOST_BYTES:
+            raise OSError("NeroNet's answer is too long")
+        if reply.status == 401:
+            raise PermissionError("NeroNet does not know this token; make a new one there and connect again")
+        if reply.status not in (200, 204):
+            raise OSError(f"NeroNet answers {reply.status}")
+        return json.loads(answer) if answer else None
+
+
+# --- what was done -----------------------------------------------------------------------------
+
+class Record:
+    """Which orders were begun and finished, and which spaces were made by one. On the disk before anything else goes on.
+
+    A restored NeroNet can give an old order again: it gets its old answer, and nothing happens twice.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.orders, self.spaces = {}, {}
+        if os.path.exists(path):
+            with open(path) as f:
+                saved = json.load(f)
+            self.orders, self.spaces = saved["orders"], saved["spaces"]
+
+    def save(self):
+        oldest = time.time() - KEEP_FINISHED
+        self.orders = {key: o for key, o in self.orders.items() if o["time"] > oldest}
+        new = self.path + ".new"
+        with open(new, "w") as f:
+            json.dump({"orders": self.orders, "spaces": self.spaces}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.rename(new, self.path)
+        folder = os.open(os.path.dirname(self.path), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+
+    def begin(self, order):
+        """False if this order was begun before."""
+        if order in self.orders:
+            return False
+        self.orders[order] = {"time": time.time(), "answer": None}
+        self.save()
+        return True
+
+    def finish(self, order, answer):
+        self.orders[order]["answer"] = answer
+        self.save()
+
+    def owns(self, name, number):
+        return self.spaces.get(str(number)) == name
+
+
+# --- the orders --------------------------------------------------------------------------------
+
+def tell_bridge(number=None):
+    """Lets the bridge look at the list now. It looks once a minute by itself, so a failure here is only slower."""
+    try:
+        spaces = bridge({"word": "sync"})["spaces"]
+    except (Refused, OSError, ValueError, KeyError) as error:
+        log(f"the SMB bridge did not look at the spaces: {error}")
+        return None
+    return next((s.get("reason") for s in spaces if s.get("id") == number), None)
+
+
+def make(record, order, new):
+    name, size = order["name"], order["size_gib"]
+    answer = nerofs("POST", "", {"name": name, "space_limit": size * GIB})
+    number = answer["space"]["id"]
+    # It was there already. That is this order's own work only if a run of it was cut short, never somebody else's.
+    if not answer["changed"] and (new or record.spaces.get(str(number), name) != name):
+        raise Refused("name_taken")
+    record.spaces[str(number)] = name
+    record.save()
+    if tell_bridge(number) == "name_taken":
+        # Something else on this machine has the name, so nobody could ever open the space.
+        nerofs("POST", f"/{name}/close", {"id": number})
+        raise Refused("name_taken")
+    log(f"made the space {name} ({number}) with {size} GiB")
+    return {"done": True, "number": number}
+
+
+def limit(record, order, new):
+    nerofs("PATCH", f"/{order['name']}", {"id": order["number"], "space_limit": order["size_gib"] * GIB})
+    log(f"the space {order['name']} ({order['number']}) has {order['size_gib']} GiB")
+    return {"done": True}
+
+
+def close(record, order, new):
+    nerofs("POST", f"/{order['name']}/close", {"id": order["number"]})
+    tell_bridge()
+    log(f"closed the space {order['name']} ({order['number']})")
+    return {"done": True}
+
+
+def first_password(record, order, new):
+    # Whether a space had its password is for the bridge to know. After "failed" the person may ask it again.
+    if not new:
+        raise Refused("failed")
+    try:
+        reply = bridge({"word": "first-password", "name": order["name"], "id": order["number"], "order": order["id"]})
+    except (OSError, ValueError) as error:
+        log(f"no answer from the SMB bridge: {error}")
+        raise Refused("failed") from None
+    return {"done": True, "password": reply["password"]}
+
+
+KINDS = {"make": make, "limit": limit, "close": close, "first_password": first_password}
+
+
+def is_order(order):
+    if not isinstance(order, dict) or order.get("kind") not in KINDS:
+        return False
+    whole = {"make": ("size_gib",), "limit": ("size_gib", "number")}.get(order["kind"], ("number",))
+    return (all(isinstance(order.get(k), str) for k in ("id", "name"))
+            and ORDER_FORM.fullmatch(order["id"]) and NAME_FORM.fullmatch(order["name"])
+            and all(type(order.get(k)) is int and 0 < order[k] < 2 ** 32 for k in whole))
+
+
+def handle(record, neronet, order):
+    """Does one order and tells the result. Without an answer from NeroFS it stays, and comes again."""
+    known = record.orders.get(order["id"])
+    if known and known["answer"]:
+        answer = known["answer"]
+    else:
+        new = record.begin(order["id"])
+        try:
+            if order["kind"] != "make" and not record.owns(order["name"], order["number"]):
+                # What the owner of this machine made by hand is not NeroNet's to change.
+                raise Refused("not_ours")
+            answer = KINDS[order["kind"]](record, order, new)
+        except Refused as refusal:
+            answer = {"done": False, "refusal": str(refusal)}
+            log(f"refused: {order['kind']} {order['name']}: {refusal}")
+        # The password is not written down. Asked again, the order is one that was used.
+        kept = {"done": False, "refusal": "used"} if "password" in answer else answer
+        record.finish(order["id"], kept)
+    path = f"/orders/{order['id']}"
+    if "password" not in answer:
+        neronet.request("POST", path, answer)
+        return
+    # It exists only here now, and somebody waits for it.
+    for attempt in range(5):
+        try:
+            neronet.request("POST", path, answer)
+            return
+        except (OSError, http.client.HTTPException) as error:
+            log(f"the first password of {order['name']} did not reach NeroNet yet: {error}")
+            time.sleep(2 * attempt)
+
+
+def report(record, neronet):
+    """How full the spaces are that came from an order. Others are not told."""
+    neronet.request("PUT", "/spaces", {"spaces": [
+        {"number": s["id"], "name": s["name"], "open": s["open"], "used_bytes": s["space_used"],
+         **({"size_gib": s["space_limit"] // GIB} if s["space_limit"] % GIB == 0 else {})}
+        for s in nerofs("GET", "")["spaces"] if record.owns(s["name"], s["id"])]})
+
+
+def turn(record, neronet, state):
+    orders = neronet.request("GET", "/orders")["orders"]
+    for order in orders:
+        if not is_order(order):
+            log("skipped an order that this version does not understand")
+            continue
+        try:
+            handle(record, neronet, order)
+        except PermissionError:
+            raise
+        except (OSError, http.client.HTTPException, ValueError, KeyError) as error:
+            log(f"later: {order['kind']} {order['name']}: {error}")
+    if orders or time.monotonic() >= state.get("report", 0):
+        report(record, neronet)
+        state["report"] = time.monotonic() + REPORT_EVERY
+
+
+def cmd_run():
+    credentials = os.environ["CREDENTIALS_DIRECTORY"]
+    with open(credentials + "/address") as f, open(credentials + "/token") as g:
+        neronet = NeroNet(f.read().strip(), g.read().strip())
+    record = Record(os.environ["STATE_DIRECTORY"] + "/orders.json")
+    log(f"asking {neronet.host} for orders")
+    state, trouble, wait = {}, None, WAIT
+    while True:
+        try:
+            turn(record, neronet, state)
+            if trouble:
+                log("it works again")
+            trouble, wait = None, WAIT
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, Refused) as error:
+            if str(error) != trouble:
+                log(f"no orders: {error}")
+            trouble, wait = str(error), min(wait * 2, 60)
+        time.sleep(wait)
+
+
+# --- root --------------------------------------------------------------------------------------
+
+def cmd_connect(address):
+    with open(SERVER_CONF, "rb") as f:
+        found = tomllib.load(f).get("spaces", {}).get("socket")
+    if found != SERVER_SOCKET:
+        sys.exit(f'first put socket = "{SERVER_SOCKET}" into [spaces] of {SERVER_CONF}, and restart nerofs')
+    if not os.path.exists(BRIDGE_SOCKET):
+        sys.exit("the SMB bridge does not run with spaces; see docs/SMB_BRIDGE.md, section 10")
+    token = (getpass.getpass("Token from NeroNet: ") if sys.stdin.isatty() else sys.stdin.readline()).strip()
+    NeroNet(address, token).request("GET", "/orders")
+    os.makedirs(SETTINGS, mode=0o700, exist_ok=True)
+    for path, text in ((ADDRESS, address), (TOKEN, token)):
+        with open(os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(text + "\n")
+        os.rename(path + ".new", path)
+    subprocess.run(["systemctl", "enable", "--quiet", SERVICE], check=True)
+    subprocess.run(["systemctl", "restart", SERVICE], check=True)
+    print(f"Connected. This file server now makes the spaces that {parse_address(address)[0]} orders.")
+
+
+def cmd_disconnect():
+    subprocess.run(["systemctl", "disable", "--now", "--quiet", SERVICE], check=False)
+    for path in (ADDRESS, TOKEN):
+        if os.path.exists(path):
+            os.unlink(path)
+    print("Disconnected. The spaces stay; delete this file server in NeroNet too, which ends its token.")
+
+
+def main():
+    args = sys.argv[1:]
+    try:
+        if args == ["run"]:
+            cmd_run()
+        elif (len(args) == 2 and args[0] == "connect") or args == ["disconnect"]:
+            if os.geteuid() != 0:
+                sys.exit("run it as root")
+            if args[0] == "connect":
+                cmd_connect(args[1])
+            else:
+                cmd_disconnect()
+        else:
+            sys.exit("usage: nerofs-spaces connect https://ADDRESS-OF-NERONET\n       nerofs-spaces disconnect")
+    except (OSError, ValueError, http.client.HTTPException, subprocess.CalledProcessError) as error:
+        sys.exit(f"error: {error}")
+
+
+if __name__ == "__main__":
+    main()

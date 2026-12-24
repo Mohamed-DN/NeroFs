@@ -655,7 +655,28 @@ Nothing is lost, and the next `nerofs space` command looks again.
 
 **The socket for spaces.** With `socket = "/run/nerofs-spaces/spaces.sock"` in `[spaces]`, whoever is in the group `nerofs-spaces` can list, make and close spaces and set their
 limits. It cannot read or delete a file, open a closed space, or give its name away, and it cannot set a limit below what is in use. Closings and lowered limits together
-are at most 5 in an hour. It is for a program that brings orders from elsewhere. Leave it out if you have none.
+are at most 5 in an hour. It is for a program that brings orders from elsewhere, such as the next one. Leave it out if you have none.
+
+### 5.12 Spaces that people ask for in NeroNet
+
+**Status: Experimental.** In NeroNet somebody asks for a space, and an administrator says yes. `nerofs-spaces` on this server asks NeroNet every three seconds for what waits, does it,
+and tells the result. NeroNet never connects to this server.
+
+1. Spaces work (section 5.11), with the SMB bridge ([`SMB_BRIDGE.md`](SMB_BRIDGE.md#10-a-space-for-each-person)).
+2. Add `socket = "/run/nerofs-spaces/spaces.sock"` to `[spaces]`, then `sudo systemctl restart nerofs`.
+3. In NeroNet add this file server. It shows a token once.
+4. `sudo nerofs-spaces connect https://neronet.example.org`, with the address of your NeroNet, and paste the token. It is tried before anything is saved.
+
+`systemctl status nerofs-spaces` shows whether it works, and `journalctl -u nerofs-spaces` what it did. `sudo nerofs-spaces disconnect` stops it and forgets the token; the spaces stay.
+
+- **The ceilings are yours.** Whatever NeroNet orders, `max_spaces`, `max_space_gib` and `max_total_gib` hold.
+- It changes and reports only spaces that it made. One that you made by hand is refused as `not_ours`, and NeroNet does not hear of it.
+- It gives one first password for each new, empty space. A later password, and opening a closed space, need you on this server: `nerofs-smb-bridge space-password anna`,
+  `nerofs space open anna`.
+- **If somebody took over NeroNet,** they could make and close spaces within your ceilings and see the first passwords given meanwhile. Those stay good until you replace them:
+  `sudo nerofs-spaces disconnect`, then `sudo nerofs-smb-bridge replace-space-passwords --since "2026-12-24 18:00"`. They could not read a file or get a later password.
+- `/var/lib/nerofs-orders/orders.json` says which orders were done and which spaces are NeroNet's. An order that comes a second time, as from a restored NeroNet, gets its old answer.
+  Without this file the spaces go on, but NeroNet can no longer change them.
 
 ## 6. Backup
 

@@ -1,6 +1,6 @@
 # WP-3: spaces on request
 
-> Status: **Steps 1 and 2 written** (2026-12-24), the rest proposed. Decision record: `docs/adr/0023-spaces-on-request.md`. Written against `main` at `91669b1` with PR 69 on top.
+> Status: **Steps 1, 2 and the NeroFS half of 3 written** (2026-12-24), the rest proposed. Decision record: `docs/adr/0023-spaces-on-request.md`. Written against `main` at `91669b1` with PR 69 on top.
 
 ## 1. Goal
 

@@ -13,6 +13,8 @@ if [ "$1" = remove ] || [ "$1" = purge ]; then
     rmdir /var/lib/nerofs-backup 2>/dev/null || true
 fi
 if [ "$1" = purge ]; then
+    # The token for NeroNet, and what it ordered.
+    rm -rf /etc/nerofs-spaces /var/lib/nerofs-orders /var/lib/private/nerofs-orders
     # Who may open the web console, with their secrets. It is no user data, and nobody could use it any more.
     rm -rf /var/lib/nerofs-console
     rm -f /etc/nerofs/console.toml
