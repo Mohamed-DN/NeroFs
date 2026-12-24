@@ -185,6 +185,9 @@ result. It showed what the harness had to change, and what the measured run shou
   lookup half of `T-B4` will probably fail.
 - Native recovery after 3 s of creates took 5.9 s. The measured run creates for 30 s (at most 262,144 files), so
   `T-B5` may fail on Native File Mode as well.
+  It did in the lab trial of 24 December 2026 on bf0ef205: up to 46.1 s against 30 s in all six runs. The replay truncated
+  and synced every file of the interval, although nearly all were there and empty. It now leaves those alone, and the
+  look at the file sizes before the replay uses several threads. The effect has to be measured on the lab.
 - On the object plane, ops/s of `rand-write-4k` is only the journal's speed: 1,024 writes were acknowledged in 0.13
   to 1.7 s and applied in 11 s more. Only the sustained rate may be quoted.
 - `drain` and `key-roll` have not run on the lab yet.
