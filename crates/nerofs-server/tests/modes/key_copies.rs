@@ -365,10 +365,12 @@ fn an_interrupted_restore_of_the_keys_is_repeated() {
             }
             assert_eq!(ended.code(), None, "it failed after {wait:?}");
             killed += 1;
-            if note.exists() {
-                lab.refused(&config, "nerofs-server key-copy restore");
-            }
             wait += Duration::from_millis(2);
+            if !note.exists() {
+                // It was done and only had to end; once more, it would rightly be refused.
+                break;
+            }
+            lab.refused(&config, "nerofs-server key-copy restore");
         }
         if note.exists() {
             lab.key_copy_ok(&config, &RESTORE);
