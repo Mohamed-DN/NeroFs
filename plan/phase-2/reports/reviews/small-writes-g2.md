@@ -22,7 +22,9 @@ were about space, each reproduced by the reviewer and then fixed.
 | I-5 | Punches cost nothing at admission, but cut admitted writes into pieces | Counted, never refused |
 | I-6 | The room on the host did not include the pack still in memory | Taken off |
 | I-7 | With many acknowledged writes waiting on a nearly full disk, a checkpoint used their room for optional bytes; the dataset turned read-only until space was freed. No data was lost | The checkpoint leaves room for waiting changes, for copies of packs and for `min_free_bytes`, and takes at most half of the rest. Admission sees what a checkpoint is about to write |
-| I-8 | On a nearly full disk, a checkpoint cut short after its packs were written could leave a dataset that did not open until space was freed. The next open planned the edits otherwise, so it stored them again beside those packs. No data was lost | Optional bytes are written only if the edits also fit a second time; without them the next open finds the same chunks |
+| I-8 | On a nearly full disk, a checkpoint cut short after its packs were written could leave a dataset that did not open until space was freed. The next open planned the edits otherwise, so it stored them again beside those packs. No data was lost | Optional bytes are written only if the edits also fit a second time |
+| I-9 | The same could still happen when small writes beside the interrupted edits were waiting, because these change how the edits are cut, and in encrypted datasets, which seal chunks anew each time | Admission counts new chunks twice on the host until everything is settled |
+| I-10 | On a small disk, many random overwrites between two collections filled the last free space with chunks that were used in part. A collection then had no room for its copies, and writes were refused for good | Writes, and what a checkpoint stores beyond them, leave one sixteenth of the tier and of the disk (at most 64 MiB) to collections |
 
 The Minor findings are fixed, except that a tier nearly full of live data still fills up under small
 overwrites; writes are then refused (`NoSpace`) and the dataset stays usable. This is a known limit in
@@ -41,8 +43,8 @@ only ever reached the checkpoint at the end of a recovery never gave up old chun
 show what it needs. One stays: a write is admitted shortly before the checkpoint can see it. That is one
 record at most, which the reserve covers.
 
-**Open, already so before this change:** an encrypted dataset seals chunks anew each time, so there I-8 can
-happen without any optional bytes. It is fixed separately.
+**Residual:** the room of I-8 and I-9 covers one interrupted checkpoint. If the checkpoint of the next open is cut
+short as well, on a disk that is still nearly full, the dataset may not open until space is freed. Nothing is lost.
 
 **Already so before this change:** until the next checkpoint, new bytes that lie over a damaged chunk are
 not readable (`Corrupt`), although they are kept.

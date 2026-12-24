@@ -252,6 +252,16 @@ pub trait DataStore: Send + Sync {
         false
     }
 
+    /// Room, on the host and below its own limit, that writes leave to collections: these have to copy what
+    /// is still used before they can free anything.
+    ///
+    /// # Errors
+    ///
+    /// As [`DataStore::host_room`].
+    fn collection_room(&self) -> Result<u64> {
+        Ok(0)
+    }
+
     /// The most bytes the store may need to apply an edit that brings `payload` new bytes, 0 for one
     /// that only removes some, before anything is freed (OQ-5).
     fn edit_cost(&self, payload: u64) -> u64 {

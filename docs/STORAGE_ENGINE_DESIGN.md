@@ -226,13 +226,16 @@ and not yet applied.
 
 - Each file system under a store keeps a reserve of 1/16 of its size, at most 64 MiB, and 1/16 of
   its file slots, at most 1 024. Removals and most attribute changes are never refused and may use it.
-- In Virtual Object Mode a write needs room for its new bytes and their framing. What the carve pass
-  stores beyond that has to fit when it runs: it takes at most half of what the host has left after the
-  reserve, `min_free_bytes`, all changes that wait to be applied, copies of packs under way, and the new bytes a
-  second time. The last is for a checkpoint that is cut short after its packs were written: the next open
-  stores the same edits once more. The configured limit of
-  the local tier is checked at this point only; data that was acknowledged is always stored, also
-  above the limit.
+- In Virtual Object Mode a write needs room for its new bytes and their framing, on the host twice until
+  everything is settled. The second time is for a checkpoint that is cut short after its packs were
+  written: the next open stores the same edits once more, sealed anew or cut otherwise. This covers one
+  such interruption, not several in a row on a disk that stays full.
+- Writes there also leave 1/16 of the tier and of the host, at most 64 MiB, to collections, which have to
+  copy what is still used before they can free a pack. Removals may use that room.
+- What the carve pass stores beyond the new bytes has to fit when it runs: it takes at most half of what the
+  host has left after the reserve, `min_free_bytes`, all changes that wait to be applied, copies of packs under way
+  and the new bytes twice, and leaves the room of collections alone. The configured limit of the local tier is
+  checked at admission only; data that was acknowledged is always stored, also above the limit.
 - Free space is asked from the host at least once a second, and for every change below 1 GiB. Other
   programs and other datasets on the same file system can still take the space in between; then the
   dataset turns read-only as for any store failure. `min_free_bytes` keeps more room for them.

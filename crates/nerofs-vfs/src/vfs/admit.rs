@@ -218,6 +218,11 @@ impl Room {
         after.is_some()
     }
 
+    /// Takes `need` if `spare` would still fit after it, or nothing.
+    fn take_leaving(&mut self, need: Need, spare: Need) -> bool {
+        self.minus(need.and(spare)).is_some() && self.take(need)
+    }
+
     /// The same without what `need` takes, down to nothing.
     fn without(self, need: Need) -> Self {
         let left = |side: &Side| {
@@ -570,12 +575,24 @@ where
         let (plain, plain_refusable) = self.need(record.inner(), bytes, &mut budget)?;
         let mut copies = self.copies(record, kvs, &mut budget)?;
         let mut need = plain.with_copies(&copies);
+        // Collections free space by copying what is still used. Writes leave them the room for that.
+        let spare = match edit_of(record.inner()) {
+            Edit::Write { .. } => {
+                let room = self.inner.data.collection_room()?;
+                Need {
+                    data: room,
+                    host: room,
+                    ..Need::default()
+                }
+            }
+            _ => Need::default(),
+        };
         let mut refusable = plain_refusable || (!copies.is_empty() && !must_pass);
-        let mut admitted = budget.room.take(need);
+        let mut admitted = budget.room.take_leaving(need, spare);
         if !admitted && fresh {
             budget.room = self.room(&budget, budget.unsettled)?;
             budget.asked = Some(now);
-            admitted = budget.room.take(need);
+            admitted = budget.room.take_leaving(need, spare);
         }
         // What removes bytes is refused for its list of chunks only, not for want of room for data.
         let removes = matches!(edit_of(record.inner()), Edit::Shrink | Edit::Resize(..));
@@ -613,14 +630,14 @@ where
             copies = self.copies(record, kvs, &mut budget)?;
             need = plain.with_copies(&copies);
             refusable = plain_refusable || (!copies.is_empty() && !must_pass);
-            admitted = budget.room.take(need);
+            admitted = budget.room.take_leaving(need, spare);
             if !admitted && refusable && removes {
                 refusable = !budget.room.take(must_fit(need));
             }
         }
-        if !admitted && refusable && budget.room.lacks_metadata(must_fit(need)) {
+        if !admitted && refusable && budget.room.lacks_metadata(must_fit(need).and(spare)) {
             self.look_inside(&mut budget, now)?;
-            admitted = budget.room.take(need);
+            admitted = budget.room.take_leaving(need, spare);
             if !admitted && removes {
                 refusable = !budget.room.take(must_fit(need));
             }
@@ -733,13 +750,17 @@ where
                 (METADATA_PAGES.saturating_add(rows), 0)
             }
         };
-        // Both ends of a range may lie inside a block.
+        // Both ends of a range may lie inside a block. New chunks count twice until everything is
+        // settled: after a checkpoint that was cut short, the next open stores the same edits again beside
+        // the packs that are there. It seals them anew, or cuts them otherwise because of later edits.
+        let times = if store.rewrites_chunks() { 2 } else { 1 };
         let of = |data: u64, payload: u64| Need {
             data,
             host: if data == 0 {
                 0
             } else {
                 data.saturating_add(block.saturating_mul(2))
+                    .saturating_mul(times)
             },
             files: u64::from(data > 0 && store.rewrites_chunks()),
             log: bytes,

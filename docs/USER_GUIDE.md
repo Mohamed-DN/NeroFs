@@ -725,8 +725,10 @@ To get more room:
 2. Raise `local_capacity_gib` in `nerofs.toml`.
 3. Restart the server.
 
-Leave room for growth: choose a value well above what you plan to store. Garbage collection also needs some
-free space to rewrite packs.
+Leave room for growth: choose a value well above what you plan to store, and keep at least a quarter of
+`local_capacity_gib` and of the disk of `data_dir` free, more if files are changed in many small places. Garbage
+collection needs free space to rewrite packs, so writes are refused a little before the disk is full (one sixteenth
+of it, at most 64 MiB).
 
 ### 13.7 Limits you will notice
 

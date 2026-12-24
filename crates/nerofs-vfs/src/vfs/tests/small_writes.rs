@@ -7,6 +7,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,9 +25,10 @@ use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject};
 
 use super::object::{ObjStack, ObjVfs, make_crypto};
 use super::{DATASET, dyn_clock, manual_options};
+use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataStore};
 use crate::data_object::ObjectData;
-use crate::vfs::{SetAttr, Vfs, VfsOptions};
+use crate::vfs::{SetAttr, Vfs, VfsOptions, applier, apply};
 
 const ROOT: InodeId = InodeId::ROOT;
 const KIB: u64 = 1 << 10;
@@ -532,7 +534,7 @@ fn a_checkpoint_leaves_the_room_of_waiting_writes() {
         let bytes = |i: u64| noise(&mut SeededRng::new(1000 + i), MIB);
         let mut written = 0;
         loop {
-            if written == 64 {
+            if written == 24 {
                 v.apply_pending().unwrap();
             }
             match v.write(
@@ -549,7 +551,7 @@ fn a_checkpoint_leaves_the_room_of_waiting_writes() {
                 }
             }
         }
-        assert!(written >= 64, "{written}");
+        assert!(written > 28, "{written}");
         let host = disk.host_room().unwrap().unwrap();
         assert!(host.avail_bytes >= host.reserve_bytes(), "{host:?}");
         for i in 0..written {
@@ -592,66 +594,195 @@ fn a_checkpoint_leaves_the_room_of_a_copy() {
     });
 }
 
-/// A checkpoint on a nearly full disk stops after its packs were written, once or again at the next open.
-/// There is room to store the same edits once more, or it finds the chunks that are there.
-#[test]
-fn a_checkpoint_cut_short_does_not_keep_the_dataset_closed() {
-    for room in [36, 43, 48, 100] {
-        let mut rng = SeededRng::new(15);
-        let s = ObjStack::new(1 << 40, ChunkPolicy::DefaultFastCdc);
+/// A dataset of one file of 64 MiB on a disk of 192 MiB, whose metadata can be set back to an earlier
+/// state while the packs stay.
+struct Crowded {
+    s: ObjStack,
+    disk: Disk,
+    crypto: Option<Arc<DatasetCrypto>>,
+    f: InodeId,
+    want: Vec<u8>,
+}
+
+impl Crowded {
+    fn new(room: u64, encrypted: bool) -> Self {
         let packs = SimObject::new();
+        let mut c = Self {
+            s: ObjStack::new(1 << 40, ChunkPolicy::DefaultFastCdc),
+            disk: Disk::with_room(packs.clone(), 1 << 40, 1 << 30),
+            crypto: encrypted.then(|| make_crypto(17)),
+            f: ROOT,
+            want: noise(&mut SeededRng::new(17), 64 * MIB),
+        };
+        let v = c.open(&c.s.engine).unwrap();
+        c.f = v.create(&root(), ROOT, b"f", 0o600).unwrap().ino;
+        for (i, part) in c.want.chunks(MIB as usize).enumerate() {
+            v.write(&root(), c.f, i as u64 * MIB, part, Durability::LocalDurable)
+                .unwrap();
+        }
+        v.checkpoint().unwrap();
+        drop(v);
+        c.disk = Disk::with_room(packs, 192 * MIB, room * MIB);
+        c
+    }
+
+    fn open(&self, engine: &Arc<MemEngine>) -> Result<Vfs<MemEngine, SimDir, ObjectData<Disk>>> {
+        let tier = LocalTier::open(self.disk.clone(), DATASET, 1 << 40, 4 << 20)?;
+        let policy = ChunkPolicy::DefaultFastCdc;
+        let data = ObjectData::new(tier, DATASET, self.crypto.clone(), policy, 1 << 40);
         let options = VfsOptions {
-            // The journal of a checkpoint that is undone below must still be there.
+            // The journal of a checkpoint that is undone must still be there.
             retain_journal_until_drained: true,
+            batch_records: 1 << 20,
+            batch_bytes: u64::MAX,
+            crypto: self.crypto.clone(),
             ..manual_options()
         };
-        let open = |disk: &Disk, engine: &Arc<MemEngine>| {
-            let tier = LocalTier::open(disk.clone(), DATASET, 1 << 40, 4 << 20).unwrap();
-            let policy = ChunkPolicy::DefaultFastCdc;
-            let data = Arc::new(ObjectData::new(tier, DATASET, None, policy, 1 << 40));
-            let (engine, dir) = (Arc::clone(engine), s.dir.clone());
-            Vfs::open(
-                engine,
-                dir,
-                data,
-                DATASET,
-                dyn_clock(&s.clock),
-                options.clone(),
-            )
-        };
-        let v = open(&Disk::with_room(packs.clone(), 1 << 40, 1 << 30), &s.engine).unwrap();
-        let f = v.create(&root(), ROOT, b"f", 0o600).unwrap().ino;
-        let mut want = noise(&mut rng, 64 * MIB);
-        let write = |v: &Vfs<_, _, _>, off: u64, bytes: &[u8]| {
-            v.write(&root(), f, off, bytes, Durability::LocalDurable)
-                .unwrap();
-        };
-        for (i, part) in want.chunks(MIB as usize).enumerate() {
-            write(&v, i as u64 * MIB, part);
-        }
-        v.checkpoint().unwrap();
-        drop(v);
+        let (engine, dir) = (Arc::clone(engine), self.s.dir.clone());
+        let clock = dyn_clock(&self.s.clock);
+        Vfs::open(engine, dir, Arc::new(data), DATASET, clock, options)
+    }
 
-        let disk = Disk::with_room(packs, 192 * MIB, room * MIB);
-        let v = open(&disk, &s.engine).unwrap();
-        for i in 0..128 {
-            let bytes = noise(&mut rng, 248 * KIB);
-            let off = i * MIB / 2 + 4 * KIB;
-            write(&v, off, &bytes);
-            want[off as usize..][..bytes.len()].copy_from_slice(&bytes);
+    /// Two writes for each half megabyte: most of its first half, and the block after that. Returns
+    /// whether both were taken without a checkpoint in between.
+    fn write(&mut self, v: &Vfs<MemEngine, SimDir, ObjectData<Disk>>, i: u64, small: bool) -> bool {
+        let (off, len) = if small {
+            (252 * KIB, 4 * KIB)
+        } else {
+            (4 * KIB, 248 * KIB)
+        };
+        let off = off + i * MIB / 2;
+        let bytes = noise(&mut SeededRng::new(off), len);
+        let before = v.inner.checkpoints.load(Ordering::SeqCst);
+        let done = v.write(&root(), self.f, off, &bytes, Durability::LocalDurable);
+        if done.is_ok() {
+            self.want[off as usize..][..bytes.len()].copy_from_slice(&bytes);
+        }
+        done.is_ok() && before == v.inner.checkpoints.load(Ordering::SeqCst)
+    }
+}
+
+/// As much is acknowledged as fits without a checkpoint. The checkpoint of the first part stops after its
+/// packs were written, and what waits beside it changes how the next open plans the same edits. There
+/// is room for that.
+#[test]
+fn a_checkpoint_cut_short_does_not_keep_the_dataset_closed() {
+    for (room, waiting, encrypted) in [
+        (43, false, false),
+        (43, true, false),
+        (60, true, false),
+        (43, true, true),
+        (60, false, true),
+    ] {
+        let ctx = format!("room {room}, waiting {waiting}, encrypted {encrypted}");
+        let fits = {
+            let mut c = Crowded::new(room, encrypted);
+            let v = c.open(&c.s.engine).unwrap();
+            let mut fits = 0;
+            while fits < 128 && c.write(&v, fits, false) && (!waiting || c.write(&v, fits, true)) {
+                fits += 1;
+            }
+            fits
+        };
+        assert!(fits > 20, "{ctx}: {fits}");
+
+        let mut c = Crowded::new(room, encrypted);
+        let v = c.open(&c.s.engine).unwrap();
+        for i in 0..fits {
+            assert!(c.write(&v, i, false), "{ctx}");
         }
         v.make_durable().unwrap();
-        // The packs of both stay, their metadata does not.
-        let before = || Arc::new(s.engine.crash(&mut SeededRng::new(0)).unwrap());
-        let (second, third) = (before(), before());
-        v.checkpoint().unwrap();
-        drop(v);
-        drop(open(&disk, &second).unwrap_or_else(|e| panic!("room {room}: {e}")));
-        let v = open(&disk, &third).unwrap_or_else(|e| panic!("room {room}, again: {e}"));
-        for (i, part) in want.chunks(MIB as usize).enumerate() {
-            let got = v.read(&root(), f, i as u64 * MIB, 1 << 20).unwrap();
-            assert!(got == part, "{room} {i}");
+        // The packs of the checkpoint stay, its metadata does not.
+        let second = Arc::new(c.s.engine.crash(&mut SeededRng::new(0)).unwrap());
+        let third = Arc::new(c.s.engine.crash(&mut SeededRng::new(0)).unwrap());
+        {
+            let mut st = v.inner.lock_applier().unwrap();
+            applier::step(&v.inner, &mut st, true).unwrap();
+            for i in 0..fits * u64::from(waiting) {
+                assert!(c.write(&v, i, true), "{ctx}");
+            }
+            apply::checkpoint(&v.inner, &mut st).unwrap();
         }
+        drop(v);
+        let v = c
+            .open(&second)
+            .unwrap_or_else(|e| panic!("{ctx}, {fits}: {e}"));
+        drop(v);
+        if encrypted {
+            // Nothing is found again, so a second time in a row needs the room once more.
+            continue;
+        }
+        let v = c
+            .open(&third)
+            .unwrap_or_else(|e| panic!("{ctx}, again: {e}"));
+        for (i, part) in c.want.chunks(MIB as usize).enumerate() {
+            let got = v.read(&root(), c.f, i as u64 * MIB, 1 << 20).unwrap();
+            assert!(got == part, "{ctx} {i}");
+        }
+    }
+}
+
+/// Random overwrites with much of them waiting at each checkpoint fill a disk with chunks that are used
+/// in part, until some are refused. There is still room for the copies of a collection, which makes room
+/// again.
+#[test]
+fn collections_free_what_overwrites_left_behind() {
+    let s = ObjStack::new(1 << 40, ChunkPolicy::DefaultFastCdc);
+    let disk = Disk::with_room(SimObject::new(), 128 * MIB, 119 * MIB);
+    let tier = LocalTier::open(disk.clone(), DATASET, 1 << 40, 4 << 20).unwrap();
+    let data = ObjectData::new(tier, DATASET, None, ChunkPolicy::DefaultFastCdc, 1 << 40);
+    let v = Vfs::open(
+        Arc::clone(&s.engine),
+        s.dir.clone(),
+        Arc::new(data),
+        DATASET,
+        dyn_clock(&s.clock),
+        manual_options(),
+    )
+    .unwrap();
+    let gc = GcPolicy {
+        grace_period: Duration::ZERO,
+        ..GcPolicy::default()
+    };
+    let mut rng = SeededRng::new(16);
+    let size = 64 * MIB;
+    let f = v.create(&root(), ROOT, b"f", 0o600).unwrap().ino;
+    let mut want = noise(&mut rng, size);
+    for (i, part) in want.chunks(MIB as usize).enumerate() {
+        v.write(&root(), f, i as u64 * MIB, part, Durability::LocalDurable)
+            .unwrap();
+    }
+    v.checkpoint().unwrap();
+    let mut overwrite = |want: &mut Vec<u8>| {
+        let off = below(&mut rng, size / 4096) * 4096;
+        let bytes = noise(&mut rng, 4096);
+        match v.write(&root(), f, off, &bytes, Durability::LocalDurable) {
+            Ok(_) => {
+                want[off as usize..][..4096].copy_from_slice(&bytes);
+                true
+            }
+            Err(e) => {
+                assert_eq!(e.kind(), ErrorKind::NoSpace);
+                false
+            }
+        }
+    };
+    let mut refused = 0;
+    for _ in 0..4 {
+        for _ in 0..4096 {
+            refused += u32::from(!overwrite(&mut want));
+        }
+        v.checkpoint().unwrap();
+    }
+    assert!(refused > 0);
+    for i in 0..4 {
+        v.run_gc(&gc).unwrap();
+        assert!(overwrite(&mut want), "{i}, after {refused}");
+    }
+    assert!(v.failures().is_empty());
+    for (i, part) in want.chunks(MIB as usize).enumerate() {
+        let got = v.read(&root(), f, i as u64 * MIB, 1 << 20).unwrap();
+        assert!(got == part, "{i}");
     }
 }
 
@@ -660,7 +791,7 @@ fn a_checkpoint_cut_short_does_not_keep_the_dataset_closed() {
 #[test]
 fn punches_into_new_bytes_do_not_fill_the_disk() {
     let s = ObjStack::new(1 << 40, ChunkPolicy::DefaultFastCdc);
-    let disk = Disk::with_room(SimObject::new(), 64 * MIB, 3 * MIB);
+    let disk = Disk::with_room(SimObject::new(), 64 * MIB, 9 * MIB);
     let open = || {
         let tier = LocalTier::open(disk.clone(), DATASET, 1 << 40, 4 << 20).unwrap();
         let policy = ChunkPolicy::DefaultFastCdc;

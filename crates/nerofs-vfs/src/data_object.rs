@@ -67,6 +67,10 @@ const MAX_OVERTAKEN_READS: u32 = 16;
 const MAX_EDITABLE_EXTENTS: usize = 1 << 20;
 /// The local tier is nearly full once less than one part in this many is free (see [`carve`]).
 const CARVE_RESERVE_PART: u64 = 8;
+/// What writes leave to collections, see [`DataStore::collection_room`]: one part in this many.
+const COLLECTION_ROOM_PART: u64 = 16;
+/// The most of it.
+const MAX_COLLECTION_ROOM: u64 = 64 << 20;
 /// Fixed file-slot count reported in `DataSpace`.
 const REPORTED_FILE_SLOTS: u64 = 1 << 24;
 
@@ -875,6 +879,8 @@ struct CarvePass<'a, B: PackBackend> {
     promised: &'a ReservedBytes<'a>,
     /// What the edits of this pass have to store at most.
     mandatory: u64,
+    /// See [`DataStore::collection_room`].
+    collection: u64,
     /// Room on the host for what is optional in this pass. Half of what there is: the metadata of the
     /// checkpoint may need the same room.
     host_share: u64,
@@ -896,6 +902,7 @@ impl<'a, B: PackBackend> CarvePass<'a, B> {
             data,
             promised,
             mandatory: edits.map(cost).fold(0, u64::saturating_add),
+            collection: data.collection_room().unwrap_or(u64::MAX),
             host_share: 0,
             spent: Cell::new(0),
         };
@@ -960,6 +967,7 @@ impl<B: PackBackend> carve::Chunks for CarvePass<'_, B> {
         let free = tier.capacity_bytes().saturating_sub(used);
         free.saturating_sub(self.promised())
             .min(self.host_free())
+            .saturating_sub(self.collection)
             .min(self.host_share.saturating_sub(self.spent.get()))
     }
 
@@ -1656,6 +1664,11 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
 
     fn rewrites_chunks(&self) -> bool {
         true
+    }
+
+    fn collection_room(&self) -> Result<u64> {
+        let total = self.tier.host_room()?.map_or(u64::MAX, |h| h.total_bytes);
+        Ok((self.tier.capacity_bytes().min(total) / COLLECTION_ROOM_PART).min(MAX_COLLECTION_ROOM))
     }
 
     fn chunk_list_room(&self, id: InodeId, size: u64) -> Result<u64> {
