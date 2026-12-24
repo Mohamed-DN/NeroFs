@@ -12,15 +12,17 @@ This tool copies the three while the server is stopped, so they belong to the sa
   nerofs-backup status  --in DIR [--max-age HOURS] [--metrics FILE] [--note FILE]
   nerofs-backup verify  --from BACKUP [--manifest-sha256 SUM]
   nerofs-backup drill   --from BACKUP [--workdir DIR] [--server PATH] [--owner USER] [--manifest-sha256 SUM]
+                        [--keys DIR]
   nerofs-backup restore --from BACKUP [--config FILE] [--dataset NAME] [--owner USER] [--manifest-sha256 SUM]
-                        [--original-is-gone]
+                        [--original-is-gone] [--server PATH] [--keys DIR]
 
 create   writes a new directory below DIR. With --service it stops that systemd unit first and
          starts it again afterwards, also when the backup fails. With --drill it then runs the drill
          on the new backup. --other-disk refuses a DIR on the system disk or on the disk of a
          dataset, for example because the backup disk is not mounted. A dataset that cannot be read,
-         or that is encrypted or has settings this tool does not know, is left out, and the command fails after
-         it saved the others. An S3 store is never used: what only the bucket has is not in the backup, and the
+         or that has settings this tool does not know, is left out, and the command fails after
+         it saved the others. So is an encrypted one without a good copy of its keys on another disk
+         than this backup. An S3 store is never used: what only the bucket has is not in the backup, and the
          drill then fails.
 status   says when the last backup was made and when one last passed its drill, and fails when the
          newest backup, or the newest one that passed, is older than --max-age.
@@ -31,7 +33,12 @@ drill    restores into a scratch directory and runs `nerofs-server verify-copy` 
          still has. The result is noted in the
          backup, for status. It fails when a dataset of the saved configuration is not in the backup.
 restore  fills the dataset directories named in the configuration. They must be missing or empty:
-         this tool never deletes or overwrites a dataset.
+         this tool never deletes or overwrites a dataset. An encrypted one gets its keys back too.
+
+No backup holds a key. An encrypted dataset opens with three things: the backup, the copy of its keys
+in copy_dir (or in --keys, if that disk is somewhere else now), and the root key, which no NeroFS program
+copies. Its drill counts only once `nerofs-server key-copy check` has shown that the root key is
+kept in another place too.
 
 The checksums in a backup find damage. They do not say who made the backup: whoever can change it can
 change them too. create prints the SHA-256 of the manifest; keep it somewhere else and give it back with
@@ -66,6 +73,10 @@ MANIFEST = "manifest.json"
 PROOF = "drill-passed.json"
 NAME = "nerofs-%Y%m%dT%H%M%SZ"
 CONFIG_COPY = "nerofs.toml"
+# In the metadata directory: which keys a restored dataset still has to get. nerofs-server knows it.
+RESTORING = "restore-unfinished"
+# Also what an interrupted first start left, keystore.unused-<id>.
+KEYSTORE = "keystore"
 METADATA_FILE = "metadata.redb"
 HANDLE_KEYS = "nfs-handle-keys"
 # Not every Python build exports the constant; the value is the same on every Linux architecture.
@@ -81,13 +92,14 @@ BLOCK = 4096
 # What nerofs-server accepts as the name of a dataset. It is also the start of a file name in the backup.
 DATASET_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+ID = re.compile(r"[0-9a-f]{32}")
 # metadata last: while it is missing, a restore is visibly unfinished.
 PARTS = ("journal", "data", "metadata")
 # Every key this tool knows how to handle. A dataset with any other key may keep part of its state
 # elsewhere, so it is refused, not half saved.
 DATASET_KEYS = {
     "name", "journal_dir", "metadata_dir", "data_dir", "root_uid", "root_gid", "root_mode",
-    "profile", "mode", "encryption", "s3", "allow_unencrypted_s3", "local_capacity_gib", "chunking",
+    "profile", "mode", "encryption", "key_holder", "s3", "allow_unencrypted_s3", "local_capacity_gib", "chunking",
     "gc_interval_secs", "gc_grace_secs", "drain_interval_secs",
 }
 # Tables of a dataset. They say what a running server does by itself, so a drill needs none of them.
@@ -169,13 +181,41 @@ def is_object(dataset):
     return dataset.get("mode", "native") == "object"
 
 
+def is_encrypted(dataset):
+    # In object mode it is on unless it is switched off.
+    return dataset.get("encryption", is_object(dataset)) is not False
+
+
+def key_holder(path, dataset, checksum=None, place=None):
+    """The key holder of an encrypted dataset, and where the copy of its keys is: `place`, or else its copy_dir."""
+    holders = read_config(path, checksum).get("key_holder", [])
+    named = [
+        h for h in (holders if isinstance(holders, list) else [])
+        if isinstance(h, dict) and h.get("name") == dataset.get("key_holder")
+    ]
+    start = f"{path}: dataset \"{dataset['name']}\" is encrypted, and"
+    if len(named) != 1:
+        raise Failure(f"{start} its key_holder is not in this file")
+    holder = named[0]
+    if holder.get("kind") != "local-file":
+        raise Failure(f"{start} its keys are in another key service, which this tool cannot back up or restore")
+    if place is None and "copy_dir" not in holder:
+        raise Failure(
+            f"{start} its keys have no copy: name a copy_dir on another disk (docs/OPERATIONS.md, section 6.2)"
+        )
+    for key in ("dir", "kek_file", "copy_dir"):
+        value = holder.get(key, "/" if key == "copy_dir" else None)
+        if not isinstance(value, str) or not os.path.isabs(value):
+            raise Failure(f"{path}: key_holder \"{holder['name']}\": {key} must be an absolute path")
+    return holder, holder["copy_dir"] if place is None else os.path.abspath(place)
+
+
 def check_supported(path, dataset):
     """A dataset with other settings may keep a part of itself where this tool does not look."""
     unknown = set(dataset) - DATASET_KEYS - DATASET_TABLES
     if dataset.get("mode", "native") not in ("native", "object"):
         unknown.add("mode")
-    # In object mode it is on unless it is switched off.
-    if dataset.get("encryption", is_object(dataset)) is not False:
+    if is_encrypted(dataset) and not (is_object(dataset) and dataset.get("encryption", True) is True):
         unknown.add("encryption")
     unknown = sorted(unknown)
     if unknown:
@@ -286,10 +326,10 @@ def sha256_copy(source, sink=None):
     return digest.hexdigest(), size
 
 
-def archive(directory, target):
+def archive(directory, target, leave_out=()):
     """Archives a directory, keeping holes in sparse files, and returns its checksum and size."""
     command = [
-        "tar", "--create", "--sparse", "--numeric-owner", "--exclude=./lost+found",
+        "tar", "--create", "--sparse", "--numeric-owner", "--exclude=./lost+found", *leave_out,
         "--directory", str(directory), "--file=-", ".",
     ]
     with open(target, "xb") as sink, subprocess.Popen(command, stdout=subprocess.PIPE) as tar:
@@ -402,6 +442,67 @@ def readable_size(dataset):
         raise Failure(f"dataset \"{dataset['name']}\" was not backed up: {e}") from e
 
 
+def key_copy(server, config, owner, *arguments):
+    """Runs `nerofs-server key-copy` as the user of the server. Returns what it says about the keys."""
+    action, *rest = arguments
+    result = subprocess.run(
+        [server, "key-copy", action, "--config", os.path.abspath(config), *rest],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, **run_as(owner),
+    )
+    if result.returncode != 0:
+        lines = result.stderr.strip().splitlines() or [f"status {result.returncode}"]
+        raise Failure(lines[-1].removeprefix("nerofs-server: "))
+    try:
+        report = json.loads(result.stdout)
+        if valid_keys(report["keys"]) and type(report["root_key_checked"]) in (int, type(None)):
+            return report
+    except (ValueError, KeyError, TypeError, RecursionError):
+        pass
+    raise Failure(f"{server}: key-copy {action} gave an answer that this tool does not understand")
+
+
+def valid_keys(keys):
+    """Whether this says which keys a dataset needs. It holds no key."""
+    def ids(value):
+        return isinstance(value, list) and all(isinstance(i, str) and ID.fullmatch(i) for i in value)
+
+    return (
+        isinstance(keys, dict) and set(keys) == {"dataset_id", "epoch", "hash", "live", "erased"}
+        and ids([keys["dataset_id"]]) and ids(keys["live"]) and ids(keys["erased"])
+        and type(keys["epoch"]) is int and 0 <= keys["epoch"] < 1 << 64
+        and isinstance(keys["hash"], str) and SHA256.fullmatch(keys["hash"]) is not None
+    )
+
+
+def check_key_place(args, dataset, parent):
+    """Refuses an encrypted dataset whose keys could not be copied, or not away from this backup."""
+    _, place = key_holder(args.config, dataset)
+    start = f"dataset \"{dataset['name']}\" was not backed up:"
+    if not os.path.isdir(place):
+        raise Failure(f"{start} {place}, the place for the copy of its keys, is not there; is its disk mounted?")
+    if same_disk(parent, place):
+        raise Failure(f"{start} the copy of its keys in {place} must be on another disk than the backup")
+    find_server(args.server)
+
+
+def copy_dataset(args, dataset, partial, owner):
+    """Archives a dataset, whose keys are safe before. Returns its entry in the manifest."""
+    entry = {}
+    if is_encrypted(dataset):
+        try:
+            report = key_copy(find_server(args.server), args.config, owner, "save", "--dataset", dataset["name"])
+        except Failure as e:
+            raise Failure(f"there is no good copy of its keys: {e}") from e
+        entry["keys"] = report["keys"]
+    # An archive lives for years: with keys in it, what was erased since would come back.
+    keys = (f"--exclude=./{KEYSTORE}", f"--exclude=./{KEYSTORE}.*")
+    for part in PARTS:
+        entry[part] = archive(
+            dataset[f"{part}_dir"], partial / f"{dataset['name']}.{part}.tar", keys if part == "metadata" else ()
+        )
+    return entry
+
+
 def create(args):
     configured = load_config(args.config)
     parent = args.to.resolve()
@@ -411,6 +512,8 @@ def create(args):
     for d in configured:
         try:
             check_supported(args.config, d)
+            if is_encrypted(d):
+                check_key_place(args, d, parent)
             size += readable_size(d)
             datasets.append(d)
         except Failure as e:
@@ -431,9 +534,9 @@ def create(args):
         raise Failure(f"{parent} is on the system disk; is the backup disk mounted?")
     # All of this before the service is stopped: a mistake must not cost an outage.
     need_space(parent, size, "this backup")
+    owner = owner_ids(args.owner) if args.drill or any(map(is_encrypted, datasets)) else None
     if args.drill:
         find_server(args.server)
-        owner = owner_ids(args.owner)
         workdir = scratch_parent(args.workdir)
         both = workdir.stat().st_dev == parent.stat().st_dev
         try:
@@ -462,12 +565,9 @@ def create(args):
             for d in datasets:
                 say(f"copying dataset \"{d['name']}\"")
                 try:
-                    manifest["datasets"][d["name"]] = {
-                        part: archive(d[f"{part}_dir"], partial / f"{d['name']}.{part}.tar")
-                        for part in PARTS
-                    }
+                    manifest["datasets"][d["name"]] = copy_dataset(args, d, partial, owner)
                 except Failure as e:
-                    # tar could not read it, for example because its disk fails.
+                    # Its keys have no good copy, or tar could not read it, for example because its disk fails.
                     for part in PARTS:
                         (partial / f"{d['name']}.{part}.tar").unlink(missing_ok=True)
                     left_out[d["name"]] = f"dataset \"{d['name']}\" was not backed up: {e}"
@@ -570,6 +670,7 @@ def read_manifest(source, noted=None):
     for name, parts in datasets.items():
         need(DATASET_NAME.fullmatch(name), f"dataset name: {name!r}")
         need(isinstance(parts, dict), f"entry for dataset \"{name}\"")
+        need("keys" not in parts or valid_keys(parts["keys"]), f"entry for the keys of dataset \"{name}\"")
         for part in PARTS:
             entry = parts.get(part)
             need(
@@ -821,6 +922,11 @@ def read_archive(file, part, unpack=None):
                 path, target = check_member(member)
                 room += disk_size(member)
                 seen_metadata |= path == METADATA_FILE
+                for where in (path, target) if part == "metadata" else ():
+                    if where is not None and re.split(r"[./]", where)[0] == KEYSTORE:
+                        raise Failure(f"{member.name!r} belongs to a key store, and a backup must hold no keys")
+                    if where == RESTORING:
+                        raise Failure(f"{member.name!r} belongs to a restore that has not ended")
                 if unpack is not None:
                     unpack(archive, member, path, target)
         if part == "metadata" and not seen_metadata:
@@ -1012,8 +1118,12 @@ def remove_staging(staging, owner):
         staging.rmdir()
 
 
-def unpack_archive(file, part, checksum, staging):
-    """Unpacks an archive into an empty directory of its own. `checksum` is that of the checked archive."""
+def unpack_archive(file, part, checksum, staging, keys=None):
+    """Unpacks an archive into an empty directory of its own. `checksum` is that of the checked archive.
+
+    With `keys` it leaves a note there. Until `nerofs-server key-copy restore` has found these keys and removed
+    it, the server does not open the dataset.
+    """
     directories = []
 
     def unpack(archive, member, path, target):
@@ -1054,6 +1164,10 @@ def unpack_archive(file, part, checksum, staging):
         raise problem
     if actual != checksum:
         raise Failure("it changed after it was checked")
+    if keys is not None:
+        with open(staging / RESTORING, "x", encoding="utf-8") as note:
+            os.fchmod(note.fileno(), 0o600)
+            json.dump(keys, note)
     # Last, because a new entry changes the time, and a directory may be read-only.
     for place, mode, mtime in reversed(directories):
         place.chmod(mode)
@@ -1076,24 +1190,43 @@ def restore_into(source, manifest, datasets, owner):
             if staging.exists():
                 raise Failure(f"{staging} is left over from an interrupted restore; remove it first")
             entry = manifest["datasets"][d["name"]][part]
-            moves.append((source / entry["file"], staging, target, part, entry["sha256"]))
+            keys = manifest["datasets"][d["name"]].get("keys") if part == "metadata" else None
+            moves.append((source / entry["file"], staging, target, part, entry["sha256"], keys))
     try:
-        for tarball, staging, target, part, checksum in moves:
+        for tarball, staging, target, part, checksum, keys in moves:
             say(f"restoring {target}")
             make_directory(staging, owner)
             try:
                 with open_regular(tarball) as f:
-                    as_owner(owner, lambda: unpack_archive(f, part, checksum, staging))
+                    as_owner(owner, lambda: unpack_archive(f, part, checksum, staging, keys))
             except (Failure, OSError) as e:
                 raise Failure(f"cannot extract {tarball}: {e}") from e
             if subprocess.run(["sync", "--file-system", str(staging)], check=False).returncode != 0:
                 raise Failure(f"cannot write {target} to disk")
     except BaseException:
-        for _, staging, _, _, _ in moves:
+        for _, staging, *_ in moves:
             remove_staging(staging, owner)
         raise
-    for _, staging, target, _, _ in moves:
+    for _, staging, target, *_ in moves:
         put_in_place(staging, target, owner)
+
+
+def check_same_encryption(source, manifest, datasets):
+    for d in datasets:
+        saved = "keys" in manifest["datasets"][d["name"]]
+        if saved != is_encrypted(d):
+            raise Failure(
+                f"{source}: dataset \"{d['name']}\" is {'encrypted' if saved else 'not encrypted'} in this backup, "
+                "but not so in the configuration"
+            )
+
+
+def restore_keys(server, config, owner, dataset, place):
+    """Gives an unpacked dataset its keys and opens it once. Returns when the root key was last tried."""
+    say(f"looking for the keys of dataset \"{dataset['name']}\" in {place}")
+    return key_copy(server, config, owner, "restore", "--dataset", dataset["name"], "--from", str(place))[
+        "root_key_checked"
+    ]
 
 
 def restore(args):
@@ -1109,6 +1242,11 @@ def restore(args):
                 f"dataset \"{d['name']}\" uses the bucket of the one it was copied from, and two servers on one "
                 "bucket destroy each other's data; if the other one is gone for good, say --original-is-gone"
             )
+        if is_encrypted(d) and not args.original_is_gone:
+            raise Failure(
+                f"dataset \"{d['name']}\" is encrypted, and a copy beside its original would take over the keys of "
+                "that; if the original is gone for good, say --original-is-gone (to try a backup, use drill)"
+            )
         if "s3" in d and d.get("gc_interval_secs") != 0:
             # What was uploaded after the backup looks unused to it, and would be deleted.
             raise Failure(
@@ -1120,6 +1258,13 @@ def restore(args):
     for d in datasets:
         if d["name"] not in manifest["datasets"]:
             raise Failure(f"{args.source}: no dataset \"{d['name']}\" in this backup")
+    check_same_encryption(args.source, manifest, datasets)
+    # All of this before anything is written.
+    places = {d["name"]: key_holder(args.config, d, place=args.keys)[1] for d in datasets if is_encrypted(d)}
+    for place in places.values():
+        if not os.path.isdir(place):
+            raise Failure(f"{place}: no such directory; is the disk with the key copies mounted? --keys names another")
+    server = find_server(args.server) if places else None
     disks = {}
     for d in datasets:
         for part in PARTS:
@@ -1129,11 +1274,30 @@ def restore(args):
     for place, room in disks.values():
         need_space(place, room, "this restore")
     restore_into(args.source, manifest, datasets, owner)
+    problems = []
+    for d in datasets:
+        if d["name"] in places:
+            place = places[d["name"]]
+            try:
+                restore_keys(server, args.config, owner, d, place)
+            except Failure as e:
+                problems.append(
+                    f"the files of dataset \"{d['name']}\" are in place, but it has no keys yet: {e}. Solve that and "
+                    f"run, as the user of the server: nerofs-server key-copy restore --config {args.config} --dataset "
+                    f"{d['name']} --from {place}"
+                )
+    if problems:
+        raise Failure("; ".join(problems))
     say("done; the configuration file was not changed (the backup holds a copy of the old one)")
     if any("s3" in d for d in datasets):
         say("keep gc_interval_secs = 0 until you have checked the files, and never run the original beside this copy")
     if any("snapshots" in d for d in datasets):
         say("the schedule goes on with the old snapshots; 'expire = false' keeps it from removing any")
+    if places:
+        say(
+            "this copy is now the original: run 'nerofs-server key-copy prepare --take-over' before the server "
+            "starts, or its keys have no copy (docs/OPERATIONS.md, section 6.2)"
+        )
     say("clients that had the share mounted must unmount it and mount it again")
 
 
@@ -1209,6 +1373,12 @@ def run_drill(source, args):
         raise Failure(f"{source}: its configuration does not name the datasets it holds")
     for d in saved:
         check_supported(source / CONFIG_COPY, d)
+    check_same_encryption(source, manifest, saved)
+    # Only their own keys, in a key holder of their own: the one of the server is not touched.
+    holders = {
+        d["name"]: key_holder(source / CONFIG_COPY, d, manifest["config_sha256"], args.keys)
+        for d in saved if is_encrypted(d)
+    }
     missing = {d["name"] for d in configured} - set(manifest["datasets"]) - set(left_out)
     if missing:
         raise Failure(
@@ -1223,19 +1393,46 @@ def run_drill(source, args):
         for number, d in enumerate(saved):
             lines.append("[[dataset]]")
             d.update({f"{part}_dir": f"{scratch}/{number}/{part}" for part in PARTS})
+            if d["name"] in holders:
+                d["key_holder"] = f"drill-{number}"
             lines += toml_lines({key: value for key, value in d.items() if key not in DATASET_TABLES})
         lines += stores(source / CONFIG_COPY, manifest["config_sha256"], {d["s3"] for d in saved if "s3" in d})
         if owner is not None:
             # Root keeps the directory that holds the configuration; the owner only passes through.
             os.chmod(scratch, 0o711)
+        for d in saved:
+            if d["name"] in holders:
+                own = Path(scratch) / d["key_holder"]
+                make_directory(own, owner)
+                lines.append("[[key_holder]]")
+                holder, _ = holders[d["name"]]
+                lines += toml_lines({
+                    "name": d["key_holder"], "kind": "local-file", "dir": str(own), "kek_file": holder["kek_file"],
+                })
         restore_into(source, manifest, saved, owner)
         config = Path(scratch) / CONFIG_COPY
         config.write_text("\n".join(lines) + "\n", encoding="utf-8")
         config.chmod(0o644)
+        unproven = []
+        for d in saved:
+            if d["name"] in holders:
+                try:
+                    if restore_keys(server, config, owner, d, holders[d["name"]][1]) is None:
+                        unproven.append(d["name"])
+                except Failure as e:
+                    raise Failure(
+                        f"DRILL FAILED: the copy of the keys of dataset \"{d['name']}\" does not open this backup: {e}"
+                    ) from e
         say("checking the restored copy")
         command = [server, "verify-copy", "--config", str(config)]
         if subprocess.run(command, check=False, **run_as(owner)).returncode != 0:
             raise Failure("DRILL FAILED: this backup does not hold every file; keep your older backups")
+    if unproven:
+        raise Failure(
+            f"{', '.join(unproven)}: this backup and the copy of its keys are good, but it does not count yet, because "
+            "nobody has shown that the root key is kept in another place too. Without it no backup opens once this "
+            "machine is gone. Bring it from there and run: nerofs-server key-copy check --config FILE --kek FILE"
+        )
     say(f"drill passed: {len(saved)} dataset(s) opened and every file has its data")
     if left_out:
         say(f"warning: this backup does not hold {', '.join(left_out)}: keep an older one that does")
@@ -1297,6 +1494,7 @@ def main():
     p.add_argument("--service")
     p.add_argument("--other-disk", action="store_true")
     p.add_argument("--drill", action="store_true")
+    p.set_defaults(keys=None)
     drill_options(p)
     p = commands.add_parser("status")
     p.add_argument("--in", type=filled_path, required=True, dest="directory")
@@ -1310,6 +1508,7 @@ def main():
     p = commands.add_parser("drill")
     p.add_argument("--from", **source)
     p.add_argument("--manifest-sha256", **noted)
+    p.add_argument("--keys", type=filled_path, metavar="DIR")
     drill_options(p)
     p = commands.add_parser("restore")
     p.add_argument("--from", **source)
@@ -1317,6 +1516,8 @@ def main():
     p.add_argument("--config", **config)
     p.add_argument("--original-is-gone", action="store_true")
     p.add_argument("--dataset")
+    p.add_argument("--keys", type=filled_path, metavar="DIR")
+    p.add_argument("--server", default="nerofs-server")
     p.add_argument("--owner", default="nerofs")
     args = parser.parse_args()
 

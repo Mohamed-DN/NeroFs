@@ -292,6 +292,17 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "The reason and what to do: sudo nerofs status",
             ),
         ),
+        "key-copy-failed" => texts(
+            ("Le chiavi non hanno una copia", "The keys have no copy"),
+            (
+                "Questi dati sono cifrati. Senza la copia delle chiavi non si fanno nuove copie di sicurezza.",
+                "This data is encrypted. Without a copy of its keys no new backup is made.",
+            ),
+            (
+                "Collega il disco delle chiavi e riavvia il server. Il motivo: sudo nerofs status",
+                "Connect the disk for the keys and restart the server. The reason: sudo nerofs status",
+            ),
+        ),
         "dataset-closed" => texts(
             ("Questi dati non si sono aperti", "This data did not open"),
             (

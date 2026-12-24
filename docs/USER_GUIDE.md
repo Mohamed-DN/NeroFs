@@ -668,10 +668,10 @@ tail --pid="$(cat "$NERO_DIR/server.pid")" -f /dev/null      # wait until it has
 
 - Move both archives off this machine, to different places. Whoever has both can read everything. The
   first one also holds the S3 credentials.
-- `nerofs-backup` ([`OPERATIONS.md`](OPERATIONS.md)) cannot save an encrypted dataset for now, because it does not
-  know about its keys. It saves the others, also those in object mode, names what it left out, and ends with an error every night,
-  so that nobody takes the backup for complete. `verify-copy` does check a restored one. It never contacts the
-  bucket, so it finds out whether `data_dir` alone holds everything.
+- On a machine with the package, `nerofs-backup` does this better: it saves an encrypted dataset without its keys, and the server keeps
+  a sealed copy of these on another disk ([`OPERATIONS.md`](OPERATIONS.md#62-the-keys-of-encrypted-datasets)). Archives made by hand as above hold the
+  key store, so an old one with the matching key holder directory brings back what was erased since. Delete old ones.
+- `verify-copy` checks a restored copy. It never contacts the bucket, so it finds out whether `data_dir` alone holds everything.
 - `metadata_dir`, `journal_dir` and `data_dir` belong together. Always copy and restore all three from
   the same moment.
 - Copy the key holder directory again after you create another encrypted dataset: that adds a key.
@@ -696,6 +696,7 @@ All rows that apply, together:
 | `metadata_dir/keystore/` | encrypted | Lost, even if everything else is there |
 | The root key file (`kek_file`) | encrypted, `local-file` holder | Lost. `keygen` makes a different key, not the old one |
 | The key holder directory (`dir`, file `weks.sealed`) | encrypted, `local-file` holder | Lost, even with the root key file |
+| Or, in place of `keystore/` and `dir`: the key copy in `copy_dir` | encrypted, saved with `nerofs-backup` | Lost, if they are gone too |
 | The OpenBao server with the key `nerofs-wek-<dataset id>-1`, and a valid token | encrypted, `openbao` holder | Lost if the key is gone. A new token is enough if only the token is gone |
 | `journal_dir` from the same moment as `metadata_dir` | every dataset | The start is refused; the newest writes are gone |
 | `data_dir`; or, in object mode, the bucket of the current `metadata_dir` with valid credentials | every dataset | File contents are lost. With the bucket only, what was written since the last upload is lost |

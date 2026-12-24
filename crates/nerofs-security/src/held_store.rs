@@ -7,17 +7,20 @@
 use std::fmt;
 use std::sync::Arc;
 
-use nerofs_core::Result;
 use nerofs_core::crypto::{
     DatasetKey, DomainKey, DomainKeyStatus, DomainKeyStore, DomainTombstone, HolderAnswer, KeyRoll,
 };
 use nerofs_core::id::{DatasetId, DomainId, KeyEpoch, Lsn, WekEpoch};
 use nerofs_core::rand::Rng;
+use nerofs_core::{Error, ErrorKind, Result};
 
 use crate::keyholder::KeyHolder;
 use crate::keystore::{FlatKeyStore, RetiredWekOutcome};
 
-/// Stores a copy of the key store file somewhere else, durably.
+/// Makes sure that a copy of the key store file is somewhere else, durably. It is called again with the
+/// same contents before older wrapping keys go, and should then look at what it stored.
+///
+/// See [`crate::KeyCopies`].
 pub type SaveCopy = Box<dyn FnMut(&[u8]) -> Result<()> + Send>;
 
 /// A [`FlatKeyStore`] with the [`KeyHolder`] of its wrapping keys.
@@ -118,7 +121,7 @@ impl DomainKeyStore for HeldKeyStore {
     }
 
     fn create_domain(&mut self, domain: DomainId) -> Result<KeyEpoch> {
-        // The dataset does not open with a copy that lacks one of its domains.
+        // Also if it fails, because the outcome may be in doubt. The dataset does not open with a copy that lacks one of its domains.
         self.saved = None;
         self.store
             .create_domain(domain, &*self.holder, &mut *self.rng)
@@ -130,6 +133,8 @@ impl DomainKeyStore for HeldKeyStore {
         erase_lsn: Lsn,
         erased_at_ns: u64,
     ) -> Result<Vec<DomainId>> {
+        // A dataset that is opened with the copy would have the keys again.
+        self.saved = None;
         self.store
             .delete_domain_keys(domains, erase_lsn, erased_at_ns)
     }
@@ -174,16 +179,28 @@ impl DomainKeyStore for HeldKeyStore {
     }
 
     fn reopen(&mut self) -> Result<()> {
+        self.saved = None;
         self.store.reopen(&*self.holder)
     }
 
     fn save_copy(&mut self) -> Result<()> {
-        let epoch = self.store.current_epoch();
-        if let Some(save) = &mut self.save_copy
-            && self.saved != Some(epoch)
-        {
+        if self.copy_saved() {
+            return Ok(());
+        }
+        self.renew_copy()
+    }
+
+    fn renew_copy(&mut self) -> Result<()> {
+        if let Some(save) = &mut self.save_copy {
+            self.saved = None;
+            if self.store.needs_reopen() {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    "an earlier key store commit failed, so there is nothing sure to copy",
+                ));
+            }
             save(&self.store.encode_snapshot()?)?;
-            self.saved = Some(epoch);
+            self.saved = Some(self.store.current_epoch());
         }
         Ok(())
     }
@@ -195,7 +212,8 @@ impl DomainKeyStore for HeldKeyStore {
     fn retry_destroy(&mut self) -> Result<HolderAnswer> {
         self.unanswered = true;
         if self.store.has_outstanding_epoch() {
-            self.save_copy()?;
+            // Not `save_copy`: an earlier one may be gone or damaged by now.
+            self.renew_copy()?;
         }
         let outcomes = self.store.destroy_retired_weks(&*self.holder)?;
         self.unanswered = false;
@@ -204,7 +222,7 @@ impl DomainKeyStore for HeldKeyStore {
 
     fn confirm_live(&mut self) -> Result<HolderAnswer> {
         self.unanswered = true;
-        self.save_copy()?;
+        self.renew_copy()?;
         let outcomes = self.store.destroy_interrupted_weks(&*self.holder)?;
         self.unanswered = false;
         Ok(self.answer(&outcomes))
@@ -429,7 +447,7 @@ mod tests {
         keys.save_copy().unwrap();
         assert!(keys.copy_saved());
         let saved = copies.lock().unwrap().1.clone();
-        assert_eq!(saved.len(), 1, "one copy for each epoch");
+        assert_eq!(saved.len(), 2, "looked at before each destruction");
         // Nor does one that lacks a domain.
         assert!(keys.copy_saved());
         keys.create_domain(DomainId::from_bytes([0x77; 16]))

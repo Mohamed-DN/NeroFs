@@ -52,9 +52,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::admin_socket::{AdminSocket, server_uid};
-use crate::alerts::{AlertCode, Facts, OpenAlerts, SNAPSHOTS_QUIET, SNAPSHOTS_SILENT};
+use crate::alerts::{AlertCode, Facts, OpenAlerts, SNAPSHOTS_QUIET, SNAPSHOTS_SILENT, unix_time};
 use crate::alerts_neronet::{NeroNetAlerts, NeroNetState, NotTaken};
 use crate::datasets::{AdminDataset, FailedDataset, SnapshotsNow};
+use crate::key_copies::KeyCopyState;
 use crate::logging::AUDIT_TARGET;
 use crate::metrics::cause_label;
 use crate::scrub::{ScrubActivity, ScrubView, check_name};
@@ -1212,6 +1213,7 @@ impl State {
                 quota_accounting: dataset.quota_accounting().unwrap_or(false),
                 last_job: slot.last_job().map(without_names),
                 alerts: Vec::new(),
+                key_copy: None,
             });
         }
         datasets.extend(self.not_open.iter().cloned());
@@ -1221,6 +1223,11 @@ impl State {
             let mut facts = facts.iter().flat_map(|f| f.iter());
             facts.find(|f| *f.dataset == *name)
         };
+        let wall = unix_time(SystemTime::now());
+        for d in &mut datasets {
+            let sample = fact(&d.name).and_then(|f| f.key_copy.as_ref());
+            d.key_copy = sample.map(|k| k.told(wall));
+        }
         for alert in open.map(OpenAlerts::get).iter().flat_map(|a| a.iter()) {
             if let Some(d) = datasets.iter_mut().find(|d| *d.name == *alert.dataset) {
                 let fact = fact(&alert.dataset);
@@ -2036,6 +2043,13 @@ fn told(code: AlertCode, since: i64, dataset: &str, about: Option<&Facts>) -> ne
                 (message, next_step) = (why, step);
             }
         }
+        AlertCode::KeyCopyFailed => {
+            let copy = about.and_then(|f| f.key_copy.as_ref());
+            if let Some(KeyCopyState::Failing(why)) = copy.map(|k| &k.state) {
+                let end = if why.ends_with('?') { "" } else { "." };
+                next_step = format!("The reason: {why}{end} {next_step}");
+            }
+        }
         AlertCode::DiskFull | AlertCode::DiskLow if live > 0 => {
             // Writing to a String cannot fail.
             let _ = write!(
@@ -2107,6 +2121,7 @@ fn not_open(failed: &FailedDataset) -> DatasetStatus {
         quota_accounting: false,
         last_job: None,
         alerts: Vec::new(),
+        key_copy: None,
     }
 }
 
@@ -2216,6 +2231,7 @@ mod tests {
             live_snapshots: Some(live),
             collects,
             snapshots: snapshots.cloned(),
+            key_copy: None,
         };
         let stopped = |s: Option<&SnapshotSample>| {
             let about = about(3, Some(true), s);
@@ -2322,6 +2338,7 @@ mod tests {
                 message: String::new(),
                 next_step: "x".to_owned(),
             }],
+            key_copy: None,
         };
         let mut all = vec![dataset("a", "disk-full"), dataset("b", "disk-low")];
         let before = all.clone();

@@ -94,6 +94,7 @@ socket = "/run/nerofs/admin.sock"
 # kind = "local-file"                   # or "openbao", below
 # dir = "/var/lib/nerofs/key-holder"    # created on first start; outside every dataset
 # kek_file = "/etc/nerofs/secrets/nerofs.kek" # nerofs-server keygen --out <PATH>; not inside dir
+# copy_dir = "/mnt/keys/nerofs"         # optional; copy of the keys on another disk, needed for backups (docs/OPERATIONS.md, 6.2)
 #
 # [[key_holder]]
 # name = "bao"

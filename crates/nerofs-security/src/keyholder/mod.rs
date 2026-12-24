@@ -19,7 +19,10 @@ use nerofs_core::id::{DatasetId, WekEpoch};
 use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
 
-pub use local_file::LocalSealedKeyHolder;
+pub use local_file::{
+    Fit, KeyCopies, KeyCopy, KeyCopyNote, KeyCopyPlace, KeyCopyPlan, KeyStoreFingerprint,
+    LocalSealedKeyHolder, NoCopies,
+};
 pub use openbao::{
     LabHttpTransport, OpenBaoConfig, OpenBaoTransitKeyHolder, OpenBaoTransport, TlsHttpTransport,
 };

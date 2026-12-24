@@ -44,6 +44,60 @@ pub(crate) struct Schedule {
     pub(crate) low_space: u64,
     /// `None` without a `[dataset.snapshots]` table.
     pub(crate) snapshots: Option<Snapshots>,
+    /// Whether the keys have copies.
+    pub(crate) key_copy: bool,
+}
+
+/// How often the copy of the keys is opened again.
+const KEY_COPY_LOOK: Duration = Duration::from_secs(86_400);
+/// After a failure it is tried again so soon, then after twice as long each time, up to [`KEY_COPY_LOOK`].
+const KEY_COPY_RETRY: Duration = Duration::from_secs(60);
+
+/// When to look after the copy of the keys.
+#[derive(Debug)]
+struct KeyCopyTask {
+    due: Instant,
+    failures: u32,
+}
+
+impl KeyCopyTask {
+    /// How long to wait after `failures` in a row.
+    fn pause(failures: u32) -> Duration {
+        match failures.checked_sub(1) {
+            None => KEY_COPY_LOOK,
+            Some(n) => KEY_COPY_RETRY
+                .saturating_mul(1 << n.min(16))
+                .min(KEY_COPY_LOOK),
+        }
+    }
+
+    /// After a new domain it does not wait for the day to end.
+    fn wanted(&self, vfs: &ObjectVfs) -> bool {
+        self.due <= Instant::now()
+            || (self.failures == 0 && !matches!(vfs.key_copy_saved(), Ok(true)))
+    }
+
+    fn run(&mut self, dataset: &str, vfs: &ObjectVfs) {
+        let result = attempt(|| vfs.renew_key_copy());
+        self.failures = match &result {
+            Ok(()) if self.failures == 0 => 0,
+            Ok(()) => {
+                tracing::info!(dataset, "the copy of the keys is good again");
+                0
+            }
+            Err(_) => self.failures.saturating_add(1),
+        };
+        let pause = Self::pause(self.failures);
+        self.due = Instant::now() + pause;
+        if let Err(e) = result {
+            tracing::warn!(
+                dataset,
+                error = %e,
+                retry_secs = pause.as_secs(),
+                "there is no good copy of the keys; old wrapping keys are kept meanwhile"
+            );
+        }
+    }
 }
 
 /// How an upload ended.
@@ -317,6 +371,10 @@ fn run(dataset: &str, vfs: &ObjectVfs, mut schedule: Schedule, signal: &Signal) 
         .snapshots
         .take()
         .map(|s| (Task::new("snapshot schedule", SNAPSHOT_TICK, start), s));
+    let mut key_copy = schedule.key_copy.then_some(KeyCopyTask {
+        due: start,
+        failures: 0,
+    });
     let mut last_gc = start;
     let mut idle_at = None;
     loop {
@@ -325,6 +383,7 @@ fn run(dataset: &str, vfs: &ObjectVfs, mut schedule: Schedule, signal: &Signal) 
             upload.as_ref().map(|t| t.due),
             gc.as_ref().map(|t| t.due),
             snapshots.as_ref().map(|(t, _)| t.due),
+            key_copy.as_ref().map(|t| t.due),
             Some(now + SPACE_TICK),
         ]
         .into_iter()
@@ -354,6 +413,9 @@ fn run(dataset: &str, vfs: &ObjectVfs, mut schedule: Schedule, signal: &Signal) 
                 result => t.finish(dataset, result.map(|_| ())),
             }
         }
+        if let Some(t) = key_copy.as_mut().filter(|t| t.wanted(vfs)) {
+            t.run(dataset, vfs);
+        }
         // Asked again while an upload runs: a long backlog must not keep space from being freed.
         let gc_wanted = |t: &Task, last_gc: Instant| {
             t.due <= Instant::now()
@@ -369,7 +431,8 @@ fn run(dataset: &str, vfs: &ObjectVfs, mut schedule: Schedule, signal: &Signal) 
                 let pause = || {
                     let wanted = snapshots.as_ref().is_some_and(|(t, s)| {
                         t.due <= Instant::now() && s.overdue(SNAPSHOT_PATIENCE)
-                    }) || gc.as_ref().is_some_and(|gc| gc_wanted(gc, last_gc));
+                    }) || gc.as_ref().is_some_and(|gc| gc_wanted(gc, last_gc))
+                        || key_copy.as_ref().is_some_and(|t| t.wanted(vfs));
                     interrupted.set(wanted);
                     wanted
                 };
@@ -406,6 +469,14 @@ fn run(dataset: &str, vfs: &ObjectVfs, mut schedule: Schedule, signal: &Signal) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_copy_that_fails_is_tried_after_longer_and_longer_pauses() {
+        let secs: Vec<u64> = (0..14).map(|n| KeyCopyTask::pause(n).as_secs()).collect();
+        assert_eq!(secs[..5], [86_400, 60, 120, 240, 480]);
+        assert_eq!(secs[12..], [86_400, 86_400]);
+        assert_eq!(KeyCopyTask::pause(u32::MAX), KEY_COPY_LOOK);
+    }
 
     #[test]
     fn a_panic_is_a_failed_attempt() {

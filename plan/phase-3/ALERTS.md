@@ -31,6 +31,7 @@ in the command; it goes to NeroNet with the others, which agreed never to ring f
 | `backup-incomplete` | warning | The newest backup had to leave the dataset out | One that holds it | Section 4 |
 | `backup-unknown` | notice | There is no note: nobody has set up the check of the backups | The first check, or muted for good | Section 4 |
 | `snapshots-stopped` | warning | The snapshot schedule had no good run for 24 h, whether it fails, waits or hangs, or began to fail 24 h ago by the wall clock and has failed for 2 h (hung for 8 h) since the start or since the machine woke up; 5 min after a start if it began a week ago; at once if the list of 256 is full and nothing makes room by itself | A good run: nothing was due, or it was taken, and removal worked. Also when the schedule is switched off | `run_snapshot_schedule`, `SnapshotSample` |
+| `key-copy-failed` | warning | The last attempt to have a good copy of the keys of an encrypted dataset failed. Not while the server has not looked yet, and not without a `copy_dir` | A good copy, read back | `KeyCopySample` |
 | `store-unreachable` | warning | The S3 store or the key holder has not answered for 1 h | It answers | Encryption branch |
 | `disk-worn` | warning | The disk itself reports that it is failing | Disk replaced | Later, section 6 |
 

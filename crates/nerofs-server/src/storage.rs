@@ -46,6 +46,7 @@ use nerofs_vfs::vfs::KeyStoreHandle;
 use zeroize::Zeroizing;
 
 use crate::datasets::private_dir;
+use crate::key_copies::{self, KeyCopyShown, LocalHolder};
 use crate::verify_copy::require_existing;
 
 /// Marks an object-mode dataset inside `metadata_dir`.
@@ -61,21 +62,21 @@ const KEYSTORE_LOCK_FILE: &str = "keystore.lock";
 /// In `metadata_dir`: names the dataset id whose first start has begun and has not ended (see
 /// [`begin_first_start`]).
 const FIRST_START_FILE: &str = "first-start";
-const ROOT_DOMAIN_FILE: &str = "root-domain-id";
+pub(crate) const ROOT_DOMAIN_FILE: &str = "root-domain-id";
 const OBJECT_MARK: &str = "object\n";
 
 const MAX_SECRET_BYTES: u64 = 16 * 1024;
 const MAX_CA_BYTES: u64 = 1024 * 1024;
 
-fn invalid(message: String) -> Error {
+pub(crate) fn invalid(message: String) -> Error {
     Error::new(ErrorKind::InvalidConfig, message)
 }
 
-fn io(what: &str, path: &Path, e: std::io::Error) -> Error {
+pub(crate) fn io(what: &str, path: &Path, e: std::io::Error) -> Error {
     Error::new(ErrorKind::Io, format!("{what} {}", path.display())).with_source(e)
 }
 
-fn exists(path: &Path) -> Result<bool> {
+pub(crate) fn exists(path: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -192,8 +193,13 @@ pub fn generate_kek_file(path: &Path) -> Result<()> {
     }
 }
 
-fn parse_kek(path: &Path) -> Result<SecretKey> {
-    let text = read_secret_file(path)?;
+/// The root key in a file that keeps the rules for secrets.
+pub(crate) fn parse_kek(path: &Path) -> Result<SecretKey> {
+    parse_kek_text(&read_secret_file(path)?, path)
+}
+
+/// The root key in `text`, which came from `path`.
+pub(crate) fn parse_kek_text(text: &str, path: &Path) -> Result<SecretKey> {
     let hex = text.trim_end().as_bytes();
     let bad = || {
         invalid(format!(
@@ -303,8 +309,24 @@ pub(crate) struct SharedRemote {
 /// datasets that name it: they get the reason when they are opened, and the others open.
 #[derive(Default)]
 pub struct StorageServices {
-    holders: HashMap<String, Opened<Arc<dyn KeyHolder>>>,
+    holders: HashMap<String, Opened<OpenHolder>>,
     remotes: HashMap<String, Opened<SharedRemote>>,
+}
+
+/// An open key holder. A `local-file` one can be copied.
+#[derive(Clone)]
+pub(crate) enum OpenHolder {
+    Local(LocalHolder),
+    Other(Arc<dyn KeyHolder>),
+}
+
+impl OpenHolder {
+    fn keys(&self) -> Arc<dyn KeyHolder> {
+        match self {
+            Self::Local(local) => Arc::clone(&local.holder) as _,
+            Self::Other(holder) => Arc::clone(holder),
+        }
+    }
 }
 
 /// A service, or why it did not open.
@@ -368,7 +390,11 @@ fn check_secret_places(config: &Config) -> Result<()> {
     for h in &config.key_holders {
         let owner = format!("key_holder \"{}\"", h.name);
         match h.backend()? {
-            KeyHolderBackend::LocalFile { dir, kek_file } => {
+            KeyHolderBackend::LocalFile {
+                dir,
+                kek_file,
+                copy_dir,
+            } => {
                 let dir = real_path(dir);
                 if let Some((other, _)) = dirs
                     .iter()
@@ -377,6 +403,17 @@ fn check_secret_places(config: &Config) -> Result<()> {
                     return Err(invalid(format!(
                         "{owner}: dir overlaps a directory of {other} (after following symlinks)"
                     )));
+                }
+                if let Some(copies) = copy_dir.map(real_path) {
+                    let mut all = dirs.iter().chain(&holders);
+                    let near = |d: &Path| copies.starts_with(d) || d.starts_with(&copies);
+                    let other = all.find(|(_, d)| near(d)).map(|(name, _)| name);
+                    if let Some(other) = other.or(near(&dir).then_some(&owner)) {
+                        return Err(invalid(format!(
+                            "{owner}: copy_dir overlaps a directory of {other} (after following symlinks)"
+                        )));
+                    }
+                    holders.push((format!("{owner}, its copy_dir"), copies));
                 }
                 holders.push((owner.clone(), dir));
                 secrets.push((format!("{owner}: kek_file"), kek_file));
@@ -441,6 +478,18 @@ impl StorageServices {
         Self::open_with(config, &config.datasets, false, unreachable_store)
     }
 
+    /// As [`StorageServices::open_without_stores`] for the one `dataset` that comes back from a backup. The
+    /// key holder may be new too.
+    pub(crate) fn open_for_restore(config: &Config, dataset: &DatasetConfig) -> Result<Self> {
+        require_existing(dataset)?;
+        Self::open_with(
+            config,
+            std::slice::from_ref(dataset),
+            true,
+            unreachable_store,
+        )
+    }
+
     /// `create`: a `local-file` holder without a key file starts one.
     fn open_with(
         config: &Config,
@@ -455,20 +504,7 @@ impl StorageServices {
                 && !out.holders.contains_key(name)
                 && let Some(cfg) = config.key_holders.iter().find(|h| &h.name == name)
             {
-                // All datasets, also those that this command does not open.
-                let mut users = config
-                    .datasets
-                    .iter()
-                    .filter(|d| d.encrypted() && d.key_holder.as_ref() == Some(name));
-                let used = users.find_map(|d| {
-                    let store = d.metadata_dir.join(KEYSTORE_DIR).join(KEYSTORE_FILE);
-                    // One that cannot be looked at may be there. A first start that was cut off is repeated
-                    // with a new key.
-                    let unused = matches!(exists(&store), Ok(false))
-                        || matches!(exists(&d.metadata_dir.join(FIRST_START_FILE)), Ok(true));
-                    (!unused).then_some(d.name.as_str())
-                });
-                let holder = Self::open_holder(cfg, create, used);
+                let holder = open_holder(config, cfg, create);
                 let holder = remember(holder, &format!("key_holder \"{name}\""));
                 out.holders.insert(name.clone(), holder);
             }
@@ -483,69 +519,6 @@ impl StorageServices {
         Ok(out)
     }
 
-    /// `used`: a dataset that has a key in the holder, so its key file is not missing for being new.
-    fn open_holder(
-        cfg: &KeyHolderConfig,
-        create: bool,
-        used: Option<&str>,
-    ) -> Result<Arc<dyn KeyHolder>> {
-        match cfg.backend()? {
-            KeyHolderBackend::LocalFile { dir, kek_file } => {
-                let kek = parse_kek(kek_file)?;
-                let sealed = dir.join(SEALED_KEYS_FILE);
-                if !exists(&sealed)? {
-                    if !create {
-                        return Err(Error::new(
-                            ErrorKind::NotFound,
-                            format!("{} is missing", sealed.display()),
-                        ));
-                    }
-                    if let Some(dataset) = used {
-                        return Err(Error::new(
-                            ErrorKind::NotFound,
-                            format!(
-                                "{} is missing, but dataset \"{dataset}\" has its keys there. Is the disk mounted?",
-                                sealed.display()
-                            ),
-                        ));
-                    }
-                    tracing::warn!(
-                        dir = %dir.display(),
-                        "no sealed keys here: a new key file is started. If the keys should be here already, for example on a disk that is not mounted, stop and check"
-                    );
-                }
-                private_dir(dir)?;
-                let holder = LocalSealedKeyHolder::open(dir, kek).map_err(|e| {
-                    if e.kind() == ErrorKind::Corrupt {
-                        context(
-                            "kek_file does not open the sealed keys, or they are damaged",
-                            e,
-                        )
-                    } else {
-                        e
-                    }
-                })?;
-                Ok(Arc::new(holder))
-            }
-            KeyHolderBackend::OpenBao {
-                url,
-                mount,
-                token_file,
-                ca_file,
-                allow_insecure_http_lab,
-            } => Ok(Arc::new(openbao_holder(
-                url,
-                mount,
-                token_file,
-                ca_file,
-                allow_insecure_http_lab,
-            )?)),
-            _ => Err(invalid(
-                "this kind is not supported by this build".to_owned(),
-            )),
-        }
-    }
-
     /// Whether what `cfg` names did open.
     pub(crate) fn check(&self, cfg: &DatasetConfig) -> Result<()> {
         if cfg.encrypted() {
@@ -554,7 +527,17 @@ impl StorageServices {
         self.remote(cfg).map(drop)
     }
 
-    pub(crate) fn holder(&self, cfg: &DatasetConfig) -> Result<Arc<dyn KeyHolder>> {
+    /// As [`Self::holder`], for a dataset whose keys can be copied.
+    pub(crate) fn local_holder(&self, cfg: &DatasetConfig) -> Result<LocalHolder> {
+        match self.holder(cfg)? {
+            OpenHolder::Local(local) => Ok(local),
+            OpenHolder::Other(_) => Err(invalid(
+                "the keys of this dataset are not in a local file".to_owned(),
+            )),
+        }
+    }
+
+    pub(crate) fn holder(&self, cfg: &DatasetConfig) -> Result<OpenHolder> {
         cfg.key_holder
             .as_ref()
             .and_then(|n| self.holders.get(n))
@@ -572,6 +555,102 @@ impl StorageServices {
                     .and_then(recall)
             })
             .transpose()
+    }
+}
+
+/// A dataset that has a key in the holder `name`, so the key file of that is not missing for being new.
+fn user_of<'a>(config: &'a Config, name: &str) -> Option<&'a str> {
+    // All datasets, also those that a command does not open.
+    let mut users = config
+        .datasets
+        .iter()
+        .filter(|d| d.encrypted() && d.key_holder.as_deref() == Some(name));
+    users.find_map(|d| {
+        let store = d.metadata_dir.join(KEYSTORE_DIR).join(KEYSTORE_FILE);
+        // One that cannot be looked at may be there. A first start that was cut off is repeated with a
+        // new key.
+        let unused = matches!(exists(&store), Ok(false))
+            || matches!(exists(&d.metadata_dir.join(FIRST_START_FILE)), Ok(true));
+        (!unused).then_some(d.name.as_str())
+    })
+}
+
+/// Opens a `local-file` key holder; with `create`, one without a key file starts one.
+pub(crate) fn open_local_holder(
+    config: &Config,
+    cfg: &KeyHolderConfig,
+    create: bool,
+) -> Result<LocalHolder> {
+    let KeyHolderBackend::LocalFile {
+        dir,
+        kek_file,
+        copy_dir,
+    } = cfg.backend()?
+    else {
+        return Err(invalid(format!(
+            "key_holder \"{}\" is not of kind = \"local-file\"",
+            cfg.name
+        )));
+    };
+    let kek = parse_kek(kek_file)?;
+    let sealed = dir.join(SEALED_KEYS_FILE);
+    if !exists(&sealed)? {
+        if !create {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                format!("{} is missing", sealed.display()),
+            ));
+        }
+        if let Some(dataset) = user_of(config, &cfg.name) {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                format!(
+                    "{} is missing, but dataset \"{dataset}\" has its keys there. Is the disk mounted?",
+                    sealed.display()
+                ),
+            ));
+        }
+        tracing::warn!(
+            dir = %dir.display(),
+            "no sealed keys here: a new key file is started. If the keys should be here already, for example on a disk that is not mounted, stop and check"
+        );
+    }
+    private_dir(dir)?;
+    let holder = LocalSealedKeyHolder::open(dir, kek).map_err(|e| {
+        if e.kind() == ErrorKind::Corrupt {
+            context(
+                "kek_file does not open the sealed keys, or they are damaged",
+                e,
+            )
+        } else {
+            e
+        }
+    })?;
+    Ok(LocalHolder {
+        holder: Arc::new(holder),
+        copy_dir: copy_dir.map(Path::to_owned),
+        others: key_copies::others(config, cfg),
+    })
+}
+
+fn open_holder(config: &Config, cfg: &KeyHolderConfig, create: bool) -> Result<OpenHolder> {
+    match cfg.backend()? {
+        KeyHolderBackend::LocalFile { .. } => {
+            open_local_holder(config, cfg, create).map(OpenHolder::Local)
+        }
+        KeyHolderBackend::OpenBao {
+            url,
+            mount,
+            token_file,
+            ca_file,
+            allow_insecure_http_lab,
+        } => {
+            let holder = openbao_holder(url, mount, token_file, ca_file, allow_insecure_http_lab)?;
+            Ok(OpenHolder::Other(Arc::new(holder)))
+        }
+        _ => Err(invalid(
+            "this kind is not supported by this build".to_owned(),
+        )),
     }
 }
 
@@ -676,7 +755,7 @@ pub(crate) fn refuse_lost_encryption(metadata_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn root_domain(dir: &Path, fresh: bool) -> Result<DomainId> {
+pub(crate) fn root_domain(dir: &Path, fresh: bool) -> Result<DomainId> {
     let path = dir.join(ROOT_DOMAIN_FILE);
     if !exists(&path)? {
         if !fresh {
@@ -778,13 +857,17 @@ pub(crate) fn refuse_object_files(metadata_dir: &Path) -> Result<()> {
 }
 
 /// Removes a file, if it is there, durably.
-fn remove_durably(path: &Path) -> Result<()> {
+pub(crate) fn remove_durably(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(io("cannot remove", path, e)),
     }
-    let dir = path.parent().unwrap_or_else(|| Path::new("/"));
+    sync_directory(path.parent().unwrap_or_else(|| Path::new("/")))
+}
+
+/// Makes the names in a directory durable.
+pub(crate) fn sync_directory(dir: &Path) -> Result<()> {
     File::open(dir)
         .and_then(|d| d.sync_all())
         .map_err(|e| io("cannot sync", dir, e))
@@ -801,9 +884,10 @@ fn remove_durably(path: &Path) -> Result<()> {
 pub(crate) fn open_crypto(
     metadata_dir: &Path,
     id: DatasetId,
-    holder: &Arc<dyn KeyHolder>,
+    opened: &OpenHolder,
     fresh: bool,
-) -> Result<(Arc<DatasetCrypto>, KeyStoreHandle)> {
+) -> Result<(Arc<DatasetCrypto>, KeyStoreHandle, Option<KeyCopyShown>)> {
+    let holder = &opened.keys();
     let dir = metadata_dir.join(KEYSTORE_DIR);
     let file = dir.join(KEYSTORE_FILE);
     if !fresh && !exists(&file)? {
@@ -823,9 +907,17 @@ pub(crate) fn open_crypto(
     } else {
         FlatKeyStore::open(id, &dir, &**holder)?
     };
-    let store = HeldKeyStore::new(store, Arc::clone(holder), Box::new(OsRng));
+    let mut store = HeldKeyStore::new(store, Arc::clone(holder), Box::new(OsRng));
+    let mut shown = None;
+    if let OpenHolder::Local(local) = opened {
+        let (save, says) = local.copies(id, domain)?;
+        if let Some(save) = save {
+            store = store.with_copies(save);
+        }
+        shown = Some(says);
+    }
     let crypto = DatasetCrypto::from_key_store(&store, domain, Box::new(OsRng))?;
-    Ok((Arc::new(crypto), KeyStoreHandle::new(store)))
+    Ok((Arc::new(crypto), KeyStoreHandle::new(store), shown))
 }
 
 /// A [`RemoteStore`] that refuses requests once `stopping` is set, so that a shutdown waits for
@@ -1066,7 +1158,7 @@ mod tests {
 
     struct Dirs {
         root: tempfile::TempDir,
-        holder: Arc<dyn KeyHolder>,
+        holder: OpenHolder,
     }
 
     impl Dirs {
@@ -1080,7 +1172,11 @@ mod tests {
                 LocalSealedKeyHolder::open(&keys, SecretKey::from_bytes([1; KEY_LEN])).unwrap();
             Self {
                 root,
-                holder: Arc::new(holder),
+                holder: OpenHolder::Local(LocalHolder {
+                    holder: Arc::new(holder),
+                    copy_dir: None,
+                    others: Arc::new([]),
+                }),
             }
         }
 
@@ -1145,7 +1241,7 @@ mod tests {
             assert_eq!(exists(&aside.join(KEYSTORE_FILE)).unwrap(), with_keys);
             // A copy of the interrupted attempt may be in use somewhere.
             assert_eq!(
-                d.holder.wek_exists(old, WekEpoch::INITIAL).unwrap(),
+                d.holder.keys().wek_exists(old, WekEpoch::INITIAL).unwrap(),
                 with_keys
             );
             ids.push(new);
@@ -1173,7 +1269,7 @@ mod tests {
         for _ in 0..3 {
             let keystore = d.metadata().join(KEYSTORE_DIR);
             // The holder refuses to make a key: the store has taken its lock by then.
-            let down: Arc<dyn KeyHolder> = Arc::new(NoKeys);
+            let down = OpenHolder::Other(Arc::new(NoKeys));
             let e = open_crypto(&d.metadata(), id, &down, true).unwrap_err();
             assert_eq!(e.kind(), ErrorKind::Unavailable);
             assert!(exists(&keystore).unwrap());

@@ -487,9 +487,9 @@ class BackupTest(unittest.TestCase):
     # ---- S2: a drill that saw only a part --------------------------------------------------------
 
     def test_a_dataset_with_other_settings_does_not_cost_the_others_their_backup(self):
-        self.write_config("main", "extra", extra='mode = "object"\nkey_holder = "disk"\nencryption = true\n')
+        self.write_config("main", "extra", extra='mode = "object"\nkeys = "disk"\nencryption = true\n')
         result = self.tool("create", "--to", self.work / "backups", "--config", self.config)
-        self.refused(result, 'dataset "extra" uses encryption, key_holder')
+        self.refused(result, 'dataset "extra" uses keys, which')
         backup = next((self.work / "backups").iterdir())
         manifest = json.loads((backup / "manifest.json").read_text())
         self.assertEqual((list(manifest["datasets"]), manifest["left_out"]), (["main"], ["extra"]))
@@ -550,13 +550,201 @@ class BackupTest(unittest.TestCase):
         self.assertIn("never run the original beside", result.stdout)
 
     def test_encryption_that_is_on_by_itself_is_left_out(self):
-        for extra in ('mode = "object"\n', 'mode = "other"\nencryption = false\n', "encryption = true\n"):
+        incomplete = "cannot back up or restore completely"
+        for extra, why in (
+            ('mode = "object"\n', "its key_holder is not in this file"),
+            ('mode = "other"\nencryption = false\n', incomplete),
+            ("encryption = true\n", incomplete),
+            ('mode = "object"\nencryption = "no"\n', incomplete),
+        ):
             self.write_config("main", extra=extra)
             result = self.tool("create", "--to", self.work / "backups", "--config", self.config)
-            self.refused(result, "cannot back up or restore completely")
+            self.refused(result, why)
         self.write_config("main", extra=self.OBJECT + "scrub = 3\n")
         result = self.tool("create", "--to", self.work / "backups", "--config", self.config)
         self.refused(result, "scrub must be a table")
+
+    # ---- encrypted datasets ----------------------------------------------------------------------
+
+    NEEDED = {"dataset_id": "0a" * 16, "epoch": 3, "hash": "5e" * 32, "live": ["1b" * 16], "erased": []}
+
+    LOCAL = 'kind = "local-file"\ndir = "/none/holder"\nkek_file = "/none/kek"\n'
+
+    def encrypted(self, *names):
+        """Encrypted datasets with a place for the copies of their keys, and a server that says yes to all."""
+        # Another file system than that of the backups.
+        place = tempfile.TemporaryDirectory(prefix="nerofs-backup-test-", dir="/dev/shm")
+        self.addCleanup(place.cleanup)
+        self.place = Path(place.name)
+        self.place.chmod(0o755)
+        self.said = self.work / "said"
+        self.said.touch()
+        self.said.chmod(0o666)
+        self.answer(root_key_checked=1_700_000_000)
+        for name in names:
+            keystore = self.directory(name, "metadata") / "keystore"
+            for directory in (keystore, keystore.with_name("keystore.unused-1")):
+                directory.mkdir(mode=0o700)
+                (directory / "keystore.nfks").write_text("wrapped keys")
+        self.write_encrypted(*names)
+
+    def write_encrypted(self, *names, base="live", holder=None):
+        table = holder or f'{self.LOCAL}copy_dir = "{self.place}"\n'
+        self.write_config(*names, base=base)
+        text = self.config.read_text()
+        text = text.replace("[[dataset]]", '[[dataset]]\nmode = "object"\nlocal_capacity_gib = 5\nkey_holder = "disk"')
+        self.config.write_text(f'{text}[[key_holder]]\nname = "disk"\n{table}')
+
+    def answer(self, root_key_checked=None, keys=None, fails="nothing"):
+        """The server notes how it was called and with which configuration; `fails` is what it refuses."""
+        report = json.dumps({"keys": keys or self.NEEDED, "root_key_checked": root_key_checked})
+        self.server.write_text(
+            f'#!/bin/sh\n[ "$1" = key-copy ] || exit 0\n'
+            f'{{ echo "== $*"; cat "$4"; }} >> {self.said}\n'
+            f'case "$*" in *"{fails}"*) echo "log line" >&2; echo "nerofs-server: it is away" >&2; exit 1;; esac\n'
+            f"echo '{report}'\n"
+        )
+
+    def calls(self):
+        """What the server was asked since the last look, each with the configuration."""
+        text = self.said.read_text()
+        self.said.write_text("")
+        return [(c.split("\n")[0].split(), tomllib.loads(c.split("\n", 1)[1])) for c in text.split("== ")[1:]]
+
+    def save(self):
+        place = ("--to", self.work / "backups", "--config", self.config)
+        return self.tool("create", *place, "--server", self.server, "--owner", "nobody")
+
+    def newest(self):
+        return max((self.work / "backups").glob("nerofs-*"))
+
+    def put_back(self, backup, *args):
+        return self.tool(
+            "restore", "--from", backup, "--config", self.config, "--owner", "nobody", "--server", self.server, *args
+        )
+
+    def test_a_backup_of_an_encrypted_dataset_holds_no_keys_and_says_which_it_needs(self):
+        self.encrypted("main")
+        result = self.save()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c[0] for c in self.calls()], [
+            ["key-copy", "save", "--config", str(self.config), "--dataset", "main"]
+        ])
+        backup = self.newest()
+        manifest = json.loads((backup / "manifest.json").read_text())
+        self.assertEqual(manifest["datasets"]["main"]["keys"], self.NEEDED)
+        with tarfile.open(backup / "main.metadata.tar") as archive:
+            self.assertFalse([n for n in archive.getnames() if "keystore" in n])
+
+        # Beside its original it would take over the keys, and a backup is not put where it cannot be opened.
+        self.write_encrypted("main", base="restored")
+        self.refused(self.put_back(backup), "--original-is-gone")
+        self.refused(self.put_back(backup, "--original-is-gone", "--keys", self.work / "none"), "no such directory")
+        self.write_config("main", base="restored", extra=self.OBJECT)
+        self.refused(self.put_back(backup), "is encrypted in this backup, but not so in the configuration")
+        self.nothing_restored()
+        self.assertEqual(self.calls(), [])
+
+        # Put in place, it waits for its keys.
+        self.write_encrypted("main", base="restored")
+        self.answer(fails="restore")
+        result = self.put_back(backup, "--original-is-gone")
+        self.refused(result, "it has no keys yet: it is away. Solve that and run")
+        self.assertIn(f"key-copy restore --config {self.config} --dataset main --from {self.place}", result.stderr)
+        note = self.directory("main", "metadata", "restored") / "restore-unfinished"
+        self.assertEqual(json.loads(note.read_text()), self.NEEDED)
+        self.assertEqual(stat.S_IMODE(note.stat().st_mode), 0o600)
+        self.assertEqual(note.stat().st_uid, note.parent.stat().st_uid)
+        self.calls()
+
+        shutil.rmtree(self.work / "restored")
+        self.answer()
+        result = self.put_back(backup, "--original-is-gone")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("key-copy prepare --take-over", result.stdout)
+        self.assertEqual([c[0] for c in self.calls()], [[
+            "key-copy", "restore", "--config", str(self.config), "--dataset", "main", "--from", str(self.place)
+        ]])
+
+    def test_a_dataset_without_a_good_key_copy_does_not_cost_the_others_their_backup(self):
+        self.make_dataset("extra")
+        self.encrypted("main", "extra")
+
+        def left_out(why):
+            shutil.rmtree(self.work / "backups")
+            (self.work / "backups").mkdir(mode=0o700)
+            self.refused(self.save(), why)
+
+        self.answer(fails="--dataset main")
+        left_out('dataset "main" was not backed up: there is no good copy of its keys: it is away')
+        manifest = json.loads((self.newest() / "manifest.json").read_text())
+        self.assertEqual((list(manifest["datasets"]), manifest["left_out"]), (["extra"], ["main"]))
+        self.assertEqual(sorted(p.name for p in self.newest().glob("main.*")), [])
+        for keys in ({}, self.NEEDED | {"epoch": -1}, self.NEEDED | {"live": ["../x"]}, self.NEEDED | {"more": 1}):
+            self.answer(keys=keys or {"none": 1})
+            left_out("an answer that this tool does not understand")
+        self.answer()
+        near = self.work / "near"
+        near.mkdir()
+        self.calls()
+        for holder, why in (
+            (self.LOCAL, "name a copy_dir on another disk"),
+            (self.LOCAL + 'copy_dir = "keys"\n', "copy_dir must be an absolute path"),
+            (self.LOCAL + f'copy_dir = "{self.place}/away"\n', "is not there; is its disk mounted?"),
+            (self.LOCAL + f'copy_dir = "{near}"\n', "must be on another disk than the backup"),
+            ('kind = "openbao"\n', "in another key service"),
+        ):
+            self.write_encrypted("main", "extra", holder=holder)
+            left_out(why)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_drill_of_an_encrypted_dataset_uses_a_key_holder_of_its_own(self):
+        self.encrypted("main")
+        self.answer()
+        self.assertEqual(self.save().returncode, 0)
+        backup = self.newest()
+        self.calls()
+        # Nobody has shown that the root key is anywhere else.
+        self.refused(self.drill(backup), "it does not count yet")
+        self.assertFalse((backup / "drill-passed.json").exists())
+        [(call, config)] = self.calls()
+        self.assertEqual(call[:2] + call[4:], [
+            "key-copy", "restore", "--dataset", "main", "--from", str(self.place)
+        ])
+        [holder] = config["key_holder"]
+        self.assertEqual(sorted(holder), ["dir", "kek_file", "kind", "name"])
+        self.assertEqual(holder["name"], config["dataset"][0]["key_holder"])
+        self.assertEqual(holder["kek_file"], "/none/kek")
+        self.assertTrue(holder["dir"].startswith(str(self.work)), holder["dir"])
+
+        self.answer(root_key_checked=1_700_000_000)
+        result = self.drill(backup)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((backup / "drill-passed.json").exists())
+        self.answer(root_key_checked=1_700_000_000, fails="restore")
+        self.refused(self.drill(backup), "does not open this backup: it is away")
+        self.assertFalse((backup / "drill-passed.json").exists())
+
+    def test_keys_in_an_archive_or_a_wrong_note_are_refused(self):
+        for name, why in (
+            ("./keystore", "must hold no keys"),
+            ("./keystore.unused-1", "must hold no keys"),
+            ("./restore-unfinished", "a restore that has not ended"),
+        ):
+            backup = self.fresh_backup()
+            self.change_archive(backup, "metadata", member(name, content=b"x"))
+            self.refused(self.restore(backup), why)
+            self.nothing_restored()
+        for keys in (None, [], {"epoch": 1}, self.NEEDED | {"hash": "x"}, self.NEEDED | {"epoch": True}):
+            backup = self.fresh_backup()
+            self.change_manifest(backup, lambda m, keys=keys: m["datasets"]["main"].update(keys=keys))
+            self.refused(self.restore(backup), "no valid entry for the keys")
+        # Said to be encrypted, or the other way round: the configuration decides.
+        backup = self.fresh_backup()
+        self.change_manifest(backup, lambda m: m["datasets"]["main"].update(keys=self.NEEDED))
+        self.refused(self.drill(backup), "not so in the configuration")
+        self.refused(self.restore(backup), "not so in the configuration")
+        self.nothing_restored()
 
     def test_the_drill_fails_on_a_subset(self):
         self.make_dataset("extra")

@@ -621,8 +621,13 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-24 — Fix (`nerofs-vfs`): on a disk that something else had filled to the last bytes, taking or deleting a snapshot, or cleaning up after
   one, could make the dataset read-only until a restart; so could any large checkpoint, such as before a collection of unused data. Now it is refused, or
   waits, and the journal keeps the changes for a while until there is room.
-- 2026-12-24 — `nerofs-backup` saves datasets in object mode with their snapshots, also those with an S3 store, from `data_dir` alone; encrypted ones are
-  still left out. `verify-copy` and the drill also read what only a snapshot has, each old version once.
+- 2026-12-24 — `nerofs-backup` saves datasets in object mode with their snapshots, also those with an S3 store, from `data_dir` alone (encrypted ones: next
+  entry). `verify-copy` and the drill also read what only a snapshot has, each old version once.
+- 2026-12-24 — Backups of encrypted datasets with a `local-file` key holder (`nerofs-backup`, `nerofs-server`, `nerofs-security`). A backup
+  holds no keys. The server keeps the newest ones, sealed under the root key, in `copy_dir` on another disk, and destroys no old wrapping
+  key before the new copy has been read back. `nerofs-server key-copy prepare, check, give-up, save, restore`; `nerofs status` shows the copy
+  and whether the root key kept elsewhere was tried, and the alert `key-copy-failed` says when there is none. A drill uses a key holder of its own
+  and passes only after that try. New file format `NFKC`.
 - 2026-12-24 — One file or folder back from a snapshot (`nerofs-vfs`, `nerofs-server`, `nerofs-api`), in object mode: `nerofs snapshot versions` shows
   which versions there are, `files` what a folder held, and `recover` brings one back beside what is there today, which is never replaced. The dataset
   stays in use. The copy has the rights of the original if those are still the same, there and in the folders above; if they were changed, or the original was moved, deleted or replaced, or the copy goes to another folder, only its owner can open the copy (`plan/phase-3/WP-3-RECOVER.md`).

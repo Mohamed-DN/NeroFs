@@ -35,6 +35,9 @@ use nerofs_nfs::rpc::{encode_auth_sys, encode_call};
 use nerofs_nfs::xdr::{XdrReader, XdrWriter};
 use nerofs_security::keyholder::openbao::{base64_decode, base64_encode};
 
+#[path = "modes/key_copies.rs"]
+mod key_copies;
+
 /// In every file name the workload makes.
 const NAME_MARK: &str = "PLAINNAMEq7";
 /// In the content of every file the workload makes.
@@ -3144,6 +3147,15 @@ fn a_store_with_an_untrusted_certificate_is_named_as_such() {
     }
 }
 
+/// Runs `nerofs-backup`.
+fn backup_tool(args: &[&str]) -> (Option<i32>, String) {
+    let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/nerofs-backup.py");
+    let out = Command::new("python3").arg(&tool).args(args).output();
+    let out = out.unwrap();
+    let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    (out.status.code(), text)
+}
+
 /// The real tool: a dataset in object mode comes back with its old versions, and a backup without one of
 /// them does not pass its drill.
 #[test]
@@ -3173,13 +3185,7 @@ fn a_backup_has_the_old_versions_too() {
     c.write(&plan, 0, &new, true);
     s.term();
 
-    let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/nerofs-backup.py");
-    let run = |args: &[&str]| {
-        let out = Command::new("python3").arg(&tool).args(args).output();
-        let out = out.unwrap();
-        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
-        (out.status.code(), text)
-    };
+    let run = backup_tool;
     let backup = |name: &str| {
         std::fs::create_dir(lab.path(name)).unwrap();
         let (to, config) = (lab.path(name), config.to_str().unwrap());

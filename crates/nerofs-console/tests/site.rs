@@ -68,6 +68,7 @@ fn answer(path: &str, marco: u128) -> String {
             message: "<script>alert(1)</script>".into(),
             next_step: "\"><img src=x>".into(),
         }],
+        key_copy: None,
     };
     let share = Share {
         name: "secretplans".into(),
