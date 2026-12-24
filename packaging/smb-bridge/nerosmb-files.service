@@ -11,11 +11,14 @@ Description=Shared folder of the NeroFS SMB bridge
 Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/SMB_BRIDGE.md
 BindsTo=var-lib-nerosmb-share.mount
 After=var-lib-nerosmb-share.mount
-AssertPathIsMountPoint=/var/lib/nerosmb/share
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# Not AssertPathIsMountPoint= (see nerosmb-share).
+ExecStartPre=/etc/nerosmb/nerosmb-share mounted /var/lib/nerosmb/share
+# Without the limit (Linux before 6.2) the bridge can still work.
+ExecStartPre=-/etc/nerosmb/nerosmb-share limit /var/lib/nerosmb/share
 # Only "nerofs-smb-bridge start" creates the folder. If it is missing later, this fails: an empty folder in
 # its place would look as if the files were lost.
 # --no-canonicalize leaves the path to the kernel, which refuses links on this mount (nosymfollow).

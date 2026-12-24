@@ -243,6 +243,7 @@ the dataset and in its backup.
 | Wrong name or password | `sudo journalctl -u nerosmb --grep Auth -n 5` says why; `add-user` gives a new password |
 | The share is there, but read-only | Check `/etc/nerosmb/share.conf` against the original: Apple devices need the `vfs objects` line |
 | Copies fail after the disk was full | Free some space, then `sudo systemctl restart nerofs` |
+| After a stop or crash NeroFS does not come back, and `systemctl` does not answer | Only with a bridge installed before 2026-12-25: its clean-up of deleted files, every five minutes, could make systemd itself wait for NeroFS. Restart the machine, then run `install` and `start` of this version. Until then, before you restart NeroFS: `sudo systemctl stop nerosmb-deleted.timer`, and start it again afterwards |
 | `nerosmb` does not start | It never starts without the NeroFS mount: `systemctl status var-lib-nerosmb-share.mount nerosmb-files nerofs`. Nor without the folder `files`: if somebody renamed it over NFS, give it its name back |
 | A deleted file still uses space | It is kept for 30 days: section 5, *Files you deleted* |
 | Names look strange on Linux | Apple devices send `:` and other characters that SMB forbids as substitutes; Apple and Windows clients show them correctly |
@@ -262,6 +263,7 @@ in an emulated virtual machine with Ubuntu. Everything in `packaging/smb-bridge/
 | `confinement-test.sh`: Samba without root, without a way out over the network and without access to the accounts; a removed user is out; a false NeroFS is not heard; links planted in the dataset lead nowhere; one address cannot take every connection; the firewall rules come back; the operator sees who is connected | 12 of 12 passed on each system |
 | `macos-client.sh`, the SMB client of macOS 26.7: mount, encryption, names, tags, a 200 MiB file, folders, a restart of the bridge during a copy | 13 of 13 passed, with the bridge on Ubuntu |
 | NeroFS killed three times during a copy | the client waited and carried on; 1292 acknowledged files on Ubuntu and 1241 on Debian, none damaged |
+| NeroFS killed while a client saves more than fits in memory, and just before the clean-up of deleted files (VM, 2026-12-24, Ubuntu 24.04) | it came back both times and the 256 MiB copy was completed; the bridge before this change stayed stuck in both tests |
 | Samba killed during a copy | the client had to connect again; 262 and 229 acknowledged files, none damaged |
 | The whole machine killed during a copy (VM, an earlier version of the bridge) | 27 acknowledged files, none damaged; one unfinished file left behind |
 | A client outside the `--allow` networks (VM, earlier version) | cannot connect; also refused by Samba alone with the firewall removed |

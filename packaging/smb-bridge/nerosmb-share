@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# For the units of the SMB bridge.
+#
+#   nerosmb-share mounted DIR...   exit status 0 only if NeroFS is mounted on each DIR
+#   nerosmb-share limit DIR        (root) limits what the kernel holds back for this mount
+#
+# While NeroFS is down, whoever touches the mount waits until it is back. systemd must therefore never look at it
+# itself (ConditionPathIsMountPoint= and the like): it would wait for the server that only it can start. This program
+# reads the kernel's list of mounts, which always answers.
+set -euo pipefail
+
+mount_of() { # DIR: the device number of the NFS mount on it
+    # The type counts: ReadWritePaths= makes a mount point even of an empty directory, for the unit that uses it.
+    awk -v dir="$1" '$5 == dir { number = / - nfs / ? $3 : "" } END { print number; exit number == "" }' \
+        /proc/self/mountinfo
+}
+
+case "${1:-}" in
+    mounted)
+        for dir in "${@:2}"; do
+            mount_of "$dir" > /dev/null || { echo "NeroFS is not mounted on $dir" >&2; exit 1; }
+        done
+        ;;
+    limit)
+        # What clients save waits in memory until NeroFS has it, also while NeroFS is down. When this fills the
+        # kernel's limit for the whole machine (vm.dirty_ratio), the kernel slows down every program that writes:
+        # NeroFS too, which would have to empty it. With a limit of its own, only the clients wait.
+        bdi="/sys/class/bdi/$(mount_of "$2")"
+        echo 1 > "$bdi/strict_limit"
+        echo 25 > "$bdi/max_ratio"
+        ;;
+    *)
+        echo "usage: nerosmb-share mounted DIR... | limit DIR" >&2
+        exit 2
+        ;;
+esac
