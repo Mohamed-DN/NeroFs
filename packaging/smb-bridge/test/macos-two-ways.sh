@@ -31,7 +31,9 @@ step() { # name, log, command...
     ' "$work/$log"
     [[ "$status" == "exit 0" ]] || head -n 3 "$work/out"
 }
+# shellcheck disable=SC2317  # both are called through "step"
 mnt() { mkdir -p "$work/$1"; mount_smbfs -N "//$(sed -n "${3:-1}p" "$users")@$2:4453/NeroFS" "$work/$1"; }
+# shellcheck disable=SC2317
 read_all() { find "$work/$1/$folder" -type f -exec cat {} + > /dev/null; }
 way "$home" home.log
 way "$away" away.log
