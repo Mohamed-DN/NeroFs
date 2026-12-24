@@ -36,6 +36,7 @@ use super::{
 use crate::crypto::DatasetCrypto;
 use crate::data_object::ObjectData;
 use crate::model::{self, Call, Model, Op, Outcome};
+use crate::vfs::scrub::{FindingClass, FindingState, RepairAction, ScrubSchedule};
 use crate::vfs::{EraseOptions, FailureCause, Vfs, VfsOptions};
 
 type Engine = nerofs_metadata::batch::BatchEngine<RedbBackend>;
@@ -249,6 +250,24 @@ fn a_boot_counter_lost_in_an_unprotected_commit_is_skipped() {
     let v = open_on(crashed.path(), &None, engine).unwrap();
     assert!(boot(&v) > lost, "boot {} after {lost}", boot(&v));
     assert_eq!(vfs_state(&v).unwrap(), model_state(&m));
+
+    // Nothing is left to do once the replay is stored, and only the time of the repair says that there was.
+    let finding = |v: &DiskVfs| {
+        let mut found = v.scrub_findings(None, 2).unwrap();
+        assert_eq!(found.len(), 1);
+        let found = found.remove(0);
+        assert_eq!(found.class, FindingClass::RolledBack);
+        (found.state, found.action)
+    };
+    assert_eq!(finding(&v), (FindingState::Open, RepairAction::None));
+    v.checkpoint().unwrap();
+    assert_eq!(
+        finding(&v),
+        (FindingState::Repaired, RepairAction::Replayed)
+    );
+    let health = v.scrub_health(&ScrubSchedule::NEVER).unwrap();
+    assert_eq!(health.open_damage, 0);
+    assert!(health.last_repaired.is_some());
 }
 
 /// The rows of a purged dataset come back with the older commit, but not the dataset. The refusal

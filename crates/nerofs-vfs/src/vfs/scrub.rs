@@ -43,7 +43,7 @@ use nerofs_metadata::schema::{
     parse_casefold_key, parse_cookie_key, parse_inode_key, parse_manifest_key,
     parse_remote_pack_key, remote_pack_key,
 };
-use nerofs_metadata::scrub_rows::StoredCursor;
+use nerofs_metadata::scrub_rows::{FindingRow, ScrubKey, StoredCursor};
 use nerofs_storage::object::scrub::{ScrubCursor, ScrubFinding, ScrubItem, ScrubVerdict};
 
 pub use nerofs_metadata::scrub_rows::{
@@ -51,7 +51,7 @@ pub use nerofs_metadata::scrub_rows::{
 };
 pub use nerofs_storage::object::scrub::ScrubBudget;
 pub use repair::{DEFAULT_MAX_REPAIRS, RepairPolicy, RepairReport};
-pub(super) use state::ScrubRuntime;
+pub(super) use state::{RowRoom, ScrubRuntime};
 
 use super::apply::stored_manifest;
 use super::overlay::{
@@ -69,8 +69,14 @@ pub const DEFAULT_LOCAL_RATE: u64 = 32 << 20;
 pub const DEFAULT_REMOTE_RATE: u64 = 8 << 20;
 /// Most bytes a step asks for. A single remote object can be larger.
 const MAX_STEP_BYTES: u64 = 4 << 20;
-/// Directory entries checked in one step.
-const NAME_ROWS: usize = 512;
+/// Names checked in one step. Clients wait while they are looked up, on a hard disk for a seek each.
+const NAME_ROWS: usize = 16;
+/// What a name costs in the pace: the pages of the rows that belong to it.
+const NAME_COST: u64 = 8 << 10;
+/// How long the full read of the remote tier waits for room for its findings.
+const WAIT_FOR_ROOM: Duration = Duration::from_secs(60);
+/// 2020-01-01. An earlier time comes from a clock that was not set yet.
+const CLOCK_IS_SET: i64 = 1_577_836_800;
 /// Most file ranges resolved for one finding.
 pub const MAX_AFFECTED: usize = 1024;
 
@@ -92,30 +98,37 @@ impl Default for ScrubRates {
     }
 }
 
-/// How often each target should be checked completely.
+/// How often each target should be checked completely. `None`: only when it is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScrubSchedule {
     /// Local packs, manifests, journal, metadata and the name index.
-    pub local: Duration,
+    pub local: Option<Duration>,
     /// Remote objects without their bodies.
-    pub remote_shallow: Duration,
+    pub remote_shallow: Option<Duration>,
     /// Remote objects in full.
-    pub remote_deep: Duration,
+    pub remote_deep: Option<Duration>,
 }
 
 impl Default for ScrubSchedule {
     fn default() -> Self {
         const DAY: u64 = 24 * 3600;
         Self {
-            local: Duration::from_secs(14 * DAY),
-            remote_shallow: Duration::from_secs(DAY),
-            remote_deep: Duration::from_secs(90 * DAY),
+            local: Some(Duration::from_secs(14 * DAY)),
+            remote_shallow: Some(Duration::from_secs(DAY)),
+            remote_deep: Some(Duration::from_secs(90 * DAY)),
         }
     }
 }
 
 impl ScrubSchedule {
-    const fn every(&self, target: ScrubTarget) -> Duration {
+    /// Nothing runs unless it is asked for.
+    pub const NEVER: Self = Self {
+        local: None,
+        remote_shallow: None,
+        remote_deep: None,
+    };
+
+    const fn every(&self, target: ScrubTarget) -> Option<Duration> {
         match target {
             ScrubTarget::RemoteShallow => self.remote_shallow,
             ScrubTarget::RemoteDeep => self.remote_deep,
@@ -139,12 +152,44 @@ pub struct ScrubStatus {
     pub started: Option<Timestamp>,
     /// End of the last complete pass.
     pub completed: Option<Timestamp>,
+    /// What the running pass has found so far, or how the last one ended; `None` before the first.
+    pub outcome: Option<ScrubOutcome>,
     /// A pass should run now.
     pub due: bool,
     /// The schedule is not being met: the last complete pass is older than two intervals, or the
     /// running one takes longer than one. The pace is not raised to catch up (§6.4).
     pub overdue: bool,
+    /// Findings of this target that are not repaired. Those that did not fit into the list count as one.
+    pub open_findings: u64,
 }
+
+/// What the owner has to know about the checks of a dataset, for alerts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScrubHealth {
+    /// Confirmed damage that repair gave up on, or that nobody repaired within a day (at once if repair
+    /// is left to the owner).
+    pub open_damage: u64,
+    /// There was more damage than fits into the list.
+    pub findings_lost: bool,
+    /// Automatic repair stopped, because too much was damaged at once.
+    pub repair_stopped: bool,
+    /// End of the oldest among the last complete passes of the local targets; `None` if one had none.
+    pub last_complete: Option<Timestamp>,
+    /// From this moment on the schedule is not met: a scheduled target had no complete pass for two
+    /// intervals, counted from `enabled_since` if it never had one. `None` if nothing is scheduled.
+    pub late_at: Option<Timestamp>,
+    /// Since when the dataset is checked by itself.
+    pub enabled_since: Option<Timestamp>,
+    /// When something was last repaired.
+    pub last_repaired: Option<Timestamp>,
+    /// The disk of the local packs answered no read of the scrub.
+    pub disk_silent: bool,
+    /// Items that could not be judged: two reads differed, or none was possible. Not confirmed damage.
+    pub unclear: u64,
+}
+
+/// How long repair may take before damage counts as open.
+const REPAIR_TIME: Duration = Duration::from_secs(24 * 3600);
 
 /// Overall result of a pass (rule 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +235,19 @@ pub struct ScrubProgress {
     pub new_findings: usize,
 }
 
+impl ScrubProgress {
+    const fn new(target: ScrubTarget) -> Self {
+        Self {
+            target,
+            complete: None,
+            paused: false,
+            retry_after: None,
+            bytes_read: 0,
+            new_findings: 0,
+        }
+    }
+}
+
 /// Result of a pass, or of the part of it that ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScrubReport {
@@ -203,7 +261,7 @@ pub struct ScrubReport {
     pub completed: Option<Timestamp>,
     /// Bytes read since the dataset was opened.
     pub bytes_read: u64,
-    /// Findings of this target that are not repaired.
+    /// Findings of this target that are not repaired. Those that did not fit into the list count as one.
     pub open_findings: usize,
     /// Whether every read went past the page cache as far as the system can tell. The cache of the
     /// drive itself is out of reach.
@@ -303,7 +361,7 @@ pub struct ScrubMetrics {
     pub findings_dropped: u64,
     /// Automatic repair waits for [`Vfs::resume_auto_repair`] (stored).
     pub auto_repair_paused: bool,
-    /// Last complete pass of each target (stored).
+    /// Last complete pass of each target that can be checked (stored).
     pub last_complete: Vec<(ScrubTarget, Timestamp)>,
 }
 
@@ -317,6 +375,8 @@ struct StepResult {
     bytes: u64,
     flags: u8,
     paused: bool,
+    /// Whether the disk of the local packs answers, if the step has shown it.
+    disk_answers: Option<bool>,
 }
 
 impl StepResult {
@@ -328,6 +388,7 @@ impl StepResult {
             bytes: 0,
             flags: 0,
             paused: false,
+            disk_answers: None,
         }
     }
 
@@ -419,16 +480,14 @@ where
         self.check_target(target)?;
         let runtime = &self.inner.scrub;
         let _running = runtime.run(target)?;
-        let mut progress = ScrubProgress {
-            target,
-            complete: None,
-            paused: false,
-            retry_after: None,
-            bytes_read: 0,
-            new_findings: 0,
-        };
+        let mut progress = ScrubProgress::new(target);
         let clock = &self.inner.clock;
-        progress.retry_after = runtime.with(|st| st.wait(target, clock.monotonic()))?;
+        progress.retry_after = runtime.with(|st| {
+            // Its place could not be stored, and a restart would pay for the same objects again.
+            let no_room = target == ScrubTarget::RemoteDeep && st.short_of_room;
+            let pace = st.wait(target, clock.monotonic());
+            if no_room { Some(WAIT_FOR_ROOM) } else { pace }
+        })?;
         if progress.retry_after.is_some() {
             return Ok(progress);
         }
@@ -442,7 +501,17 @@ where
             None => self.begin_pass(target)?,
         };
         self.run_step(target, at, budget, &mut result)?;
+        let answers = result.disk_answers;
         self.record(&mut progress, at, result)?;
+        if let Some(answers) = answers {
+            runtime.with(|st| st.disk_silent = !answers)?;
+            if !answers {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    "the disk of the data directory answers no read; the check waits",
+                ));
+            }
+        }
         Ok(progress)
     }
 
@@ -471,6 +540,9 @@ where
     /// [`ScrubProgress::retry_after`] or [`ScrubProgress::paused`], nothing else can be done now:
     /// wait before calling again.
     ///
+    /// After an error the target waits, a minute at first and at most an hour, and the next calls go on
+    /// with the others: call again after any error.
+    ///
     /// # Errors
     ///
     /// As [`Self::scrub_step`].
@@ -486,13 +558,34 @@ where
         due.sort_by_key(|s| {
             let slack = s
                 .started
-                .and_then(|t| t.checked_add(schedule.every(s.target)))
+                .and_then(|t| t.checked_add(schedule.every(s.target)?))
                 .map(|end| end.as_unix_nanos().saturating_sub(now.as_unix_nanos()));
             (slack.is_some(), slack, s.target)
         });
+        let runtime = &self.inner.scrub;
         let mut waiting: Option<ScrubProgress> = None;
         for s in due {
-            let step = self.scrub_step(s.target, budget)?;
+            let mono = self.inner.clock.monotonic();
+            let step = match runtime.with(|st| st.failure_wait(s.target, mono))? {
+                Some(wait) => ScrubProgress {
+                    retry_after: Some(wait),
+                    ..ScrubProgress::new(s.target)
+                },
+                None => {
+                    // Noted first, so that a panic counts too.
+                    let before = runtime.with(|st| {
+                        let before = st.failures(s.target);
+                        st.note_step(s.target, mono, false);
+                        before
+                    })?;
+                    let step = self.scrub_step(s.target, budget)?;
+                    runtime.with(|st| match step.retry_after {
+                        Some(_) => st.unnote_step(s.target, before),
+                        None => st.note_step(s.target, mono, true),
+                    })?;
+                    step
+                }
+            };
             if step.retry_after.is_none() && !step.paused {
                 return Ok(Some(step));
             }
@@ -513,11 +606,22 @@ where
     /// Lock errors.
     pub fn scrub_status(&self, schedule: &ScrubSchedule) -> Result<Vec<ScrubStatus>> {
         let now = self.inner.clock.now();
-        let older = |t: Option<Timestamp>, n: u32, every: Duration| {
-            t.and_then(|t| t.checked_add(every.saturating_mul(n)))
+        let older = |t: Option<Timestamp>, n: u32, every: Option<Duration>| {
+            t.zip(every)
+                .and_then(|(t, every)| t.checked_add(every.saturating_mul(n)))
                 .is_some_and(|end| end <= now)
         };
-        let rows = self.inner.scrub.with(|st| st.targets.clone())?;
+        let (rows, requested, open) = self.inner.scrub.with(|st| {
+            let mut open: BTreeMap<ScrubTarget, u64> = BTreeMap::new();
+            let rows = st.findings.iter();
+            for (id, _) in rows.filter(|(_, row)| row.state != FindingState::Repaired) {
+                *open.entry(id.target).or_default() += 1;
+            }
+            for &target in &st.lost {
+                *open.entry(target).or_default() += 1;
+            }
+            (st.targets.clone(), st.requested.clone(), open)
+        })?;
         Ok(ScrubTarget::ALL
             .iter()
             .filter(|&&t| self.check_target(t).is_ok())
@@ -525,12 +629,19 @@ where
                 let row = rows.get(&target).copied().unwrap_or_default();
                 let every = schedule.every(target);
                 let in_progress = row.cursor.is_some();
+                // A clock that was set back must not put a pass off for as long as it was ahead.
+                let time_has_come =
+                    row.started.is_none_or(|t| t > now) || older(row.started, 1, every);
                 ScrubStatus {
                     target,
                     in_progress,
                     started: row.started,
                     completed: row.completed,
-                    due: in_progress || row.started.is_none() || older(row.started, 1, every),
+                    outcome: row.started.map(|_| outcome(row.flags)),
+                    // An unfinished pass that nobody wants any more stays where it is: it may cost money.
+                    due: requested.contains(&target)
+                        || (every.is_some() && (in_progress || time_has_come)),
+                    open_findings: open.get(&target).copied().unwrap_or(0),
                     overdue: (in_progress && older(row.started, 1, every))
                         || older(row.completed, 2, every),
                 }
@@ -590,10 +701,146 @@ where
                 last_complete: st
                     .targets
                     .iter()
+                    .filter(|(_, row)| row.flags & UNVERIFIABLE == 0)
                     .filter_map(|(&t, row)| row.completed.map(|at| (t, at)))
                     .collect(),
                 ..st.metrics.clone()
             }
+        })
+    }
+
+    /// What needs the owner, from memory alone: no lock is held while a disk is read or written.
+    ///
+    /// # Errors
+    ///
+    /// Lock errors.
+    pub fn scrub_health(&self, schedule: &ScrubSchedule) -> Result<ScrubHealth> {
+        let (now, mono) = (self.inner.clock.now(), self.inner.clock.monotonic());
+        let targets: Vec<ScrubTarget> = ScrubTarget::ALL
+            .iter()
+            .copied()
+            .filter(|&t| self.check_target(t).is_ok())
+            .collect();
+        self.inner.scrub.with(|st| {
+            st.correct_start(now, mono);
+            let counts = |row: &FindingRow| {
+                let confirmed = matches!(
+                    row.class,
+                    FindingClass::Damaged | FindingClass::MissingChunk
+                );
+                confirmed
+                    && match row.state {
+                        FindingState::Repaired => false,
+                        FindingState::Unrepairable => true,
+                        FindingState::Open => {
+                            !st.auto_repair
+                                || row
+                                    .first_seen
+                                    .checked_add(REPAIR_TIME)
+                                    .is_none_or(|end| end <= now)
+                        }
+                    }
+            };
+            let done = |target| st.targets.get(target).and_then(|row| row.completed);
+            let local = |target: &&ScrubTarget| {
+                !matches!(target, ScrubTarget::RemoteShallow | ScrubTarget::RemoteDeep)
+            };
+            let passes: Option<Vec<Timestamp>> = targets.iter().filter(local).map(done).collect();
+            let late = targets.iter().filter_map(|target| {
+                let every = schedule.every(*target)?;
+                // A time ahead of the clock says nothing, and neither does one before it was set.
+                let known = |t: &Timestamp| *t <= now && t.secs() >= CLOCK_IS_SET;
+                let last = done(target).filter(known);
+                let on = st.watch.enabled_since?;
+                let since = last.max(Some(on).filter(known)).unwrap_or(now);
+                since.checked_add(every.saturating_mul(2))
+            });
+            ScrubHealth {
+                open_damage: st.findings.values().filter(|row| counts(row)).count() as u64,
+                findings_lost: st.repair.overflow > 0,
+                repair_stopped: st.repair.paused,
+                last_complete: passes.and_then(|p| p.into_iter().min()),
+                late_at: late.min(),
+                enabled_since: st.watch.enabled_since,
+                last_repaired: st.watch.last_repaired,
+                disk_silent: st.disk_silent,
+                unclear: st
+                    .findings
+                    .values()
+                    .filter(|row| {
+                        row.state != FindingState::Repaired
+                            && matches!(
+                                row.class,
+                                FindingClass::Unstable | FindingClass::Inconclusive
+                            )
+                    })
+                    .count() as u64,
+            }
+        })
+    }
+
+    /// Says whether the dataset is checked by itself from now on, and whether damage is repaired by itself.
+    /// The time since when it is checked is stored.
+    ///
+    /// # Errors
+    ///
+    /// Lock errors.
+    pub fn watch_scrub(&self, enabled: bool, auto_repair: bool) -> Result<()> {
+        let now = self.inner.clock.now();
+        self.inner.scrub.with(|st| {
+            st.auto_repair = auto_repair;
+            let known = |t: &Timestamp| t.secs() >= CLOCK_IS_SET;
+            let since = enabled.then(|| st.watch.enabled_since.filter(known).unwrap_or(now));
+            if since != st.watch.enabled_since {
+                st.watch.enabled_since = since;
+                st.touch(ScrubKey::Watch);
+            }
+        })
+    }
+
+    /// Bytes that a full read of the remote tier takes; `None` without one.
+    ///
+    /// # Errors
+    ///
+    /// Lock errors.
+    pub fn remote_stored_bytes(&self) -> Result<Option<u64>> {
+        let bridge = self.inner.data.remote_bridge();
+        bridge.map(|b| b.catalog().stored_bytes()).transpose()
+    }
+
+    /// Lets [`Self::scrub_due_step`] begin a pass of every local target and of the remote objects without
+    /// their bodies, whatever the schedule says; with `remote_deep` also in full. A pass that runs
+    /// already goes on. Not stored.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for `remote_deep` without a remote tier; lock errors.
+    pub fn request_scrub(&self, remote_deep: bool) -> Result<()> {
+        if remote_deep {
+            self.check_target(ScrubTarget::RemoteDeep)?;
+        }
+        let wanted: Vec<ScrubTarget> = ScrubTarget::ALL
+            .iter()
+            .copied()
+            .filter(|&t| t != ScrubTarget::RemoteDeep || remote_deep)
+            .filter(|&t| self.check_target(t).is_ok())
+            .collect();
+        self.inner.scrub.with(|st| {
+            st.retry_now();
+            for target in wanted {
+                st.requested.insert(target);
+            }
+        })
+    }
+
+    /// Takes back a request for a full read of the remote tier. A pass that the schedule asks for goes on.
+    ///
+    /// # Errors
+    ///
+    /// Lock errors.
+    pub fn cancel_remote_deep(&self) -> Result<()> {
+        self.inner.scrub.with(|st| {
+            st.requested.remove(&ScrubTarget::RemoteDeep);
         })
     }
 
@@ -604,6 +851,23 @@ where
     /// Lock errors.
     pub fn set_scrub_rates(&self, rates: ScrubRates) -> Result<()> {
         self.inner.scrub.with(|st| st.rates = rates)
+    }
+
+    /// Records `n` damaged chunks, as a scrub of failing local packs would.
+    #[cfg(test)]
+    pub(super) fn pretend_damage(&self, n: usize) -> Result<()> {
+        self.pretend_damage_of(ScrubTarget::LocalPacks, n)
+    }
+
+    #[cfg(test)]
+    pub(super) fn pretend_damage_of(&self, target: ScrubTarget, n: usize) -> Result<()> {
+        let now = self.inner.clock.now();
+        self.inner.scrub.with(|st| {
+            for pack in 0..n as u64 {
+                let item = FindingItem::Chunk(pack, ChunkAddress::from_bytes([7; 32]));
+                st.see(FindingId { target, item }, FindingClass::Damaged, now);
+            }
+        })
     }
 
     fn check_target(&self, target: ScrubTarget) -> Result<()> {
@@ -645,12 +909,7 @@ where
             if target == ScrubTarget::NameIndex {
                 st.names = None;
             }
-            st.pass_bytes.remove(&target);
-            let row = st.target(target);
-            row.cursor = Some(at);
-            row.started = Some(now);
-            row.flags = 0;
-            row.repairs = 0;
+            st.begin(target, at, now);
         })?;
         Ok((at, result))
     }
@@ -674,7 +933,11 @@ where
                     None => data.begin_local_scrub()?,
                 };
                 let step = if target == ScrubTarget::LocalPacks {
-                    data.scrub_local(cursor, budget)?
+                    let step = data.scrub_local(cursor, budget)?;
+                    if step.disk_silent || step.intact > 0 {
+                        out.disk_answers = Some(!step.disk_silent);
+                    }
+                    step
                 } else {
                     data.scrub_remote(cursor, budget, target == ScrubTarget::RemoteDeep)?
                 };
@@ -717,7 +980,6 @@ where
             for &(item, class) in &result.findings {
                 if st.see(FindingId { target, item }, class, now) {
                     new += 1;
-                    tracing::warn!(?target, ?item, ?class, "scrub finding");
                 }
             }
             let row = st.target(target);
@@ -729,6 +991,8 @@ where
             };
             let started = row.started.unwrap_or(now);
             if ended {
+                st.requested.remove(&target);
+                let row = st.target(target);
                 row.completed = Some(now);
                 if row.flags & UNVERIFIABLE != 0 {
                     st.metrics.unverifiable = st.metrics.unverifiable.saturating_add(1);
@@ -757,7 +1021,8 @@ where
                     .findings
                     .iter()
                     .filter(|(id, f)| id.target == target && f.state != FindingState::Repaired)
-                    .count(),
+                    .count()
+                    + usize::from(st.lost.contains(&target)),
                 cache_bypassed: row.flags & CACHED == 0,
             }
         })
@@ -1233,7 +1498,6 @@ where
             let target = ScrubTarget::Journal;
             let id = FindingId { target, item };
             out.recorded += usize::from(self.inner.scrub.with(|st| st.see(id, class, now))?);
-            tracing::error!(?item, ?class, "a live journal segment failed its scrub");
             items.push(item);
         }
         if self.inner.failures.any() {
@@ -1369,7 +1633,7 @@ where
             let mut ok = true;
             let mut bytes = 0u64;
             for (key, value) in rows {
-                bytes = bytes.saturating_add((key.len() + value.len()) as u64);
+                bytes = bytes.saturating_add(NAME_COST);
                 if prefix == PREFIX_COOKIE {
                     let (dir, cookie) = parse_cookie_key(&key)?;
                     let d = get_inode(v, dir, crypto)?.ok_or_else(|| {

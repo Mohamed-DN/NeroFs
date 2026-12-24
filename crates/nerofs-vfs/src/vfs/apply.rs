@@ -1499,7 +1499,15 @@ where
         .data
         .sync_dirty_beside(&|| Ok(inner.promised_bytes()))
         .map_err(|e| fail(FailureCause::DataPlane, e))?;
-    let scrub_rows = inner.scrub.take_rows(inner.crypto.as_deref());
+    // Without a word on the room they stay in memory.
+    let room = inner
+        .scrub
+        .is_dirty()
+        .then(|| inner.engine.host_room().ok());
+    let scrub_rows = room.flatten().map_or_else(Vec::new, |host| {
+        let room = super::admit::scrub_room(host);
+        inner.scrub.take_rows(inner.crypto.as_deref(), room)
+    });
     let snapshots = st.snapshots.clone();
     write_checkpoint_with_carve(&*inner.engine, &*inner.data, c, scrub_rows, snapshots)
         .map_err(|e| fail(FailureCause::Engine, e))?;
@@ -1509,6 +1517,7 @@ where
     inner.checkpoints.fetch_add(1, Ordering::SeqCst);
     st.bytes_since_checkpoint = 0;
     st.last_checkpoint = inner.clock.monotonic();
+    inner.scrub.stored(c, &*inner.clock);
     Ok(())
 }
 

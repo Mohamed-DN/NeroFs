@@ -1533,7 +1533,14 @@ where
             }
         };
         let state = StateManager::new(Arc::clone(&clock), StateConfig::default());
-        let scrub = ScrubRuntime::load(&*engine, &*data, crypto.as_deref(), &report, &*clock)?;
+        let scrub = ScrubRuntime::load(
+            &*engine,
+            &*data,
+            crypto.as_deref(),
+            &report,
+            journal.last_lsn(),
+            &*clock,
+        )?;
         let quota = quota::is_counting(&engine.read()?)?;
         let inner = Inner {
             engine,
@@ -1727,7 +1734,14 @@ where
         // sets an unknown `ro_compat` bit, so the case cannot arise today.
         let boot = read_boot(&engine.read()?)?;
         let state = StateManager::new(Arc::clone(&clock), StateConfig::default());
-        let scrub = ScrubRuntime::load(&*engine, &*data, crypto.as_deref(), &report, &*clock)?;
+        let scrub = ScrubRuntime::load(
+            &*engine,
+            &*data,
+            crypto.as_deref(),
+            &report,
+            journal.last_lsn(),
+            &*clock,
+        )?;
         let inner = Inner {
             engine,
             journal: GroupCommit::new(journal),

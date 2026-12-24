@@ -862,6 +862,9 @@ where
     }
 }
 
+/// How long [`Vfs::close`] stores findings of the scrub.
+const CLOSE_FINDINGS_TIME: Duration = Duration::from_secs(5);
+
 impl<E, D, S> Vfs<E, D, S>
 where
     E: MetadataEngine + 'static,
@@ -1001,7 +1004,24 @@ where
         self.inner.failures.check_mutable()?;
         self.sync()?;
         // With the thread, the thread applies and checkpoints (Minor-6); then it stops.
-        let result = self.run_checkpoint(true);
+        let mut result = self.run_checkpoint(true);
+        // With little room only a part of the scrub's findings is stored at a time. What is still in memory
+        // after a while is found again: it must not hold up a shutdown.
+        let clock = &self.inner.clock;
+        let end = clock.monotonic().checked_add(CLOSE_FINDINGS_TIME);
+        let waiting = || self.inner.scrub.waiting_room().unwrap_or(0);
+        let mut left = waiting();
+        while result.is_ok()
+            && self.inner.scrub.is_dirty()
+            && end.is_some_and(|end| clock.monotonic() < end)
+        {
+            result = self.run_checkpoint(true);
+            let now = waiting();
+            if now >= left {
+                break;
+            }
+            left = now;
+        }
         self.stop_thread();
         result
     }
