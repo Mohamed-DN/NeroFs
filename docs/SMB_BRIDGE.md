@@ -62,6 +62,11 @@ After an upgrade of the `nerofs` package, run the same `install` command again a
 `sudo nerofs-smb-bridge start`: the package does not touch an installed bridge. Users, `share.conf` and
 `firewall.nft` are kept, but a `share.conf` that nobody changed is replaced by the new one.
 
+If the server has more than one address, IPv6 included, add the one that your devices use:
+`--address 192.168.1.10`. Otherwise the server tells them all of its addresses, for faster copies over several
+connections, and a phone behind a VPN may reach only one. The address must stay the same: give the server a fixed lease
+in your router. It has to be repeated at every `install`, like `--allow`.
+
 The package `nfs-common` also starts `rpcbind`, which listens on port 111 on every address. The bridge
 does not need it. If nothing else on the machine does: `sudo systemctl disable --now rpcbind.socket rpcbind`.
 
@@ -114,6 +119,9 @@ The phone must be on the home network, or connected to it as in section 6.
 To check that it works: long-press an empty place, **New Folder**, then save a photo there from the Photos
 app with **Share > Save to Files**, and open it again. If *New Folder* is missing, the phone sees the
 share as read-only: see section 8.
+
+**Save the server only once.** At home and away, use the same address if you can. On 2026-12-24 an iPhone that had this
+server saved under several addresses, one of them out of reach, opened folders without ever loading the photos.
 
 ### Files you deleted
 
@@ -231,6 +239,7 @@ the dataset and in its backup.
 | You see | Do |
 |---|---|
 | The phone cannot connect | Is `/NeroFS` at the end of the address? `sudo nerofs-smb-bridge status`; check that the phone's address is inside an `--allow` network |
+| Files on the iPhone loads for ever, or saving never ends | Remove every entry of this server under **Shared** (the eject sign), restart the phone, and add the server once, with one address. This has helped; why the phone gets stuck is not known |
 | Wrong name or password | `sudo journalctl -u nerosmb --grep Auth -n 5` says why; `add-user` gives a new password |
 | The share is there, but read-only | Check `/etc/nerosmb/share.conf` against the original: Apple devices need the `vfs objects` line |
 | Copies fail after the disk was full | Free some space, then `sudo systemctl restart nerofs` |
@@ -279,6 +288,14 @@ mobile data.
 `confinement-test.sh` (5 more) cover it: files, folders and files that somebody still has open come back whole; nobody
 sees what another user deleted; old files go, and the oldest first when room is needed; folders damaged over NFS stop
 nothing; it can be switched off. Not tried with an iPhone.
+
+**Loading and saving photos**, 2026-12-24. The owner's iPhone hung with the bridge on Debian 13: it opened photos but
+never read them, and later asked whether a new name was free and never created the file, while the server had answered
+everything. With all entries removed, the phone restarted and the server added once, saving 67 MB took about 3.5 s on
+Wi-Fi and about 15 s on 5G through NeroNet. SMB multichannel had been switched off for a while and was on again by
+then, so what exactly cured it is not proven. The SMB client of macOS 26.7 did not show the fault, over a line with
+60 ms delay: photos of 26 MB arrived whole with multichannel on and off, with and without leases and `vfs_fruit`, and
+after a restart of Samba, with the share open once or twice, it signed in once for each and went on.
 
 Not checked: other Samba versions, loss of power of the physical machine, and a phone that changes network during a
 copy.

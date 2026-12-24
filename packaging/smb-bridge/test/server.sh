@@ -5,6 +5,7 @@
 #
 # For a throwaway test machine only: installs NeroFS and the bridge the way docs/SMB_BRIDGE.md says,
 # with two users, and writes "name:password" lines to the file OUT.
+# ADDRESS is the one for install --address, if any.
 # Usage (root): server.sh NEROFS_SERVER_BINARY NEROFS_SERVICE_FILE OUT ALLOWED_NETWORK...
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -18,6 +19,7 @@ install -d -m 0755 /etc/nerofs
 
 allow=()
 for net in "$@"; do allow+=(--allow "$net"); done
+[[ -z "${ADDRESS:-}" ]] || allow+=(--address "$ADDRESS")
 "$here/../nerofs-smb-bridge" install "${allow[@]}" > /tmp/bridge-install.txt
 { echo 'config_version = 2'; sed -n '/^\[\[zone\]\]/,/^anon_gid/p' /tmp/bridge-install.txt; } > /etc/nerofs/nerofs.toml
 systemctl enable --now nerofs
