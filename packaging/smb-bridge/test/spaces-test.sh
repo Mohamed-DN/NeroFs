@@ -260,6 +260,34 @@ restarts() {
     ask '{"word": "sync"}' | grep -F '"reason": "failed"' || return 1
     systemctl start nerofs && getent passwd ben && [[ "$(client "$ben" read 'ben\hello')" == 'from ben' ]]
 }
+limited() { # what the kernel holds back for all spaces, in millionths of its limit
+    local device sum=0 count=0
+    while read -r device; do
+        [[ "$(cat "/sys/class/bdi/$device/strict_limit")" == 1 ]] || return 1
+        sum=$((sum + $(cat "/sys/class/bdi/$device/max_ratio_fine"))) count=$((count + 1))
+    done < <(awk '/ \/var\/lib\/nerosmb\/spaces\// {print $3}' /proc/self/mountinfo)
+    echo "$count spaces, $sum"
+    [[ "$count" -gt 2 && "$sum" -gt 100000 && "$sum" -le 400000 ]]
+}
+killed_while_saving() { # as in crash-test.sh: with a small limit, a short copy does what a long one does otherwise
+    limited || return 1
+    local ratio background copy large status=0
+    large="$spaces/$(id_of emil)/files/large"
+    ratio="$(cat /proc/sys/vm/dirty_ratio)" background="$(cat /proc/sys/vm/dirty_background_ratio)"
+    echo $((48 << 20)) > /proc/sys/vm/dirty_background_bytes
+    echo $((96 << 20)) > /proc/sys/vm/dirty_bytes
+    as nerosmb dd if=/dev/zero of="$large" bs=64k count=4096 status=none &
+    copy=$!
+    sleep 1
+    systemctl kill --kill-whom=main --signal=KILL nerofs
+    for _ in $(seq 120); do kill -0 "$copy" 2>/dev/null || break; sleep 1; done
+    kill -0 "$copy" 2>/dev/null && { echo 'the copy still waits'; status=1; }
+    echo "$ratio" > /proc/sys/vm/dirty_ratio
+    echo "$background" > /proc/sys/vm/dirty_background_ratio
+    wait "$copy" || status=1
+    [[ "$(timeout 60 stat -c %s "$large")" == $((256 << 20)) ]] || status=1
+    return "$status"
+}
 status_shows() {
     "$bridge" status | tee /dev/stderr | grep -E "^  ben \(19[0-9]{8}\): password of 20.*, by an order$"
 }
@@ -284,6 +312,7 @@ check 'all passwords made since a time are replaced' all_replaced
 check 'one account that cannot be changed does not stop the others' replaced_all_the_same
 check 'a damaged record is a fault, not a bad request' damaged_record
 check 'everything comes back after restarts' restarts
+check 'NeroFS comes back when it is killed while a space is written' killed_while_saving
 check 'status tells the spaces' status_shows
 check 'uninstall takes everything away but the files' uninstalled
 pkill -f 'smbclient.register_session' || true

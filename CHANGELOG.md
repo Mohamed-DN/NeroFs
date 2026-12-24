@@ -629,6 +629,10 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   without a restart. `nerofs-smb-bridge space-password` and `replace-space-passwords` give passwords; a program in the group `nerofs-spaces` gets the first one of a new, empty space
   and no other. New keys `shown_uid` and `shown_gid` in `[spaces]`: whom the clients of a space are told as its owner.
 - 2026-12-24 — `nerofs-spaces` (`packaging/spaces`), Experimental: brings the orders for spaces from NeroNet, does them and tells the result. It asks; nobody connects to the file
-  server. It touches only spaces that it made. Tested against stand-ins, not yet with NeroNet itself.
+  server. It touches only spaces that it made. Tried with a real NeroNet in a virtual machine.
 - 2026-12-24 — `nerofs alerts neronet` right after a start of the server waits for the setting to be read, 3 seconds at most, instead of
   reporting a problem (exit status 4) that was none.
+- 2026-12-24 — **Fixed** (SMB bridge): after a crash or restart NeroFS could stay down until the machine was restarted. The clean-up
+  of deleted files, every five minutes, made systemd itself look at the mount of NeroFS and wait for the server that it had to start.
+  And when NeroFS died while clients saved more than fits in memory, what they had saved used up the kernel's limit for unwritten
+  data, so that the new NeroFS could hardly write. The mount now has a limit of its own, and the mounts of all spaces have one together. Run `nerofs-smb-bridge install` and `start` again.

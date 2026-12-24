@@ -8,13 +8,13 @@
 Description=Remove old deleted files of the NeroFS SMB bridge
 Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/SMB_BRIDGE.md
 After=var-lib-nerosmb-share.mount
-# Nothing to do, and no error, while the bridge is stopped.
-ConditionPathIsMountPoint=/var/lib/nerosmb/share
 
 [Service]
 Type=oneshot
 User=nerosmb
 Group=nerosmb
+# Nothing to do, and no error, while the bridge is stopped. Not ConditionPathIsMountPoint= (see nerosmb-share).
+ExecCondition=/etc/nerosmb/nerosmb-share mounted /var/lib/nerosmb/share
 ExecStart=/etc/nerosmb/nerosmb-deleted expire --timer
 UMask=0077
 ReadWritePaths=/var/lib/nerosmb/share -/var/lib/nerosmb/spaces

@@ -17,6 +17,8 @@ After=nerofs.service nerosmb-firewall.service network.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/mount -t nfs -o vers=3,proto=tcp,nolock,hard,port=2049,mountport=2049,nosuid,nodev,noexec,nosymfollow,actimeo=1,nosharecache 127.0.0.1:/space-%i /var/lib/nerosmb/spaces/%i
+# Each new space makes the part of the others smaller. Without the limit (Linux before 6.2) the bridge can still work.
+ExecStartPost=-/etc/nerosmb/nerosmb-share limit-below /var/lib/nerosmb/spaces
 # Lazy: with a program still inside, the next start would otherwise mount a second time on top.
 ExecStop=/usr/bin/umount --lazy /var/lib/nerosmb/spaces/%i
 TimeoutSec=60
