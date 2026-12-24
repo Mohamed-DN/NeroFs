@@ -49,6 +49,10 @@ record at most, which the reserve covers.
 **Residual:** the room of I-8 and I-9 covers one interrupted checkpoint. If the checkpoint of the next open is cut
 short as well, on a disk that is still nearly full, the dataset may not open until space is freed. Nothing is lost.
 
+**Known, Minor:** with a `min_free_bytes` of about the reserve plus the room of collections or more, on a disk that
+runs full, the cleaning of I-11 finds no room: admission takes the larger of `min_free_bytes` and the reserve, the
+cleaning takes both. The server does not set this option.
+
 **Already so before this change:** until the next checkpoint, new bytes that lie over a damaged chunk are
 not readable (`Corrupt`), although they are kept.
 
