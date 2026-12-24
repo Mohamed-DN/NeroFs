@@ -553,8 +553,9 @@ sudo systemctl start nerofs
 sudo nerofs scrub start main
 ```
 
-A dataset with snapshots refuses the first command, and nothing changes. The server cannot build the index of such a dataset yet. Restore the files that
-cannot be opened from the backup under other names, and keep the dataset: nothing in it is lost.
+A dataset with snapshots refuses the first command, and nothing changes: start the service again with `sudo systemctl start nerofs`. The server
+cannot build the index of such a dataset yet. Restore the files that cannot be opened from the backup under other names, and keep the dataset:
+nothing in it is lost.
 
 If the switch back is refused because of names that differ only by case, somebody made the second one while the index was wrong. The dataset is now `posix`:
 

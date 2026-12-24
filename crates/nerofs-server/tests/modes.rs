@@ -1252,12 +1252,10 @@ fn a_check_and_a_scheduled_snapshot_run_together() {
     lab.keygen("kek");
     let table = "[dataset.snapshots]\nhourly = 24\ndaily = 30\nweekly = 0\nmonthly = 0\n";
     let admin = "[admin]\nsocket = \"@/admin.sock\"\n";
-    let config = lab.config(
-        "",
-        &[OBJECT, SEALED, table].concat(),
-        &[DISK, admin].concat(),
-    );
-    let s = lab.start(&config);
+    let tables = [DISK, admin].concat();
+    let without = lab.config("", &[OBJECT, SEALED].concat(), &tables);
+    let config = lab.config("", &[OBJECT, SEALED, table].concat(), &tables);
+    let s = lab.start(&without);
     let mut c = s.client();
     for i in 0..4 {
         let fh = c.create(&format!("f{i}"));
@@ -1282,7 +1280,7 @@ fn a_check_and_a_scheduled_snapshot_run_together() {
     wait_until("the check", || {
         s.output().contains("target=LocalPacks") && s.output().matches(ended).count() >= 4
     });
-    wait_until("the snapshot", || s.output().contains("by_the_schedule="));
+    wait_until("the snapshot", || s.output().contains("snapshot taken"));
     let status = scrub("status");
     let text = String::from_utf8_lossy(&status.stdout).into_owned();
     assert_eq!(status.status.code(), Some(0), "{text}");
