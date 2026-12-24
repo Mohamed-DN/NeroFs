@@ -612,6 +612,28 @@ that use its listening address are refused in this zone.
 A device is one person: whoever can use its network, any account on it, acts as them. A server or a shared device
 has no person and cannot connect in this zone.
 
+### `[spaces]` (optional, one; Experimental)
+
+File spaces of single persons, made while the server runs (ADR-0023; how to use them: [`OPERATIONS.md`](OPERATIONS.md), section 5.11).
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `dataset` | name | required | A `[[dataset]]` that is used for nothing else. No `[[export]]` may name it, and `root_uid` and `root_gid` must be 0 |
+| `zones` | list of names | required | Who may mount a space: trusted zones inside `127.0.0.0/8` or `::1/128` only, for a program on this machine such as the SMB bridge |
+| `max_spaces` | 1 to 1024 | required | Most spaces, closed ones included |
+| `max_space_gib` | 1 to 1048576 | required | Largest limit of one space |
+| `max_total_gib` | 1 to 1048576 | required | What the limits of all spaces may add up to, closed ones included |
+| `first_id` | 100000 to 2000000000 | `1900000000` | The user id of the first space. Each new one gets a higher id, and none is ever used twice. The default is far from the ids that Linux and systemd give to accounts and containers |
+| `socket` | absolute path, at most 107 bytes | none | A Unix socket that can list, make and close spaces and set their limits, and nothing else. It needs `[admin]` and a directory other than those of its sockets |
+
+**Whoever can mount a space is the person of that space, without a password.** That is why the server refuses to start when a zone holds any other address.
+
+The server counts usage in this dataset from the start, and refuses `quota off` and limits set by hand there. A space may hold one file for each 64 KiB of its limit, and
+at least 100,000. The limits bound what people see as used: snapshots, and versions of a file that only they hold, come on top. Do not give this dataset a schedule of snapshots
+without watching the room on its disks.
+
+If the dataset holds anything that the server did not make, there are no spaces, and the log and `nerofs space list` say why. The rest of the server works.
+
 ### Not in schema 2 yet
 
 Nothing is reserved at the moment: every key of schema 2 is read by code.
@@ -628,6 +650,13 @@ example is `config/console.example.toml`.
 | `networks` | address prefixes | required, at least one | From where a browser may connect; anybody else is closed before a byte is read. Only loopback, private, link-local and `100.64.0.0/10` (NeroNet) prefixes are accepted |
 | `[public]` `host` | a name such as `nerofs.example.org` | none | Opens a second door for this name, behind a Cloudflare tunnel ([OPERATIONS.md](OPERATIONS.md#59-the-web-console-on-a-public-name)). It must not be in `hosts` too |
 | `[public]` `socket` | absolute path | `/run/nerofs-public/console.sock` | Where the tunnel connects. The directory belongs to the user that runs the page, and only its group may enter |
+| `[login]` `issuer` | `https://` address | none | A shared sign-in such as NeroID, letter by letter as it names itself. It counts once an owner has accepted its keys in the page ([OPERATIONS.md](OPERATIONS.md#512-the-web-console-with-a-shared-sign-in)) |
+| `[login]` `page` | `https://name:port` | required in `[login]` | The address of this page to which the browser comes back; its name must be in `hosts`. The shared sign-in has to know it as `page` followed by `/oidc/callback` |
+| `[login]` `client_id` | name | `nerofs` | The name of this page there |
+| `[login]` `secret_file` | absolute path | `/etc/nerofs/console-login.secret` | The secret that it gave us. Refused if everybody on the machine can read it |
+| `[login]` `ca_file` | absolute path | `/etc/ssl/certs/ca-certificates.crt` | The authorities whose certificates count for it |
+| `[login]` `server` | address and port | from the name | Where to connect, without asking a name server. The certificate must still be for the name |
+| `[login]` `name` | text | `NeroID` | How the page calls it |
 | `server` | absolute path | `/run/nerofs-view/view.sock` | The `view_socket` of the server |
 | `state_dir` | absolute path | `/var/lib/nerofs-console` | Accounts, the log, the certificate and 400 days of history. It must belong to the user that runs the page, mode 0700 |
 | `certificate`, `key` | paths to PEM files | none | A certificate that browsers trust already. Without them the page makes its own |

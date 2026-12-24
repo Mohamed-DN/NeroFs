@@ -32,7 +32,8 @@ use nerofs_api::{
     JobAction, JobResult, JobState, LimitsPatch, MAX_PAGE, NeroNetSetting, NeroNetSubject,
     NoOptions, Overview, Places, Problem, Quota, QuotaAccounting, QuotaChange, QuotaPage, Scrub,
     ScrubActivity as Activity, ScrubCheck, ScrubResult, ScrubStart, Share, ShareZone,
-    SnapshotCreate, SnapshotDelete, SnapshotList, SnapshotPlan, Space, Status, Subject, Usage,
+    SnapshotCreate, SnapshotDelete, SnapshotList, SnapshotPlan, Space, SpaceChange, SpaceCreate,
+    SpaceLimit, SpaceWhich, Status, Subject, Usage,
 };
 use nerofs_core::config::{Config, ExportConfig, Protocol};
 use nerofs_core::rand::{OsRng, Rng};
@@ -57,6 +58,7 @@ use crate::metrics::cause_label;
 use crate::scrub::{ScrubActivity, ScrubView, check_name};
 use crate::server::wait_for_shutdown;
 use crate::snapshots::SnapshotSample;
+use crate::spaces::{SpaceError, Spaces};
 
 /// Connections at one time.
 const MAX_CONNECTIONS: usize = 16;
@@ -100,7 +102,7 @@ struct Slot {
     busy: Arc<Semaphore>,
     /// One reading at a time for each socket. A disk that hangs keeps its thread for ever, also after whoever
     /// asked has gone, and the files are served from the same threads.
-    reading: [Arc<Semaphore>; 2],
+    reading: [Arc<Semaphore>; 3],
     /// One question about free space at a time, because a disk that hangs never answers. Everybody
     /// who asks meanwhile gets the same answer.
     asking_space: Arc<Semaphore>,
@@ -115,7 +117,7 @@ impl Slot {
         Self {
             dataset,
             busy: Arc::new(Semaphore::new(1)),
-            reading: [(); 2].map(|()| Arc::new(Semaphore::new(1))),
+            reading: [(); 3].map(|()| Arc::new(Semaphore::new(1))),
             asking_space: Arc::new(Semaphore::new(1)),
             asked_space_at: Mutex::new(tokio::time::Instant::now()),
             space: watch::channel(None).0,
@@ -162,6 +164,10 @@ struct State {
     neronet: OnceLock<NeroNetAlerts>,
     /// What the configuration offers on the network. Set with the view.
     shares: OnceLock<Vec<Share>>,
+    /// Set if the configuration has them and their dataset is open.
+    spaces: OnceLock<Arc<Spaces>>,
+    /// The dataset of `[spaces]`. Set if the configuration has them.
+    spaces_dataset: OnceLock<String>,
 }
 
 /// Which socket a request came through.
@@ -171,6 +177,8 @@ enum Door {
     Admin,
     /// For whoever the rights of the file let in: the owner's page (ADR-0022). It shows and changes nothing.
     View,
+    /// For the program that brings the orders (ADR-0023): it lists, makes and closes spaces and sets their limits.
+    Spaces,
 }
 
 /// Who asked, for the log.
@@ -251,6 +259,18 @@ impl Caller {
             e.to_string()
         };
         self.refuse(status, code, message, next_step)
+    }
+
+    fn space_error(&self, dataset: &str, e: SpaceError) -> Refusal {
+        match e {
+            SpaceError::Refused {
+                status,
+                code,
+                message,
+                next_step,
+            } => self.refuse(status, code, message, next_step),
+            SpaceError::Engine(e) => self.engine_error(dataset, &e),
+        }
     }
 
     fn no_such_snapshot(&self, dataset: &str) -> Refusal {
@@ -392,6 +412,8 @@ impl AdminChannel {
             alerts: OnceLock::new(),
             neronet: OnceLock::new(),
             shares: OnceLock::new(),
+            spaces: OnceLock::new(),
+            spaces_dataset: OnceLock::new(),
         });
         tracing::info!(socket = %socket.path().display(), "admin channel open for root");
         let (stop, stopping) = watch::channel(false);
@@ -425,6 +447,34 @@ impl AdminChannel {
         self.tasks.push(tokio::spawn(accept_loop(
             Arc::clone(&self.state),
             Door::View,
+            socket,
+            listener,
+            self.stop.subscribe(),
+        )));
+        Ok(())
+    }
+
+    /// Takes orders for the spaces in `dataset`; `spaces` is `None` if that did not open. Only the first call counts.
+    pub fn publish_spaces(&self, dataset: &str, spaces: Option<Arc<Spaces>>) {
+        let _ = self.state.spaces_dataset.set(dataset.to_owned());
+        if let Some(spaces) = spaces {
+            let _ = self.state.spaces.set(spaces);
+        }
+    }
+
+    /// Opens a socket at `path` for the program that brings the orders for spaces. Whoever may open the file can
+    /// list, make and close them and set their limits, and nothing else. It has connections of its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub fn open_spaces(&mut self, path: &Path) -> Result<()> {
+        let (socket, listener) = AdminSocket::bind_for_group(path)?;
+        let listener = in_runtime(listener)?;
+        tracing::info!(socket = %socket.path().display(), "socket for spaces open");
+        self.tasks.push(tokio::spawn(accept_loop(
+            Arc::clone(&self.state),
+            Door::Spaces,
             socket,
             listener,
             self.stop.subscribe(),
@@ -584,7 +634,7 @@ impl State {
             request_id,
             door,
         };
-        let allowed = peer.is_some() && (door == Door::View || uid == 0 || uid == server_uid());
+        let allowed = peer.is_some() && (door != Door::Admin || uid == 0 || uid == server_uid());
         let answer = if allowed && turned_away {
             Err(caller.refuse(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -628,6 +678,14 @@ impl State {
             ));
         }
         let path: Vec<&str> = head.uri.path().split('/').skip(1).collect();
+        if door == Door::Spaces && !matches!(path.as_slice(), ["v1", "spaces", ..]) {
+            return Err(caller.refuse(
+                StatusCode::FORBIDDEN,
+                "spaces_only",
+                "this socket is for spaces only",
+                "Everything else is done with the command `nerofs`, as root.",
+            ));
+        }
         let query = head.uri.query();
         let method = &head.method;
         let only = |allowed: Method| {
@@ -661,6 +719,86 @@ impl State {
                 let state = self.set_neronet(caller, wanted).await?;
                 Ok(json(StatusCode::OK, &neronet_answer(state)))
             }
+            ["v1", "spaces", rest @ ..] if door != Door::View => match rest {
+                [] if *method == Method::GET => {
+                    let spaces = self.spaces(caller)?;
+                    let slot = self.slot(caller, spaces.dataset_name())?;
+                    // Outside the closure, because `read` would tell it as a fault.
+                    let list = self.read(caller, &slot, move |_| Ok(spaces.list())).await?;
+                    let list = list.map_err(|e| caller.space_error(slot.dataset.name(), e))?;
+                    Ok(json(StatusCode::OK, &list))
+                }
+                [] => {
+                    only(Method::POST)?;
+                    let wanted: SpaceCreate = read_body(caller, body).await?;
+                    if wanted.beside_closed && door == Door::Spaces {
+                        return Err(caller.refuse(
+                            StatusCode::FORBIDDEN,
+                            "file_server_only",
+                            "the name of a closed space is given away on the file server only",
+                            "There, as root: nerofs space create NAME --size SIZE --beside-closed",
+                        ));
+                    }
+                    let change = Change {
+                        action: "space_create",
+                        subject: wanted.name.clone(),
+                        values: format!(
+                            "space_limit={} beside_closed={}",
+                            wanted.space_limit.0, wanted.beside_closed
+                        ),
+                    };
+                    let done = self.change_space(caller, change, move |spaces| {
+                        spaces.create(&wanted.name, wanted.space_limit.0, wanted.beside_closed)
+                    });
+                    Ok(json(StatusCode::OK, &done.await?))
+                }
+                [name] => {
+                    only(Method::PATCH)?;
+                    let wanted: SpaceLimit = read_body(caller, body).await?;
+                    let id = which(caller, wanted.id)?;
+                    let name = (*name).to_owned();
+                    let change = Change {
+                        action: "space_limit",
+                        subject: name.clone(),
+                        values: format!("id={id:?} space_limit={}", wanted.space_limit.0),
+                    };
+                    let slowly = door == Door::Spaces;
+                    let done = self.change_space(caller, change, move |spaces| {
+                        spaces.limit(&name, id, wanted.space_limit.0, slowly)
+                    });
+                    Ok(json(StatusCode::OK, &done.await?))
+                }
+                [name, verb @ ("close" | "open")] => {
+                    only(Method::POST)?;
+                    let open = *verb == "open";
+                    if open && door == Door::Spaces {
+                        return Err(caller.refuse(
+                            StatusCode::FORBIDDEN,
+                            "file_server_only",
+                            "a closed space is opened on the file server only",
+                            "There, as root: nerofs space open NAME",
+                        ));
+                    }
+                    let wanted: SpaceWhich = read_body(caller, body).await?;
+                    let id = which(caller, wanted.id)?;
+                    let slowly = door == Door::Spaces;
+                    let name = (*name).to_owned();
+                    let change = Change {
+                        action: if open { "space_open" } else { "space_close" },
+                        subject: name.clone(),
+                        values: format!("id={id:?}"),
+                    };
+                    let done = self.change_space(caller, change, move |spaces| {
+                        if open {
+                            spaces.open(&name, id)
+                        } else {
+                            spaces.close(&name, id, slowly)
+                        }
+                    });
+                    Ok(json(StatusCode::OK, &done.await?))
+                }
+                _ => Err(not_found(caller)),
+            },
             ["v1", "overview"] => {
                 only(Method::GET)?;
                 Ok(json(StatusCode::OK, &self.overview().await))
@@ -843,6 +981,59 @@ impl State {
         Ok(neronet.tried(FIRST_ATTEMPT).await)
     }
 
+    fn spaces(&self, caller: &Caller) -> Answer<Arc<Spaces>> {
+        if let Some(spaces) = self.spaces.get() {
+            return Ok(Arc::clone(spaces));
+        }
+        match self.spaces_dataset.get() {
+            // Says why it is not open.
+            Some(dataset) => {
+                self.slot(caller, dataset)?;
+                Err(caller.stopping())
+            }
+            None => Err(caller.refuse(
+                StatusCode::NOT_FOUND,
+                "no_spaces",
+                "this server has no spaces: its configuration has no [spaces]",
+                "docs/OPERATIONS.md, section 5.11, says how to set them up.",
+            )),
+        }
+    }
+
+    /// Makes one change to the spaces, between two audit lines also when it is refused.
+    async fn change_space(
+        &self,
+        caller: &Caller,
+        change: Change,
+        f: impl FnOnce(&Spaces) -> std::result::Result<SpaceChange, SpaceError> + Send + 'static,
+    ) -> Answer<SpaceChange> {
+        let spaces = self.spaces(caller)?;
+        let slot = self.slot(caller, spaces.dataset_name())?;
+        let busy = Self::busy_permit(caller, &slot)?;
+        let permit = self.work_permit(caller)?;
+        let (who, theirs) = (caller.clone(), Arc::clone(&slot));
+        let done = tokio::task::spawn_blocking(move || {
+            let _held = (busy, permit);
+            audited(&who, theirs.dataset.name(), &change, || f(&spaces))
+        })
+        .await;
+        done.unwrap_or_else(|_| Err(panicked().into()))
+            .map_err(|e| caller.space_error(slot.dataset.name(), e))
+    }
+
+    /// The limits in the dataset for spaces are those of the spaces.
+    fn not_for_spaces(&self, caller: &Caller, slot: &Slot) -> Answer<()> {
+        if self.spaces_dataset.get().map(String::as_str) != Some(slot.dataset.name()) {
+            return Ok(());
+        }
+        Err(caller.refuse(
+            StatusCode::CONFLICT,
+            "holds_spaces",
+            "this dataset holds spaces, and their limits must hold",
+            "`nerofs space limit` changes one; `nerofs space list` shows them all.",
+        ))
+    }
+
     fn slot(&self, caller: &Caller, name: &str) -> Answer<Arc<Slot>> {
         let found = self.slots.iter().find(|s| s.dataset.name() == name);
         found.map(Arc::clone).ok_or_else(|| {
@@ -898,10 +1089,11 @@ impl State {
         slot: &Arc<Slot>,
         f: impl FnOnce(&dyn AdminDataset) -> Result<T> + Send + 'static,
     ) -> Answer<T> {
-        let [admin, view] = &slot.reading;
+        let [admin, view, spaces] = &slot.reading;
         let reading = match caller.door {
             Door::Admin => admin,
             Door::View => view,
+            Door::Spaces => spaces,
         };
         let turn = tokio::time::timeout(READ_TURN, Arc::clone(reading).acquire_owned()).await;
         let Ok(Ok(turn)) = turn else {
@@ -1110,6 +1302,9 @@ impl State {
         if patch == LimitsPatch::default() {
             return Err(caller.bad_request("the request names no limit to change"));
         }
+        if subject != Subject::Dataset {
+            self.not_for_spaces(caller, slot)?;
+        }
         let busy = Self::busy_permit(caller, slot)?;
         require_accounting(caller, slot)?;
         let permit = self.work_permit(caller)?;
@@ -1192,6 +1387,9 @@ impl State {
 
     /// Starts `action`, or answers at once if there is nothing to do.
     fn start_job(&self, caller: &Caller, slot: &Arc<Slot>, action: JobAction) -> Answer<Job> {
+        if action == JobAction::QuotaOff {
+            self.not_for_spaces(caller, slot)?;
+        }
         let busy = Self::busy_permit(caller, slot)?;
         let on = slot
             .dataset
@@ -1360,6 +1558,14 @@ impl State {
         };
         self.work(caller, slot, busy, job, change, run, Caller::snapshot_error)
     }
+}
+
+/// The socket for spaces must say which one it means: an order may arrive after the name changed hands.
+fn which(caller: &Caller, id: Option<u32>) -> Answer<Option<u32>> {
+    if id.is_none() && caller.door == Door::Spaces {
+        return Err(caller.bad_request("id is missing: the number of the space"));
+    }
+    Ok(id)
 }
 
 fn new_job(caller: &Caller, action: JobAction) -> Job {
@@ -1590,12 +1796,12 @@ fn neronet_answer(state: NeroNetState) -> nerofs_api::NeroNetAlerts {
 
 /// Runs `f` between two audit lines. A panic becomes an error, so that the second line and the end
 /// of the job are never missing while the server lives.
-fn audited<T>(
+fn audited<T, E: From<Error> + std::fmt::Display>(
     who: &Caller,
     dataset: &str,
     change: &Change,
-    f: impl FnOnce() -> Result<T>,
-) -> Result<T> {
+    f: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
     let Change {
         action,
         subject,
@@ -1605,7 +1811,8 @@ fn audited<T>(
         target: AUDIT_TARGET, event = "admin_started", request_id = %who.request_id, uid = who.uid,
         pid = who.pid, action, dataset, subject, values, "admin command started"
     );
-    let result = std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(panicked()));
+    let result =
+        std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(panicked().into()));
     match &result {
         Ok(_) => tracing::info!(
             target: AUDIT_TARGET, event = "admin_done", request_id = %who.request_id, uid = who.uid,

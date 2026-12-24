@@ -1122,7 +1122,11 @@ mod tests {
         let before = take(&node).await;
         until(&first.alerts, |s| s.taken_at.is_some()).await;
         let state = first.alerts.state();
-        let Rig { dir, open, .. } = first;
+        let Rig {
+            dir, open, _task, ..
+        } = first;
+        // Otherwise it stays, and says its list again while nothing may come.
+        drop(_task);
 
         let (alerts, task) = start(dir.path(), &open, FAST);
         assert_eq!(take(&node).await["server"], before["server"]);

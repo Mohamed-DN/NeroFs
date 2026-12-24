@@ -36,6 +36,7 @@ mod nfs_stack;
 mod scrub;
 mod server;
 mod snapshots;
+mod spaces;
 mod storage;
 mod verify_copy;
 
@@ -58,5 +59,6 @@ pub use server::{
     DRAIN_TIMEOUT, DrainReport, GateStats, Server, ServerOptions, ShutdownHandle, StatsSnapshot,
 };
 pub use snapshots::{SnapshotSample, SnapshotTrouble};
+pub use spaces::{SpaceError, Spaces};
 pub use storage::{StorageServices, generate_kek_file};
 pub use verify_copy::{VerifyReport, verify_copies};

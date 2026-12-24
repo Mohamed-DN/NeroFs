@@ -10,14 +10,14 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use nerofs_core::config::{Config, Protocol};
+use nerofs_core::config::{Config, Protocol, SpacesConfig};
 use nerofs_core::rand::{OsRng, Rng};
 use nerofs_core::{Error, Result};
 use nerofs_nfs::conn::{CloseReason, ConnOptions, serve_connection};
 use nerofs_nfs::handle::HandleRegistry;
 use nerofs_nfs::{
     BlockingGate, ConnContext, Dataset, ExportTable, MountProgram, MountTable, NfsEndpoint,
-    NfsProgram, PortTable, RpcService, RpcbindProgram,
+    NfsProgram, PortTable, RpcService, RpcbindProgram, SharedExports,
 };
 use nerofs_security::Identity;
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
@@ -26,6 +26,7 @@ use crate::conn::{AcceptedConnection, HandlerFuture, HandlerRegistry, ProtocolHa
 use crate::datasets::{AdminDataset, FailedDataset, OpenDataset, open_each};
 use crate::hardening::dirty_files_per_dataset;
 use crate::metrics::HealthSource;
+use crate::spaces::Spaces;
 use crate::storage::StorageServices;
 
 /// Serves RPC on accepted connections (the adapter between the handler seam and the driver).
@@ -108,11 +109,18 @@ pub struct NfsStack {
     /// Held while the datasets are open: it owns the locks on key holder directories.
     _services: StorageServices,
     failed: Vec<FailedDataset>,
+    spaces: Option<OpenSpaces>,
     nfs: Arc<NfsHandler>,
     rpcbind: Arc<NfsHandler>,
     ports: Arc<PortTable>,
     /// `nfs` listeners in configuration order: name and bound zones.
     listeners: Vec<(String, Vec<String>)>,
+}
+
+/// The spaces, and what keeps their dataset open: [`Spaces`] itself does not.
+struct OpenSpaces {
+    spaces: Arc<Spaces>,
+    _dataset: Arc<dyn Dataset>,
 }
 
 impl std::fmt::Debug for NfsStack {
@@ -188,9 +196,13 @@ impl NfsStack {
         let exports =
             match ExportTable::from_config(&config.exports, &by_name, &not_open, Arc::new(handles))
             {
-                Ok(t) => Arc::new(t),
+                Ok(t) => Arc::new(SharedExports::new(t)),
                 Err(e) => return Err((e, datasets)),
             };
+        let spaces = config
+            .spaces
+            .as_ref()
+            .and_then(|s| open_spaces(s, &datasets, &failed, &exports));
         let ports = Arc::new(PortTable::new());
         // MOUNT and NFS share the permits of each dataset (R-MB2-10), and each connection takes its
         // share of them (R-MB2-26 L-5).
@@ -222,6 +234,7 @@ impl NfsStack {
             datasets,
             _services: services,
             failed,
+            spaces,
             nfs: Arc::new(NfsHandler::new(nfs_service).with_options(options.clone())),
             rpcbind: Arc::new(NfsHandler::new(rpcbind_service).with_options(options)),
             ports,
@@ -273,6 +286,12 @@ impl NfsStack {
         self.datasets.iter().map(OpenDataset::admin).collect()
     }
 
+    /// The spaces of `[spaces]`, if their dataset is open.
+    #[must_use]
+    pub fn spaces(&self) -> Option<Arc<Spaces>> {
+        self.spaces.as_ref().map(|s| Arc::clone(&s.spaces))
+    }
+
     /// The configured datasets that did not open.
     #[must_use]
     pub fn failed(&self) -> &[FailedDataset] {
@@ -296,8 +315,10 @@ impl NfsStack {
             datasets,
             nfs,
             rpcbind,
+            spaces,
             ..
         } = self;
+        drop(spaces);
         drop(nfs);
         drop(rpcbind);
         // All at once, so that several slow uploads end together and not one after the other.
@@ -311,6 +332,38 @@ impl NfsStack {
         }
         first.map_or(Ok(()), Err)
     }
+}
+
+fn open_spaces(
+    config: &SpacesConfig,
+    datasets: &[OpenDataset],
+    failed: &[FailedDataset],
+    exports: &Arc<SharedExports>,
+) -> Option<OpenSpaces> {
+    let Some(open) = datasets.iter().find(|d| d.name() == config.dataset) else {
+        // The reason is in the log already. Nobody is told that the files are gone.
+        for id in failed.iter().filter(|f| f.name == config.dataset) {
+            if let Some(id) = id.id {
+                exports.set_unlisted(id, true);
+            }
+        }
+        return None;
+    };
+    let dataset = open.dataset();
+    let spaces = Arc::new(Spaces::new(config, &dataset, open.admin(), exports));
+    match spaces.list() {
+        Ok(list) => {
+            tracing::info!(dataset = %config.dataset, spaces = list.spaces.len(), "spaces ready")
+        }
+        Err(e) => tracing::error!(
+            dataset = %config.dataset, error = %e,
+            "the spaces are not served; the reason is asked again with each `nerofs space` command"
+        ),
+    }
+    Some(OpenSpaces {
+        spaces,
+        _dataset: dataset,
+    })
 }
 
 fn close_all(datasets: Vec<OpenDataset>) {
