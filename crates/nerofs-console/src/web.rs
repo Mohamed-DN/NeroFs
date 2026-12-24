@@ -771,7 +771,7 @@ impl Site {
                 let arrived = apart(move || door.arrive(&theirs, &issuer, &accepted, &m)).await?;
                 if let Arrived::In(name) = arrived {
                     let html = forms::onward(w, "/", w.t("Entrato", "Signed in"));
-                    return self.begin(v, name, stay, html).await;
+                    return self.begin(v, name, stay, false, html).await;
                 }
                 let attempt = Attempt::Code {
                     link,
@@ -796,7 +796,7 @@ impl Site {
                 let name = done.await?;
                 let html = forms::connected(w, &iam.login.name, &claims.name);
                 if let Some(name) = name {
-                    return self.begin(v, name, stay, html).await;
+                    return self.begin(v, name, stay, false, html).await;
                 }
                 iam.forget(refresh);
                 Ok(with_attempt(page(StatusCode::OK, html), None))
@@ -804,16 +804,17 @@ impl Site {
         }
     }
 
-    /// Begins a session of the shared sign-in, and shows `html`.
+    /// Begins a session of the shared sign-in, and shows `html`. `code`: they gave the code of the app.
     async fn begin(
         &self,
         v: &Visit,
         name: String,
         stay: crate::auth::Stay,
+        code: bool,
         html: Html,
     ) -> Result<Reply, Denied> {
         let (m, door) = (v.moment, Arc::clone(&self.door));
-        let token = apart(move || door.begin_shared(&name, stay, &m)).await?;
+        let token = apart(move || door.begin_shared(&name, stay, code, &m)).await?;
         let r = with_attempt(page(StatusCode::OK, html), None);
         Ok(with_cookie(r, Some(&token)))
     }
@@ -842,7 +843,7 @@ impl Site {
                 let stay = Iam::stay(link, mark, nonce, refresh.clone(), good);
                 let w = &v.words;
                 let html = forms::onward(w, "/", w.t("Entrato", "Signed in"));
-                match self.begin(v, name, stay, html).await {
+                match self.begin(v, name, stay, true, html).await {
                     Ok(r) => return r,
                     Err(d) => {
                         iam.forget(refresh);

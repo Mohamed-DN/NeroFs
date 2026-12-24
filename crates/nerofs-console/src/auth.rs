@@ -616,17 +616,27 @@ impl Door {
         Ok(account.name)
     }
 
-    /// Begins a session that lasts as long as the shared sign-in agrees: the token for their cookie.
+    /// Begins a session that lasts as long as the shared sign-in agrees: the token for their cookie. `code`: they
+    /// gave the code of the app, without which no owner comes in.
     ///
     /// # Errors
     ///
     /// `NotValid` if the account changed meanwhile, `Failed`.
-    pub fn begin_shared(&self, name: &str, stay: Stay, m: &Moment) -> Result<String, Denied> {
+    pub fn begin_shared(
+        &self,
+        name: &str,
+        stay: Stay,
+        code: bool,
+        m: &Moment,
+    ) -> Result<String, Denied> {
         let token = secret::token()?;
         let mut inside = lock(&self.inside);
         inside.still(&stay.mark)?;
         let account = inside.store.account(name);
-        if account.is_none_or(|a| a.link.as_ref() != Some(&stay.link)) {
+        // Somebody may have become an owner since they were let in.
+        let fits =
+            |a: &Account| a.link.as_ref() == Some(&stay.link) && (code || a.role != Role::Owner);
+        if !account.is_some_and(fits) {
             return Err(Denied::NotValid);
         }
         inside.begin(name, &token, Some(Arc::new(stay)), m);
@@ -1708,9 +1718,14 @@ mod tests {
         let m = h.at(120, "192.168.1.5");
         let vera = h.door.invite(&ada, "Vera", Role::Viewer, None, &m).unwrap();
         h.come(&vera, &m);
-        let token = h.door.begin_shared("Bea", stay(&link, &c), &m).unwrap();
+        let token = h
+            .door
+            .begin_shared("Bea", stay(&link, &c), true, &m)
+            .unwrap();
         let bea = h.door.who(&token, true, &m).unwrap();
         assert!(bea.shared && bea.role == Role::Owner);
+        let without = h.door.begin_shared("Bea", stay(&link, &c), false, &m);
+        assert!(matches!(without, Err(Denied::NotValid)));
         let refused = [
             h.door
                 .invite(&bea, "Eva", Role::Owner, None, &m)
@@ -1741,7 +1756,7 @@ mod tests {
             h.door.sharing(now);
             let came = h.door.arrive(&claims, &c.issuer, &c.mark(), &m);
             assert!(matches!(came, Err(Denied::NotValid)));
-            let began = h.door.begin_shared("Bea", stay(&link, &c), &m);
+            let began = h.door.begin_shared("Bea", stay(&link, &c), true, &m);
             assert!(matches!(began, Err(Denied::NotValid)));
             let stays = h.door.stays(&link, Role::Viewer, &c.mark(), &m);
             assert!(matches!(stays, Err(Denied::NotValid)));
@@ -1754,6 +1769,8 @@ mod tests {
             }
         }
         h.door.sharing(Some(&c));
-        h.door.begin_shared("Bea", stay(&link, &c), &m).unwrap();
+        h.door
+            .begin_shared("Bea", stay(&link, &c), true, &m)
+            .unwrap();
     }
 }
