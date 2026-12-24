@@ -235,6 +235,12 @@ fn a_folder_comes_back_whole() {
     assert_eq!((done.files, done.folders, done.left_out), (604, 48, 0));
     let copy = find(&v, &format!("album ({LABEL})"));
     assert_eq!(shape(&v, copy), wanted);
+    let holes = |dir| {
+        let sparse = v.lookup(&root(), dir, b"sparse").unwrap().ino;
+        v.allocated_ranges(&root(), sparse).unwrap()
+    };
+    assert_eq!(holes(copy), holes(album));
+    assert!(holes(copy).len() > 1);
     let now = v.getattr(copy).unwrap();
     assert_eq!(
         (now.mtime, now.mode, now.size, now.nlink),
@@ -301,8 +307,8 @@ fn rights_are_those_of_today() {
         ErrorKind::PermissionDenied
     );
     recover_until(&v, id, "open/delete", None, &nobody_sees).unwrap();
-    // As it was, without the bits that let a program act as its owner.
-    assert_eq!(attr("open/delete"), (1000, 1000, 0o755));
+    // Nobody can say who may read it now, so only its owner; without the bits that let a program act as them.
+    assert_eq!(attr("open/delete"), (1000, 1000, 0o700));
     recover_until(&v, id, "open/dir", None, &nobody_sees).unwrap();
     let copy = find(&v, &format!("open/dir ({LABEL})"));
     assert_eq!(v.getacl(&root(), copy).unwrap().0, only_owner);
@@ -394,7 +400,7 @@ fn a_limit_or_a_full_disk_leaves_nothing_behind() {
     );
     assert!(v.verify_quotas().unwrap().is_empty());
 
-    // More than the store has: found before anything is written.
+    // A hole needs no room, however large it is.
     let free = v.statfs().unwrap().avail_bytes;
     let huge = v.create(&root(), ROOT, b"huge", 0o600).unwrap().ino;
     let set = SetAttr {
@@ -403,9 +409,193 @@ fn a_limit_or_a_full_disk_leaves_nothing_behind() {
     };
     v.setattr(&root(), huge, set).unwrap();
     let id = snap(&v, "huge");
+    let done = recover(&v, id, "huge", None).unwrap();
+    assert_eq!(done.bytes, free + (1 << 20));
+    let copy = find(&v, std::str::from_utf8(&done.name).unwrap());
+    assert!(v.allocated_ranges(&root(), copy).unwrap().is_empty());
+
+    // More than the store has left: found before anything is written.
+    let real = put_file(&v, ROOT, b"real", b"");
+    let part = usize::try_from(free / 16).unwrap();
+    for n in 0..10_u8 {
+        let bytes: Vec<u8> = (0..part).map(|at| (at / 7) as u8 ^ n).collect();
+        let at = u64::from(n) * part as u64;
+        v.write(&root(), real, at, &bytes, Durability::LocalDurable)
+            .unwrap();
+    }
+    let id = snap(&v, "real");
     let change = v.getattr(ROOT).unwrap().change;
-    assert_eq!(kind(recover(&v, id, "huge", None)), ErrorKind::NoSpace);
+    assert_eq!(kind(recover(&v, id, "real", None)), ErrorKind::NoSpace);
     assert_eq!(v.getattr(ROOT).unwrap().change, change);
+}
+
+/// What only the way to a file protects, and a file that a program replaced with a new one when it saved.
+#[test]
+fn a_copy_is_never_more_open_than_the_original() {
+    let t = Setup::new(0x3EC_0009);
+    let v = t.open();
+    let user = Principal::new(1000, 1000, &[]).unwrap();
+    let mode = |at: &str| v.getattr(find(&v, at)).unwrap().mode;
+    let set = |at: &str, mode| {
+        v.setattr(&root(), find(&v, at), owned(1000, 1000, mode))
+            .unwrap();
+    };
+    let docs = mkdir(&v, ROOT, b"docs");
+    for name in ["saved", "moved", "same", "late"] {
+        put_file(&v, docs, name.as_bytes(), b"was for all");
+        set(&format!("docs/{name}"), 0o644);
+    }
+    let inner = mkdir(&v, docs, b"inner");
+    put_file(&v, inner, b"f", b"below");
+    let twice = put_file(&v, docs, b"twice", b"two names");
+    v.link(&root(), twice, inner, b"twice").unwrap();
+    for at in ["docs/inner/f", "docs/twice"] {
+        set(at, 0o644);
+    }
+    set("docs/inner", 0o755);
+    set("docs", 0o755);
+    let id = snap(&v, "before");
+
+    let closed = mkdir(&v, ROOT, b"closed");
+    v.setattr(&root(), closed, owned(0, 0, 0o700)).unwrap();
+    v.rename(&root(), docs, b"moved", closed, b"moved").unwrap();
+    let new = put_file(&v, docs, b".saving", b"mine alone");
+    v.setattr(&root(), new, owned(1000, 1000, 0o600)).unwrap();
+    v.rename(&root(), docs, b".saving", docs, b"saved").unwrap();
+    // One of its names has another file now.
+    v.unlink(&root(), docs, b"twice").unwrap();
+    put_file(&v, docs, b"twice", b"another");
+    set("docs/twice", 0o666);
+
+    let copy = |at: &str| format!("{at} ({LABEL})");
+    recover(&v, id, "docs/saved", None).unwrap();
+    assert_eq!(mode(&copy("docs/saved")), 0o600);
+    recover(&v, id, "docs/moved", None).unwrap();
+    assert_eq!(mode("docs/moved"), 0o600);
+    v.unlink(&root(), docs, b"moved").unwrap();
+    recover(&v, id, "docs/same", None).unwrap();
+    assert_eq!(mode(&copy("docs/same")), 0o644);
+    // In another folder it has lost what was around it.
+    mkdir(&v, ROOT, b"other");
+    recover(&v, id, "docs/same", Some("other")).unwrap();
+    assert_eq!(mode("other/same"), 0o600);
+
+    recover(&v, id, "docs", None).unwrap();
+    let whole = copy("docs");
+    let modes = |list: &[(&str, u32)]| {
+        for (at, wanted) in list {
+            assert_eq!(mode(&format!("{whole}{at}")), *wanted, "{at}");
+        }
+    };
+    modes(&[
+        ("", 0o755),
+        ("/saved", 0o600),
+        ("/moved", 0o600),
+        ("/same", 0o644),
+        ("/inner", 0o755),
+        ("/inner/f", 0o644),
+        ("/twice", 0o600),
+    ]);
+
+    // Closed while it is copied, and the folder around it moved away: what counts is the moment when the copy
+    // appears.
+    let asked = Cell::new(0);
+    let meanwhile = || {
+        asked.set(asked.get() + 1);
+        if asked.get() == 12 {
+            set("docs/late", 0o600);
+            v.rename(&root(), docs, b"inner", closed, b"inner").unwrap();
+        }
+        false
+    };
+    recover_until(&v, id, "docs", None, &meanwhile).unwrap();
+    assert!(asked.get() > 30, "{}", asked.get());
+    let whole = format!("docs ({LABEL}, 2)");
+    for (at, wanted) in [("late", 0o600), ("inner", 0o700), ("inner/f", 0o600)] {
+        assert_eq!(mode(&format!("{whole}/{at}")), wanted, "{at}");
+    }
+
+    // The whole folder is gone: its owner has it back as it was, and nobody else until they open it.
+    v.rename(&root(), ROOT, b"docs", closed, b"docs").unwrap();
+    recover(&v, id, "docs", None).unwrap();
+    assert_eq!(mode("docs"), 0o700);
+    v.lookup(&user, find(&v, "docs"), b"same").unwrap();
+    let nobody = Principal::new(2000, 2000, &[]).unwrap();
+    let seen = v.lookup(&nobody, find(&v, "docs"), b"same");
+    assert_eq!(kind(seen), ErrorKind::PermissionDenied);
+}
+
+/// Clients change the folder while the copy is made.
+#[test]
+fn others_in_the_same_folder() {
+    let t = Setup::new(0x3EC_000A);
+    let v = t.open();
+    let dir = mkdir(&v, ROOT, b"dir");
+    for n in 0..4 {
+        put_file(&v, dir, format!("f{n}").as_bytes(), &[n; 3000]);
+    }
+    let id = snap(&v, "before");
+    let is_work = |n: &String| n.starts_with(".nerofs-recovering-");
+    let work = |v: &ObjVfs| names(v, ROOT).into_iter().find(is_work);
+
+    // An internal rename never takes the place of anything, not even of an empty folder.
+    let empty = mkdir(&v, ROOT, b"empty");
+    let taken = v.rename_new(&root(), (ROOT, b"dir"), (ROOT, b"empty"));
+    assert_eq!(kind(taken), ErrorKind::AlreadyExists);
+    assert_eq!(find(&v, "empty"), empty);
+
+    // Its work folder gets another name, and that name another folder.
+    let renamed = Cell::new(false);
+    let rename = |then_stop: bool| {
+        renamed.set(false);
+        let v = &v;
+        let renamed = &renamed;
+        move || {
+            if !renamed.get()
+                && let Some(name) = work(v)
+            {
+                v.rename(&root(), ROOT, name.as_bytes(), ROOT, b"holiday")
+                    .unwrap();
+                let theirs = mkdir(v, ROOT, name.as_bytes());
+                v.setattr(&root(), theirs, owned(1000, 1000, 0o700))
+                    .unwrap();
+                renamed.set(true);
+                return false;
+            }
+            then_stop && renamed.get()
+        }
+    };
+    recover_until(&v, id, "dir", None, &rename(false)).unwrap();
+    assert!(renamed.get());
+    assert!(!names(&v, ROOT).contains(&"holiday".to_owned()));
+    let theirs = work(&v).unwrap();
+    v.rmdir(&root(), ROOT, theirs.as_bytes()).unwrap();
+    // Also what a stop left under another name, and what a crash left before it got its mark.
+    let stopped = recover_until(&v, id, "dir", None, &rename(true));
+    assert_eq!(kind(stopped), ErrorKind::Unavailable);
+    assert!(names(&v, ROOT).contains(&"holiday".to_owned()));
+    mkdir(&v, ROOT, b".nerofs-recovering-1");
+    let theirs = names(&v, ROOT).into_iter().filter(is_work).count();
+    recover(&v, id, "dir/f1", Some("")).unwrap();
+    let now = names(&v, ROOT);
+    assert!(!now.contains(&"holiday".to_owned()), "{now:?}");
+    assert_eq!(now.iter().filter(|n| is_work(n)).count(), theirs - 1);
+
+    // What it writes into is removed: the snapshot is not to blame.
+    let remove = || {
+        for name in names(&v, ROOT).iter().filter(|n| is_work(n)) {
+            let work = v.lookup(&root(), ROOT, name.as_bytes()).unwrap().ino;
+            if let Ok(copy) = v.lookup(&root(), work, b"copy")
+                && copy.file_type == FileType::Directory
+                && names(&v, copy.ino).is_empty()
+            {
+                v.rmdir(&root(), work, b"copy").unwrap();
+            }
+        }
+        false
+    };
+    let e = recover_until(&v, id, "dir", None, &remove).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unavailable, "{e}");
 }
 
 /// Stopped or without power at any moment, nobody sees a part of the copy, and the next one removes the rest.

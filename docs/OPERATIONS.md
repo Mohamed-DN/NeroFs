@@ -373,8 +373,10 @@ sudo nerofs scrub status            # was the stored data checked, and is it int
   - **Bring back one file or folder** with `recover`, while everybody goes on working. Nothing is ever replaced: if the name is taken, the old version lies
     beside it, as `plan (2026-12-24 10.05).txt`. `--to /FOLDER` puts it into another folder, which must exist. Then compare, and delete or rename yourself.
   - Paths begin at the top of the dataset, not at that of a share: for a share with `path = "/photos"`, the file `a.jpg` in it is `/photos/a.jpg`. Put names with spaces in quotes.
-  - The old version can be read by whoever may read the file today. If the file no longer exists, the rights in the snapshot count.
-    Its space counts for its owner. If there is not enough, or a limit is reached, nothing of it stays.
+  - Who may open the old version: whoever may open what has the same path today, at the moment when the copy appears. If nothing has that path any more, or with
+    `--to` another folder, only its owner may, until they or root open it for others with `chmod`, because the original may have been moved into a closed folder.
+    The space counts for the owner. If there is not enough, or a limit is reached, nothing of it stays.
+  - A name with control characters, or that is not UTF-8, cannot be typed. Recover the folder around it.
   - If the server stops in between, begin again. A folder `.nerofs-recovering-...` that is left over is removed by the next `recover` into the same place.
   - A folder is copied file by file, so a large one takes time and as much space as it has files. Other changes with `nerofs` wait until then.
   - One that you take stays until you delete it. It keeps the space of everything that is deleted or changed after it. A name has up to 64

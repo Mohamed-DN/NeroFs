@@ -21,6 +21,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::MetadataEngine;
+use nerofs_metadata::manifest::read_manifest;
 use nerofs_metadata::schema::{FileType, InodeRecord, XattrNamespace};
 use nerofs_metadata::snapshot::SnapshotRecord;
 
@@ -118,11 +119,50 @@ fn labelled(name: &[u8], label: &str, is_folder: bool) -> Vec<u8> {
     [&stem[..keep], &added, ending].concat()
 }
 
-/// The part of a tree that is being copied: a folder and what is left to do in it.
+/// A folder on the way down and what is left to do in it.
 struct Level {
     from: InodeId,
     to: InodeId,
+    /// What has the same path today.
+    today: Option<InodeId>,
+    /// Nothing has, or it is another folder than the one it was in: only the owner may enter the copy.
+    closed: bool,
     cookie: u64,
+}
+
+/// Who may do what with a copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Rights {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    acl: Option<Acl>,
+}
+
+impl Rights {
+    fn of((inode, acl): (InodeRecord, Option<Acl>)) -> Self {
+        // An old program must not get back a right that somebody may have taken from it since.
+        let lost = if inode.file_type == FileType::Directory {
+            0
+        } else {
+            perm::SETID
+        };
+        Self {
+            uid: inode.uid,
+            gid: inode.gid,
+            mode: inode.mode.get() & !lost,
+            acl,
+        }
+    }
+
+    /// The same for the owner alone.
+    fn closed(self) -> Self {
+        Self {
+            mode: self.mode & !0o077,
+            acl: None,
+            ..self
+        }
+    }
 }
 
 /// Holds the place of the one recovery that may run, and keeps the schedule from removing its snapshot.
@@ -153,6 +193,19 @@ where
             .try_fold(self.getattr(InodeId::ROOT)?, |at, name| {
                 self.lookup(p, at.ino, name)
             })
+    }
+
+    /// The parts of the file `ino` that hold data.
+    fn data_ranges(&self, ino: InodeId) -> Result<Vec<(u64, u64)>> {
+        self.with_inode(ino, |r, inode| {
+            if inode.size == 0 {
+                return Ok(Vec::new());
+            }
+            let manifest = read_manifest(r, ino)?.ok_or_else(|| {
+                super::ops::corrupt(format!("inode {ino} has no manifest in the snapshot"))
+            })?;
+            self.vfs().inner.data.manifest_ranges(ino, &manifest)
+        })
     }
 
     /// Row and ACL of `ino`.
@@ -234,9 +287,11 @@ where
     /// name is taken, the copy is called `name (label).ending`. For an administrator: no permission is
     /// checked.
     ///
-    /// Whoever may use a file today keeps deciding who may read its old version: owner, group, mode and ACL
-    /// are those of today if the file still exists, otherwise those in the snapshot. Files lose set-uid and
-    /// set-gid. Times and extended attributes come from the snapshot. The space counts for the owner.
+    /// The copy gets owner, group, mode and ACL of what has the same path today. If nothing has, or if it goes
+    /// to another folder than the one it was in, only its owner can open it, because nobody can say who may:
+    /// the original may have been moved into a closed folder. Below such a folder, what does not exist today
+    /// keeps the rights in the snapshot. Files lose set-uid and set-gid. Times and extended attributes come
+    /// from the snapshot. The space counts for the owner.
     ///
     /// `stop` is asked often; once it says yes, the recovery ends with an error and leaves its work folder
     /// to the next one, which removes it.
@@ -245,9 +300,27 @@ where
     ///
     /// `InvalidArgument` if a path is wrong, or if the copy would leave the erase domain of the original,
     /// where a later erase would not reach it; `NotFound` or `Stale` for a snapshot that is gone;
-    /// `Unavailable` while another recovery runs or after `stop`; `NoSpace`; `QuotaExceeded`; `Corrupt` for a
-    /// damaged file; as the operations it uses. No copy exists then.
+    /// `Unavailable` while another recovery runs, after `stop`, or if a folder it needs went away meanwhile;
+    /// `NoSpace`; `QuotaExceeded`; `Corrupt` for a damaged file; as the operations it uses. No copy exists
+    /// then.
     pub fn recover_path(
+        &self,
+        request: RecoverRequest<'_>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Recovered> {
+        self.recover_once(request, stop).map_err(|e| {
+            let there = || self.snapshot_view(request.snapshot)?.getattr(InodeId::ROOT);
+            if e.kind() == ErrorKind::Stale && there().is_ok() {
+                let message =
+                    "a folder that it needs was removed or erased meanwhile; nothing was recovered";
+                Error::new(ErrorKind::Unavailable, message).with_source(e)
+            } else {
+                e
+            }
+        })
+    }
+
+    fn recover_once(
         &self,
         request: RecoverRequest<'_>,
         stop: &dyn Fn() -> bool,
@@ -300,18 +373,19 @@ where
             root,
             domain: self.inode_and_acl(target)?.0.domain_id,
             stop,
+            path: request.path,
             linked: BTreeMap::new(),
             done: Recovered::default(),
         };
         copy.measure(&source)?;
         copy.remove_leftovers(target)?;
         let work = copy.work_folder(target)?;
-        let copied = copy.fill(&work, &source, target, name, request.label);
+        let copied = copy.fill(work, &source, target, name, request.label);
         // Also after an error, which matters more than one here.
         let cleaned = if stop() {
             Ok(())
         } else {
-            copy.remove_tree(target, &work.name, work.ino)
+            copy.remove_tree(target, work)
         };
         let name = copied?;
         if let Err(e) = cleaned.and_then(|()| self.sync().map(drop)) {
@@ -319,11 +393,6 @@ where
         }
         Ok(Recovered { name, ..copy.done })
     }
-}
-
-struct WorkFolder {
-    ino: InodeId,
-    name: Vec<u8>,
 }
 
 struct Copy<'a, E, D, S>
@@ -338,6 +407,8 @@ where
     /// Erase domain of the place the copy goes to.
     domain: DomainId,
     stop: &'a dyn Fn() -> bool,
+    /// Where the original was.
+    path: &'a [Vec<u8>],
     /// The copies of files with more than one name.
     linked: BTreeMap<InodeId, InodeId>,
     done: Recovered,
@@ -374,7 +445,10 @@ where
             match inode.file_type {
                 FileType::Directory => folders.push(ino),
                 FileType::Regular if inode.nlink < 2 || counted.insert(ino) => {
-                    bytes = bytes.saturating_add(inode.size);
+                    let ranges = self.view.data_ranges(ino)?;
+                    bytes = ranges
+                        .iter()
+                        .fold(bytes, |n, (_, len)| n.saturating_add(*len));
                 }
                 _ => {}
             }
@@ -405,37 +479,50 @@ where
         Ok(())
     }
 
-    /// Removes the work folders of recoveries that a crash or a stop ended.
-    fn remove_leftovers(&self, target: InodeId) -> Result<()> {
-        let mut left = Vec::new();
+    /// Every folder directly in `dir`.
+    fn folders_in(&self, dir: InodeId) -> Result<Vec<(Vec<u8>, InodeId)>> {
+        let mut found = Vec::new();
         let mut cookie = 0;
         loop {
-            let page = self.vfs.readdir(&self.root, target, cookie, 0, PAGE)?;
+            let page = self.vfs.readdir(&self.root, dir, cookie, 0, PAGE)?;
             for entry in page.entries {
                 cookie = entry.cookie;
-                if entry.name.starts_with(WORK_PREFIX) && entry.file_type == FileType::Directory {
-                    left.push((entry.name, entry.ino));
+                if entry.file_type == FileType::Directory {
+                    found.push((entry.name, entry.ino));
                 }
             }
             if page.eof {
-                break;
+                return Ok(found);
             }
         }
-        for (name, ino) in left {
-            let attr = self.vfs.getattr(ino)?;
-            let mark = self
-                .vfs
-                .getxattr(&self.root, ino, XattrNamespace::User, WORK_MARK);
-            // Somebody may have called a folder of theirs so.
-            if attr.uid == 0 && attr.mode & 0o7777 == 0o700 && mark.is_ok() {
-                self.remove_tree(target, &name, ino)?;
+    }
+
+    /// Removes the work folders of recoveries that a crash or a stop ended, whatever they are called now:
+    /// whoever may change `target` can rename them.
+    fn remove_leftovers(&self, target: InodeId) -> Result<()> {
+        for (name, ino) in self.folders_in(target)? {
+            self.go_on()?;
+            let attr = match self.vfs.getattr(ino) {
+                Err(e) if e.kind() == ErrorKind::Stale => continue,
+                attr => attr?,
+            };
+            // Only root can make a folder of root.
+            if attr.uid != 0 {
+                continue;
+            }
+            let ns = XattrNamespace::User;
+            let marked = attr.mode & 0o7777 == 0o700
+                && self.vfs.getxattr(&self.root, ino, ns, WORK_MARK).is_ok();
+            // A crash can come before the mark.
+            if marked || attr.size == 0 && name.starts_with(WORK_PREFIX) {
+                self.remove_tree(target, ino)?;
             }
         }
         Ok(())
     }
 
     /// A new folder in `target` that only root can enter.
-    fn work_folder(&self, target: InodeId) -> Result<WorkFolder> {
+    fn work_folder(&self, target: InodeId) -> Result<InodeId> {
         let first = self.vfs.last_lsn().get();
         for n in 0..u64::from(MOST_NAMES) {
             let number = first.saturating_add(n).to_string();
@@ -445,7 +532,6 @@ where
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             };
-            let folder = WorkFolder { ino, name };
             let closed = self.close_to_others(ino).and_then(|()| {
                 let flags = SetXattrFlags::Default;
                 let ns = XattrNamespace::User;
@@ -453,10 +539,10 @@ where
                     .setxattr(&self.root, ino, ns, WORK_MARK, b"1", flags)
             });
             if let Err(e) = closed {
-                let _ = self.vfs.rmdir(&self.root, target, &folder.name);
+                let _ = self.vfs.rmdir_of(&self.root, target, &name, ino);
                 return Err(e);
             }
-            return Ok(folder);
+            return Ok(ino);
         }
         Err(Error::new(
             ErrorKind::AlreadyExists,
@@ -482,44 +568,46 @@ where
     /// Copies `source` into the work folder, then gives it its name in `target`.
     fn fill(
         &mut self,
-        work: &WorkFolder,
+        work: InodeId,
         source: &Attr,
         target: InodeId,
         name: &[u8],
         label: &str,
     ) -> Result<Vec<u8>> {
         const INSIDE: &[u8] = b"copy";
-        let Some(copy) = self.copy_entry(source.ino, source.file_type, work.ino, INSIDE)? else {
+        let is_folder = source.file_type == FileType::Directory;
+        let owner = self
+            .rights(&self.top(source.ino, source.ino)?, Some(target))?
+            .0;
+        let made = self.copy_entry(source.ino, source.file_type, work, INSIDE, &owner)?;
+        let Some(copy) = made else {
             return Err(mistake(
                 "a pipe, socket or device has no content to recover",
             ));
         };
-        if source.file_type == FileType::Directory {
-            self.copy_folder(source.ino, copy)?;
+        if is_folder {
+            self.copy_folder(self.top(source.ino, copy)?)?;
+        }
+        // Somebody may close a file while the rest is copied or gets its rights. The second time there is
+        // little left to write, so it is quick.
+        for _ in 0..2 {
+            self.give_rights(self.top(source.ino, copy)?, target, is_folder)?;
         }
         // Complete on the disk before anybody can see it.
         self.vfs.sync()?;
         self.go_on()?;
-        let is_folder = source.file_type == FileType::Directory;
         for n in 0..=MOST_NAMES {
             let new = match n {
                 0 => name.to_vec(),
                 1 => labelled(name, label, is_folder),
                 _ => labelled(name, &format!("{label}, {n}"), is_folder),
             };
-            // A rename would replace a file that somebody makes at this moment.
-            let placed = if is_folder {
-                self.place_folder(work.ino, INSIDE, target, &new)
-            } else {
-                self.vfs.link(&self.root, copy, target, &new).map(drop)
-            };
-            match placed {
+            match self
+                .vfs
+                .rename_new(&self.root, (work, INSIDE), (target, &new))
+            {
                 Ok(()) => return Ok(new),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
-                    ) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
         }
@@ -529,25 +617,85 @@ where
         ))
     }
 
-    /// Makes an empty folder `new`, which fails if the name is taken, and puts the copy in its place.
-    fn place_folder(&self, work: InodeId, name: &[u8], target: InodeId, new: &[u8]) -> Result<()> {
-        self.vfs.mkdir(&self.root, target, new, 0o700)?;
-        let moved = self.vfs.rename(&self.root, work, name, target, new);
-        if moved.is_err() {
-            // Fails if it is not empty, and then it is somebody else's now.
-            let _ = self.vfs.rmdir(&self.root, target, new);
-        }
-        moved
-    }
-
-    /// Everything in `from`, down to the bottom. A folder gets its rights and times after its content.
-    fn copy_folder(&mut self, from: InodeId, to: InodeId) -> Result<()> {
-        let start = |from, to| Level {
+    /// What was asked for, as it is at this moment.
+    fn top(&self, from: InodeId, to: InodeId) -> Result<Level> {
+        Ok(Level {
             from,
             to,
+            today: self.live_at(self.path)?,
+            closed: false,
             cookie: 0,
+        })
+    }
+
+    /// What has `path` today.
+    fn live_at(&self, path: &[Vec<u8>]) -> Result<Option<InodeId>> {
+        match self.vfs.resolve_live(path) {
+            Ok(attr) => Ok(Some(attr.ino)),
+            Err(e) if is_missing(&e) || e.kind() == ErrorKind::Stale => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// What `name` is today in the folder that has the path of `level` today.
+    fn today(&self, level: &Level, name: &[u8]) -> Result<Option<InodeId>> {
+        let Some(dir) = level.today else {
+            return Ok(None);
         };
-        let mut levels = vec![start(from, to)];
+        match self.vfs.lookup(&self.root, dir, name) {
+            Ok(attr) => Ok(Some(attr.ino)),
+            Err(e) if is_missing(&e) || e.kind() == ErrorKind::Stale => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The rights for the copy of `at.from`, and whether everybody but its owner is kept out. `at.closed`
+    /// says that of the folder around it. `target` is the folder for the copy, given for what was asked for.
+    fn rights(&self, at: &Level, target: Option<InodeId>) -> Result<(Rights, bool)> {
+        let live = |ino| match self.vfs.inode_and_acl(ino) {
+            Ok(row) if row.0.nlink > 0 => Ok(Some(row)),
+            Err(e) if e.kind() != ErrorKind::Stale => Err(e),
+            _ => Ok(None),
+        };
+        let then = self.view.inode_and_acl(at.from)?;
+        let file_type = then.0.file_type;
+        if let Some(ino) = at.today
+            && let Some(row) = live(ino)?.filter(|(inode, _)| inode.file_type == file_type)
+        {
+            let rights = Rights::of(row);
+            let folder = self
+                .path
+                .split_last()
+                .map_or(self.path, |(_, folder)| folder);
+            let elsewhere = target.is_some() && self.live_at(folder)? != target;
+            return Ok(if elsewhere {
+                (rights.closed(), true)
+            } else {
+                (rights, false)
+            });
+        }
+        // It was moved, and what protects it now is not here.
+        if let Some(row) = live(at.from)? {
+            return Ok((Rights::of(row).closed(), true));
+        }
+        let rights = Rights::of(then);
+        Ok((if at.closed { rights } else { rights.closed() }, true))
+    }
+
+    /// The level of folder `from` in `level`, for a copy at `to`.
+    fn below(&self, level: &Level, from: InodeId, name: &[u8], to: InodeId) -> Result<Level> {
+        Ok(Level {
+            from,
+            to,
+            today: self.today(level, name)?,
+            closed: level.closed,
+            cookie: 0,
+        })
+    }
+
+    /// Everything in a folder, down to the bottom. A folder gets its times after its content.
+    fn copy_folder(&mut self, top: Level) -> Result<()> {
+        let mut levels = vec![top];
         while let Some(level) = levels.last_mut() {
             // One entry at a time: a folder inside is finished before the next entry.
             let page = self
@@ -556,9 +704,13 @@ where
             let mut inner = None;
             for entry in &page.entries {
                 level.cookie = entry.cookie;
-                let made = self.copy_entry(entry.ino, entry.file_type, level.to, &entry.name)?;
+                let mut next = self.below(level, entry.ino, &entry.name, entry.ino)?;
+                let (owner, closed) = self.rights(&next, None)?;
+                let made =
+                    self.copy_entry(entry.ino, entry.file_type, level.to, &entry.name, &owner)?;
                 if let (Some(made), FileType::Directory) = (made, entry.file_type) {
-                    inner = Some(start(entry.ino, made));
+                    (next.to, next.closed) = (made, closed);
+                    inner = Some(next);
                     break;
                 }
             }
@@ -573,13 +725,99 @@ where
         Ok(())
     }
 
-    /// The copy of one entry; a folder is empty and still closed. `None` for what is left out.
+    /// Gives the copy and everything in it the rights that are right now.
+    fn give_rights(&self, mut top: Level, target: InodeId, is_folder: bool) -> Result<()> {
+        let mut shared = BTreeMap::new();
+        top.closed = self.give(&top, Some(target), &mut shared)?;
+        let mut levels = Vec::from_iter(is_folder.then_some(top));
+        while let Some(level) = levels.last_mut() {
+            let page = self
+                .view
+                .readdir(&self.root, level.from, level.cookie, 0, PAGE)?;
+            let mut inner = None;
+            for entry in &page.entries {
+                self.go_on()?;
+                level.cookie = entry.cookie;
+                let to = match self.vfs.lookup(&self.root, level.to, &entry.name) {
+                    // Left out.
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    to => to?.ino,
+                };
+                let mut next = self.below(level, entry.ino, &entry.name, to)?;
+                next.closed = self.give(&next, None, &mut shared)?;
+                if entry.file_type == FileType::Directory {
+                    inner = Some(next);
+                    break;
+                }
+            }
+            if let Some(inner) = inner {
+                levels.push(inner);
+            } else if page.eof {
+                levels.pop();
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives the copy `at.to` its rights, if it does not have them. `shared` has those of files with more
+    /// than one name; where the names disagree, only the owner may open the file.
+    fn give(
+        &self,
+        at: &Level,
+        target: Option<InodeId>,
+        shared: &mut BTreeMap<InodeId, Rights>,
+    ) -> Result<bool> {
+        let (mut rights, closed) = self.rights(at, target)?;
+        let (now, acl) = self.vfs.inode_and_acl(at.to)?;
+        if now.file_type != FileType::Directory && now.nlink > 1 {
+            let first = shared.entry(at.to).or_insert_with(|| rights.clone());
+            if *first != rights {
+                *first = first.clone().closed();
+            }
+            rights = first.clone();
+        }
+        let has = Rights {
+            uid: now.uid,
+            gid: now.gid,
+            mode: now.mode.get(),
+            acl,
+        };
+        let mut set = SetAttr {
+            uid: Some(rights.uid),
+            gid: Some(rights.gid),
+            ..SetAttr::default()
+        };
+        if now.file_type == FileType::Symlink {
+            // Its mode means nothing.
+            if (has.uid, has.gid) != (rights.uid, rights.gid) {
+                self.vfs.setattr(&self.root, at.to, set)?;
+            }
+            return Ok(closed);
+        }
+        if has == rights {
+            return Ok(closed);
+        }
+        if has.acl.is_some() {
+            self.vfs.deleteacl(&self.root, at.to)?;
+        }
+        set.mode = Some(rights.mode);
+        self.vfs.setattr(&self.root, at.to, set)?;
+        // After the mode, which would change it.
+        if let Some(acl) = &rights.acl {
+            self.vfs.setacl(&self.root, at.to, acl)?;
+        }
+        Ok(closed)
+    }
+
+    /// The copy of one entry, which only root and its owner could open; a folder is empty. `None` for what
+    /// is left out.
     fn copy_entry(
         &mut self,
         ino: InodeId,
         file_type: FileType,
         dir: InodeId,
         name: &[u8],
+        owner: &Rights,
     ) -> Result<Option<InodeId>> {
         self.go_on()?;
         let copy = match file_type {
@@ -597,7 +835,7 @@ where
                     self.vfs.symlink(&self.root, dir, name, &to)?.ino
                 } else {
                     let copy = self.vfs.create(&self.root, dir, name, 0o600)?.ino;
-                    self.copy_content(ino, copy)?;
+                    self.copy_content(ino, copy, owner)?;
                     copy
                 }
             }
@@ -614,52 +852,42 @@ where
         Ok(Some(copy))
     }
 
-    fn copy_content(&mut self, from: InodeId, to: InodeId) -> Result<()> {
+    fn copy_content(&mut self, from: InodeId, to: InodeId, owner: &Rights) -> Result<()> {
         let size = self.view.getattr(from)?.size;
-        // First, so that the space counts for the owner from the start.
-        let (rights, _) = self.rights(from)?;
-        let owner = SetAttr {
-            uid: Some(rights.uid),
-            gid: Some(rights.gid),
+        // First, so that all the space counts for the owner from the start.
+        let set = SetAttr {
+            uid: Some(owner.uid),
+            gid: Some(owner.gid),
             ..SetAttr::default()
         };
-        self.vfs.setattr(&self.root, to, owner)?;
-        let mut at = 0;
-        while at < size {
-            self.go_on()?;
-            let bytes = self.view.read(&self.root, from, at, STEP)?;
-            if bytes.is_empty() {
-                return Err(super::ops::corrupt(format!(
-                    "inode {from} ends early in the snapshot"
-                )));
-            }
-            // Empty parts of a sparse file stay empty.
-            if bytes.iter().any(|b| *b != 0) {
-                self.vfs
-                    .write(&self.root, to, at, &bytes, Durability::Volatile)?;
-            }
-            at += bytes.len() as u64;
-        }
+        self.vfs.setattr(&self.root, to, set)?;
         let whole = SetAttr {
             size: Some(size),
             ..SetAttr::default()
         };
         self.vfs.setattr(&self.root, to, whole)?;
+        for (start, len) in self.view.data_ranges(from)? {
+            let end = start.saturating_add(len).min(size);
+            let mut at = start;
+            while at < end {
+                self.go_on()?;
+                let step = u32::try_from(end - at).unwrap_or(STEP).min(STEP);
+                let bytes = self.view.read(&self.root, from, at, step)?;
+                if bytes.is_empty() {
+                    return Err(super::ops::corrupt(format!(
+                        "inode {from} ends early in the snapshot"
+                    )));
+                }
+                self.vfs
+                    .write(&self.root, to, at, &bytes, Durability::Volatile)?;
+                at += bytes.len() as u64;
+            }
+        }
         self.done.bytes = self.done.bytes.saturating_add(size);
         Ok(())
     }
 
-    /// Whose rights the copy of `ino` gets: those of today if it still exists, because somebody may have
-    /// closed the file since.
-    fn rights(&self, ino: InodeId) -> Result<(InodeRecord, Option<Acl>)> {
-        match self.vfs.inode_and_acl(ino) {
-            Ok((inode, acl)) if inode.nlink > 0 => Ok((inode, acl)),
-            Err(e) if e.kind() != ErrorKind::Stale => Err(e),
-            _ => self.view.inode_and_acl(ino),
-        }
-    }
-
-    /// Extended attributes, rights and times of the copy `to`.
+    /// Extended attributes and times of the copy `to`.
     fn finish(&self, from: InodeId, to: InodeId) -> Result<()> {
         for ns in NAMESPACES {
             for name in self.view.listxattr(&self.root, from, ns)? {
@@ -667,24 +895,6 @@ where
                 self.vfs
                     .setxattr(&self.root, to, ns, &name, &value, SetXattrFlags::Default)?;
             }
-        }
-        let (rights, acl) = self.rights(from)?;
-        let mode = match rights.file_type {
-            FileType::Symlink => None,
-            // An old program must not get back a right that somebody may have taken from it since.
-            FileType::Regular => Some(rights.mode.get() & !perm::SETID),
-            _ => Some(rights.mode.get()),
-        };
-        let set = SetAttr {
-            mode,
-            uid: Some(rights.uid),
-            gid: Some(rights.gid),
-            ..SetAttr::default()
-        };
-        self.vfs.setattr(&self.root, to, set)?;
-        // After the mode, which would change it.
-        if let Some(acl) = acl {
-            self.vfs.setacl(&self.root, to, &acl)?;
         }
         let then = self.view.getattr(from)?;
         let times = SetAttr {
@@ -695,14 +905,17 @@ where
         self.vfs.setattr(&self.root, to, times).map(drop)
     }
 
-    /// Removes the folder `ino` called `name` in `dir`, with everything in it. Only for a work folder.
-    fn remove_tree(&self, dir: InodeId, name: &[u8], ino: InodeId) -> Result<()> {
-        let mut path = vec![(dir, name.to_vec(), ino)];
+    /// Removes the work folder `work` in `target`, with everything in it.
+    fn remove_tree(&self, target: InodeId, work: InodeId) -> Result<()> {
+        let mut path = vec![(target, Vec::new(), work)];
         while let Some((dir, name, ino)) = path.last().cloned() {
             self.go_on()?;
             // From the start each time, because what was there is gone.
             let page = self.vfs.readdir(&self.root, ino, 0, 0, PAGE)?;
             if page.entries.is_empty() {
+                if ino == work {
+                    break;
+                }
                 self.vfs.rmdir(&self.root, dir, &name)?;
                 path.pop();
                 continue;
@@ -715,7 +928,21 @@ where
                 self.vfs.unlink(&self.root, ino, &entry.name)?;
             }
         }
-        Ok(())
+        // Somebody may have renamed it, and given its name to a folder of theirs.
+        for _ in 0..MOST_NAMES {
+            let mut all = self.folders_in(target)?.into_iter();
+            let Some((name, _)) = all.find(|(_, ino)| *ino == work) else {
+                break;
+            };
+            match self.vfs.rmdir_of(&self.root, target, &name, work) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                done => return done,
+            }
+        }
+        Err(Error::new(
+            ErrorKind::NotFound,
+            "the work folder is not where it was made",
+        ))
     }
 }
 

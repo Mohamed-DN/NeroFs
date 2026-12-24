@@ -103,6 +103,12 @@ fn explain(who: &Caller, dataset: &str, e: &Error) -> ApiError {
                  everything: nerofs scrub start {dataset}"
             ),
         ),
+        ErrorKind::Unavailable => who.refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "interrupted",
+            e.message(),
+            "Run the command again.",
+        ),
         _ => who.engine_error(dataset, e),
     };
     error

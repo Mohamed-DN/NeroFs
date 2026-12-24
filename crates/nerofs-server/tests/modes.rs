@@ -2555,6 +2555,10 @@ fn an_old_file_and_a_folder_come_back_by_command() {
         assert_eq!(ask_admin(&lab, "POST", recover, bad).0, 400, "{bad}");
     }
     let versions = "/v1/datasets/tank/versions";
+    // The longest path, in letters that travel as three times their size.
+    let long = vec!["%E6%97%A5".repeat(85); 16].join("/");
+    let (status, text) = ask_admin(&lab, "GET", &format!("{versions}?path={long}"), "");
+    assert_eq!(status, 200, "{text}");
     for bad in ["", "?path=a&path=b", "?path=a&limit=3", "?path=%2e%2e"] {
         let (status, text) = ask_admin(&lab, "GET", &format!("{versions}{bad}"), "");
         assert_eq!(status, 400, "{bad} {text}");
@@ -2567,7 +2571,7 @@ fn an_old_file_and_a_folder_come_back_by_command() {
         status.contains("snapshot_recover") || status.contains("last_job"),
         "{status}"
     );
-    assert!(!status.contains("plan"), "{status}");
+    assert!(!status.contains("plan.txt"), "{status}");
     let job: serde_json::Value = {
         let body = status.find('{').map(|at| &status[at..]).unwrap();
         serde_json::from_str(body).unwrap()

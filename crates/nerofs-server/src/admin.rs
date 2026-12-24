@@ -69,8 +69,8 @@ const MAX_TURNED_AWAY: usize = 16;
 /// Jobs that are remembered for each dataset, so that whoever started one finds its result even if
 /// others started more.
 const KEPT_JOBS: usize = 16;
-/// Largest request head.
-const MAX_HEAD_BYTES: usize = 8192;
+/// Largest request head: the longest path, with each byte as `%XX`, and the rest.
+const MAX_HEAD_BYTES: usize = 3 * nerofs_api::path::MAX_PATH + 4096;
 /// Largest request body.
 const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Time to send a head, and time to send a body.

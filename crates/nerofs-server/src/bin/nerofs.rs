@@ -2106,16 +2106,18 @@ async fn versions(client: &Client, dataset: &str, typed: &str) -> Result<Output,
     let list: Reply<VersionList> = client
         .get(&format!("/v1/datasets/{dataset}/versions?path={path}"))
         .await?;
-    let text = versions_text(
-        dataset,
-        &shown_path(&path),
-        &list.known,
-        &TimeZone::system(),
-    );
+    let text = versions_text(dataset, &path, &list.known, &TimeZone::system());
     Ok(Output::new(list.all, text, false))
 }
 
+/// `path` is that of the request.
 fn versions_text(dataset: &str, path: &str, list: &VersionList, zone: &TimeZone) -> String {
+    // What cannot be shown as it is cannot be typed either.
+    let plain = path::decode(path).ok().and_then(|names| {
+        let text = String::from_utf8(names.join(&b'/')).ok()?;
+        (clean(&text) == text).then(|| quoted(&format!("/{text}")))
+    });
+    let path = &shown_path(path);
     let Some(newest) = list.versions.first() else {
         return format!(
             "No snapshot of dataset {dataset} has {path}. Paths begin at the top of the dataset, not at that of a share. \
@@ -2151,7 +2153,7 @@ fn versions_text(dataset: &str, path: &str, list: &VersionList, zone: &TimeZone)
         out,
         "\nTo bring one back beside what is there today, for example:\n  sudo nerofs snapshot recover {dataset} {} {}\n",
         quoted(&useful.newest.name),
-        quoted(path)
+        plain.as_deref().unwrap_or("PATH")
     );
     out
 }
@@ -2722,13 +2724,17 @@ mod tests {
         ]}))
         .unwrap();
         let zone = TimeZone::fixed(jiff::tz::offset(1));
-        let text = versions_text("main", "/my plan", &list, &zone);
+        let text = versions_text("main", "/my%20plan", &list, &zone);
         for line in [
             "2025-12-24 13:04  2.4 KiB       d, back to c  as it is today",
             "2025-12-24 11:24  7 B           b",
             "  sudo nerofs snapshot recover main b '/my plan'",
         ] {
             assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+        for odd in ["/%1B[31m", "/%FF"] {
+            let text = versions_text("main", odd, &list, &zone);
+            assert!(text.ends_with("recover main b PATH\n"), "{text}");
         }
     }
 

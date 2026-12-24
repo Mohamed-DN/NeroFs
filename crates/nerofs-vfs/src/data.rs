@@ -690,6 +690,19 @@ pub trait DataStore: Send + Sync {
             "this data store has no manifests",
         ))
     }
+
+    /// The parts of the file version `manifest` that hold data, as `(start, length)` in ascending order. The
+    /// rest are holes.
+    ///
+    /// # Errors
+    ///
+    /// As [`DataStore::manifest_chunk_addresses`].
+    fn manifest_ranges(&self, _id: InodeId, _manifest: &[u8]) -> Result<Vec<(u64, u64)>> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "this data store has no manifests",
+        ))
+    }
 }
 
 /// Space of the file system under a data store, in bytes and file slots.
