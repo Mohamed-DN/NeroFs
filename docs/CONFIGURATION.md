@@ -325,8 +325,7 @@ monthly = 0
 expire = true      # optional; false: take new ones, remove none
 ```
 
-- **For now this only prepares.** `sudo nerofs snapshot list` shows the snapshots and `delete` removes one (`OPERATIONS.md` 5.7), but nothing can open
-  one or bring files back from it yet. Leave it off unless you test it.
+- `sudo nerofs snapshot list` shows the snapshots, and `snapshot recover` brings one file or folder back from one (`OPERATIONS.md` 5.7).
 - The numbers say how many hours, days, weeks and months keep their last snapshot. They count periods *that have a snapshot*: a dataset
   that changes on two days a week keeps its 30 daily ones for months. All four are required and make at most 200 together.
   With `hourly = 0` one is taken each day at most. Days, weeks and months are in UTC.

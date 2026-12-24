@@ -351,6 +351,9 @@ sudo nerofs quota check main        # count again and compare; changes nothing
 sudo nerofs snapshot list main      # object mode only: what there is, who took it, what the schedule does next
 sudo nerofs snapshot create main before-update
 sudo nerofs snapshot delete main before-update    # asks for the name before it deletes
+sudo nerofs snapshot versions main /docs/plan.txt        # which old versions of a file there are
+sudo nerofs snapshot files main before-update /docs      # what a folder held then
+sudo nerofs snapshot recover main before-update /docs/plan.txt    # bring it back beside that of today
 sudo nerofs scrub status            # was the stored data checked, and is it intact (section 5.10)
 ```
 
@@ -366,7 +369,14 @@ sudo nerofs scrub status            # was the stored data checked, and is it int
 - `quota set` prints the command that puts the old limits back. `quota off` needs all limits removed first.
 - **Snapshots** need a dataset in object mode, which is experimental. A snapshot keeps the whole dataset as it was when it was taken. What a program has not
   saved yet, or a client still holds in memory, is not in it.
-  - **They only prepare for now:** no command can open one or bring files back from it. They are also on the same disks as the files. So they do not replace backups (section 6).
+  - **They do not replace backups** (section 6): they are on the same disks as the files.
+  - **Bring back one file or folder** with `recover`, while everybody goes on working. Nothing is ever replaced: if the name is taken, the old version lies
+    beside it, as `plan (2026-12-24 10.05).txt`. `--to /FOLDER` puts it into another folder, which must exist. Then compare, and delete or rename yourself.
+  - Paths begin at the top of the dataset, not at that of a share: for a share with `path = "/photos"`, the file `a.jpg` in it is `/photos/a.jpg`. Put names with spaces in quotes.
+  - The old version can be read by whoever may read the file today. If the file no longer exists, the rights in the snapshot count.
+    Its space counts for its owner. If there is not enough, or a limit is reached, nothing of it stays.
+  - If the server stops in between, begin again. A folder `.nerofs-recovering-...` that is left over is removed by the next `recover` into the same place.
+  - A folder is copied file by file, so a large one takes time and as much space as it has files. Other changes with `nerofs` wait until then.
   - One that you take stays until you delete it. It keeps the space of everything that is deleted or changed after it. A name has up to 64
     letters without accents, digits, `-`, `_` and `.`, and does not begin with `auto-`, as those of the schedule do.
   - `delete` removes any of them for good, also one of the schedule, and asks you to type its name; in a script, add `--confirm NAME`. `--yes` does not
@@ -413,7 +423,7 @@ the configuration comes from an older package and does not have the socket. Add 
 socket = "/run/nerofs/admin.sock"
 ```
 
-Restoring a snapshot and secure erase have no command yet.
+Taking a whole dataset back to a snapshot and secure erase have no command yet.
 
 ### 5.8 The web console
 

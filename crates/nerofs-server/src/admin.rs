@@ -11,13 +11,15 @@
 //!   a caller that leaves changes nothing.
 //! - Work that may take long is a job: the answer comes at once, and the caller asks again.
 
+mod recover;
+
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,8 +34,8 @@ use nerofs_api::{
     JobAction, JobResult, JobState, LimitsPatch, MAX_PAGE, NeroNetSetting, NeroNetSubject,
     NoOptions, Overview, Places, Problem, Quota, QuotaAccounting, QuotaChange, QuotaPage, Scrub,
     ScrubActivity as Activity, ScrubCheck, ScrubResult, ScrubStart, Share, ShareZone,
-    SnapshotCreate, SnapshotDelete, SnapshotList, SnapshotPlan, Space, SpaceChange, SpaceCreate,
-    SpaceLimit, SpaceWhich, Status, Subject, Usage,
+    SnapshotCreate, SnapshotDelete, SnapshotList, SnapshotPlan, SnapshotRecover, Space,
+    SpaceChange, SpaceCreate, SpaceLimit, SpaceWhich, Status, Subject, Usage,
 };
 use nerofs_core::config::{Config, ExportConfig, Protocol};
 use nerofs_core::rand::{OsRng, Rng};
@@ -154,6 +156,8 @@ struct State {
     started: Instant,
     /// Every closure on the blocking pool holds a permit; shutdown waits until it has them all.
     work: Arc<Semaphore>,
+    /// Set when the server begins to stop, for work that can end early.
+    stopping: AtomicBool,
     /// Makes request ids of two runs of the server differ.
     run: u32,
     requests: AtomicU64,
@@ -406,6 +410,7 @@ impl AdminChannel {
             not_open: failed.iter().map(not_open).collect(),
             started: Instant::now(),
             work: Arc::new(Semaphore::new(MAX_WORK as usize)),
+            stopping: AtomicBool::new(false),
             run,
             requests: AtomicU64::new(0),
             refusals: LogLimiter::new(),
@@ -495,6 +500,7 @@ impl AdminChannel {
     /// Refuses new work, waits up to `patience` for what runs, then closes the channel. Returns
     /// whether all work ended; if not, a dataset is still in use.
     pub async fn stop(self, patience: Duration) -> bool {
+        self.state.stopping.store(true, Ordering::SeqCst);
         let idle = tokio::time::timeout(patience, self.state.work.acquire_many(MAX_WORK)).await;
         let done = matches!(idle, Ok(Ok(_)));
         if !done {
@@ -700,7 +706,12 @@ impl State {
                 ))
             }
         };
-        if query.is_some() && !matches!(path.as_slice(), ["v1", "datasets", _, "quotas"]) {
+        let takes_query = matches!(
+            path.as_slice(),
+            ["v1", "datasets", _, "quotas" | "versions"]
+                | ["v1", "datasets", _, "snapshots", _, "folder"]
+        );
+        if query.is_some() && !takes_query {
             return Err(caller.bad_request("this path takes no query parameters"));
         }
         match path.as_slice() {
@@ -860,15 +871,30 @@ impl State {
                     }
                     ["snapshots", id] => {
                         only(Method::DELETE)?;
-                        let id = id
-                            .parse::<u64>()
-                            .ok()
-                            .filter(|n| n.to_string() == *id)
-                            .ok_or_else(|| {
-                                caller.bad_request("the id of a snapshot is a number")
-                            })?;
+                        let id = snapshot_id(caller, id)?;
                         let wanted: SnapshotDelete = read_body(caller, body).await?;
                         let job = self.delete_snapshot(caller, &slot, id, &wanted).await?;
+                        Ok(job_answer(&job))
+                    }
+                    // Names of files are not for the page, which has no login of its own.
+                    ["versions"] if door == Door::Admin => {
+                        only(Method::GET)?;
+                        let asked = recover::question(caller, query, false)?;
+                        let list = self.versions(caller, &slot, asked).await?;
+                        Ok(json(StatusCode::OK, &list))
+                    }
+                    ["snapshots", id, "folder"] if door == Door::Admin => {
+                        only(Method::GET)?;
+                        let id = snapshot_id(caller, id)?;
+                        let asked = recover::question(caller, query, true)?;
+                        let page = self.folder(caller, &slot, id, asked).await?;
+                        Ok(json(StatusCode::OK, &page))
+                    }
+                    ["snapshots", id, "recover"] => {
+                        only(Method::POST)?;
+                        let id = snapshot_id(caller, id)?;
+                        let wanted: SnapshotRecover = read_body(caller, body).await?;
+                        let job = self.recover(caller, &slot, id, wanted).await?;
                         Ok(job_answer(&job))
                     }
                     ["scrub"] => {
@@ -904,7 +930,12 @@ impl State {
                                  the result: journalctl -u nerofs --grep audit",
                             )
                         })?;
-                        Ok(json(StatusCode::OK, &job))
+                        let shown = if door == Door::View {
+                            without_names(job)
+                        } else {
+                            job
+                        };
+                        Ok(json(StatusCode::OK, &shown))
                     }
                     _ => Err(not_found(caller)),
                 }
@@ -1179,7 +1210,7 @@ impl State {
                     .collect(),
                 space,
                 quota_accounting: dataset.quota_accounting().unwrap_or(false),
-                last_job: slot.last_job(),
+                last_job: slot.last_job().map(without_names),
                 alerts: Vec::new(),
             });
         }
@@ -1568,6 +1599,21 @@ fn which(caller: &Caller, id: Option<u32>) -> Answer<Option<u32>> {
     Ok(id)
 }
 
+/// Names of files are only for whoever asked for that work, and not for the owner's page.
+fn without_names(mut job: Job) -> Job {
+    if let Some(result) = &mut job.result {
+        result.recovered = None;
+    }
+    job
+}
+
+fn snapshot_id(caller: &Caller, text: &str) -> Answer<u64> {
+    let id = text.parse::<u64>().ok();
+    // One spelling: no sign, no leading zeros.
+    id.filter(|n| n.to_string() == text)
+        .ok_or_else(|| caller.bad_request("the id of a snapshot is a number"))
+}
+
 fn new_job(caller: &Caller, action: JobAction) -> Job {
     Job {
         id: caller.request_id.clone(),
@@ -1707,9 +1753,10 @@ fn run_quota_job(dataset: &dyn AdminDataset, action: JobAction) -> Result<JobRes
                 ..JobResult::default()
             })
         }
-        JobAction::SnapshotCreate | JobAction::SnapshotDelete | JobAction::Unknown => {
-            Err(panicked())
-        }
+        JobAction::SnapshotCreate
+        | JobAction::SnapshotDelete
+        | JobAction::SnapshotRecover
+        | JobAction::Unknown => Err(panicked()),
         JobAction::QuotaCheck => {
             let found = dataset.verify_quotas()?;
             Ok(JobResult {
@@ -1724,7 +1771,7 @@ fn run_quota_job(dataset: &dyn AdminDataset, action: JobAction) -> Result<JobRes
                         counted: m.counted.map(usage),
                     })
                     .collect(),
-                snapshot: None,
+                ..JobResult::default()
             })
         }
     }

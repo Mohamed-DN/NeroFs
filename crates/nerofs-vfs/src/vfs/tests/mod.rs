@@ -30,6 +30,7 @@ mod object_crash;
 mod prop;
 #[cfg(target_os = "linux")]
 mod real;
+mod recover;
 mod remote;
 mod schedule;
 mod scrub;

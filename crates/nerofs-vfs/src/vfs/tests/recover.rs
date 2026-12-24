@@ -1,0 +1,540 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! Tests of a file or folder brought back from a snapshot (`plan/phase-3/WP-3-RECOVER.md`), in an
+//! encrypted dataset with erase domains.
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+
+use nerofs_core::ErrorKind;
+use nerofs_core::durability::Durability;
+use nerofs_core::id::InodeId;
+use nerofs_core::principal::Principal;
+use nerofs_core::rand::SeededRng;
+use nerofs_core::time::Timestamp;
+use nerofs_metadata::acl::{AceMask, AceWho, Acl};
+use nerofs_metadata::schema::{QuotaLimits, QuotaSubject};
+
+use super::object::ObjVfs;
+use super::wp24c::{allow, inheritable};
+use super::wp25d_domains::{Setup, admin, kind, mkdir, put_file, root};
+use super::wp25d_erase::seal;
+use crate::vfs::{
+    FileType, RecoverRequest, Recovered, SetAttr, SetTime, SetXattrFlags, SnapshotOrigin,
+    SnapshotSchedule, SpecialFileKind, XattrNamespace,
+};
+
+const ROOT: InodeId = InodeId::ROOT;
+const LABEL: &str = "2026-12-24 1005";
+
+fn path(text: &str) -> Vec<Vec<u8>> {
+    let names = text.split('/').filter(|n| !n.is_empty());
+    names.map(|n| n.as_bytes().to_vec()).collect()
+}
+
+fn recover_until(
+    v: &ObjVfs,
+    snapshot: u64,
+    from: &str,
+    to: Option<&str>,
+    stop: &dyn Fn() -> bool,
+) -> nerofs_core::Result<Recovered> {
+    let (from, to) = (path(from), to.map(path));
+    let request = RecoverRequest {
+        snapshot,
+        path: &from,
+        to: to.as_deref(),
+        label: LABEL,
+    };
+    v.recover_path(request, stop)
+}
+
+fn recover(
+    v: &ObjVfs,
+    snapshot: u64,
+    from: &str,
+    to: Option<&str>,
+) -> nerofs_core::Result<Recovered> {
+    recover_until(v, snapshot, from, to, &|| false)
+}
+
+fn snap(v: &ObjVfs, name: &str) -> u64 {
+    v.create_snapshot(name).unwrap().snapshot_id
+}
+
+fn find(v: &ObjVfs, at: &str) -> InodeId {
+    let names = path(at);
+    names
+        .iter()
+        .fold(ROOT, |dir, name| v.lookup(&root(), dir, name).unwrap().ino)
+}
+
+fn names(v: &ObjVfs, dir: InodeId) -> Vec<String> {
+    let page = v.readdir(&root(), dir, 0, 0, 1000).unwrap();
+    let text = |n: Vec<u8>| String::from_utf8(n).unwrap();
+    let mut all: Vec<_> = page.entries.into_iter().map(|e| text(e.name)).collect();
+    all.sort();
+    all
+}
+
+fn body(v: &ObjVfs, at: &str) -> Vec<u8> {
+    v.read(&root(), find(v, at), 0, 1 << 20).unwrap()
+}
+
+fn owned(uid: u32, gid: u32, mode: u32) -> SetAttr {
+    SetAttr {
+        uid: Some(uid),
+        gid: Some(gid),
+        mode: Some(mode),
+        ..SetAttr::default()
+    }
+}
+
+/// Everything below `dir` that a copy keeps: type, rights, size, times of change, content or target, and
+/// which names are the same file.
+type Shape = BTreeMap<String, (FileType, u32, u32, u32, u64, Timestamp, Vec<u8>, String)>;
+
+fn shape(v: &ObjVfs, dir: InodeId) -> Shape {
+    let mut out = Shape::new();
+    let mut first = BTreeMap::new();
+    let mut left = vec![(String::new(), dir)];
+    while let Some((prefix, dir)) = left.pop() {
+        for name in names(v, dir) {
+            let attr = v.lookup(&root(), dir, name.as_bytes()).unwrap();
+            let full = format!("{prefix}/{name}");
+            let content = match attr.file_type {
+                FileType::Directory => {
+                    left.push((full.clone(), attr.ino));
+                    Vec::new()
+                }
+                FileType::Symlink => v.readlink(attr.ino).unwrap(),
+                _ => v.read(&root(), attr.ino, 0, 4 << 20).unwrap(),
+            };
+            let same = first.entry(attr.ino).or_insert_with(|| full.clone());
+            let row = (
+                attr.file_type,
+                attr.uid,
+                attr.gid,
+                attr.mode,
+                attr.size,
+                attr.mtime,
+                content,
+                same.clone(),
+            );
+            out.insert(full, row);
+        }
+    }
+    out
+}
+
+#[test]
+fn a_file_comes_back_beside_the_one_of_today() {
+    let t = Setup::new(0x3EC_0001);
+    let v = t.open();
+    let docs = mkdir(&v, ROOT, b"docs");
+    let f = put_file(&v, docs, b"plan.txt", b"the first");
+    let user = XattrNamespace::User;
+    v.setxattr(&root(), f, user, b"tag", b"old", SetXattrFlags::Default)
+        .unwrap();
+    let then = v.getattr(f).unwrap();
+    let id = snap(&v, "before");
+    t.s.clock.advance(std::time::Duration::from_secs(100));
+    v.write(&root(), f, 0, b"the SECOND", Durability::LocalDurable)
+        .unwrap();
+    let today = v.getattr(f).unwrap();
+
+    let done = recover(&v, id, "docs/plan.txt", None).unwrap();
+    let new = format!("plan ({LABEL}).txt");
+    assert_eq!(
+        done,
+        Recovered {
+            name: new.clone().into_bytes(),
+            files: 1,
+            folders: 0,
+            bytes: 9,
+            left_out: 0
+        }
+    );
+    assert_eq!(names(&v, docs), [new.as_str(), "plan.txt"]);
+    let copy = v.getattr(find(&v, &format!("docs/{new}"))).unwrap();
+    assert_eq!(body(&v, &format!("docs/{new}")), b"the first");
+    assert_eq!(
+        (copy.mtime, copy.atime, copy.nlink),
+        (then.mtime, then.atime, 1)
+    );
+    assert_eq!(v.getxattr(&root(), copy.ino, user, b"tag").unwrap(), b"old");
+    // The one of today is as it was, to the last count.
+    assert_eq!(v.getattr(f).unwrap(), today);
+    assert_eq!(body(&v, "docs/plan.txt"), b"the SECOND");
+
+    // Again, into another folder, and after the original is gone.
+    let again = recover(&v, id, "docs/plan.txt", None).unwrap();
+    assert_eq!(again.name, format!("plan ({LABEL}, 2).txt").into_bytes());
+    mkdir(&v, ROOT, b"other");
+    let other = recover(&v, id, "docs/plan.txt", Some("other")).unwrap();
+    assert_eq!(other.name, b"plan.txt");
+    v.unlink(&root(), docs, b"plan.txt").unwrap();
+    assert_eq!(
+        recover(&v, id, "docs/plan.txt", None).unwrap().name,
+        b"plan.txt"
+    );
+    assert_eq!(body(&v, "docs/plan.txt"), b"the first");
+    v.close().unwrap();
+    let v = t.open();
+    assert_eq!(names(&v, docs).len(), 3);
+    assert_eq!(body(&v, "other/plan.txt"), b"the first");
+}
+
+#[test]
+fn a_folder_comes_back_whole() {
+    let t = Setup::new(0x3EC_0002);
+    let v = t.open();
+    let album = mkdir(&v, ROOT, b"album");
+    // More than one page, with folders in between.
+    for n in 0..600 {
+        let name = format!("f{n:03}");
+        if n % 97 == 0 {
+            let dir = mkdir(&v, album, name.as_bytes());
+            put_file(&v, dir, b"in", name.as_bytes());
+        } else {
+            put_file(&v, album, name.as_bytes(), name.as_bytes());
+        }
+    }
+    let deep = (0..40).fold(album, |dir, _| mkdir(&v, dir, b"down"));
+    let f = put_file(&v, deep, b"twice", b"one file");
+    v.link(&root(), f, album, b"twice-too").unwrap();
+    v.symlink(&root(), album, b"link", b"/etc/passwd").unwrap();
+    v.create(&root(), album, b"empty", 0o600).unwrap();
+    // Mostly a hole, and longer than one step.
+    let sparse = put_file(&v, album, b"sparse", b"start");
+    v.write(&root(), sparse, 2_500_000, b"end", Durability::LocalDurable)
+        .unwrap();
+    let whole = SetAttr {
+        size: Some(3_000_000),
+        ..SetAttr::default()
+    };
+    v.setattr(&root(), sparse, whole).unwrap();
+    v.setattr(&root(), f, owned(1000, 100, 0o640)).unwrap();
+    v.setattr(&root(), deep, owned(1000, 100, 0o3750)).unwrap();
+    let old = SetAttr {
+        mtime: Some(SetTime::At(Timestamp::new(1_000_000, 5).unwrap())),
+        ..SetAttr::default()
+    };
+    v.setattr(&root(), album, old).unwrap();
+    let wanted = shape(&v, album);
+    let then = v.getattr(album).unwrap();
+    let pipe = SpecialFileKind::Fifo;
+    let id = snap(&v, "before");
+    v.mknod(&root(), album, b"pipe", pipe, 0o600, None).unwrap();
+    let with_pipe = snap(&v, "with a pipe");
+
+    let done = recover(&v, id, "album", None).unwrap();
+    assert_eq!(done.name, format!("album ({LABEL})").into_bytes());
+    assert_eq!((done.files, done.folders, done.left_out), (604, 48, 0));
+    let copy = find(&v, &format!("album ({LABEL})"));
+    assert_eq!(shape(&v, copy), wanted);
+    let now = v.getattr(copy).unwrap();
+    assert_eq!(
+        (now.mtime, now.mode, now.size, now.nlink),
+        (then.mtime, then.mode, then.size, then.nlink)
+    );
+    assert_eq!(names(&v, ROOT).len(), 2);
+
+    assert_eq!(recover(&v, with_pipe, "album", None).unwrap().left_out, 1);
+    let alone = recover(&v, with_pipe, "album/pipe", None);
+    assert_eq!(kind(alone), ErrorKind::InvalidArgument);
+    assert_eq!(names(&v, ROOT).len(), 3);
+}
+
+/// An old version must not show anybody what is closed to them today, not even while it is made.
+#[test]
+fn rights_are_those_of_today() {
+    let t = Setup::new(0x3EC_0003);
+    let v = t.open();
+    let user = Principal::new(1000, 1000, &[]).unwrap();
+    let everybody = |mask| inheritable(allow(AceWho::Everyone, mask));
+    let open = mkdir(&v, ROOT, b"open");
+    v.setattr(&root(), open, owned(0, 0, 0o777)).unwrap();
+    for name in [b"closed", b"delete"] {
+        let f = put_file(&v, open, name, b"was for all");
+        v.setattr(&root(), f, owned(1000, 1000, 0o6755)).unwrap();
+    }
+    let dir = mkdir(&v, open, b"dir");
+    v.setattr(&root(), dir, owned(1000, 1000, 0o2775)).unwrap();
+    put_file(&v, dir, b"in", b"inside");
+    let id = snap(&v, "before");
+    // Closed since; and what is new in the folder is open to all.
+    let closed = find(&v, "open/closed");
+    v.setattr(&root(), closed, owned(0, 0, 0o600)).unwrap();
+    let only_owner = Acl::new(vec![allow(AceWho::Owner, AceMask::READ_DATA)]).unwrap();
+    v.setacl(&root(), dir, &only_owner).unwrap();
+    v.unlink(&root(), open, b"delete").unwrap();
+    let all = Acl::new(vec![everybody(AceMask::ALL)]).unwrap();
+    v.setacl(&root(), open, &all).unwrap();
+
+    let looks = Cell::new(0);
+    let nobody_sees = || {
+        for name in names(&v, open) {
+            if name.starts_with(".nerofs-recovering-") {
+                let work = v.lookup(&root(), open, name.as_bytes()).unwrap();
+                assert_eq!((work.uid, work.mode), (0, 0o700));
+                let inside = v.lookup(&user, work.ino, b"copy");
+                assert_eq!(kind(inside), ErrorKind::PermissionDenied);
+                let listed = v.readdir(&user, work.ino, 0, 0, 10);
+                assert_eq!(kind(listed), ErrorKind::PermissionDenied);
+                looks.set(looks.get() + 1);
+            }
+        }
+        false
+    };
+    let attr = |at: &str| {
+        let a = v.getattr(find(&v, at)).unwrap();
+        (a.uid, a.gid, a.mode)
+    };
+    recover_until(&v, id, "open/closed", None, &nobody_sees).unwrap();
+    let copy = format!("open/closed ({LABEL})");
+    assert_eq!(attr(&copy), (0, 0, 0o600));
+    assert_eq!(
+        kind(v.read(&user, find(&v, &copy), 0, 5)),
+        ErrorKind::PermissionDenied
+    );
+    recover_until(&v, id, "open/delete", None, &nobody_sees).unwrap();
+    // As it was, without the bits that let a program act as its owner.
+    assert_eq!(attr("open/delete"), (1000, 1000, 0o755));
+    recover_until(&v, id, "open/dir", None, &nobody_sees).unwrap();
+    let copy = find(&v, &format!("open/dir ({LABEL})"));
+    assert_eq!(v.getacl(&root(), copy).unwrap().0, only_owner);
+    assert_eq!(
+        v.getattr(copy).unwrap().mode & 0o7000,
+        v.getattr(dir).unwrap().mode & 0o7000
+    );
+    let inside = v.lookup(&root(), copy, b"in").unwrap();
+    assert_eq!((inside.uid, inside.mode), (0, 0o600));
+    assert!(looks.get() > 10, "{}", looks.get());
+}
+
+#[test]
+fn what_cannot_be_recovered_changes_nothing() {
+    let t = Setup::new(0x3EC_0004);
+    let v = t.open();
+    let docs = mkdir(&v, ROOT, b"docs");
+    put_file(&v, docs, b"f", b"file");
+    v.symlink(&root(), ROOT, b"way", b"docs").unwrap();
+    let secret = mkdir(&v, ROOT, b"secret");
+    let domain = v.set_directory_domain(&admin(), secret).unwrap();
+    let sub = mkdir(&v, secret, b"sub");
+    put_file(&v, sub, b"s", b"a secret");
+    let id = snap(&v, "before");
+    let gone = snap(&v, "gone");
+    v.delete_snapshot(gone).unwrap();
+    let before = shape(&v, ROOT);
+    let refused = |id, from, to| kind(recover(&v, id, from, to));
+    let mistake = ErrorKind::InvalidArgument;
+    for (from, to) in [
+        ("", None),
+        ("docs/none", None),
+        ("docs/f/f", None),
+        // Links lead anywhere, so none is followed.
+        ("way/f", None),
+        ("docs/f", Some("none")),
+        ("docs/f", Some("way")),
+        ("docs/f", Some("docs/f")),
+        // An erase of `secret` would not reach the copy.
+        ("secret", None),
+        ("secret/sub", Some("docs")),
+        ("secret/sub/s", Some("")),
+        ("docs/f", Some("secret")),
+    ] {
+        assert_eq!(refused(id, from, to), mistake, "{from:?} {to:?}");
+    }
+    for id in [gone, 12_345] {
+        let kind = refused(id, "docs/f", None);
+        assert!(matches!(kind, ErrorKind::NotFound | ErrorKind::Stale));
+    }
+    assert_eq!(shape(&v, ROOT), before);
+    // Within its own domain it is allowed.
+    recover(&v, id, "secret/sub", Some("secret/sub")).unwrap();
+    assert_eq!(body(&v, "secret/sub/sub/s"), b"a secret");
+    v.rename(&root(), docs, b"f", ROOT, b"f").unwrap();
+    v.rmdir(&root(), ROOT, b"docs").unwrap();
+    assert_eq!(refused(id, "docs/f", None), mistake);
+    // What was erased for good stays so.
+    assert!(seal(&v, domain).domains.contains(&domain));
+    assert_eq!(refused(id, "secret/sub/s", Some("")), mistake);
+}
+
+#[test]
+fn a_limit_or_a_full_disk_leaves_nothing_behind() {
+    let t = Setup::new(0x3EC_0005);
+    let v = t.open();
+    let big = mkdir(&v, ROOT, b"big");
+    for n in 0..5 {
+        let f = put_file(&v, big, format!("f{n}").as_bytes(), &[7; 100_000]);
+        v.setattr(&root(), f, owned(1000, 1000, 0o600)).unwrap();
+    }
+    let id = snap(&v, "before");
+    v.set_quota_accounting(true).unwrap();
+    let limit = QuotaLimits {
+        bytes: Some(700_000),
+        inodes: None,
+    };
+    let user = QuotaSubject::User(1000);
+    v.set_quota(user, limit).unwrap();
+    let used = v.quota(user).unwrap();
+    let before = shape(&v, ROOT);
+    assert_eq!(kind(recover(&v, id, "big", None)), ErrorKind::QuotaExceeded);
+    assert_eq!(shape(&v, ROOT), before);
+    assert_eq!(v.quota(user).unwrap(), used);
+    recover(&v, id, "big/f1", None).unwrap();
+    assert_eq!(
+        v.quota(user).unwrap().usage.bytes,
+        used.usage.bytes + 100_000
+    );
+    assert!(v.verify_quotas().unwrap().is_empty());
+
+    // More than the store has: found before anything is written.
+    let free = v.statfs().unwrap().avail_bytes;
+    let huge = v.create(&root(), ROOT, b"huge", 0o600).unwrap().ino;
+    let set = SetAttr {
+        size: Some(free + (1 << 20)),
+        ..SetAttr::default()
+    };
+    v.setattr(&root(), huge, set).unwrap();
+    let id = snap(&v, "huge");
+    let change = v.getattr(ROOT).unwrap().change;
+    assert_eq!(kind(recover(&v, id, "huge", None)), ErrorKind::NoSpace);
+    assert_eq!(v.getattr(ROOT).unwrap().change, change);
+}
+
+/// Stopped or without power at any moment, nobody sees a part of the copy, and the next one removes the rest.
+#[test]
+fn it_is_there_whole_or_not_at_all() {
+    let mut rng = SeededRng::new(0x3EC_0006);
+    let mut t = Setup::new(0x3EC_0006);
+    let mut v = t.open();
+    let dir = mkdir(&v, ROOT, b"dir");
+    for n in 0..4 {
+        let sub = mkdir(&v, dir, format!("d{n}").as_bytes());
+        put_file(&v, sub, b"f", &[n; 3000]);
+    }
+    let wanted = shape(&v, dir);
+    let id = snap(&v, "before");
+    // Of somebody who gave a folder of theirs such a name.
+    let theirs = mkdir(&v, ROOT, b".nerofs-recovering-mine");
+    v.setattr(&root(), theirs, owned(1000, 1000, 0o700))
+        .unwrap();
+    put_file(&v, theirs, b"keep", b"keep");
+    let mut left = 0;
+    for after in 0.. {
+        let asked = Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > after
+        };
+        let result = recover_until(&v, id, "dir", None, &stop);
+        if after % 2 == 0 {
+            drop(v);
+            t.s.crash(after % 4 == 0, &mut rng);
+            v = t.open();
+        }
+        let now = names(&v, ROOT);
+        match result {
+            Ok(done) => {
+                let copy = find(&v, std::str::from_utf8(&done.name).unwrap());
+                assert_eq!(shape(&v, copy), wanted);
+                break;
+            }
+            Err(e) => assert_eq!(e.kind(), ErrorKind::Unavailable, "{e}"),
+        }
+        assert_eq!(shape(&v, dir), wanted);
+        // `dir`, theirs, and at most one work folder.
+        assert!(now.len() <= 3, "{now:?}");
+        assert!(!now.iter().any(|n| n.contains(LABEL)), "{now:?}");
+        left += usize::from(now.len() == 3);
+    }
+    assert!(left > 5, "{left}");
+    recover(&v, id, "dir/d1/f", Some("")).unwrap();
+    let copy = format!("dir ({LABEL})");
+    assert_eq!(
+        names(&v, ROOT),
+        [".nerofs-recovering-mine", "dir", copy.as_str(), "f"]
+    );
+    assert_eq!(body(&v, ".nerofs-recovering-mine/keep"), b"keep");
+}
+
+#[test]
+fn one_at_a_time_and_its_snapshot_stays() {
+    let t = Setup::new(0x3EC_0007);
+    let v = t.open();
+    let f = put_file(&v, ROOT, b"f", b"1");
+    let take = |name| {
+        t.s.clock.advance(std::time::Duration::from_secs(3600));
+        v.write(&root(), f, 0, b"2", Durability::LocalDurable)
+            .unwrap();
+        let taken = v.create_snapshot_for(name, SnapshotOrigin::Schedule, None);
+        taken.unwrap().snapshot_id
+    };
+    let (first, second, _) = (take("a"), take("b"), take("c"));
+    let schedule = SnapshotSchedule {
+        hourly: 1,
+        daily: 0,
+        weekly: 0,
+        monthly: 0,
+    };
+    assert_eq!(v.expired_snapshots(&schedule).unwrap(), [first, second]);
+    let asked = Cell::new(0);
+    let meanwhile = || {
+        asked.set(asked.get() + 1);
+        let other = recover(&v, second, "f", None);
+        assert_eq!(kind(other), ErrorKind::Unavailable);
+        assert_eq!(v.expired_snapshots(&schedule).unwrap(), [second]);
+        false
+    };
+    recover_until(&v, first, "f", None, &meanwhile).unwrap();
+    assert!(asked.get() > 1);
+    assert_eq!(v.expired_snapshots(&schedule).unwrap(), [first, second]);
+    // Also after an error.
+    recover(&v, first, "none", None).unwrap_err();
+    assert_eq!(v.expired_snapshots(&schedule).unwrap(), [first, second]);
+}
+
+#[test]
+fn versions_of_a_path() {
+    let t = Setup::new(0x3EC_0008);
+    let v = t.open();
+    let dir = mkdir(&v, ROOT, b"dir");
+    snap(&v, "0 not there");
+    let f = put_file(&v, dir, b"f", b"one");
+    snap(&v, "1 one");
+    put_file(&v, dir, b"other", b"other");
+    snap(&v, "2 one");
+    v.write(&root(), f, 0, b"three", Durability::LocalDurable)
+        .unwrap();
+    snap(&v, "3 three");
+    v.unlink(&root(), dir, b"f").unwrap();
+    snap(&v, "4 away");
+    let new = put_file(&v, dir, b"f", b"a new one");
+    snap(&v, "5 new");
+    let found = |at: &str| -> Vec<(u64, String, String, bool)> {
+        let all = v.path_versions(&path(at)).unwrap();
+        let row =
+            |f: crate::vfs::PathVersion| (f.attr.size, f.oldest.name, f.newest.name, f.current);
+        all.into_iter().map(row).collect()
+    };
+    let row = |size, oldest: &str, newest: &str, current| {
+        (size, oldest.to_owned(), newest.to_owned(), current)
+    };
+    let mut wanted = vec![
+        row(9, "5 new", "5 new", true),
+        row(5, "3 three", "3 three", false),
+        row(3, "1 one", "2 one", false),
+    ];
+    assert_eq!(found("dir/f"), wanted);
+    v.write(&root(), new, 0, b"A", Durability::LocalDurable)
+        .unwrap();
+    wanted[0].3 = false;
+    assert_eq!(found("dir/f"), wanted);
+    assert!(found("dir/none").is_empty() && found("dir/f/f").is_empty());
+}

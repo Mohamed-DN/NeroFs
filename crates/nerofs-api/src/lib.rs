@@ -14,6 +14,7 @@
 //! strings of digits ([`Bytes`]), because browsers round large JSON numbers.
 
 pub mod backup;
+pub mod path;
 
 use std::fmt;
 use std::str::FromStr;
@@ -644,6 +645,79 @@ pub struct SnapshotDelete {
     pub confirm: String,
 }
 
+/// `POST /v1/datasets/{name}/snapshots/{id}/recover`: copies a file or folder back. Nothing that exists is
+/// replaced; the answer says under which name the copy is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRecover {
+    /// The file or folder in the snapshot, from the top of the dataset ([`path`]).
+    pub path: String,
+    /// An existing folder to put it in; without it, the one it was in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+/// What something in a folder is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    /// A file.
+    File,
+    /// A folder.
+    Folder,
+    /// A symbolic link.
+    Link,
+    /// A pipe, socket or device, or something a newer server knows.
+    #[serde(other)]
+    Other,
+}
+
+/// `GET /v1/datasets/{name}/snapshots/{id}/folder?path=`: what a folder held, in no order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderPage {
+    /// Its entries, at most as many as asked for.
+    pub entries: Vec<FolderEntry>,
+    /// To be sent as `after` for the next page; `None` on the last.
+    pub next: Option<String>,
+}
+
+/// One entry of a [`FolderPage`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderEntry {
+    /// Its name ([`path::encode_name`]).
+    pub name: String,
+    /// What it is.
+    pub kind: FileKind,
+    /// Size of a file; number of entries of a folder.
+    pub size: Bytes,
+    /// When its content last changed, in Unix seconds.
+    pub changed_at: i64,
+}
+
+/// `GET /v1/datasets/{name}/versions?path=`: what a path held in the snapshots, the newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionList {
+    /// Snapshots next to each other with the same version count as one.
+    pub versions: Vec<PathVersion>,
+}
+
+/// One version in a [`VersionList`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathVersion {
+    /// What it was.
+    pub kind: FileKind,
+    /// Size of a file; number of entries of a folder.
+    pub size: Bytes,
+    /// When its content last changed, in Unix seconds.
+    pub changed_at: i64,
+    /// The newest snapshot with it.
+    pub newest: Snapshot,
+    /// The oldest one.
+    pub oldest: Snapshot,
+    /// Whether it is what is there today.
+    pub current: bool,
+}
+
 /// A part of a dataset in [`Scrub`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScrubCheck {
@@ -704,6 +778,8 @@ pub enum JobAction {
     SnapshotCreate,
     /// Deletes a snapshot.
     SnapshotDelete,
+    /// Copies a file or folder of a snapshot back.
+    SnapshotRecover,
     /// Something a newer server knows. A server never sends it.
     #[serde(other)]
     Unknown,
@@ -720,6 +796,7 @@ impl JobAction {
             Self::QuotaCheck => "quota_check",
             Self::SnapshotCreate => "snapshot_create",
             Self::SnapshotDelete => "snapshot_delete",
+            Self::SnapshotRecover => "snapshot_recover",
             Self::Unknown => "unknown",
         }
     }
@@ -764,9 +841,27 @@ pub struct JobResult {
     pub differences: Vec<Difference>,
     /// How many are wrong.
     pub differences_total: u64,
-    /// The snapshot that was taken or deleted.
+    /// The snapshot that was taken, deleted or read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Snapshot>,
+    /// What was brought back ([`JobAction::SnapshotRecover`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered: Option<RecoveredPath>,
+}
+
+/// A copy of an old file or folder, beside what is there today.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveredPath {
+    /// Where it is now ([`path`]).
+    pub path: String,
+    /// Files and links.
+    pub files: u64,
+    /// Folders.
+    pub folders: u64,
+    /// Size of the files.
+    pub bytes: Bytes,
+    /// Pipes, sockets and devices, which are not copied.
+    pub left_out: u64,
 }
 
 /// A counter that does not match the files.

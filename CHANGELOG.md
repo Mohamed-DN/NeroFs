@@ -617,10 +617,13 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   what is deleted.
 - 2026-12-24 — `nerofs snapshot list, create, delete` (`nerofs-server`, `nerofs-api`, `nerofs-console`), for datasets in object mode: what
   there is, who took it and what the schedule does next; deleting asks for the name, and the server compares it with the id. It works when
-  the metadata disk is so full that not even files can be deleted, and the disk alerts name it. No command opens a snapshot or brings files back from it yet.
+  the metadata disk is so full that not even files can be deleted, and the disk alerts name it.
 - 2026-12-24 — Fix (`nerofs-vfs`): on a disk that something else had filled to the last bytes, taking or deleting a snapshot, or cleaning up after
   one, could make the dataset read-only until a restart; so could any large checkpoint, such as before a collection of unused data. Now it is refused, or
   waits, and the journal keeps the changes for a while until there is room.
+- 2026-12-24 — One file or folder back from a snapshot (`nerofs-vfs`, `nerofs-server`, `nerofs-api`), in object mode: `nerofs snapshot versions` shows
+  which versions there are, `files` what a folder held, and `recover` brings one back beside what is there today, which is never replaced. The dataset
+  stays in use. Whoever may not read a file today cannot read its old version either (`plan/phase-3/WP-3-RECOVER.md`).
 - 2026-12-24 — Fix (`nerofs-vfs`): a power cut right after the repair of a damaged journal had begun could leave a dataset that refused to open.
 - 2026-12-24 — Spaces for single persons (`nerofs-server`, `nerofs-nfs`, `nerofs-core`, `nerofs-api`; ADR-0023), Experimental: `nerofs space list, create, limit,
   close, open` makes a folder with a user id, a limit and an NFS export of its own while the server runs. `[spaces]` sets the ceilings, and its optional socket can do only that. An

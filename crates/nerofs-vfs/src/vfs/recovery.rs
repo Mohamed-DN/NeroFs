@@ -1610,6 +1610,8 @@ where
             read_errors: AtomicU64::new(0),
             no_good_read: AtomicBool::new(true),
             schedule_lock: Mutex::new(Paces::new(clock.monotonic())),
+            recover_lock: Mutex::new(()),
+            recovering_from: AtomicU64::new(0),
             failures: Failures::default(),
             applier: Mutex::new(ApplierState {
                 applied: last,
@@ -1811,6 +1813,8 @@ where
             read_errors: AtomicU64::new(0),
             no_good_read: AtomicBool::new(true),
             schedule_lock: Mutex::new(Paces::new(clock.monotonic())),
+            recover_lock: Mutex::new(()),
+            recovering_from: AtomicU64::new(0),
             failures,
             applier: Mutex::new(ApplierState {
                 applied: start.applied,

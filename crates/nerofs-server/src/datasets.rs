@@ -55,7 +55,8 @@ use nerofs_vfs::data::DataStore;
 use nerofs_vfs::data_native::NativeData;
 use nerofs_vfs::data_object::{DEFAULT_OBJECT_MAX_FILE_SIZE, ObjectData};
 use nerofs_vfs::vfs::{
-    QuotaMismatch, QuotaStatus, SnapshotRecord, SnapshotSchedule, SnapshotState,
+    PathVersion, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered, SnapshotRecord,
+    SnapshotSchedule, SnapshotState,
 };
 use nerofs_vfs::{
     Attr, DirPage, FailureCause, FileType, Limits, PathConf, SetAttr, StatFs, Vfs, VfsOptions,
@@ -1370,7 +1371,35 @@ pub trait AdminDataset: Send + Sync + 'static {
     ///
     /// As there.
     fn delete_snapshot(&self, id: u64) -> Result<()>;
+    /// Up to `limit` entries of the folder at `path` in snapshot `id`, after the one that `after` came with,
+    /// and what to give as `after` for more.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` or `NotADirectory` if there is no such folder; as [`Vfs::snapshot_view`].
+    fn snapshot_folder(
+        &self,
+        id: u64,
+        path: &[Vec<u8>],
+        after: u64,
+        limit: u32,
+    ) -> Result<FolderNow>;
+    /// See [`Vfs::path_versions`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn path_versions(&self, path: &[Vec<u8>]) -> Result<Vec<PathVersion>>;
+    /// See [`Vfs::recover_path`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn recover(&self, request: RecoverRequest<'_>, stop: &dyn Fn() -> bool) -> Result<Recovered>;
 }
+
+/// The answer of [`AdminDataset::snapshot_folder`]: names with what they name, and where the next page begins.
+pub type FolderNow = (Vec<(Vec<u8>, Attr)>, Option<u64>);
 
 /// The answer of [`AdminDataset::snapshots`].
 #[derive(Debug, Clone, Default)]
@@ -1506,6 +1535,33 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
 
     fn delete_snapshot(&self, id: u64) -> Result<()> {
         self.with(|vfs| vfs.delete_snapshot(id))
+    }
+
+    fn snapshot_folder(
+        &self,
+        id: u64,
+        path: &[Vec<u8>],
+        after: u64,
+        limit: u32,
+    ) -> Result<FolderNow> {
+        self.with(|vfs| {
+            let root = Principal::root();
+            let view = vfs.snapshot_view(id)?;
+            let folder = view.resolve(&root, path)?;
+            let page = view.readdir(&root, folder.ino, after, 0, limit)?;
+            let last = page.entries.last().map(|e| e.cookie);
+            let entries = page.entries.into_iter();
+            let entries = entries.map(|e| Ok((e.name, view.getattr(e.ino)?)));
+            Ok((entries.collect::<Result<_>>()?, last.filter(|_| !page.eof)))
+        })
+    }
+
+    fn path_versions(&self, path: &[Vec<u8>]) -> Result<Vec<PathVersion>> {
+        self.with(|vfs| vfs.path_versions(path))
+    }
+
+    fn recover(&self, request: RecoverRequest<'_>, stop: &dyn Fn() -> bool) -> Result<Recovered> {
+        self.with(|vfs| vfs.recover_path(request, stop))
     }
 
     fn scrub(&self) -> Result<ScrubView> {
