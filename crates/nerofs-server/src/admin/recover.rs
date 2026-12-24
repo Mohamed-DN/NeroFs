@@ -234,6 +234,7 @@ impl State {
                     folders: done.folders,
                     bytes: Bytes(u128::from(done.bytes)),
                     left_out: done.left_out,
+                    owner_only: done.owner_only,
                 }),
                 ..JobResult::default()
             })

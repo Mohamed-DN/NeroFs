@@ -2253,6 +2253,14 @@ fn recovered_text(snapshot: &str, done: &RecoveredPath) -> String {
             done.left_out
         );
     }
+    if done.owner_only > 0 {
+        let _ = writeln!(
+            out,
+            "{} of them can be opened only by their owner: the original was moved, deleted or replaced, or was in\n\
+             another folder. Look at the copy, then open it for others with chmod if you want to.",
+            done.owner_only
+        );
+    }
     out
 }
 

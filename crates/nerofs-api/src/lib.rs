@@ -862,6 +862,8 @@ pub struct RecoveredPath {
     pub bytes: Bytes,
     /// Pipes, sockets and devices, which are not copied.
     pub left_out: u64,
+    /// Files and folders that others could open and that only the owner can open in the copy.
+    pub owner_only: u64,
 }
 
 /// A counter that does not match the files.

@@ -33,10 +33,12 @@ use crate::data::DataStore;
 
 /// Name of the folder in which a copy is built, before a number.
 const WORK_PREFIX: &[u8] = b".nerofs-recovering-";
-/// Attribute of that folder. Only root can set it there, and only root can make a folder of root.
-const WORK_MARK: &[u8] = b"nerofs.recovering";
+/// Attribute of that folder, with its inode as the value. Only root can set it.
+pub(super) const WORK_MARK: &[u8] = b"nerofs.recovering";
 /// What is read and written at a time.
 const STEP: u32 = 1024 * 1024;
+/// How often the rights are looked at while others keep changing the dataset.
+const MOST_PASSES: u32 = 5;
 /// Entries read from a folder at a time.
 const PAGE: u32 = 256;
 /// Longest name.
@@ -77,6 +79,9 @@ pub struct Recovered {
     pub bytes: u64,
     /// Pipes, sockets and devices, which are not copied: they have no content.
     pub left_out: u64,
+    /// Files and folders that others could open in the snapshot or can open today, and that only the owner
+    /// can open in the copy.
+    pub owner_only: u64,
 }
 
 /// One content that a path had, and the snapshots that show it.
@@ -137,6 +142,24 @@ struct Rights {
     gid: u32,
     mode: u32,
     acl: Option<Acl>,
+}
+
+/// The rights of one copy.
+struct Given {
+    rights: Rights,
+    /// The folder around the original does not say who may open this copy.
+    closed: bool,
+    /// Others lose what the original gave them.
+    narrowed: bool,
+}
+
+/// What one look at the rights of the whole copy did.
+#[derive(Default)]
+struct Pass {
+    changed: bool,
+    narrowed: u64,
+    /// The files with more than one name, whether narrowed.
+    shared: BTreeMap<InodeId, (Rights, bool)>,
 }
 
 impl Rights {
@@ -287,11 +310,11 @@ where
     /// name is taken, the copy is called `name (label).ending`. For an administrator: no permission is
     /// checked.
     ///
-    /// The copy gets owner, group, mode and ACL of what has the same path today. If nothing has, or if it goes
-    /// to another folder than the one it was in, only its owner can open it, because nobody can say who may:
-    /// the original may have been moved into a closed folder. Below such a folder, what does not exist today
-    /// keeps the rights in the snapshot. Files lose set-uid and set-gid. Times and extended attributes come
-    /// from the snapshot. The space counts for the owner.
+    /// A file or folder that is still where it was gives its owner, group, mode and ACL of today to its copy.
+    /// In every other case only the owner can open the copy: if the original was moved, deleted or replaced,
+    /// or if the copy goes to another folder, nobody can say who else may. Below such a folder, what was
+    /// deleted keeps the rights in the snapshot. Files lose set-uid and set-gid. Times and extended
+    /// attributes come from the snapshot. The space counts for the owner.
     ///
     /// `stop` is asked often; once it says yes, the recovery ends with an error and leaves its work folder
     /// to the next one, which removes it.
@@ -512,7 +535,11 @@ where
             }
             let ns = XattrNamespace::User;
             let marked = attr.mode & 0o7777 == 0o700
-                && self.vfs.getxattr(&self.root, ino, ns, WORK_MARK).is_ok();
+                && match self.vfs.getxattr(&self.root, ino, ns, WORK_MARK) {
+                    Ok(value) => value == ino.get().to_string().into_bytes(),
+                    Err(e) if e.kind() == ErrorKind::NotFound => false,
+                    Err(e) => return Err(e),
+                };
             // A crash can come before the mark.
             if marked || attr.size == 0 && name.starts_with(WORK_PREFIX) {
                 self.remove_tree(target, ino)?;
@@ -535,8 +562,9 @@ where
             let closed = self.close_to_others(ino).and_then(|()| {
                 let flags = SetXattrFlags::Default;
                 let ns = XattrNamespace::User;
+                let value = ino.get().to_string();
                 self.vfs
-                    .setxattr(&self.root, ino, ns, WORK_MARK, b"1", flags)
+                    .setxattr(&self.root, ino, ns, WORK_MARK, value.as_bytes(), flags)
             });
             if let Err(e) = closed {
                 let _ = self.vfs.rmdir_of(&self.root, target, &name, ino);
@@ -576,9 +604,8 @@ where
     ) -> Result<Vec<u8>> {
         const INSIDE: &[u8] = b"copy";
         let is_folder = source.file_type == FileType::Directory;
-        let owner = self
-            .rights(&self.top(source.ino, source.ino)?, Some(target))?
-            .0;
+        let top = self.top(source.ino, source.ino)?;
+        let owner = self.rights(&top, Some(target))?.rights;
         let made = self.copy_entry(source.ino, source.file_type, work, INSIDE, &owner)?;
         let Some(copy) = made else {
             return Err(mistake(
@@ -588,13 +615,18 @@ where
         if is_folder {
             self.copy_folder(self.top(source.ino, copy)?)?;
         }
-        // Somebody may close a file while the rest is copied or gets its rights. The second time there is
-        // little left to write, so it is quick.
-        for _ in 0..2 {
-            self.give_rights(self.top(source.ino, copy)?, target, is_folder)?;
+        // Somebody may close a file while the rest is copied or gets its rights, so until nothing changes any
+        // more. Complete on the disk before anybody can see it.
+        for _ in 0..MOST_PASSES {
+            let before = self.vfs.last_lsn();
+            let pass = self.give_rights(self.top(source.ino, copy)?, target, is_folder)?;
+            self.vfs.sync()?;
+            let narrowed = pass.shared.values().filter(|(_, narrowed)| *narrowed);
+            self.done.owner_only = pass.narrowed.saturating_add(narrowed.count() as u64);
+            if !pass.changed && self.vfs.last_lsn() == before {
+                break;
+            }
         }
-        // Complete on the disk before anybody can see it.
-        self.vfs.sync()?;
         self.go_on()?;
         for n in 0..=MOST_NAMES {
             let new = match n {
@@ -649,37 +681,40 @@ where
         }
     }
 
-    /// The rights for the copy of `at.from`, and whether everybody but its owner is kept out. `at.closed`
-    /// says that of the folder around it. `target` is the folder for the copy, given for what was asked for.
-    fn rights(&self, at: &Level, target: Option<InodeId>) -> Result<(Rights, bool)> {
-        let live = |ino| match self.vfs.inode_and_acl(ino) {
-            Ok(row) if row.0.nlink > 0 => Ok(Some(row)),
-            Err(e) if e.kind() != ErrorKind::Stale => Err(e),
-            _ => Ok(None),
+    /// The rights for the copy of `at.from`. `target` is the folder for the copy, given for what was asked
+    /// for.
+    ///
+    /// Another file that has the path today says nothing: anybody who may write to the folder can put one
+    /// there.
+    fn rights(&self, at: &Level, target: Option<InodeId>) -> Result<Given> {
+        let live = match self.vfs.inode_and_acl(at.from) {
+            Ok(row) => Some(row).filter(|(inode, _)| inode.nlink > 0),
+            Err(e) if e.kind() == ErrorKind::Stale => None,
+            Err(e) => return Err(e),
         };
-        let then = self.view.inode_and_acl(at.from)?;
-        let file_type = then.0.file_type;
-        if let Some(ino) = at.today
-            && let Some(row) = live(ino)?.filter(|(inode, _)| inode.file_type == file_type)
-        {
-            let rights = Rights::of(row);
-            let folder = self
-                .path
-                .split_last()
-                .map_or(self.path, |(_, folder)| folder);
-            let elsewhere = target.is_some() && self.live_at(folder)? != target;
-            return Ok(if elsewhere {
-                (rights.closed(), true)
-            } else {
-                (rights, false)
+        let folder = self.path.split_last().map_or(self.path, |(_, f)| f);
+        let (rights, as_is, closed) = if let Some(row) = live {
+            let in_place =
+                at.today == Some(at.from) && (target.is_none() || self.live_at(folder)? == target);
+            // If it was moved, what protects it now is not here.
+            (Rights::of(row), in_place, !in_place)
+        } else {
+            let then = self.view.inode_and_acl(at.from)?;
+            (Rights::of(then), at.closed && at.today.is_none(), true)
+        };
+        if as_is {
+            return Ok(Given {
+                rights,
+                closed,
+                narrowed: false,
             });
         }
-        // It was moved, and what protects it now is not here.
-        if let Some(row) = live(at.from)? {
-            return Ok((Rights::of(row).closed(), true));
-        }
-        let rights = Rights::of(then);
-        Ok((if at.closed { rights } else { rights.closed() }, true))
+        let only_owner = rights.clone().closed();
+        Ok(Given {
+            narrowed: only_owner != rights,
+            rights: only_owner,
+            closed,
+        })
     }
 
     /// The level of folder `from` in `level`, for a copy at `to`.
@@ -705,11 +740,12 @@ where
             for entry in &page.entries {
                 level.cookie = entry.cookie;
                 let mut next = self.below(level, entry.ino, &entry.name, entry.ino)?;
-                let (owner, closed) = self.rights(&next, None)?;
+                let given = self.rights(&next, None)?;
+                let owner = &given.rights;
                 let made =
-                    self.copy_entry(entry.ino, entry.file_type, level.to, &entry.name, &owner)?;
+                    self.copy_entry(entry.ino, entry.file_type, level.to, &entry.name, owner)?;
                 if let (Some(made), FileType::Directory) = (made, entry.file_type) {
-                    (next.to, next.closed) = (made, closed);
+                    (next.to, next.closed) = (made, given.closed);
                     inner = Some(next);
                     break;
                 }
@@ -726,9 +762,9 @@ where
     }
 
     /// Gives the copy and everything in it the rights that are right now.
-    fn give_rights(&self, mut top: Level, target: InodeId, is_folder: bool) -> Result<()> {
-        let mut shared = BTreeMap::new();
-        top.closed = self.give(&top, Some(target), &mut shared)?;
+    fn give_rights(&self, mut top: Level, target: InodeId, is_folder: bool) -> Result<Pass> {
+        let mut pass = Pass::default();
+        top.closed = self.give(&top, Some(target), &mut pass)?;
         let mut levels = Vec::from_iter(is_folder.then_some(top));
         while let Some(level) = levels.last_mut() {
             let page = self
@@ -744,7 +780,7 @@ where
                     to => to?.ino,
                 };
                 let mut next = self.below(level, entry.ino, &entry.name, to)?;
-                next.closed = self.give(&next, None, &mut shared)?;
+                next.closed = self.give(&next, None, &mut pass)?;
                 if entry.file_type == FileType::Directory {
                     inner = Some(next);
                     break;
@@ -756,45 +792,49 @@ where
                 levels.pop();
             }
         }
-        Ok(())
+        Ok(pass)
     }
 
-    /// Gives the copy `at.to` its rights, if it does not have them. `shared` has those of files with more
-    /// than one name; where the names disagree, only the owner may open the file.
-    fn give(
-        &self,
-        at: &Level,
-        target: Option<InodeId>,
-        shared: &mut BTreeMap<InodeId, Rights>,
-    ) -> Result<bool> {
-        let (mut rights, closed) = self.rights(at, target)?;
+    /// Gives the copy `at.to` its rights, if it does not have them. Where the names of a file disagree, only
+    /// the owner may open it. Returns [`Given::closed`].
+    fn give(&self, at: &Level, target: Option<InodeId>, pass: &mut Pass) -> Result<bool> {
+        let Given {
+            mut rights,
+            closed,
+            narrowed,
+        } = self.rights(at, target)?;
         let (now, acl) = self.vfs.inode_and_acl(at.to)?;
+        let is_link = now.file_type == FileType::Symlink;
+        let narrowed = narrowed && !is_link;
         if now.file_type != FileType::Directory && now.nlink > 1 {
-            let first = shared.entry(at.to).or_insert_with(|| rights.clone());
+            let shared = pass.shared.entry(at.to);
+            let (first, any) = shared.or_insert_with(|| (rights.clone(), narrowed));
             if *first != rights {
                 *first = first.clone().closed();
+                *any |= !is_link;
             }
             rights = first.clone();
+        } else {
+            pass.narrowed += u64::from(narrowed);
         }
         let has = Rights {
             uid: now.uid,
             gid: now.gid,
-            mode: now.mode.get(),
+            // That of a link means nothing.
+            mode: if is_link { rights.mode } else { now.mode.get() },
             acl,
         };
+        if has == rights {
+            return Ok(closed);
+        }
+        pass.changed = true;
         let mut set = SetAttr {
             uid: Some(rights.uid),
             gid: Some(rights.gid),
             ..SetAttr::default()
         };
-        if now.file_type == FileType::Symlink {
-            // Its mode means nothing.
-            if (has.uid, has.gid) != (rights.uid, rights.gid) {
-                self.vfs.setattr(&self.root, at.to, set)?;
-            }
-            return Ok(closed);
-        }
-        if has == rights {
+        if is_link {
+            self.vfs.setattr(&self.root, at.to, set)?;
             return Ok(closed);
         }
         if has.acl.is_some() {

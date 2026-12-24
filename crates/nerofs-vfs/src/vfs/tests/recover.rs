@@ -154,7 +154,8 @@ fn a_file_comes_back_beside_the_one_of_today() {
             files: 1,
             folders: 0,
             bytes: 9,
-            left_out: 0
+            left_out: 0,
+            owner_only: 0
         }
     );
     assert_eq!(names(&v, docs), [new.as_str(), "plan.txt"]);
@@ -497,6 +498,32 @@ fn a_copy_is_never_more_open_than_the_original() {
         ("/twice", 0o600),
     ]);
 
+    // Closed after its rights were given, before the copy appears.
+    for at in 0.. {
+        let to = format!("to{at}");
+        mkdir(&v, ROOT, to.as_bytes());
+        set("docs/inner/f", 0o644);
+        let asked = Cell::new(0);
+        let meanwhile = || {
+            asked.set(asked.get() + 1);
+            if asked.get() == at {
+                set("docs/inner/f", 0o600);
+            }
+            false
+        };
+        let done = recover_until(&v, id, "docs/inner", Some(&to), &meanwhile).unwrap();
+        assert_eq!(done.name, b"inner");
+        let copy = format!("{to}/inner/f");
+        // The last three questions are after the last look, and while the work folder is removed.
+        if at > 0 && at + 3 <= asked.get() {
+            assert_eq!(mode(&copy), 0o600, "{at} of {}", asked.get());
+        }
+        if at > asked.get() {
+            break;
+        }
+    }
+    set("docs/inner/f", 0o644);
+
     // Closed while it is copied, and the folder around it moved away: what counts is the moment when the copy
     // appears.
     let asked = Cell::new(0);
@@ -523,6 +550,85 @@ fn a_copy_is_never_more_open_than_the_original() {
     let nobody = Principal::new(2000, 2000, &[]).unwrap();
     let seen = v.lookup(&nobody, find(&v, "docs"), b"same");
     assert_eq!(kind(seen), ErrorKind::PermissionDenied);
+}
+
+/// Whoever may write to a folder can put a file of theirs where the original was.
+#[test]
+fn another_file_with_the_name_changes_nothing() {
+    let t = Setup::new(0x3EC_000B);
+    let v = t.open();
+    let other = Principal::new(2000, 2000, &[]).unwrap();
+    // The new one is of somebody else, or of the owner; the original lies beside it, or is gone.
+    for (n, (uid, gone)) in [(2000, false), (2000, true), (1000, false), (1000, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let shared = mkdir(&v, ROOT, format!("shared{n}").as_bytes());
+        v.setattr(&root(), shared, owned(0, 0, 0o777)).unwrap();
+        let make = |uid, text: &[u8], modes: [u32; 3]| {
+            let private = put_file(&v, shared, b"pay", text);
+            let dir = mkdir(&v, shared, b"dir");
+            let inside = put_file(&v, dir, b"in", text);
+            for (ino, mode) in [private, dir, inside].into_iter().zip(modes) {
+                v.setattr(&root(), ino, owned(uid, uid, mode)).unwrap();
+            }
+            dir
+        };
+        let dir = make(1000, b"secret", [0o600, 0o700, 0o644]);
+        let id = snap(&v, &format!("s{n}"));
+        if gone {
+            v.unlink(&root(), dir, b"in").unwrap();
+            v.rmdir(&root(), shared, b"dir").unwrap();
+            v.unlink(&root(), shared, b"pay").unwrap();
+        } else {
+            v.rename(&root(), shared, b"dir", shared, b"dir2").unwrap();
+            v.rename(&root(), shared, b"pay", shared, b"pay2").unwrap();
+        }
+        make(uid, b"public", [0o666, 0o777, 0o666]);
+
+        let pay = recover(&v, id, &format!("shared{n}/pay"), None).unwrap();
+        let copy = v.lookup(&root(), shared, &pay.name).unwrap();
+        assert_eq!((copy.uid, copy.gid, copy.mode), (1000, 1000, 0o600));
+        let read = v.read(&other, copy.ino, 0, 9);
+        assert_eq!(kind(read), ErrorKind::PermissionDenied);
+        assert_eq!(pay.owner_only, 0);
+
+        let dir = recover(&v, id, &format!("shared{n}/dir"), None).unwrap();
+        let copy = v.lookup(&root(), shared, &dir.name).unwrap();
+        assert_eq!((copy.uid, copy.gid, copy.mode), (1000, 1000, 0o700));
+        let inside = v.lookup(&root(), copy.ino, b"in").unwrap();
+        assert_eq!((inside.uid, inside.mode), (1000, 0o600));
+        assert_eq!(dir.owner_only, 1);
+    }
+}
+
+/// A folder of somebody that has the mark of a work folder, or tries to get it.
+#[test]
+fn only_its_own_leftovers_are_removed() {
+    let t = Setup::new(0x3EC_000C);
+    let v = t.open();
+    let f = put_file(&v, ROOT, b"f", b"file");
+    let id = snap(&v, "before");
+    let user = Principal::new(1000, 1000, &[]).unwrap();
+    let share = mkdir(&v, ROOT, b"share");
+    v.setattr(&root(), share, owned(0, 0, 0o777)).unwrap();
+    put_file(&v, share, b"keep", b"keep");
+    let set = |p: &Principal, ns, name: &[u8], value: u64| {
+        let value = value.to_string();
+        v.setxattr(p, share, ns, name, value.as_bytes(), SetXattrFlags::Default)
+    };
+    let own = share.get();
+    for ns in [XattrNamespace::User, XattrNamespace::Ea] {
+        for name in [b"nerofs.recovering", b"NEROFS.recovering"] {
+            assert_eq!(kind(set(&user, ns, name, own)), ErrorKind::NotPermitted);
+        }
+    }
+    // A copy of a work folder by root, with its attributes.
+    set(&root(), XattrNamespace::User, b"nerofs.recovering", own + 1).unwrap();
+    v.setattr(&root(), share, owned(0, 0, 0o700)).unwrap();
+    recover(&v, id, "f", None).unwrap();
+    assert_eq!(body(&v, "share/keep"), b"keep");
+    assert_eq!(v.getattr(f).unwrap().nlink, 1);
 }
 
 /// Clients change the folder while the copy is made.
