@@ -15,7 +15,7 @@ mark='NeroFS SMB bridge user'
 
 usage() {
     cat >&2 <<'TEXT'
-usage: nerofs-smb-bridge install --allow NETWORK [--allow NETWORK]...
+usage: nerofs-smb-bridge install --allow NETWORK [--allow NETWORK]... [--address ADDRESS]
        nerofs-smb-bridge start
        nerofs-smb-bridge add-user NAME       creates a user, or gives it a new password
        nerofs-smb-bridge remove-user NAME
@@ -25,6 +25,7 @@ usage: nerofs-smb-bridge install --allow NETWORK [--allow NETWORK]...
        nerofs-smb-bridge uninstall           keeps the files in NeroFS
 
 NETWORK is the home network, for example 192.168.1.0/24. Every other address is refused.
+ADDRESS is the one that the devices use for this server: then Samba tells them no other one.
 TEXT
     exit 2
 }
@@ -140,8 +141,26 @@ restart_bridge() {
 is_ours() { [[ "$(getent passwd "$1" | cut -d: -f5)" == "$mark" ]]; }
 
 cmd_install() {
-    local allow=()
+    local allow=() address=''
     while (( $# > 0 )); do
+        if [[ "$1" == --address && $# -ge 2 ]]; then
+            # An IPv6 zone (after %) could hold any text, line breaks too, and this goes into Samba's settings.
+            address="$(python3 - "$2" 2>/dev/null <<'PY'
+import ipaddress
+import sys
+
+ip = ipaddress.ip_address(sys.argv[1])
+if "%" in sys.argv[1] or ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local:
+    sys.exit(1)
+print(ip)
+PY
+            )" || die "$2 is not an address that other devices can use for this server"
+            # Not refused: a machine can get its address later. Samba then tells no address at all, and still works.
+            ip -o address show | awk '{sub("/.*", "", $4); print $4}' | grep -xF -- "$address" >/dev/null \
+                || echo "note: this machine does not have the address $address now" >&2
+            shift 2
+            continue
+        fi
         [[ "$1" == --allow && $# -ge 2 ]] || usage
         local net
         net="$(python3 - "$2" <<'PY'
@@ -210,8 +229,17 @@ PY
     fi
     write_deleted_conf
     install -m 0755 "$here/nerosmb-deleted" "$conf/nerosmb-deleted"
+    local before
+    before="$(sed -n 's/^interfaces = //p' "$conf/allow.conf" 2>/dev/null || true)"
     printf '# Written by nerofs-smb-bridge install.\nhosts allow = 127.0.0.1 %s\nhosts deny = ALL\n' \
         "${allow[*]}" > "$conf/allow.conf"
+    # A client opens more connections to the addresses that the server tells it (SMB multichannel), and one behind a
+    # VPN cannot reach them all.
+    if [[ -n "$address" ]]; then
+        echo "interfaces = $address" >> "$conf/allow.conf"
+    elif [[ -n "$before" ]]; then
+        echo "note: clients are told every address of this machine again; before, only $before (--address)" >&2
+    fi
     chmod 0644 "$conf/allow.conf"
 
     install -m 0644 "$here/nerosmb.service" "$here/nerosmb-files.service" "$here/nerosmb-firewall.service" \
