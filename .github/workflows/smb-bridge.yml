@@ -152,30 +152,15 @@ jobs:
         run: |
           mkdir vm && tar -C vm -xzf image.tar.gz && chmod 600 vm/key
           packaging/smb-bridge/test/run-vm.sh vm tcg,thread=multi
-      - name: TRIAL photos over a slow line
+      - name: TRIAL one server under two addresses
         run: |
-          brew install --quiet --force-bottle ffmpeg || true
           mkdir media; n=0
-          for f in /System/Library/Desktop\ Pictures/*.heic /System/Library/Desktop\ Pictures/.thumbnails/*.heic; do
-            [ $n -lt 4 ] || break; n=$((n+1)); sips -s format jpeg -s formatOptions best "$f" --out "media/IMG_$n.JPG" >/dev/null || true
+          for f in /System/Library/Desktop\ Pictures/*.heic; do
+            [ $n -lt 3 ] || break; n=$((n+1)); sips -s format jpeg -s formatOptions best "$f" --out "media/IMG_$n.JPG" >/dev/null || true
           done
-          f=$(ls /System/Library/Desktop\ Pictures/*.heic | head -1); cp "$f" media/IMG_5.HEIC
-          ffmpeg -loglevel error -f lavfi -i testsrc2=s=1920x1080:d=8 -f lavfi -i anoisesrc=d=8 -c:v libx264 -b:v 20M -c:a aac -tag:v avc1 media/IMG_6.MOV
-          cp media/IMG_6.MOV media/IMG_7.MOV; ls -la media
-          python3 packaging/smb-bridge/test/slow-line.py --help | head -3
-          vm/ssh "sed -i 's/log level = 1 auth_audit:3/log level = 1 auth_audit:3 smb2:10/' /etc/nerosmb/smb.conf; ip -4 -br addr"
-          for l in now single apple; do
-            if [ $l = single ]; then
-              vm/ssh "sed -i 's/^    smb ports = 445/&\n    server multi channel support = no/' /etc/nerosmb/smb.conf"
-            elif [ $l = apple ]; then
-              vm/ssh "sed -i 's/streams_depot fileid/fruit streams_depot fileid/; s/^    fileid:algorithm = fsname/&\n    fruit:metadata = stream\n    fruit:resource = stream\n    fruit:zero_file_id = no\n    fruit:nfs_aces = no\n    fruit:convert_adouble = no\n    readdir_attr:aapl_max_access = no/' /etc/nerosmb/share.conf /etc/nerosmb/deleted.conf"
-            fi
-            vm/ssh "systemctl reset-failed; systemctl restart nerosmb; grep -h 'vfs obj\|multi' /etc/nerosmb/*.conf" || true
-            t=$(vm/ssh date +%H:%M:%S)
-            packaging/smb-bridge/test/macos-photos.sh 4450 vm/users media $l || true
-            vm/ssh "journalctl -u nerosmb --since $t --no-pager -o cat | grep -oE 'opcode\[[A-Z0-9_]+\]|1401FC|0x1401fc|network_iface[a-z_]*' | sort | uniq -c | sort -rn | head -20" || true
-          done
-          smbutil multichannel -a || true
+          vm/ssh "sed -i 's/log level = 1 auth_audit:3/log level = 1 auth_audit:3 smb2:10/' /etc/nerosmb/smb.conf; systemctl restart nerosmb"
+          mkdir m; mount_smbfs -N "//$(sed -n 1p vm/users)@127.0.0.1:4450/NeroFS" m; cp -R media m/two-ways; umount m
+          packaging/smb-bridge/test/macos-two-ways.sh 4450 vm/users two-ways || true
       - name: client checks
         run: packaging/smb-bridge/test/macos-client.sh 127.0.0.1:4450 vm/users "vm/ssh systemctl restart nerosmb"
       - name: logs

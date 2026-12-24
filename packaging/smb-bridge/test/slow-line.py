@@ -5,9 +5,9 @@
 #
 """A slow line between an SMB client and the bridge, and a count of what the client asks.
 
-  slow-line.py LISTEN_PORT SERVER_PORT LOG [--rtt MS] [--mbit N]
+  slow-line.py LISTEN_PORT SERVER_PORT LOG [--address IP] [--rtt MS] [--mbit N]
 
-Both ports are on 127.0.0.1. The content is encrypted, but the length of each SMB message is not: LOG gets one
+Both ports are on this machine. The content is encrypted, but the length of each SMB message is not: LOG gets one
 line for each, "SECONDS c|s BYTES" (c from the client, s from the server).
 """
 import argparse
@@ -57,6 +57,7 @@ async def main():
     parser.add_argument("listen", type=int)
     parser.add_argument("server", type=int)
     parser.add_argument("log", type=lambda name: open(name, "a", buffering=1, encoding="ascii"))
+    parser.add_argument("--address", default="127.0.0.1", help="where to listen")
     parser.add_argument("--rtt", type=float, default=60, help="milliseconds there and back")
     parser.add_argument("--mbit", type=float, default=100)
     args = parser.parse_args()
@@ -65,7 +66,7 @@ async def main():
         up_reader, up_writer = await asyncio.open_connection("127.0.0.1", args.server)
         await asyncio.gather(one_way(reader, up_writer, "c", args), one_way(up_reader, writer, "s", args))
 
-    async with await asyncio.start_server(connect, "127.0.0.1", args.listen) as server:
+    async with await asyncio.start_server(connect, args.address, args.listen) as server:
         await server.serve_forever()
 
 
