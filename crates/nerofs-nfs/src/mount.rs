@@ -14,7 +14,7 @@ use std::sync::Arc;
 use nerofs_core::ErrorKind;
 
 use crate::audit::{LogLimiter, printable};
-use crate::export::{BlockingGate, ExportTable, MountTable};
+use crate::export::{BlockingGate, MountTable, SharedExports};
 use crate::program::{CallCtx, ProcOutcome, Program, ProgramFuture};
 use crate::rpc::{AUTH_SYS, Principal};
 use crate::xdr::{XdrReader, XdrWriter};
@@ -64,7 +64,7 @@ mod procs {
 
 /// The MOUNT v3 program.
 pub struct MountProgram {
-    exports: Arc<ExportTable>,
+    exports: Arc<SharedExports>,
     mounts: Arc<MountTable>,
     blocking: BlockingGate,
     deny_log: LogLimiter,
@@ -151,7 +151,11 @@ pub fn encode_dump<'a>(entries: impl Iterator<Item = (&'a str, &'a str)>) -> Vec
 impl MountProgram {
     /// The program over `exports`, recording mounts in `mounts`.
     #[must_use]
-    pub fn new(exports: Arc<ExportTable>, mounts: Arc<MountTable>, blocking: BlockingGate) -> Self {
+    pub fn new(
+        exports: Arc<SharedExports>,
+        mounts: Arc<MountTable>,
+        blocking: BlockingGate,
+    ) -> Self {
         Self {
             exports,
             mounts,
@@ -213,6 +217,7 @@ impl MountProgram {
             return ProcOutcome::GarbageArgs;
         };
         let zone: &str = &ctx.conn.zone;
+        let exports = self.exports.load();
         let Some(name) = export_name_of(path) else {
             // A path below an export may hold file names, which are not for the log.
             let end = path.iter().skip(1).position(|&b| b == b'/');
@@ -220,13 +225,13 @@ impl MountProgram {
             self.audit_mount(ctx, start, false, "not_an_export_path", None);
             return status_only(stat::NOENT);
         };
-        if self.exports.is_not_open(zone, name) {
+        if exports.is_not_open(zone, name) {
             self.audit_mount(ctx, path, false, "dataset_not_open", None);
             return status_only(stat::SERVERFAULT);
         }
-        let Some(export) = self.exports.find_visible(zone, name) else {
+        let Some(export) = exports.find_visible(zone, name) else {
             // The same answer whether the export is missing or hidden from this zone.
-            let reason = if self.exports.exists(name) {
+            let reason = if exports.exists(name) {
                 "zone_not_allowed"
             } else {
                 "no_such_export"
@@ -273,7 +278,7 @@ impl MountProgram {
                 return status_only(stat::SERVERFAULT);
             }
         };
-        let Ok(bytes) = self.exports.encode_handle(export, node) else {
+        let Ok(bytes) = exports.encode_handle(export, node) else {
             self.audit_mount(ctx, path, false, "dataset_has_no_handle_keys", Some(&who));
             return status_only(stat::SERVERFAULT);
         };
@@ -299,12 +304,13 @@ impl MountProgram {
         let ip = ctx.conn.peer_ip();
         let host = ip.to_string();
         let zone: &str = &ctx.conn.zone;
+        let exports = self.exports.load();
         let paths: Vec<String> = self
             .mounts
             .list_for(ip)
             .into_iter()
             // Only mounts of exports this zone can still see.
-            .filter(|name| self.exports.find_visible(zone, name).is_some())
+            .filter(|name| exports.find_visible(zone, name).is_some())
             .map(|name| format!("/{name}"))
             .collect();
         ProcOutcome::Results(encode_dump(
@@ -355,7 +361,7 @@ impl Program for MountProgram {
                     }
                     let zone: &str = &ctx.conn.zone;
                     ProcOutcome::Results(encode_exports(
-                        self.exports.visible_names(zone).into_iter(),
+                        self.exports.load().visible_names(zone).into_iter(),
                     ))
                 }
                 _ => ProcOutcome::ProcUnavail,

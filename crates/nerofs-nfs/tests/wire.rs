@@ -25,7 +25,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_nfs::conn::{CloseReason, ConnOptions, PreAuthBudget, serve_connection};
 use nerofs_nfs::export::{
     BlockingGate, ConnContext, Dataset, Export, ExportTable, MountTable, NfsEndpoint, NodeRef,
-    PortTable, Resolved,
+    PortTable, Resolved, SharedExports,
 };
 use nerofs_nfs::handle::{FileHandle, HandleKeys, HandleRegistry, export_id};
 use nerofs_nfs::program::{CallCtx, ProcOutcome, Program, ProgramFuture, RpcService};
@@ -238,7 +238,7 @@ fn no<T>() -> Result<T> {
 
 struct Fixture {
     handles: Arc<HandleRegistry>,
-    exports: Arc<ExportTable>,
+    exports: Arc<SharedExports>,
     mounts: Arc<MountTable>,
     nfs: Arc<RpcService>,
     rpcbind: Arc<RpcService>,
@@ -272,7 +272,7 @@ fn fixture() -> Fixture {
     let mut handles = HandleRegistry::new();
     handles.insert(dataset_id(), Arc::new(HandleKeys::from_single(1, &KEY)));
     let handles = Arc::new(handles);
-    let exports = Arc::new(
+    let exports = Arc::new(SharedExports::new(
         ExportTable::new(
             vec![
                 export(&dataset, "proj", "/sub", &["lan"]),
@@ -284,7 +284,7 @@ fn fixture() -> Fixture {
             Arc::clone(&handles),
         )
         .unwrap(),
-    );
+    ));
     let mounts = Arc::new(MountTable::new());
     let ports = Arc::new(PortTable::new());
     ports.set(vec![
@@ -1400,22 +1400,21 @@ fn a_handle_is_only_good_for_its_export_in_a_zone_that_sees_it() {
         ino: InodeId::new(7).unwrap(),
         generation: Generation::new(3),
     };
-    let proj = f.exports.find_visible("lan", "proj").unwrap();
-    let bytes = f.exports.encode_handle(proj, root).unwrap();
+    let table = f.exports.load();
+    let proj = table.find_visible("lan", "proj").unwrap();
+    let bytes = table.encode_handle(proj, root).unwrap();
     // The caller's zone sees the export: accepted, with the export's own policy.
-    let (fh, found) = f.exports.decode_handle(&conn_ctx("lan"), &bytes).unwrap();
+    let (fh, found) = table.decode_handle(&conn_ctx("lan"), &bytes).unwrap();
     assert_eq!(found.name, "proj");
     assert_eq!(fh.export, export_id("proj"));
     assert!(found.policy.root_squash);
     // The same bytes from a zone that does not see `proj` are stale, not "bad": the MAC is fine.
     assert_eq!(
-        f.exports
-            .decode_handle(&conn_ctx("lab"), &bytes)
-            .unwrap_err(),
+        table.decode_handle(&conn_ctx("lab"), &bytes).unwrap_err(),
         HandleRejection::Stale("export_not_visible_to_zone")
     );
     assert_eq!(
-        f.exports
+        table
             .decode_handle(&conn_ctx("nowhere"), &bytes)
             .unwrap_err(),
         HandleRejection::Stale("export_not_visible_to_zone")
@@ -1430,18 +1429,14 @@ fn a_handle_is_only_good_for_its_export_in_a_zone_that_sees_it() {
         generation: root.generation,
     });
     assert_eq!(
-        f.exports
-            .decode_handle(&conn_ctx("lan"), &gone)
-            .unwrap_err(),
+        table.decode_handle(&conn_ctx("lan"), &gone).unwrap_err(),
         HandleRejection::Stale("export_unknown")
     );
     // Forged or foreign bytes are BADHANDLE.
     let mut forged = bytes;
     forged[20] ^= 1;
     assert_eq!(
-        f.exports
-            .decode_handle(&conn_ctx("lan"), &forged)
-            .unwrap_err(),
+        table.decode_handle(&conn_ctx("lan"), &forged).unwrap_err(),
         HandleRejection::Bad(HandleError::BadMac)
     );
     // A handle of one export is not accepted as another's: only the id inside decides, and it is
@@ -1449,9 +1444,7 @@ fn a_handle_is_only_good_for_its_export_in_a_zone_that_sees_it() {
     let mut edited = bytes;
     edited[18..22].copy_from_slice(&export_id("pub").to_be_bytes());
     assert_eq!(
-        f.exports
-            .decode_handle(&conn_ctx("lan"), &edited)
-            .unwrap_err(),
+        table.decode_handle(&conn_ctx("lan"), &edited).unwrap_err(),
         HandleRejection::Bad(HandleError::BadMac)
     );
 }
@@ -1634,8 +1627,9 @@ async fn commit(f: &Fixture, c: &mut Conn, xid: u32) -> Vec<u8> {
         ino: InodeId::new(9).unwrap(),
         generation: Generation::new(0),
     };
-    let export = f.exports.find_visible("lan", "pub").unwrap();
-    let fh = f.exports.encode_handle(export, file).unwrap();
+    let table = f.exports.load();
+    let export = table.find_visible("lan", "pub").unwrap();
+    let fh = table.encode_handle(export, file).unwrap();
     let mut w = XdrWriter::new();
     w.opaque(&fh).u64(0).u32(0);
     let reply = ask(c, &call(xid, NFS, 3, 21, &w.finish().unwrap())).await;
@@ -1742,7 +1736,7 @@ impl Dataset for Hung {
 /// Three exports, `healthy`, `hung0` and `hung1`, each of its own dataset, behind one program and one
 /// gate as in the server, with short waiting times.
 struct Disks {
-    exports: Arc<ExportTable>,
+    exports: Arc<SharedExports>,
     service: Arc<RpcService>,
     hung: Vec<Arc<Hung>>,
     release: Arc<AtomicBool>,
@@ -1790,7 +1784,8 @@ impl Disks {
                 },
             ));
         }
-        let exports = Arc::new(ExportTable::new(exports, Arc::new(handles)).unwrap());
+        let exports = ExportTable::new(exports, Arc::new(handles)).unwrap();
+        let exports = Arc::new(SharedExports::new(exports));
         let gate = BlockingGate::for_datasets(3).with_wait(Duration::from_millis(500));
         let service = Arc::new(RpcService::new(vec![Arc::new(NfsProgram::new(
             Arc::clone(&exports),
@@ -1815,13 +1810,14 @@ impl Disks {
 
     /// GETATTR (1) or REMOVE of `x` (12) on inode 9 through export `name`.
     fn request(&self, name: &str, procedure: u32, xid: u32) -> Vec<u8> {
-        let export = self.exports.find_visible("lan", name).unwrap();
+        let table = self.exports.load();
+        let export = table.find_visible("lan", name).unwrap();
         let node = NodeRef {
             ino: InodeId::new(9).unwrap(),
             generation: Generation::new(0),
         };
         let mut w = XdrWriter::new();
-        w.opaque(&self.exports.encode_handle(export, node).unwrap());
+        w.opaque(&table.encode_handle(export, node).unwrap());
         if procedure == 12 {
             w.opaque(b"x");
         }

@@ -1665,6 +1665,29 @@ impl<S: DataStore + 'static> Dataset for RealDataset<S> {
         self.vfs.statfs()
     }
 
+    fn statfs_of(&self, uid: u32) -> Result<StatFs> {
+        let mut room = self.vfs.statfs()?;
+        // uid 0 has no limits, and without accounting nobody has.
+        if uid == 0 || !self.vfs.quota_accounting() {
+            return Ok(room);
+        }
+        let QuotaStatus { usage, limits, .. } = self.vfs.quota(QuotaSubject::User(uid))?;
+        if let Some(limit) = limits.bytes {
+            let limit = u64::try_from(limit).unwrap_or(u64::MAX);
+            let left = limit.saturating_sub(u64::try_from(usage.bytes).unwrap_or(u64::MAX));
+            room.total_bytes = room.total_bytes.min(limit);
+            room.free_bytes = room.free_bytes.min(left);
+            room.avail_bytes = room.avail_bytes.min(left);
+        }
+        if let Some(limit) = limits.inodes {
+            let left = limit.saturating_sub(usage.inodes);
+            room.total_files = room.total_files.min(limit);
+            room.free_files = room.free_files.min(left);
+            room.avail_files = room.avail_files.min(left);
+        }
+        Ok(room)
+    }
+
     fn pathconf(&self) -> PathConf {
         self.vfs.pathconf()
     }

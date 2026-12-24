@@ -612,6 +612,28 @@ that use its listening address are refused in this zone.
 A device is one person: whoever can use its network, any account on it, acts as them. A server or a shared device
 has no person and cannot connect in this zone.
 
+### `[spaces]` (optional, one; Experimental)
+
+File spaces of single persons, made while the server runs (ADR-0023; how to use them: [`OPERATIONS.md`](OPERATIONS.md), section 5.11).
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `dataset` | name | required | A `[[dataset]]` that is used for nothing else. No `[[export]]` may name it, and `root_uid` and `root_gid` must be 0 |
+| `zones` | list of names | required | Who may mount a space: trusted zones inside `127.0.0.0/8` or `::1/128` only, for a program on this machine such as the SMB bridge |
+| `max_spaces` | 1 to 1024 | required | Most spaces, closed ones included |
+| `max_space_gib` | 1 to 1048576 | required | Largest limit of one space |
+| `max_total_gib` | 1 to 1048576 | required | What the limits of all spaces may add up to, closed ones included |
+| `first_id` | 100000 to 2000000000 | `1900000000` | The user id of the first space. Each new one gets a higher id, and none is ever used twice. The default is far from the ids that Linux and systemd give to accounts and containers |
+| `socket` | absolute path, at most 107 bytes | none | A Unix socket that can list, make and close spaces and set their limits, and nothing else. It needs `[admin]` and a directory other than those of its sockets |
+
+**Whoever can mount a space is the person of that space, without a password.** That is why the server refuses to start when a zone holds any other address.
+
+The server counts usage in this dataset from the start, and refuses `quota off` and limits set by hand there. A space may hold one file for each 64 KiB of its limit, and
+at least 100,000. The limits bound what people see as used: snapshots, and versions of a file that only they hold, come on top. Do not give this dataset a schedule of snapshots
+without watching the room on its disks.
+
+If the dataset holds anything that the server did not make, there are no spaces, and the log and `nerofs space list` say why. The rest of the server works.
+
 ### Not in schema 2 yet
 
 Nothing is reserved at the moment: every key of schema 2 is read by code.

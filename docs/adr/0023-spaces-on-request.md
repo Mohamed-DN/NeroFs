@@ -33,15 +33,18 @@ to one user, so neither limits nor rights per person work through it.
   checks every order against it, whoever sends it. When the shared login is in use, NeroNet reads the same right from a group there; nothing changes in NeroFS.
 - **NeroFS fetches its orders.** A small program beside it asks NeroNet over HTTPS. No door is opened on the file server, and NeroNet holds
   no credential for it. One file server or many, NeroFS or another kind of service: each has a program like this with a token of its own.
-- That program reaches NeroFS through **a socket that can only list, make and close spaces and set their limits**. It cannot name a path, read a file
-  or delete anything.
+- That program reaches NeroFS through **a socket that can only list, make and close spaces and set their limits**. It cannot name a path, read a file,
+  open a closed space or delete anything. The name of a closed space stays taken, or it could make a second `anna` and show its password to the first.
 - **Over the network a password is made once, for a new and empty space.** A new password for a space that had one, and opening a closed space, are done on
   the file server only.
+- **A space can be mounted from the file server itself only.** Whoever mounts it is its person, without a password; the program that asks for the password is the SMB bridge there.
+- **Who may ask is the administrator's choice**: a group, and nobody but administrators until one is chosen. NeroFS is used in ways we do not know, so nothing about families or firms is fixed.
 - **Closing a space ends the access and keeps the files.** Only root deletes, by hand.
 
 ## Consequences
 - Whoever takes over NeroNet can make spaces up to the ceiling and close them, which is a nuisance and loses nothing. It cannot get into a space that is
-  in use. What it can see are the first passwords that pass through it while it is taken over.
+  in use. What it can see are the first passwords that pass through it while it is taken over. **They stay good until root replaces them**, so it could read,
+  months later, what those people have put there since. Root gets one command that replaces every password made since a given time.
 - A person who forgot the password needs the owner, until there is a way to prove who they are to the file server itself.
 - Everybody's spaces share one journal, one state and one snapshot schedule. Bringing back a whole dataset would take everybody back; files
   have to be brought back one by one.

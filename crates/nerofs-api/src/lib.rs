@@ -409,6 +409,84 @@ pub struct QuotaChange {
     pub after: Quota,
 }
 
+/// `GET /v1/spaces`: the file spaces of single persons (ADR-0023).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceList {
+    /// By name, closed ones included.
+    pub spaces: Vec<FileSpace>,
+    /// Most spaces there can be.
+    pub max_spaces: u32,
+    /// The largest limit of one space.
+    pub max_space: Bytes,
+    /// What the limits of all may add up to.
+    pub max_total: Bytes,
+    /// What they add up to now.
+    pub promised: Bytes,
+}
+
+/// A directory with a user id, a limit and an export of its own. (Room on a disk is [`Space`].)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSpace {
+    /// The name people see. An open space has it alone; closed ones may share it.
+    pub name: String,
+    /// The user id that owns the files. No other space ever gets it.
+    pub id: u32,
+    /// Whether it can be used. A closed one keeps its files.
+    pub open: bool,
+    /// The NFS export of an open space.
+    pub export: Option<String>,
+    /// Logical size of the files.
+    pub space_used: Bytes,
+    /// The most they may have.
+    pub space_limit: Bytes,
+    /// Files, folders and links.
+    pub files_used: u64,
+    /// The most there may be. It follows from `space_limit`.
+    pub files_limit: u64,
+}
+
+/// `POST /v1/spaces`. Asked twice, it makes one space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceCreate {
+    /// 2 to 20 small letters, digits and `-`, beginning with a letter.
+    pub name: String,
+    /// The most bytes it may hold.
+    pub space_limit: Bytes,
+    /// Make it although a closed space has the name. On the admin socket only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub beside_closed: bool,
+}
+
+/// `PATCH /v1/spaces/{name}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceLimit {
+    /// Which space of that name. The socket for spaces needs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+    /// The most bytes it may hold from now on.
+    pub space_limit: Bytes,
+}
+
+/// `POST /v1/spaces/{name}/close` and `/open`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceWhich {
+    /// Which space of that name. The socket for spaces needs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+}
+
+/// The answer to every change of a space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceChange {
+    /// As it is now.
+    pub space: FileSpace,
+    /// Whether this request changed it; `false` if it was so already.
+    pub changed: bool,
+}
+
 /// `PUT /v1/datasets/{name}/quota-accounting`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
