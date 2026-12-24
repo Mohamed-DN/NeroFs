@@ -513,6 +513,10 @@ fn restore_pending() -> Error {
     )
 }
 
+/// Threads of [`check_sizes`], and how many files are worth one.
+const CHECK_THREADS: usize = 8;
+const MIN_FILES_PER_THREAD: usize = 1024;
+
 /// What the replay leaves behind.
 struct Replayed {
     /// The engine holds a schema stamp.
@@ -959,13 +963,8 @@ fn check_data_accounted_for<E: MetadataEngine, S: DataStore>(
     pass1: &Scan,
     metadata_lost: bool,
 ) -> Result<()> {
-    for (&id, &max) in &pass1.created {
-        if data.size(id)?.is_some_and(|size| size > max) {
-            return Err(foreign_data(format_args!(
-                "data file {id} is longer than the journal ever made it, so the journal is incomplete"
-            )));
-        }
-    }
+    let created: Vec<(InodeId, u64)> = pass1.created.iter().map(|(&id, &max)| (id, max)).collect();
+    check_sizes(data, &created)?;
     if metadata_lost {
         data.for_each_file(&mut |id| {
             if pass1.created.contains_key(&id) {
@@ -1007,6 +1006,49 @@ fn check_data_accounted_for<E: MetadataEngine, S: DataStore>(
     }
     let limit = stored.max(reserved);
     check_ids_unused(data, limit, limit.saturating_add(ID_BLOCK), || {})
+}
+
+/// Refuses files that are larger than given. There can be hundreds of thousands, and each takes a few
+/// calls to the host, so many are looked at by several threads. The first bad one in order is reported.
+fn check_sizes<S: DataStore>(data: &S, files: &[(InodeId, u64)]) -> Result<()> {
+    let check = |part: &[(InodeId, u64)]| -> Result<()> {
+        for &(id, max) in part {
+            if data.size(id)?.is_some_and(|size| size > max) {
+                return Err(foreign_data(format_args!(
+                    "data file {id} is longer than the journal ever made it, so the journal is incomplete"
+                )));
+            }
+        }
+        Ok(())
+    };
+    let each = files.len().div_ceil(CHECK_THREADS);
+    if each < MIN_FILES_PER_THREAD {
+        return check(files);
+    }
+    std::thread::scope(|scope| {
+        let started: Vec<_> = files
+            .chunks(each)
+            .map(|part| {
+                let thread = std::thread::Builder::new().spawn_scoped(scope, move || check(part));
+                (part, thread)
+            })
+            .collect();
+        let mut first = Ok(());
+        for (part, thread) in started {
+            let done = match thread {
+                Ok(t) => t.join().unwrap_or_else(|_| {
+                    Err(Error::new(
+                        ErrorKind::Io,
+                        "a check of the data files panicked",
+                    ))
+                }),
+                // The system gives no more threads.
+                Err(_) => check(part),
+            };
+            first = first.and(done);
+        }
+        first
+    })
 }
 
 /// Refuses to hand out inode ids whose data files exist already: a new file would replace the old
@@ -1801,5 +1843,42 @@ where
         let vfs = Self::start(inner)?;
         vfs.inner.last_lsn.store(last.get(), Ordering::SeqCst);
         Ok(vfs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CHECK_THREADS, MIN_FILES_PER_THREAD, check_sizes};
+    use crate::data::{ApplyMode, DataStore, SimData};
+    use nerofs_core::ErrorKind;
+    use nerofs_core::id::{DomainId, InodeId};
+
+    /// Every file is looked at, whichever thread has it, and the first bad one is named.
+    #[test]
+    fn a_file_that_is_too_large_is_found_among_many() {
+        let data = SimData::new();
+        let count = (CHECK_THREADS * MIN_FILES_PER_THREAD + 5) as u64;
+        let id = |n: u64| InodeId::new(n).unwrap();
+        // Files that are missing are fine.
+        let files: Vec<(InodeId, u64)> = (2..count + 2).map(|n| (id(n), 3)).collect();
+        for n in [2, 5000, count + 1] {
+            data.create_empty(id(n), DomainId::from_bytes([0; 16]))
+                .unwrap();
+            data.write_at(id(n), 0, b"abc", ApplyMode::Steady).unwrap();
+        }
+        check_sizes(&data, &files).unwrap();
+        for n in [count + 1, 5000, 2] {
+            data.write_at(id(n), 3, b"d", ApplyMode::Steady).unwrap();
+            for some in [&files[..], &files[..1]] {
+                let bad = some.iter().any(|(f, _)| *f == id(n));
+                match check_sizes(&data, some) {
+                    Ok(()) => assert!(!bad),
+                    Err(e) => {
+                        assert_eq!(e.kind(), ErrorKind::Corrupt);
+                        assert!(e.to_string().contains(&format!("file {} is", id(n))), "{e}");
+                    }
+                }
+            }
+        }
     }
 }

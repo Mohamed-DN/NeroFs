@@ -87,7 +87,8 @@
 //! directory for each create and unlink, the parent of every shard directory this process
 //! creates, and the directories covered by R-1.5-22 (above). The dirty sets are empty after a
 //! restart; replay from the last checkpoint rewrites every effect after it (see
-//! [`crate::data`]).
+//! [`crate::data`]). A created file that is there and empty is only synced again. `SimData` does not
+//! tell the two apart; the tests of this module do.
 //!
 //! # Failure
 //!
@@ -384,9 +385,10 @@ impl NativeData {
     }
 
     /// The kept descriptor of a file that is being created or truncated to 0, creating the file
-    /// (and its shard directories) if missing. The flag says whether it was just created.
+    /// (and its shard directories) if missing. The flag says whether it is empty for certain.
     fn create_or_open(&self, st: &mut State, id: InodeId) -> Result<(NativeFile, bool)> {
         if let Some(f) = st.files.get(&id.get()) {
+            // It may have been written since.
             return Ok((f.clone(), false));
         }
         self.make_room(st)?;
@@ -407,7 +409,8 @@ impl NativeData {
         }
         Self::cover(st, id);
         st.files.insert(id.get(), file.clone());
-        Ok((file, created))
+        let empty = file.opened_len() == 0;
+        Ok((file, empty))
     }
 
     /// The kept descriptor of a file about to be written or truncated, per `mode`.
@@ -471,8 +474,10 @@ impl NativeData {
     }
 
     fn create_empty_locked(&self, st: &mut State, id: InodeId) -> Result<()> {
-        let (file, created) = self.create_or_open(st, id)?;
-        if !created {
+        let (file, empty) = self.create_or_open(st, id)?;
+        // After a crash most files are there and empty already. Leaving them alone is much faster. They are
+        // synced all the same: whoever emptied them may have been killed before that.
+        if !empty {
             self.plane.set_len(self.ctx.clone(), &file, 0)?.wait()?;
         }
         Ok(())
@@ -797,6 +802,40 @@ mod tests {
                 out.push(rel);
             }
         }
+    }
+
+    /// Replaying a CREATE empties the file, and leaves one alone that is empty already.
+    #[test]
+    fn a_replayed_create_touches_only_files_that_hold_something() {
+        let f = Fixture::new();
+        let data = f.open();
+        for n in 1..4 {
+            data.create_empty(id(n), DOMAIN).unwrap();
+        }
+        data.write_at(id(2), 0, b"later", Steady).unwrap();
+        data.sync_dirty().unwrap();
+        drop(data);
+        let path = |n| f.root.join(super::file_name(id(n)));
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        for n in 1..4 {
+            let file = fs::File::options().write(true).open(path(n)).unwrap();
+            file.set_modified(old).unwrap();
+        }
+
+        let data = f.open();
+        for n in 1..4 {
+            data.create_empty(id(n), DOMAIN).unwrap();
+        }
+        // The descriptor of this one is kept, and it was empty when it was opened.
+        data.write_at(id(3), 0, b"again", Steady).unwrap();
+        data.create_empty(id(3), DOMAIN).unwrap();
+        data.sync_dirty().unwrap();
+        for n in 1..4 {
+            assert_eq!(data.size(id(n)).unwrap(), Some(0), "{n}");
+        }
+        let modified = |n| fs::metadata(path(n)).unwrap().modified().unwrap();
+        assert_eq!(modified(1), old);
+        assert!(modified(2) > old);
     }
 
     #[test]
