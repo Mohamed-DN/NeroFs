@@ -1120,11 +1120,13 @@ impl OpenDataset {
                 id: self.id,
                 vfs: Arc::downgrade(vfs),
                 snapshots: None,
+                collects: None,
             }),
             Plane::Object(vfs) => Arc::new(RealHealth {
                 id: self.id,
                 vfs: Arc::downgrade(vfs),
                 snapshots: self.maintenance.as_ref().and_then(Maintenance::snapshots),
+                collects: self.maintenance.as_ref().map(Maintenance::collects),
             }),
         }
     }
@@ -1152,6 +1154,7 @@ impl OpenDataset {
             vfs: Arc::downgrade(vfs),
             locks: Arc::downgrade(&self.locks),
             shown,
+            collects: self.maintenance.as_ref().is_some_and(Maintenance::collects),
         })
     }
 
@@ -1217,6 +1220,7 @@ struct RealHealth<S: DataStore + 'static> {
     id: DatasetId,
     vfs: Weak<AnyVfs<S>>,
     snapshots: Option<Shown>,
+    collects: Option<bool>,
 }
 
 impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
@@ -1239,6 +1243,7 @@ impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
             retired_segments: stats.retired_segments,
             recovery_truncated_bytes: vfs.recovery_report().truncated_bytes,
             live_snapshots: vfs.live_snapshot_count(),
+            collects: self.collects,
             snapshots: self.snapshots.as_ref().map(Shown::get),
         })
     }
@@ -1325,6 +1330,8 @@ pub struct SnapshotsNow {
     pub records: Vec<SnapshotRecord>,
     /// `None` if none is taken by schedule.
     pub schedule: Option<ScheduleNow>,
+    /// Whether unused file data is collected; if not, deleting one frees no room for files.
+    pub collects: bool,
 }
 
 /// The schedule in [`SnapshotsNow`].
@@ -1347,6 +1354,7 @@ struct VfsAdmin<S: DataStore + 'static> {
     locks: Weak<DirLocks>,
     /// The snapshot schedule, if it has one.
     shown: Option<Shown>,
+    collects: bool,
 }
 
 impl<S: DataStore + 'static> VfsAdmin<S> {
@@ -1419,12 +1427,13 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
                     keeps: shown.schedule,
                     next: vfs.next_scheduled_snapshot(&shown.schedule)?,
                     not_needed: vfs.expired_snapshots(&shown.schedule)?,
-                    sample: shown.get(),
+                    sample: shown.get().beside(&records),
                 })
             });
             Ok(SnapshotsNow {
-                records,
                 schedule: schedule.transpose()?,
+                collects: self.collects,
+                records,
             })
         })
     }

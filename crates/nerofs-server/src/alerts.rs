@@ -941,6 +941,8 @@ pub(crate) struct Facts {
     pub(crate) backup: Option<BackupFacts>,
     /// How many snapshots it has; `None` if it is closed.
     pub(crate) live_snapshots: Option<usize>,
+    /// See [`DatasetSample::collects`].
+    pub(crate) collects: Option<bool>,
     /// Its snapshot schedule, if it is open and has one.
     pub(crate) snapshots: Option<SnapshotSample>,
 }
@@ -1219,6 +1221,7 @@ impl Watcher {
                     _ => None,
                 },
                 live_snapshots: sample.as_ref().map(|s| s.live_snapshots),
+                collects: sample.as_ref().and_then(|s| s.collects),
                 snapshots: sample.and_then(|s| s.snapshots),
             }
         });

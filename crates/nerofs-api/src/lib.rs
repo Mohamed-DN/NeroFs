@@ -427,6 +427,8 @@ pub struct SnapshotList {
     pub snapshots: Vec<Snapshot>,
     /// As many as a dataset can have.
     pub most: u64,
+    /// Whether unused data is collected. If not, deleting a snapshot frees no room for files.
+    pub collects: bool,
     /// `None` if none is taken by schedule.
     pub schedule: Option<SnapshotPlan>,
 }

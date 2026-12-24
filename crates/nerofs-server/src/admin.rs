@@ -48,7 +48,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::admin_socket::{AdminSocket, server_uid};
-use crate::alerts::{AlertCode, OpenAlerts, SNAPSHOTS_QUIET, SNAPSHOTS_SILENT};
+use crate::alerts::{AlertCode, Facts, OpenAlerts, SNAPSHOTS_QUIET, SNAPSHOTS_SILENT};
 use crate::alerts_neronet::{NeroNetAlerts, NeroNetState, NotTaken};
 use crate::datasets::{AdminDataset, FailedDataset, SnapshotsNow};
 use crate::logging::AUDIT_TARGET;
@@ -258,8 +258,25 @@ impl Caller {
         )
     }
 
+    /// As [`Self::snapshot_error`], for a new one. Less than a completely full disk is enough to refuse it.
+    fn new_snapshot_error(&self, dataset: &str, e: &Error) -> ApiError {
+        if e.kind() != ErrorKind::NoSpace {
+            return self.snapshot_error(dataset, e);
+        }
+        let (_, error) = self.refuse(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "no_space",
+            "a disk of this dataset has no room for a new snapshot; nothing was changed",
+            format!(
+                "df shows which one: that of journal_dir, metadata_dir or data_dir. Enlarge it, remove something there \
+                 that does not belong to NeroFS, or delete snapshots that nobody needs: nerofs snapshot list {dataset}"
+            ),
+        );
+        error
+    }
+
     /// The same for what was asked of a snapshot, on a dataset that can have them.
-    fn snapshot_error(&self, dataset: &str, e: Error) -> Box<(Error, ApiError)> {
+    fn snapshot_error(&self, dataset: &str, e: &Error) -> ApiError {
         let refuse = |code: &str, message: &str, next_step: String| {
             self.refuse(StatusCode::CONFLICT, code, message, next_step)
         };
@@ -285,11 +302,30 @@ impl Caller {
             ErrorKind::InvalidArgument => refuse(
                 "refused",
                 e.message(),
-                format!("Delete one that nobody needs: nerofs snapshot list {dataset}"),
+                format!("To delete one that nobody needs: nerofs snapshot list {dataset}"),
             ),
-            _ => self.engine_error(dataset, &e),
+            // Found before anything was done.
+            ErrorKind::NoSpace => self.refuse(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "no_space",
+                "a disk of this dataset has no room left, not even for that; nothing was changed",
+                "df shows which one: that of journal_dir, metadata_dir or data_dir. First remove something there that does \
+                 not belong to NeroFS, or enlarge it: 100 MB are enough. Then try again. Never delete anything inside \
+                 these directories by hand.",
+            ),
+            ErrorKind::ReadOnly | ErrorKind::Unavailable => self.engine_error(dataset, e),
+            // The work is noted before it is finished.
+            _ => self.refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "outcome_unknown",
+                format!("this ended with an error, and may have been done all the same: {e}"),
+                format!(
+                    "Run `nerofs status {dataset}` first: it says whether the dataset still works. Then \
+                     `nerofs snapshot list {dataset}` shows what there is."
+                ),
+            ),
         };
-        Box::new((e, error))
+        error
     }
 
     fn stopping(&self) -> Refusal {
@@ -938,10 +974,7 @@ impl State {
         for alert in open.map(OpenAlerts::get).iter().flat_map(|a| a.iter()) {
             if let Some(d) = datasets.iter_mut().find(|d| *d.name == *alert.dataset) {
                 let fact = fact(&alert.dataset);
-                let live = fact.and_then(|f| f.live_snapshots).unwrap_or(0);
-                let schedule = fact.and_then(|f| f.snapshots.as_ref());
-                d.alerts
-                    .push(told(alert.code, alert.since, &d.name, live, schedule));
+                d.alerts.push(told(alert.code, alert.since, &d.name, fact));
             }
         }
         // Asked directly as well: a missed one costs data, and the alert comes only with the next look.
@@ -953,7 +986,7 @@ impl State {
             {
                 let now = SystemTime::now().duration_since(UNIX_EPOCH);
                 let now = now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-                d.alerts.push(told(code, now, &d.name, 0, None));
+                d.alerts.push(told(code, now, &d.name, None));
             }
         }
         keep_from_restart(&mut datasets);
@@ -1105,18 +1138,16 @@ impl State {
                     subject: String::new(),
                     values: String::new(),
                 };
-                return self.work(caller, slot, busy, job, change, move |who, dataset| {
-                    run_quota_job(dataset, action).map_err(|e| {
-                        let name = dataset.name();
-                        let (_, mut error) = who.engine_error(name, &e);
-                        if action == JobAction::QuotaOff && e.kind() == ErrorKind::InvalidArgument {
-                            error.next_step = format!(
-                                "See the limits with `nerofs quota list {name}`, and remove each \
-                                 with `nerofs quota set {name} ... --space none --files none`."
-                            );
-                        }
-                        Box::new((e, error))
-                    })
+                let run = move |dataset: &dyn AdminDataset| run_quota_job(dataset, action);
+                return self.work(caller, slot, busy, job, change, run, move |who, name, e| {
+                    let (_, mut error) = who.engine_error(name, e);
+                    if action == JobAction::QuotaOff && e.kind() == ErrorKind::InvalidArgument {
+                        error.next_step = format!(
+                            "See the limits with `nerofs quota list {name}`, and remove each \
+                             with `nerofs quota set {name} ... --space none --files none`."
+                        );
+                    }
+                    error
                 });
             }
         }
@@ -1125,7 +1156,11 @@ impl State {
         Ok(job)
     }
 
-    /// Runs `f` as `job` between two audit lines. It says how an error is told.
+    /// Runs `f` as `job` between two audit lines. `explain` says what an error means, also a panic.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each is used once, by three callers"
+    )]
     fn work(
         &self,
         caller: &Caller,
@@ -1133,12 +1168,8 @@ impl State {
         busy: OwnedSemaphorePermit,
         job: Job,
         change: Change,
-        f: impl FnOnce(
-            &Caller,
-            &dyn AdminDataset,
-        ) -> std::result::Result<JobResult, Box<(Error, ApiError)>>
-        + Send
-        + 'static,
+        f: impl FnOnce(&dyn AdminDataset) -> Result<JobResult> + Send + 'static,
+        explain: impl FnOnce(&Caller, &str, &Error) -> ApiError + Send + 'static,
     ) -> Answer<Job> {
         let permit = self.work_permit(caller)?;
         slot.set_job(job.clone());
@@ -1146,23 +1177,14 @@ impl State {
         let mut ended = job.clone();
         tokio::task::spawn_blocking(move || {
             let dataset = theirs.dataset.as_ref();
-            let mut told = None;
-            let done = audited(&who, dataset.name(), &change, || {
-                f(&who, dataset).map_err(|refused| {
-                    let (e, error) = *refused;
-                    told = Some(error);
-                    e
-                })
-            });
-            match done {
+            match audited(&who, dataset.name(), &change, || f(dataset)) {
                 Ok(result) => {
                     ended.state = JobState::Done;
                     ended.result = Some(result);
                 }
                 Err(e) => {
                     ended.state = JobState::Failed;
-                    ended.error =
-                        Some(told.unwrap_or_else(|| who.engine_error(dataset.name(), &e).1));
+                    ended.error = Some(explain(&who, dataset.name(), &e));
                 }
             }
             theirs.set_job(ended);
@@ -1217,12 +1239,19 @@ impl State {
             values: String::new(),
         };
         let job = new_job(caller, JobAction::SnapshotCreate);
-        self.work(caller, slot, busy, job, change, move |who, dataset| {
-            let new = dataset
-                .create_snapshot(&wanted.name)
-                .map_err(|e| who.snapshot_error(dataset.name(), e))?;
+        let run = move |dataset: &dyn AdminDataset| {
+            let new = dataset.create_snapshot(&wanted.name)?;
             Ok(snapshot_result(&new))
-        })
+        };
+        self.work(
+            caller,
+            slot,
+            busy,
+            job,
+            change,
+            run,
+            Caller::new_snapshot_error,
+        )
     }
 
     async fn delete_snapshot(
@@ -1253,12 +1282,11 @@ impl State {
             values: format!("id={id}"),
         };
         let job = new_job(caller, JobAction::SnapshotDelete);
-        self.work(caller, slot, busy, job, change, move |who, dataset| {
-            dataset
-                .delete_snapshot(id)
-                .map_err(|e| who.snapshot_error(dataset.name(), e))?;
+        let run = move |dataset: &dyn AdminDataset| {
+            dataset.delete_snapshot(id)?;
             Ok(snapshot_result(&found))
-        })
+        };
+        self.work(caller, slot, busy, job, change, run, Caller::snapshot_error)
     }
 }
 
@@ -1295,7 +1323,7 @@ fn snapshot_list(dataset: &str, now: SnapshotsNow) -> SnapshotList {
     let gone: &[u64] = now
         .schedule
         .as_ref()
-        .filter(|s| s.sample.expires)
+        .filter(|s| s.sample.expires && s.sample.dated.is_none())
         .map_or(&[], |s| &s.not_needed);
     let snapshots = now.records.iter().map(|s| nerofs_api::Snapshot {
         goes: gone.contains(&s.snapshot_id),
@@ -1303,6 +1331,7 @@ fn snapshot_list(dataset: &str, now: SnapshotsNow) -> SnapshotList {
     });
     SnapshotList {
         snapshots: snapshots.collect(),
+        collects: now.collects,
         most: u64::try_from(MAX_LIVE_SNAPSHOTS).unwrap_or(u64::MAX),
         schedule: now.schedule.as_ref().map(|s| SnapshotPlan {
             hourly: s.keeps.hourly.into(),
@@ -1312,11 +1341,13 @@ fn snapshot_list(dataset: &str, now: SnapshotsNow) -> SnapshotList {
             expires: s.sample.expires,
             next_not_before: s.next.map(|t| t.secs()),
             last_success: s.sample.last_success,
-            problem: in_the_way(&s.sample, dataset).map(|(message, next_step)| Problem {
-                code: AlertCode::SnapshotsStopped.as_str().to_owned(),
-                message: message.to_owned(),
-                next_step,
-            }),
+            problem: in_the_way(&s.sample, dataset, s.sample.silent >= SNAPSHOTS_SILENT).map(
+                |(message, next_step)| Problem {
+                    code: AlertCode::SnapshotsStopped.as_str().to_owned(),
+                    message: message.to_owned(),
+                    next_step,
+                },
+            ),
         }),
     }
 }
@@ -1607,12 +1638,13 @@ async fn read_bytes(caller: &Caller, body: Incoming) -> Answer<Body> {
     }
 }
 
-/// What keeps the schedule from its work, and what to do; `None` if nothing is known to.
-fn in_the_way(s: &SnapshotSample, dataset: &str) -> Option<(&'static str, String)> {
+/// What keeps the schedule from its work, and what to do; `None` if nothing is known to. `quiet`: it is wrong
+/// enough that no run has ended for so long.
+fn in_the_way(s: &SnapshotSample, dataset: &str, quiet: bool) -> Option<(&'static str, String)> {
     if let Some(trouble) = s.trouble.filter(|_| s.silent < SNAPSHOTS_SILENT) {
         return Some(trouble.explain(dataset, s.dated.as_deref()));
     }
-    (s.quiet >= SNAPSHOTS_QUIET).then(|| {
+    quiet.then(|| {
         (
             "its snapshots by schedule wait for other work that does not end",
             "An upload to the S3 store or a collection of unused data goes on for very long, or hangs. Look at \
@@ -1622,30 +1654,38 @@ fn in_the_way(s: &SnapshotSample, dataset: &str) -> Option<(&'static str, String
     })
 }
 
-/// `live`: how many snapshots `dataset` has. `schedule`: what takes them, if something does.
-fn told(
-    code: AlertCode,
-    since: i64,
-    dataset: &str,
-    live: usize,
-    schedule: Option<&SnapshotSample>,
-) -> nerofs_api::Alert {
+/// `about`: what is known of `dataset`.
+fn told(code: AlertCode, since: i64, dataset: &str, about: Option<&Facts>) -> nerofs_api::Alert {
     let (mut message, next_step) = code.explain();
     let mut next_step = next_step.to_owned();
-    match (code, schedule) {
-        (AlertCode::SnapshotsStopped, Some(s)) => {
-            if let Some((why, step)) = in_the_way(s, dataset) {
+    let live = about.and_then(|f| f.live_snapshots).unwrap_or(0);
+    match code {
+        AlertCode::SnapshotsStopped => {
+            let schedule = about.and_then(|f| f.snapshots.as_ref());
+            // The alert is open, so it was quiet for long.
+            let why = schedule.and_then(|s| in_the_way(s, dataset, s.quiet >= SNAPSHOTS_QUIET));
+            if let Some((why, step)) = why {
                 (message, next_step) = (why, step);
             }
         }
-        (AlertCode::DiskFull | AlertCode::DiskLow, _) if live > 0 => {
+        AlertCode::DiskFull | AlertCode::DiskLow if live > 0 => {
             // Writing to a String cannot fail.
             let _ = write!(
                 next_step,
-                " What you delete frees its room only when no snapshot holds it any more. Snapshots now: {live}. To make \
-                 room sooner, delete the oldest: sudo nerofs snapshot list {dataset}. The earlier versions that only \
-                 they hold are then lost for good."
+                " If it is that of metadata_dir or data_dir: what you delete frees its room only when no snapshot holds it \
+                 any more. Snapshots now: {live}. "
             );
+            next_step.push_str(if about.and_then(|f| f.collects) == Some(false) {
+                "And as long as gc_interval_secs = 0 in the server's configuration, no room for files comes back at all, \
+                 also not when you delete snapshots. If you set that after restoring a backup, first check that your files \
+                 are all there."
+            } else {
+                "Deleting the oldest makes room, for files only an hour or two later. The earlier versions that only they \
+                 hold are then lost for good. To see them: sudo nerofs snapshot list "
+            });
+            if next_step.ends_with(' ') {
+                next_step.push_str(dataset);
+            }
         }
         _ => {}
     }
@@ -1786,7 +1826,8 @@ mod tests {
     use nerofs_api::{Alert, DatasetState, DatasetStatus};
 
     use super::{
-        AlertCode, FailureCause, SNAPSHOTS_SILENT, SnapshotSample, keep_from_restart, problem, told,
+        AlertCode, Facts, FailureCause, SNAPSHOTS_SILENT, SnapshotSample, in_the_way,
+        keep_from_restart, problem, told,
     };
 
     #[test]
@@ -1799,8 +1840,18 @@ mod tests {
             expires,
             ..SnapshotSample::default()
         };
-        let stopped =
-            |s: Option<&SnapshotSample>| told(AlertCode::SnapshotsStopped, 5, "main", 3, s);
+        let about = |live, collects, snapshots: Option<&SnapshotSample>| Facts {
+            dataset: "main".into(),
+            rooms: Vec::new(),
+            backup: None,
+            live_snapshots: Some(live),
+            collects,
+            snapshots: snapshots.cloned(),
+        };
+        let stopped = |s: Option<&SnapshotSample>| {
+            let about = about(3, Some(true), s);
+            told(AlertCode::SnapshotsStopped, 5, "main", Some(&about))
+        };
         let general = stopped(None);
         assert_eq!(
             (&*general.code, &*general.severity, general.since),
@@ -1812,6 +1863,8 @@ mod tests {
             ..sample(None, true)
         };
         assert!(stopped(Some(&silent)).next_step.contains("S3 store"));
+        // An upload may take hours: as long as no alert is open, the list says nothing of it.
+        assert!(in_the_way(&silent, "main", false).is_none());
         let silent = SnapshotSample {
             quiet: SNAPSHOTS_SILENT,
             silent: SNAPSHOTS_SILENT,
@@ -1836,18 +1889,24 @@ mod tests {
             said.push(alert.message);
         }
         for code in [AlertCode::DiskLow, AlertCode::DiskFull] {
-            let step = |live| told(code, 0, "main", live, None).next_step;
-            assert!(!step(0).contains("snapshot"));
-            let step = step(7);
-            assert!(step.contains("now: 7.") && step.contains("snapshot list main"));
+            let step = |live, collects| {
+                told(code, 0, "main", Some(&about(live, collects, None))).next_step
+            };
+            assert!(!step(0, Some(true)).contains("snapshot") && !step(0, None).contains("gc_"));
+            let good = step(7, Some(true));
+            assert!(
+                good.contains("now: 7.") && good.ends_with("snapshot list main"),
+                "{good}"
+            );
+            // Then nobody is told to delete what brings nothing back.
+            let paused = step(7, Some(false));
+            assert!(
+                paused.contains("gc_interval_secs = 0") && !paused.contains("Deleting the oldest"),
+                "{paused}"
+            );
         }
-        let other = told(
-            AlertCode::BackupLate,
-            0,
-            "main",
-            7,
-            Some(&sample(None, true)),
-        );
+        let about = about(7, Some(true), Some(&sample(None, true)));
+        let other = told(AlertCode::BackupLate, 0, "main", Some(&about));
         assert!(!other.next_step.contains("snapshot"));
     }
 

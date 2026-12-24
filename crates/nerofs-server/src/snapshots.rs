@@ -13,8 +13,8 @@ use nerofs_core::config::{MAX_SCHEDULED_SNAPSHOTS, SnapshotsConfig};
 use nerofs_core::time::{Clock, MonoInstant};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_vfs::vfs::{
-    Expired, Expiry, MAX_LIVE_SNAPSHOTS, ScheduleReport, SnapshotOrigin, SnapshotSchedule,
-    SnapshotState, Taken,
+    Expired, Expiry, MAX_LIVE_SNAPSHOTS, ScheduleReport, SnapshotOrigin, SnapshotRecord,
+    SnapshotSchedule, SnapshotState, Taken,
 };
 
 use crate::datasets::ObjectVfs;
@@ -74,6 +74,28 @@ struct Results {
     /// The end of the last run.
     ran: Option<MonoInstant>,
     dated: Option<Arc<str>>,
+}
+
+impl SnapshotSample {
+    /// The same beside the snapshots that are there now: what was in the way at the last run may be deleted since.
+    pub(crate) fn beside(mut self, live: &[SnapshotRecord]) -> Self {
+        use SnapshotTrouble as Why;
+        let full = live.len() >= MAX_LIVE_SNAPSHOTS;
+        let dated = |s: &Self| {
+            let name = s.dated.as_deref();
+            name.is_none_or(|name| live.iter().any(|l| l.name == name))
+        };
+        self.trouble = match self.trouble {
+            Some(Why::FullPaused | Why::FullForNow | Why::Full) if !full => None,
+            Some(Why::FullWrongDate | Why::WrongDate) if !dated(&self) => None,
+            Some(Why::FullWrongDate) if !full => Some(Why::WrongDate),
+            other => other,
+        };
+        if self.trouble.is_none() {
+            self.dated = None;
+        }
+        self
+    }
 }
 
 impl Results {
@@ -200,7 +222,8 @@ impl SnapshotTrouble {
                 "the dataset has as many snapshots as it can have, and the schedule needs all of its own"
             }
             Self::TooSoon => {
-                "one is due, but two were taken in the last hour already; is the clock of this machine right?"
+                "one is due, but two were taken in the last hour already; were some deleted, or does the clock of this \
+                 machine jump?"
             }
             Self::Erasing => {
                 "one is due, but a directory is being erased; it goes on when its keys are deleted"
@@ -260,8 +283,10 @@ impl SnapshotTrouble {
                     .to_owned(),
             ),
             Self::TooSoon => (
-                "snapshots are due far too often, as with a clock that jumps",
-                "Check date and time of this machine (timedatectl)".to_owned(),
+                "a snapshot is due, but two were taken in the last hour already",
+                "If the newest ones were deleted, just wait: it goes on by itself within an hour. If not, check date \
+                 and time of this machine (timedatectl): its clock may jump"
+                    .to_owned(),
             ),
             Self::Erasing => (
                 "no snapshot is taken, because a secure erase is not finished",
@@ -274,9 +299,9 @@ impl SnapshotTrouble {
             Self::NoRoom => (
                 "snapshots cannot be taken or removed, because there is no room",
                 format!("df shows whether a disk is full: that of journal_dir, metadata_dir or data_dir. Enlarge it, or \
-                 remove other things on it, or delete the oldest snapshots: sudo nerofs snapshot list {dataset}. Never \
-                 delete anything inside these directories by hand. If none is full, look at local_capacity_gib in the \
-                 server's configuration"),
+                 remove other things on it; at 0 free nothing else helps. With a little room, deleting the oldest snapshots \
+                 helps too: sudo nerofs snapshot list {dataset}. Never delete anything inside these directories by hand. If \
+                 none is full, look at local_capacity_gib in the server's configuration"),
             ),
             Self::Failed => ("snapshots cannot be taken or removed", LOG.to_owned()),
         }
@@ -723,5 +748,37 @@ mod tests {
         assert_eq!(sample.failing, Duration::ZERO);
         assert_eq!(sample.quiet, Duration::ZERO);
         vfs.close().unwrap();
+    }
+
+    /// Who deletes what was in the way is not told to delete it again.
+    #[test]
+    fn what_was_in_the_way_may_be_gone() {
+        use SnapshotTrouble as Why;
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(20_000 * 86_400 * 1_000_000_000));
+        let vfs = dataset(dir.path(), &clock);
+        let mine = vfs.create_snapshot("mine").unwrap();
+        let after = |trouble, dated: &str, live: &[SnapshotRecord]| {
+            let sample = SnapshotSample {
+                trouble: Some(trouble),
+                dated: Some(dated.into()),
+                ..SnapshotSample::default()
+            };
+            sample.beside(live).trouble
+        };
+        let few = [mine.clone()];
+        let full = vec![mine; MAX_LIVE_SNAPSHOTS];
+        for why in [Why::Full, Why::FullPaused, Why::FullForNow] {
+            assert_eq!(after(why, "x", &few), None);
+            assert_eq!(after(why, "x", &full), Some(why));
+        }
+        assert_eq!(after(Why::WrongDate, "gone", &few), None);
+        assert_eq!(after(Why::WrongDate, "mine", &few), Some(Why::WrongDate));
+        assert_eq!(
+            after(Why::FullWrongDate, "mine", &few),
+            Some(Why::WrongDate)
+        );
+        assert_eq!(after(Why::FullWrongDate, "gone", &full), None);
+        assert_eq!(after(Why::NoRoom, "gone", &few), Some(Why::NoRoom));
     }
 }

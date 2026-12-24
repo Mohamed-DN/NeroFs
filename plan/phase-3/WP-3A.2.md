@@ -165,13 +165,16 @@ it with a kernel NFS client.
 | `POST /v1/datasets/{name}/snapshots` | `{"name": "before-update"}` takes one. A job |
 | `DELETE /v1/datasets/{name}/snapshots/{id}` | `{"confirm": "main@before-update"}` deletes it. A job |
 
-- **The server compares id and name** (section 6): `not_confirmed` if they do not belong together, `no_such_snapshot`, `held`. An id is never given twice and a
+- **The server compares id and name** (section 6): `not_confirmed` if they do not belong together, `no_such_snapshot`, `held`. A job that failed after it began ends with `outcome_unknown`: it may have been done. An id is never given twice and a
   snapshot keeps its name, so nothing can change between the comparison and the deletion.
 - Ids are strings: they are positions in the journal and may exceed 2^53.
 - **Names** are letters without accents, digits, `-`, `_` and `.`, at most 64, so that everybody can type them again; not `auto-`, because such a name could
   keep the schedule from taking its own at that minute. The library allows more, and `delete` takes every name that exists.
 - A dataset of plain files answers `needs_object_mode` and says what to do instead.
 - Both are jobs with two audit lines, one at a time per dataset, because they may wait for a collection or an upload.
-- **On a full disk deleting works.** The test `on_a_full_metadata_disk_a_snapshot_can_be_deleted` (ignored, needs root to mount a small file system) fills the metadata disk under
-  snapshots until NFS refuses to delete files, kills the server, starts it, and deletes snapshots by command until files can be made again.
+- **On a nearly full disk deleting works.** The test `on_a_full_metadata_disk_a_snapshot_can_be_deleted` (ignored, needs root to mount a small file system) fills the metadata disk under
+  snapshots until NFS refuses to delete files, kills the server, starts it, and deletes snapshots by command until files can be made again. In between another file takes
+  the last byte: every deletion is then refused with nothing changed, and the dataset stays writable. The same is tested on the engine (`wp25c_space.rs`).
+- The list shows a problem only if it still stands beside the snapshots of now, and silence only after 8 hours, because an upload may take long. It says when
+  deleting brings no room back (`collects`: false with `gc_interval_secs = 0`).
 - Not in it: opening a snapshot, restoring (step C), `verify`, `space`, and how much room one snapshot would free, which needs a walk over all of its rows.

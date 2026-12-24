@@ -69,7 +69,7 @@ Added by step 1:
 |---|---|
 | Disk low (`disk-low`) | The schedule goes on. Stopping would not help: the space is held by the old snapshots, and only the turn of the schedule lets them go |
 | No room for a new one | Taking fails and is tried again. Because expiry goes by order, no old one goes in place of the missing one |
-| Metadata disk nearly full | As `WP-2.5c.md` says, with a snapshot even deleting a file or `chmod` can be refused with "no space". Deleting a snapshot is never refused for lack of space; the oldest gives room most reliably |
+| Metadata disk nearly full | As `WP-2.5c.md` says, with a snapshot even deleting a file or `chmod` can be refused with "no space". Deleting a snapshot may use the reserve, and the oldest gives room most reliably. It is refused only when others have filled the disk to the last bytes (less than an eighth of the reserve), because its checkpoint could then stop the dataset |
 | 256 snapshots | Only one that is not needed anyway makes room (R6). If there is none, taking fails until one is not needed any more or somebody deletes one |
 | Numbers that cannot fit | The schedule may keep at most 200. It needs one place more than it keeps. If that and the ones by hand exceed 256, the start and the listing warn before the limit is reached |
 

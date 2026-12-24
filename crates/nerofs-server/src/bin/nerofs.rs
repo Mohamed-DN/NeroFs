@@ -155,6 +155,18 @@ struct Options {
 
 fn parse(args: &[String]) -> Parsed {
     // First: these take no options yet, and "unknown option" would hide the reason.
+    if let [first, second, ..] = args
+        && first == "snapshot"
+        && matches!(
+            second.as_str(),
+            "restore" | "rollback" | "open" | "mount" | "show" | "copy"
+        )
+    {
+        return Parsed::NotYet(
+            "No command can open a snapshot or bring files back from it yet. To get files back, use a backup: \
+             nerofs-backup --help",
+        );
+    }
     if let Some(first) = args.first()
         && let Some((_, why)) = NOT_YET.iter().find(|(name, _)| name == first)
     {
@@ -708,7 +720,9 @@ fn unreachable(socket: &Path, e: &io::Error) -> Failure {
 fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() && c != '\n' {
+        // Also those that show nothing or turn the direction of the text around it.
+        let unseen = matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+        if (c.is_control() && c != '\n') || unseen {
             out.extend(c.escape_unicode());
         } else {
             out.push(c);
@@ -1004,6 +1018,10 @@ fn local(secs: i64, zone: &TimeZone) -> String {
     )
 }
 
+/// Unused data is not collected.
+const NOTHING_COMES_BACK: &str = "Deleting snapshots or files frees no room for files now, because gc_interval_secs = 0. After restoring a \
+    backup that is right until you have checked your files.\n";
+
 const fn by(origin: SnapshotOrigin) -> &'static str {
     match origin {
         SnapshotOrigin::Manual => "by hand",
@@ -1021,12 +1039,16 @@ fn snapshots_text(dataset: &str, list: &SnapshotList, zone: &TimeZone) -> String
         list.snapshots.len(),
         list.most
     );
+    if !list.collects {
+        out.push_str(NOTHING_COMES_BACK);
+    }
     match &list.schedule {
         None => out.push_str("None is taken by schedule.\n"),
         Some(plan) => plan_text(&mut out, plan, zone),
     }
-    // The problem says it already.
-    if !list.schedule.as_ref().is_some_and(|s| s.problem.is_some()) {
+    // With a full list the problem says it already.
+    let told = list.schedule.as_ref().is_some_and(|s| s.problem.is_some());
+    if !told || u64::try_from(list.snapshots.len()).is_ok_and(|n| n < list.most) {
         out.push_str(&nearly_full(dataset, list));
     }
     if list.snapshots.is_empty() {
@@ -1039,7 +1061,10 @@ fn snapshots_text(dataset: &str, list: &SnapshotList, zone: &TimeZone) -> String
         .max()
         .unwrap_or(0);
     // Writing to a String cannot fail.
-    let _ = writeln!(out, "\n{:<18}{:<18}Name", "Taken", "How");
+    out.push_str(
+        "\nTimes are those of this machine; the ones in names that begin with auto- are UTC.\n",
+    );
+    let _ = writeln!(out, "{:<18}{:<18}Name", "Taken", "How");
     for s in &list.snapshots {
         let note = match s.held_until {
             Some(until) => format!("  has a hold until {}", local(until, zone)),
@@ -1463,7 +1488,7 @@ async fn delete_snapshot(
             let mut scheduled = list.snapshots.iter().rev();
             let newest = scheduled.find(|s| s.taken_by == SnapshotOrigin::Schedule);
             let again = list.schedule.is_some() && newest.is_some_and(|s| s.id == found.id);
-            ask_for_name(dataset, found, again, &zone)?
+            ask_for_name(dataset, found, again, list.collects, &zone)?
         }
     };
     if typed != name {
@@ -1480,10 +1505,13 @@ async fn delete_snapshot(
     };
     let job = client.call(Method::DELETE, &path, Some(&body)).await?;
     let job = finished(client, dataset, job, invocation).await?;
-    let text = format!(
-        "Snapshot {name} of dataset {dataset} is deleted.\n\
-         The space that only it held comes back later, when the server collects unused data; never while gc_interval_secs = 0.\n"
-    );
+    let mut text = format!("Snapshot {name} of dataset {dataset} is deleted.\n");
+    text.push_str(if list.collects {
+        "The room that only it held comes back by itself: for files usually in an hour or two, on the disk of metadata_dir in \
+         some minutes. Wait for that before you delete more.\n"
+    } else {
+        NOTHING_COMES_BACK
+    });
     Ok(Output::new(job.all, text, false))
 }
 
@@ -1493,6 +1521,7 @@ fn ask_for_name(
     dataset: &str,
     s: &Snapshot,
     again: bool,
+    collects: bool,
     zone: &TimeZone,
 ) -> Result<String, Failure> {
     if !io::stdin().is_terminal() {
@@ -1512,9 +1541,10 @@ fn ask_for_name(
         by(s.taken_by)
     );
     if again {
-        text.push_str(
-            "It is the newest one of the schedule, which may take another within a minute.\n",
-        );
+        text.push_str("It is the newest one of the schedule, which will soon take another.\n");
+    }
+    if !collects {
+        text.push_str(NOTHING_COMES_BACK);
     }
     eprint!("{}Type its name to delete it: ", clean(&text));
     let _ = io::stderr().flush();
@@ -1730,7 +1760,13 @@ mod tests {
 
     #[test]
     fn what_cannot_work_yet_says_why() {
-        for line in ["erase main", "scrub", "gc main"] {
+        for line in [
+            "snapshot restore main x --yes",
+            "snapshot open main x",
+            "erase main",
+            "scrub",
+            "gc main",
+        ] {
             assert!(matches!(args(line), Parsed::NotYet(_)), "{line}");
         }
     }
@@ -1799,7 +1835,7 @@ mod tests {
             s
         };
         let mut list: SnapshotList = serde_json::from_value(json!({
-            "most": 256,
+            "most": 256, "collects": true,
             "schedule": {
                 "hourly": 24, "daily": 30, "weekly": 0, "monthly": 0, "expires": false,
                 "next_not_before": 1_766_581_200, "last_success": null,
@@ -1828,6 +1864,17 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l == line), "{line}\n{text}");
         }
+        assert!(!text.contains("frees no room"), "{text}");
+        list.collects = false;
+        // The problem is not that of a full list.
+        list.most = 19;
+        let text = snapshots_text("main", &list, &zone);
+        assert!(
+            text.contains("Warning: dataset main has 3")
+                && text.contains("frees no room for files"),
+            "{text}"
+        );
+        (list.most, list.collects) = (256, true);
         list.schedule = None;
         assert!(!snapshots_text("main", &list, &zone).contains("Warning"));
         list.most = 19;
@@ -1867,5 +1914,6 @@ mod tests {
             clean("a\u{1b}[31m\r\u{9b}b\nc"),
             "a\\u{1b}[31m\\u{d}\\u{9b}b\nc"
         );
+        assert_eq!(clean("a\u{202e}b\u{200b}è"), "a\\u{202e}b\\u{200b}è");
     }
 }

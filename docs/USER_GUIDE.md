@@ -464,8 +464,8 @@ The authoritative list is in [`PROTOCOL_COMPATIBILITY.md`](PROTOCOL_COMPATIBILIT
   attributes are not reachable over NFSv3.
 - **With snapshots:** while one exists and the metadata disk
   is nearly full, any change can fail with "no space left on device", even deleting a file, because the
-  snapshot keeps what the change replaces. Deleting a snapshot works then too and makes room, the oldest most reliably:
-  `sudo nerofs snapshot list DATASET`.
+  snapshot keeps what the change replaces. Deleting a snapshot still works then and makes room, the oldest most reliably
+  ([how](OPERATIONS.md#57-the-command-nerofs)).
 - **Secure erase is for developers so far.** An encrypted dataset in object mode can make a directory unreadable for
   good, in every snapshot and backup too, but only through the library. Whoever offers it must know that it does not
   reach copies outside that directory. A recycle bin, such as `.nerosmb-deleted` of the SMB bridge, must lie inside the
@@ -714,7 +714,7 @@ A write fails with `No space left on device` when the data would not fit in `loc
 host file systems of `data_dir`, `journal_dir` and `metadata_dir`, where the server keeps up to 64 MiB
 free. Everything that was accepted stays safe, and the server can be stopped and started as usual.
 
-- Removing files always works. Cutting a file short may be refused when the dataset is full, because the
+- Removing files works, except with snapshots on a nearly full metadata disk (section 10). Cutting a file short may be refused when the dataset is full, because the
   rest of the last chunk is stored again. Remove a file instead.
 - Overwriting needs room for the new data. Changes scattered over a large file use up to one chunk each
   until garbage collection has removed the old ones.

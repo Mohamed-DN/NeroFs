@@ -294,6 +294,58 @@ fn a_deleted_snapshot_hands_its_copies_on_without_room() {
     healthy(&v, "both deleted");
 }
 
+/// Others have filled the file system to the last byte. Nothing about snapshots may then stop the dataset:
+/// taking and deleting are refused before anything is noted, and a cleanup that had begun waits.
+#[test]
+fn without_a_free_byte_snapshots_wait_and_the_dataset_goes_on() {
+    let Some(base) = small_dir() else { return };
+    let disk = Disk::new(&base);
+    let (v, files) = disk.filled(50);
+    let ids: Vec<_> = (0..4)
+        .map(|n| {
+            let id = v.create_snapshot(&format!("s{n}")).unwrap().snapshot_id;
+            for i in 0..files / 20 {
+                Change::Chmod(0o640 + n).make(&v, i).unwrap();
+            }
+            id
+        })
+        .collect();
+    // One is deleted, and its cleanup has not ended.
+    let reader = v.inner.engine.read().unwrap();
+    v.delete_snapshot(ids[0]).unwrap();
+    let other = disk.tmp.path().join("other");
+    let mut file = std::fs::File::create(&other).unwrap();
+    let block = [1; 4096];
+    while std::io::Write::write_all(&mut file, &block).is_ok() {}
+    assert_eq!(
+        v.inner.engine.host_room().unwrap().unwrap().avail_bytes,
+        0,
+        "the disk is not full"
+    );
+    drop(reader);
+    for _ in 0..3 {
+        for id in &ids[1..] {
+            let refused = v.delete_snapshot(*id).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::NoSpace, "{refused}");
+        }
+        let refused = v.create_snapshot("more").unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::NoSpace, "{refused}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(v.failures().is_empty(), "{:?}", v.failures());
+    }
+    let live = |v: &SmallVfs| v.live_snapshot_count();
+    assert_eq!(live(&v), 3);
+
+    drop(file);
+    std::fs::remove_file(other).unwrap();
+    for id in &ids[1..] {
+        v.delete_snapshot(*id).unwrap();
+    }
+    v.finish_snapshot_cleanup().unwrap();
+    assert!(v.list_snapshots().unwrap().is_empty());
+    healthy(&v, "after room was made");
+}
+
 /// While something reads, the pages that a cleanup frees cannot be used again. On a nearly full file
 /// system it then waits for the reader and does not use up the last room.
 #[test]

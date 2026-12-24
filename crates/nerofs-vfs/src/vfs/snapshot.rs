@@ -34,7 +34,7 @@ use nerofs_metadata::snapshot_root::{
     ComputedRoot, SnapshotRootInput, compute_snapshot_root, root_of_domains,
 };
 
-use super::admit::METADATA_PAGES;
+use super::admit::{METADATA_PAGES, exhausted};
 use super::ext::resolve_xattr_target;
 use super::ops::{check_data_file, corrupt, stale};
 use super::overlay::{
@@ -146,7 +146,8 @@ pub(super) fn require_no_hold<R: ReadTxn>(r: &R, crypto: Option<&DatasetCrypto>)
     Ok(())
 }
 
-/// As [`step_limit`], for work that others may read beside; `None` if it has to wait for them.
+/// As [`step_limit`], for work that others may read beside; `None` if it has to wait for them, or for room because
+/// others have used up the reserve: a step that fails for lack of it stops the dataset.
 ///
 /// Pages that a step frees are used again only when nobody reads an older state. Until then every
 /// step takes room, whatever it removes, so with little of it the steps end at half of the reserve.
@@ -154,8 +155,7 @@ pub(super) fn step_limit_beside_readers<E: MetadataEngine>(
     engine: &E,
 ) -> Result<Option<(StepLimit, Commit)>> {
     if let Some(h) = engine.host_room()?
-        && h.avail_bytes < h.reserve_bytes() / 2
-        && engine.has_older_readers()
+        && (exhausted(h) || (h.avail_bytes < h.reserve_bytes() / 2 && engine.has_older_readers()))
     {
         return Ok(None);
     }
@@ -215,7 +215,7 @@ where
         // Tried again with the next batch or tick.
         if !std::mem::replace(&mut st.cleanup_waits_for_readers, true) {
             tracing::warn!(
-                "little room for metadata: the cleanup of deleted snapshots waits until older reads end"
+                "little room for metadata: the cleanup of deleted snapshots waits until older reads end or there is more"
             );
         }
         return Ok(false);
@@ -480,6 +480,7 @@ where
     ) -> Result<SnapshotRecord> {
         self.require_snapshots()?;
         let lock = self.begin_long()?;
+        self.require_checkpoint_room()?;
         // The create record must be the first one after a checkpoint, so that replay applies it to
         // exactly this state (§3).
         self.sync()?;
@@ -563,7 +564,8 @@ where
     ///
     /// # Errors
     ///
-    /// `ReadOnly`; `NotFound`, `Stale` (already deleted); `NotPermitted` while it has a hold.
+    /// `ReadOnly`; `NotFound`, `Stale` (already deleted); `NotPermitted` while it has a hold; `NoSpace` if a file
+    /// system is full to the last bytes, reserve included. After an error of another kind it may be deleted.
     pub fn delete_snapshot(&self, id: u64) -> Result<()> {
         self.delete_snapshot_if(id, |_| Ok(true)).map(|_| ())
     }
@@ -588,6 +590,7 @@ where
         if !still(&stored)? {
             return Ok(false);
         }
+        self.require_checkpoint_room()?;
         self.log(
             &lock,
             Record::SnapshotDelete(SnapshotRecord {

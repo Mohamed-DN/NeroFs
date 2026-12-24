@@ -25,10 +25,17 @@ use nerofs_api::{Job, JobState, Status};
 use nerofs_core::config::Config;
 use nerofs_core::id::{DatasetId, InodeId};
 use nerofs_core::principal::Principal;
+use nerofs_core::time::Timestamp;
 use nerofs_core::{ErrorKind, Result};
+use nerofs_metadata::schema::SemanticProfile;
 use nerofs_metadata::schema::{QuotaLimits, QuotaSubject, QuotaUsage};
-use nerofs_server::{AdminChannel, AdminDataset, NfsStack, SnapshotsNow};
-use nerofs_vfs::vfs::{QuotaMismatch, QuotaStatus, SnapshotRecord};
+use nerofs_metadata::snapshot::HoldMode;
+use nerofs_server::{
+    AdminChannel, AdminDataset, NfsStack, ScheduleNow, SnapshotSample, SnapshotsNow,
+};
+use nerofs_vfs::vfs::{
+    QuotaMismatch, QuotaStatus, SnapshotOrigin, SnapshotRecord, SnapshotSchedule, SnapshotState,
+};
 use nerofs_vfs::{FailureCause, StatFs};
 use serde_json::{Value, json};
 
@@ -655,7 +662,40 @@ impl AdminDataset for SlowDataset {
         }])
     }
     fn snapshots(&self) -> Result<SnapshotsNow> {
-        Ok(SnapshotsNow::default())
+        // Quiet for two hours beside a long upload, which is no problem.
+        let sample = SnapshotSample {
+            quiet: Duration::from_secs(7200),
+            silent: Duration::from_secs(7200),
+            ..SnapshotSample::default()
+        };
+        let keeps = SnapshotSchedule {
+            hourly: 24,
+            daily: 0,
+            weekly: 0,
+            monthly: 0,
+        };
+        Ok(SnapshotsNow {
+            records: vec![SnapshotRecord {
+                snapshot_id: 9,
+                name: "x".to_owned(),
+                created: Timestamp::new(1_766_577_840, 0).unwrap(),
+                origin: SnapshotOrigin::Manual,
+                keep_until: None,
+                alloc_next: 1,
+                state: SnapshotState::Live,
+                hold_mode: HoldMode::None,
+                hold_until: None,
+                profile: SemanticProfile::Posix,
+                sealed: None,
+            }],
+            schedule: Some(ScheduleNow {
+                keeps,
+                next: None,
+                not_needed: Vec::new(),
+                sample,
+            }),
+            collects: true,
+        })
     }
     fn create_snapshot(&self, _: &str) -> Result<SnapshotRecord> {
         // The channel must turn this into an answer.
@@ -792,6 +832,8 @@ fn work_goes_on_without_its_caller_and_one_at_a_time() {
         ("PUT", "quota-accounting", ON),
         ("POST", "quota-check", ""),
         ("PATCH", "quotas/user-5", "{\"files_limit\": 1}"),
+        ("POST", "snapshots", "{\"name\":\"y\"}"),
+        ("DELETE", "snapshots/9", "{\"confirm\":\"slow@x\"}"),
     ] {
         let (status, e) = channel.call(method, &format!("/v1/datasets/slow/{path}"), body);
         assert_eq!(
@@ -839,7 +881,21 @@ fn work_goes_on_without_its_caller_and_one_at_a_time() {
             "{\"files_limit\": 1}",
         );
         assert_eq!((status, &e["error"]["code"]), (500, &json!("failed")));
+        // Nobody knows how far it came.
+        for (method, path, body) in [
+            ("POST", "", "{\"name\":\"y\"}"),
+            ("DELETE", "/9", "{\"confirm\":\"slow@x\"}"),
+        ] {
+            let path = format!("/v1/datasets/slow/snapshots{path}");
+            let (status, job) = channel.call(method, &path, body);
+            assert_eq!(status, 202, "{job}");
+            let ended = channel.finished("slow", job["id"].as_str().unwrap());
+            assert_eq!(ended.state, JobState::Failed);
+            assert_eq!(ended.error.unwrap().code, "outcome_unknown");
+        }
     }
+    let out = nerofs(&channel.socket, "snapshot list slow");
+    assert_eq!(out.status.code(), Some(0));
     assert!(channel.stop(Duration::from_secs(5)));
 }
 

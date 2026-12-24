@@ -376,9 +376,15 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
     }
 }
 
+fn journal(w: &Words) -> &str {
+    w.t("il diario delle modifiche", "the journal of changes")
+}
+
 /// Why room does not come back when files are deleted, if snapshots hold them.
 fn held(w: &Words, d: &Dataset) -> String {
-    if d.snapshots == 0 {
+    // They hold files and names, nothing of the journal.
+    let low = low(w, d);
+    if d.snapshots == 0 || (!low.is_empty() && low.iter().all(|l| l.1 == journal(w))) {
         return String::new();
     }
     format!(
@@ -389,8 +395,8 @@ fn held(w: &Words, d: &Dataset) -> String {
         ),
         d.snapshots,
         w.t(
-            "Con questo comando li vedi, e cancellando i più vecchi lo spazio torna prima:",
-            "This command shows them, and deleting the oldest makes room sooner:"
+            "Cancellando i più vecchi lo spazio torna, di solito in un'ora o due, ma le versioni di prima che solo loro tengono sono perse per sempre. Per vederli:",
+            "Deleting the oldest makes room, usually in an hour or two, but the earlier versions that only they hold are lost for good. To see them:"
         ),
         d.name
     )
@@ -400,11 +406,7 @@ fn held(w: &Words, d: &Dataset) -> String {
 fn low<'w>(w: &'w Words, d: &Dataset) -> Vec<(bool, &'w str, Room)> {
     [
         (true, w.t("i file", "files"), d.data),
-        (
-            false,
-            w.t("il diario delle modifiche", "the journal of changes"),
-            d.journal,
-        ),
+        (false, journal(w), d.journal),
         (
             false,
             w.t("il catalogo dei nomi", "the catalogue of names"),
@@ -748,7 +750,7 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset, colours: &[u32]) -> Html {
             }
             p.rooms {
                 (w.t("NeroFS usa altri due posti:", "NeroFS uses two more places:")) " "
-                (w.t("il diario delle modifiche", "the journal of changes")) " (" (room(w, d.journal)) ") "
+                (journal(w)) " (" (room(w, d.journal)) ") "
                 (w.t("e il catalogo dei nomi", "and the catalogue of names")) " (" (room(w, d.metadata)) ")."
             }
         }

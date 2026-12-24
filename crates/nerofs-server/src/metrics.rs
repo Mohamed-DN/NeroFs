@@ -86,6 +86,8 @@ pub struct DatasetSample {
     pub recovery_truncated_bytes: u64,
     /// Usable snapshots, whoever took them.
     pub live_snapshots: usize,
+    /// Whether unused file data is collected; `None` for plain files, which need no collection.
+    pub collects: Option<bool>,
     /// The snapshot schedule; `None` without one.
     pub snapshots: Option<SnapshotSample>,
 }

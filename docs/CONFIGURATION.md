@@ -314,7 +314,7 @@ expire = true      # optional; false: take new ones, remove none
 - **A snapshot is not a backup.** It is on the same disk. A deleted file takes up space, and can be read again by an administrator, until the last
   snapshot that has it is gone.
 - With snapshots and a nearly full metadata disk, even deleting a file can be refused with "no space". **Deleting
-  a snapshot works then too**: the oldest makes room most reliably. Lower numbers make room as well, but slowly: they need a restart, an hour after it the first two go, and only if removal is allowed.
+  a snapshot still works then**, unless something else has filled that disk to the last byte: the oldest makes room most reliably. Lower numbers make room as well, but slowly: they need a restart, an hour after it the first two go, and only if removal is allowed.
 - A snapshot can be late: it waits for a collection, and up to about half an hour for an upload to the S3 store before it interrupts it. If the
   store hangs, or another dataset collects in the same store, it waits longer.
 - If it has not worked for a day, or there is no place for another snapshot, the alert `snapshots-stopped` says so ("Health and metrics" above).

@@ -2150,7 +2150,11 @@ fn the_nerofs_command_manages_an_encrypted_dataset() {
 
 /// One request to the admin socket, without the help of `nerofs`: status code and body.
 fn ask_admin(lab: &Lab, method: &str, path: &str, body: &str) -> (u16, String) {
-    let mut s = std::os::unix::net::UnixStream::connect(lab.path("admin.sock")).unwrap();
+    ask_socket(&lab.path("admin.sock"), method, path, body)
+}
+
+fn ask_socket(socket: &Path, method: &str, path: &str, body: &str) -> (u16, String) {
+    let mut s = std::os::unix::net::UnixStream::connect(socket).unwrap();
     let length = body.len();
     write!(
         s,
@@ -2173,8 +2177,10 @@ fn snapshots_are_listed_taken_and_deleted_by_command() {
     let config = lab.config(
         "",
         &[OBJECT, SEALED, schedule].concat(),
-        &[DISK, ADMIN].concat(),
+        &[DISK, ADMIN, "view_socket = \"@/view/view.sock\"\n"].concat(),
     );
+    std::fs::create_dir(lab.path("view")).unwrap();
+    std::fs::set_permissions(lab.path("view"), PermissionsExt::from_mode(0o700)).unwrap();
     let run = |line: &str, code: i32, needle: &str| {
         let (got, text) = lab.nerofs(line);
         assert!(
@@ -2290,9 +2296,21 @@ fn snapshots_are_listed_taken_and_deleted_by_command() {
         "is deleted",
     );
     let out = s.output();
-    for needle in ["admin_started", "snapshot_delete", "before-update"] {
-        assert!(out.contains(needle), "{needle}: {out}");
+    for event in ["admin_started", "admin_done"] {
+        let noted = |l: &str| {
+            l.contains(event) && l.contains("snapshot_delete") && l.contains("before-update")
+        };
+        assert!(out.lines().any(noted), "{event}: {out}");
     }
+    // The page may look, and nothing else.
+    let list = "/v1/datasets/tank/snapshots";
+    let (status, text) = ask_socket(&lab.path("view/view.sock"), "GET", list, "");
+    assert!(status == 200 && text.contains(&"x".repeat(64)), "{text}");
+    let new = r#"{"name":"y"}"#;
+    assert_eq!(
+        ask_socket(&lab.path("view/view.sock"), "POST", list, new).0,
+        403
+    );
     s.kill();
 
     // Without the schedule, which would take another one at once.
@@ -2377,7 +2395,10 @@ fn on_a_full_metadata_disk_a_snapshot_can_be_deleted() {
         if code == Some(0) {
             taken.push(name);
         } else {
-            assert!(full && text.contains("space"), "{text}");
+            assert!(
+                full && text.contains("no room for a new snapshot"),
+                "{text}"
+            );
         }
         for name in files.drain(..) {
             let dir = c.parent(&name).0;
@@ -2407,6 +2428,23 @@ fn on_a_full_metadata_disk_a_snapshot_can_be_deleted() {
     let mut c = s.client();
     let (code, text) = lab.nerofs("snapshot list tank");
     assert!(code == Some(0) && text.contains("s0"), "{text}");
+    // Another program takes the reserve too. Then nothing is deleted, and the dataset is not stopped.
+    let mut other = std::fs::File::create(disk.0.join("other")).unwrap();
+    while other.write_all(&[1; 4096]).is_ok() {}
+    drop(other);
+    for name in &taken {
+        let (code, text) = lab.nerofs(&format!("snapshot delete tank {name} --confirm {name}"));
+        assert!(
+            code == Some(1) && text.contains("nothing was changed"),
+            "{text}"
+        );
+    }
+    let (_, text) = lab.nerofs("status");
+    assert!(
+        text.contains("works") && !text.contains("READ-ONLY"),
+        "{text}"
+    );
+    std::fs::remove_file(disk.0.join("other")).unwrap();
     for (n, name) in taken.iter().enumerate() {
         let (code, text) = lab.nerofs(&format!("snapshot delete tank {name} --confirm {name}"));
         assert!(code == Some(0), "{name}: {text}");
