@@ -272,6 +272,17 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "Turn on the nightly backup: guide, section 6.",
             ),
         ),
+        "snapshots-stopped" => texts(
+            ("Gli snapshot si sono fermati", "Snapshots have stopped"),
+            (
+                "Le versioni di prima dei tuoi file non vengono più salvate, o quelle vecchie non vengono tolte.",
+                "Earlier versions of your files are no longer kept, or old ones are not removed.",
+            ),
+            (
+                "Il motivo e cosa fare: sudo nerofs status",
+                "The reason and what to do: sudo nerofs status",
+            ),
+        ),
         "dataset-closed" => texts(
             ("Questi dati non si sono aperti", "This data did not open"),
             (

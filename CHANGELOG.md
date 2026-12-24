@@ -602,3 +602,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-23 — Alerts through NeroNet (`nerofs-server`, `nerofs-api`): `sudo nerofs alerts neronet on` sends the list of what needs the
   owner to the NeroNet node on the same machine, at each change and once a minute. Off until somebody turns it on. Names do not
   leave the server; the command shows which made-up id stands for which dataset.
+- 2026-12-23 — Snapshots by schedule in the server (`nerofs-server`, `nerofs-core`): `[dataset.snapshots]` for datasets in object mode. Off without
+  the table. Only snapshots of the schedule are ever removed, slowly, and none while `gc_interval_secs = 0`. No command lists or opens them yet.
+- 2026-12-24 — Alert `snapshots-stopped` (`nerofs-server`, `nerofs-console`): says so when snapshots by schedule have not worked for a day,
+  or when a dataset has no place for another one. `nerofs status` names the cause and what to do. The disk alerts say when snapshots hold
+  what is deleted.

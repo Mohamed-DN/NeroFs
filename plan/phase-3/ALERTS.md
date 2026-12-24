@@ -30,7 +30,7 @@ in the command; it goes to NeroNet with the others, which agreed never to ring f
 | `backup-late` | warning | Not while `new-files-refused` is open, whose advice forbids a restart. The dataset has no proven backup within the set age and 6 hours more (the check runs that long after the backup), the check itself has not run for 48 h, a time is in the future, or the note cannot be read. In the first 6 hours after the server started or the machine woke up only if the backup is older than a week: a machine that was off makes the missed one first, with its drill. A new dataset counts from its creation | A newer proven backup | Section 4 |
 | `backup-incomplete` | warning | The newest backup had to leave the dataset out | One that holds it | Section 4 |
 | `backup-unknown` | notice | There is no note: nobody has set up the check of the backups | The first check, or muted for good | Section 4 |
-| `snapshots-stopped` | warning | The last scheduled snapshot failed for 24 h, also because the list of 256 is full | One succeeds | `run_snapshot_schedule` |
+| `snapshots-stopped` | warning | The snapshot schedule had no good run for 24 h, whether it fails, waits or hangs, or began to fail 24 h ago by the wall clock and has failed for 2 h (hung for 8 h) since the start or since the machine woke up; 5 min after a start if it began a week ago; at once if the list of 256 is full and nothing makes room by itself | A good run: nothing was due, or it was taken, and removal worked. Also when the schedule is switched off | `run_snapshot_schedule`, `SnapshotSample` |
 | `store-unreachable` | warning | The S3 store or the key holder has not answered for 1 h | It answers | Encryption branch |
 | `disk-worn` | warning | The disk itself reports that it is failing | Disk replaced | Later, section 6 |
 
@@ -48,7 +48,7 @@ in the command; it goes to NeroNet with the others, which agreed never to ring f
 - **No flutter:** separate limits for beginning and ending, and an alert must be gone for 5 minutes before it is taken off the list. If it comes back in that time it
   is the same alert.
 - **Time** is counted with the monotonic clock; the wall clock is only shown. A clock that jumps must not begin or end anything, except for
-  the backup age, where a date in the future counts as late.
+  the backup age, where a date in the future counts as late, and `snapshots-stopped`, which counts the time in which the machine was off or asleep, but never without some hours of trouble since.
 - The list is kept in `/var/lib/nerofs/state/alerts.json` (0600, replaced atomically), so that a restart does not report everything again. If it is missing, damaged or not a regular file the server starts with an
   empty one and says so in the log: one message too many is better than none. If the disk is slow to give it, the alerts begin without it, and it is not overwritten before it was read. If it cannot be written, delivery goes on from memory.
 - The list holds at most one entry per code and dataset (64 datasets), so its size is bounded.

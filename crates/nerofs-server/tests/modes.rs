@@ -2140,6 +2140,86 @@ fn the_nerofs_command_manages_an_encrypted_dataset() {
     s.term();
 }
 
+/// Off without its table. With it, the first run takes one, and a restart in the same hour none.
+#[test]
+fn snapshots_are_taken_only_when_the_configuration_says_so() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let (table, counts) = (
+        "[dataset.snapshots]\n",
+        "hourly = 24\ndaily = 30\nweekly = 0\nmonthly = 0\n",
+    );
+    let object = [OBJECT, SEALED].concat();
+    let off = lab.config("", &object, DISK);
+    let on = lab.config("", &[&object, table, counts].concat(), DISK);
+    let paused = lab.config("", &[&object, NO_GC, table, counts].concat(), DISK);
+    let mut tree = Tree::new();
+    // The lines of the thread may come before the server is ready or after.
+    let said = |s: &Serving<'_>, needle: &str| {
+        let find = || {
+            let log = lock(&s.log);
+            log.iter().find(|l| l.contains(needle)).cloned()
+        };
+        wait_until(needle, || find().is_some());
+        find().unwrap()
+    };
+
+    let s = lab.start(&off);
+    small_work(&mut s.client(), &mut tree);
+    assert!(!s.output().contains("snapshot"), "{}", s.output());
+    s.term();
+
+    let s = lab.start(&on);
+    let line = said(&s, "snapshots are taken by schedule");
+    assert!(
+        line.contains("by_the_schedule=0") && line.contains("not_needed=0"),
+        "{line}"
+    );
+    let line = said(&s, "snapshot taken");
+    assert!(line.contains("name=auto-"), "{line}");
+    let mut c = s.client();
+    let late = c.create("late");
+    c.write(&late, 0, b"after the snapshot", true);
+    s.kill();
+
+    // As after a restored backup.
+    let s = lab.start(&paused);
+    let line = said(&s, "snapshots are taken by schedule");
+    assert!(line.contains("by_the_schedule=1"), "{line}");
+    said(&s, "no snapshot is removed");
+    let mut c = s.client();
+    let late = c.find("late").unwrap();
+    assert_eq!(c.read_all(&late), b"after the snapshot");
+    c.remove("late");
+    verify(&mut c, &tree);
+    s.term();
+
+    // Without the table the ones that exist stay.
+    let s = lab.start(&off);
+    assert!(!s.output().contains("snapshot"), "{}", s.output());
+    s.term();
+    let s = lab.start(&on);
+    let line = said(&s, "snapshots are taken by schedule");
+    assert!(!line.contains("by_the_schedule=0"), "{line}");
+    s.term();
+
+    let check = |config: &Path| lab.run(&["check", "--config", config.to_str().unwrap()]);
+    let (code, text) = check(&paused);
+    assert!(
+        code == Some(0) && text.contains("none is removed"),
+        "{text}"
+    );
+    let (code, text) = check(&on);
+    assert!(
+        code == Some(0) && !text.contains("none is removed"),
+        "{text}"
+    );
+    lab.refused(
+        &lab.config("", &[table, counts].concat(), ""),
+        "needs mode = \"object\"",
+    );
+}
+
 /// The metadata file is there before the id. Without an id only an empty one is that of a first start.
 #[test]
 fn a_dataset_without_an_id_starts_only_if_it_is_empty() {

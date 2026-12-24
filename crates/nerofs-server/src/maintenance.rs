@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
-//! Background work of an object-mode dataset: uploads to the S3 store and garbage collection, at the
-//! configured intervals, in one thread for each dataset. Failures are logged and retried. While a
+//! Background work of an object-mode dataset: snapshots by schedule, uploads to the S3 store and
+//! garbage collection, at the configured intervals, in one thread for each dataset. Failures are logged and retried. While a
 //! store is unreachable the retries slow down and the log has one warning per outage.
 
+use std::cell::Cell;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -16,6 +17,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_storage::object::gc::GcPolicy;
 
 use crate::datasets::ObjectVfs;
+use crate::snapshots::{Ran, Shown, Snapshots};
 
 /// Longest pause between two attempts while a task keeps failing.
 const MAX_RETRY: Duration = Duration::from_secs(600);
@@ -24,8 +26,14 @@ const SPACE_TICK: Duration = Duration::from_secs(15);
 /// Shortest time between two collections started because space is low.
 const LOW_SPACE_GC: Duration = Duration::from_secs(60);
 
+/// How often the snapshot schedule runs. It decides itself whether one is due.
+const SNAPSHOT_TICK: Duration = Duration::from_secs(60);
+/// How long a snapshot that is due waits for an upload before it interrupts it. An upload starts from the
+/// front each time, and a collection interrupts it too, so most snapshots are taken then.
+pub(crate) const SNAPSHOT_PATIENCE: Duration = Duration::from_secs(1800);
+
 /// When to do what.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(crate) struct Schedule {
     /// `None` without an S3 store.
     pub(crate) drain: Option<Duration>,
@@ -34,6 +42,8 @@ pub(crate) struct Schedule {
     pub(crate) gc_grace: Duration,
     /// Below this much available space, collect without waiting for `gc`.
     pub(crate) low_space: u64,
+    /// `None` without a `[dataset.snapshots]` table.
+    pub(crate) snapshots: Option<Snapshots>,
 }
 
 /// How an upload ended.
@@ -62,6 +72,7 @@ pub(crate) struct Maintenance {
     signal: Arc<Signal>,
     /// Makes the S3 store refuse further requests (see `StoppableRemote`).
     stopping: Arc<AtomicBool>,
+    snapshots: Option<Shown>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -81,6 +92,12 @@ impl Task {
             due: first,
             failures: 0,
         }
+    }
+
+    /// The attempt did not fail, and something is still in the way, which is in the log already.
+    fn blocked(&mut self) {
+        self.failures = 0;
+        self.due = Instant::now() + self.every;
     }
 
     fn finish(&mut self, dataset: &str, result: Result<()>) {
@@ -108,7 +125,7 @@ impl Task {
                         task = self.what,
                         error = %e,
                         retry_secs = retry.as_secs(),
-                        "found damaged data; the packs it is in are left alone, will retry"
+                        "found damaged data; what it is in is left alone, will retry"
                     );
                 } else {
                     tracing::warn!(
@@ -133,6 +150,7 @@ impl Maintenance {
         stopping: Arc<AtomicBool>,
     ) -> Result<Self> {
         let signal = Arc::new(Signal::default());
+        let snapshots = schedule.snapshots.as_ref().map(Snapshots::shown);
         let (name, theirs) = (dataset.to_owned(), Arc::clone(&signal));
         let thread = std::thread::Builder::new()
             .name("nerofs-maint".to_owned())
@@ -145,8 +163,14 @@ impl Maintenance {
         Ok(Self {
             signal,
             stopping,
+            snapshots,
             thread: Some(thread),
         })
+    }
+
+    /// What the snapshot schedule says about itself, if there is one.
+    pub(crate) fn snapshots(&self) -> Option<Shown> {
+        self.snapshots.clone()
     }
 
     /// Asks the thread to end after the request it is in.
@@ -253,7 +277,7 @@ fn collect(dataset: &str, vfs: &ObjectVfs, grace: Duration) -> Result<()> {
 
 /// Runs one attempt of a task. A panic in it is a failure like others: the thread goes on. If a lock
 /// that writers need was held, the dataset fails at the next change and says so.
-fn attempt<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn attempt<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| {
         Err(Error::new(
             ErrorKind::Io,
@@ -273,7 +297,7 @@ fn collect_early(
     since_last >= LOW_SPACE_GC && t.failures == 0 && available().is_some_and(|a| a < low_space)
 }
 
-fn run(dataset: &str, vfs: &ObjectVfs, schedule: Schedule, signal: &Signal) {
+fn run(dataset: &str, vfs: &ObjectVfs, mut schedule: Schedule, signal: &Signal) {
     let start = Instant::now();
     let mut upload = schedule
         .drain
@@ -281,6 +305,10 @@ fn run(dataset: &str, vfs: &ObjectVfs, schedule: Schedule, signal: &Signal) {
     let mut gc = schedule
         .gc
         .map(|every| Task::new("garbage collection", every, start + every));
+    let mut snapshots = schedule
+        .snapshots
+        .take()
+        .map(|s| (Task::new("snapshot schedule", SNAPSHOT_TICK, start), s));
     let mut last_gc = start;
     let mut idle_at = None;
     loop {
@@ -288,6 +316,7 @@ fn run(dataset: &str, vfs: &ObjectVfs, schedule: Schedule, signal: &Signal) {
         let wait = [
             upload.as_ref().map(|t| t.due),
             gc.as_ref().map(|t| t.due),
+            snapshots.as_ref().map(|(t, _)| t.due),
             Some(now + SPACE_TICK),
         ]
         .into_iter()
@@ -309,6 +338,14 @@ fn run(dataset: &str, vfs: &ObjectVfs, schedule: Schedule, signal: &Signal) {
             tracing::error!(dataset, "the dataset has failed; background work stops");
             return;
         }
+        if let Some((t, s)) = &mut snapshots
+            && t.due <= Instant::now()
+        {
+            match s.run(dataset, vfs) {
+                Ok(Ran::Obstacle) => t.blocked(),
+                result => t.finish(dataset, result.map(|_| ())),
+            }
+        }
         // Asked again while an upload runs: a long backlog must not keep space from being freed.
         let gc_wanted = |t: &Task, last_gc: Instant| {
             t.due <= Instant::now()
@@ -320,9 +357,25 @@ fn run(dataset: &str, vfs: &ObjectVfs, schedule: Schedule, signal: &Signal) {
             if idle_at == Some(vfs.last_lsn().get()) {
                 t.finish(dataset, Ok(()));
             } else {
-                let pause = || gc.as_ref().is_some_and(|gc| gc_wanted(gc, last_gc));
+                let interrupted = Cell::new(false);
+                let pause = || {
+                    let wanted = snapshots.as_ref().is_some_and(|(t, s)| {
+                        t.due <= Instant::now() && s.overdue(SNAPSHOT_PATIENCE)
+                    }) || gc.as_ref().is_some_and(|gc| gc_wanted(gc, last_gc));
+                    interrupted.set(wanted);
+                    wanted
+                };
                 match attempt(|| drain(dataset, vfs, signal, &pause)) {
-                    // Still due: it goes on after the collection.
+                    // A pack that could not be uploaded must not make the rest wait after an interruption.
+                    Err(e) if interrupted.get() => {
+                        let what = "S3 upload paused for other work; a part of it failed";
+                        if e.kind() == ErrorKind::Corrupt {
+                            tracing::error!(dataset, error = %e, "{what}");
+                        } else {
+                            tracing::warn!(dataset, error = %e, "{what}");
+                        }
+                    }
+                    // Still due: it goes on after the other work.
                     Ok(Drained::Paused) => {}
                     Ok(Drained::Complete(idle)) => {
                         idle_at = idle;
