@@ -2493,3 +2493,23 @@ mod harness_tests {
         assert_eq!(bytes_kind(&[255; 100]), BytesKind::Plain);
     }
 }
+
+/// Findings of the scrub that cannot be stored are found again: they must not hold up a shutdown.
+#[test]
+fn a_close_ends_although_findings_cannot_be_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout {
+        journal: dir.path().join("journal"),
+        meta: dir.path().join("meta"),
+        data: dir.path().join("data"),
+    };
+    prepare(&layout);
+    let v = open_default(&layout);
+    v.pretend_damage(10).unwrap();
+    // The room is asked for by path.
+    std::fs::rename(&layout.meta, dir.path().join("moved")).unwrap();
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(v.close().is_ok()));
+    let closed = wait.recv_timeout(std::time::Duration::from_secs(60));
+    assert_eq!(closed, Ok(true));
+}

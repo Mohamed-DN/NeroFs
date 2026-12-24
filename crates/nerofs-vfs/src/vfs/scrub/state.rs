@@ -8,6 +8,7 @@
 //! last changes in a crash costs a repeated scan, never data.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -22,12 +23,13 @@ use nerofs_metadata::engine::{MetadataEngine, ReadTxn};
 use nerofs_metadata::schema::{open_meta_value, seal_meta_value};
 use nerofs_metadata::scrub_rows::{
     FindingClass, FindingId, FindingItem, FindingRow, FindingState, MAX_FINDINGS, PREFIX_SCRUB,
-    RepairAction, RepairStateRow, ScrubKey, ScrubStateRow, ScrubTarget,
+    RepairAction, RepairStateRow, ScrubKey, ScrubStateRow, ScrubTarget, StoredCursor, WatchRow,
 };
 
+use super::super::admit::METADATA_PAGES;
 use super::super::overlay::Kv;
 use super::super::poisoned;
-use super::{ScrubMetrics, ScrubRates};
+use super::{CLOCK_IS_SET, ScrubMetrics, ScrubRates};
 use crate::crypto::DatasetCrypto;
 use crate::data::DataStore;
 
@@ -39,6 +41,30 @@ pub(super) const UNDECIDED: u8 = 2;
 pub(super) const CACHED: u8 = 4;
 /// The target keeps nothing to compare with.
 pub(super) const UNVERIFIABLE: u8 = 8;
+
+/// Findings of the target did not fit into the list, and no later pass has kept all of its own.
+const LOST: u8 = 16;
+/// The pass that runs is one that lost findings.
+const LOSING: u8 = 32;
+/// A clock that is behind the stored start for this long is right, and the start is wrong. A clock that is
+/// not right yet after a boot is set sooner.
+const CLOCK_SETTLES: Duration = Duration::from_secs(3600);
+
+/// Pause of a target after a failed step; it doubles with each one, up to [`LAST_RETRY`].
+const FIRST_RETRY: Duration = Duration::from_secs(60);
+const LAST_RETRY: Duration = Duration::from_secs(3600);
+/// Room to ask for one row, in a page that is filled in part: 44 bytes of key, 32 of value and what
+/// sealing and the engine add.
+const ROW_ROOM: u64 = 320;
+
+/// What the rows of one checkpoint may take from the file system of the metadata engine.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::vfs) struct RowRoom {
+    /// Bytes for new and changed findings.
+    pub(in crate::vfs) findings: u64,
+    /// Whether the few rows that are only written over may be stored.
+    pub(in crate::vfs) state: bool,
+}
 
 /// Token bucket with a burst of one step: a step may start once the previous ones are paid for.
 #[derive(Debug, Default)]
@@ -63,6 +89,9 @@ impl Pace {
     }
 }
 
+/// Failed steps in a row, and when the next one may be tried.
+type Failures = (u32, MonoInstant);
+
 /// Position of a check of the casefold index. Not stored: the keys hold names.
 #[derive(Debug, Clone)]
 pub(super) enum NamePosition {
@@ -85,6 +114,19 @@ pub(super) struct ScrubState {
     pub(super) targets: BTreeMap<ScrubTarget, ScrubStateRow>,
     pub(super) findings: BTreeMap<FindingId, FindingRow>,
     pub(super) repair: RepairStateRow,
+    pub(super) watch: WatchRow,
+    /// Since when the clock is behind the stored start.
+    ahead: Option<MonoInstant>,
+    /// Repair is not left to the owner: new damage has a while before it counts.
+    pub(super) auto_repair: bool,
+    /// Asked for by the owner, whatever the schedule says, and not completed yet.
+    pub(super) requested: BTreeSet<ScrubTarget>,
+    /// Targets whose findings may be among those that did not fit.
+    pub(super) lost: BTreeSet<ScrubTarget>,
+    /// Targets that lost findings in the pass that runs.
+    losing: BTreeSet<ScrubTarget>,
+    /// The disk of the local packs answered no read at all.
+    pub(super) disk_silent: bool,
     /// Bytes read by the unfinished passes, since the dataset was opened.
     pub(super) pass_bytes: BTreeMap<ScrubTarget, u64>,
     /// Findings given up earlier that a newer pass saw again: worth one more attempt.
@@ -92,11 +134,60 @@ pub(super) struct ScrubState {
     pub(super) names: Option<NamePosition>,
     pub(super) metrics: ScrubMetrics,
     pub(super) rates: ScrubRates,
+    /// Failed steps in a row, and when the next one may be tried.
+    failed: BTreeMap<ScrubTarget, Failures>,
     running: BTreeSet<ScrubTarget>,
     local_pace: Pace,
     remote_pace: Pace,
     /// Rows to write or delete with the next checkpoint.
     changed: BTreeSet<ScrubKey>,
+    /// Findings waited for room at the last checkpoint.
+    pub(super) short_of_room: bool,
+    /// New findings to log once the lock is free; without a class, the first that did not fit.
+    news: Vec<(FindingId, Option<FindingClass>)>,
+}
+
+/// A finding for the log: ids and addresses only, no name.
+struct Part(FindingId);
+
+impl fmt::Display for Part {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let place = match self.0.target {
+            ScrubTarget::LocalPacks => "data",
+            ScrubTarget::RemoteShallow | ScrubTarget::RemoteDeep => "S3",
+            ScrubTarget::Manifests => "file lists",
+            ScrubTarget::Journal => "journal",
+            ScrubTarget::Metadata => "metadata",
+            ScrubTarget::NameIndex => "name index",
+        };
+        write!(f, "{place}: ")?;
+        match self.0.item {
+            FindingItem::Pack(pack) => write!(f, "pack {pack}"),
+            FindingItem::Chunk(pack, address) => write!(f, "chunk {address} in pack {pack}"),
+            FindingItem::Manifest(ino) => write!(f, "file {}", ino.get()),
+            FindingItem::SnapshotManifest(snapshot, ino) => {
+                write!(f, "file {} in snapshot {snapshot}", ino.get())
+            }
+            FindingItem::CatalogRow(pack) => write!(f, "S3 record of pack {pack}"),
+            FindingItem::Segment(lsn) => write!(f, "segment from LSN {}", lsn.get()),
+            FindingItem::Block(offset) => write!(f, "block at byte {offset}"),
+            FindingItem::MetadataFile => f.write_str("the file as a whole"),
+            FindingItem::NameIndex => f.write_str("a name"),
+        }
+    }
+}
+
+fn log_news(news: Vec<(FindingId, Option<FindingClass>)>) {
+    for (id, class) in news {
+        let part = Part(id);
+        match class {
+            Some(class) => tracing::warn!(%part, ?class, "scrub finding"),
+            None => tracing::error!(
+                %part,
+                "scrub finding: more is damaged than the list holds; from here on it is only counted"
+            ),
+        }
+    }
 }
 
 const fn is_remote(target: ScrubTarget) -> bool {
@@ -119,6 +210,57 @@ impl ScrubState {
         } else {
             self.local_pace.wait(now)
         }
+    }
+
+    /// How long a target whose last step failed is left alone, so that the others get their turn.
+    pub(super) fn failure_wait(&self, target: ScrubTarget, now: MonoInstant) -> Option<Duration> {
+        let (_, until) = self.failed.get(&target)?;
+        let wait = until.saturating_duration_since(now);
+        (!wait.is_zero()).then_some(wait)
+    }
+
+    pub(super) fn note_step(&mut self, target: ScrubTarget, now: MonoInstant, good: bool) {
+        if good {
+            self.failed.remove(&target);
+            return;
+        }
+        let (times, until) = self.failed.entry(target).or_insert((0, now));
+        let wait = FIRST_RETRY
+            .saturating_mul(1 << (*times).min(6))
+            .min(LAST_RETRY);
+        *until = now.checked_add(wait).unwrap_or(now);
+        *times = times.saturating_add(1);
+    }
+
+    /// Takes a [`Self::note_step`] back: the step did nothing.
+    pub(super) fn unnote_step(&mut self, target: ScrubTarget, before: Option<Failures>) {
+        match before {
+            Some(before) => self.failed.insert(target, before),
+            None => self.failed.remove(&target),
+        };
+    }
+
+    pub(super) fn failures(&self, target: ScrubTarget) -> Option<Failures> {
+        self.failed.get(&target).copied()
+    }
+
+    /// A start in the future comes from a clock that was ahead: nothing would be late until then.
+    pub(super) fn correct_start(&mut self, now: Timestamp, mono: MonoInstant) {
+        let ahead = self.watch.enabled_since.is_some_and(|t| t > now);
+        if !ahead || now.secs() < CLOCK_IS_SET {
+            self.ahead = None;
+            return;
+        }
+        let since = *self.ahead.get_or_insert(mono);
+        if mono.saturating_duration_since(since) >= CLOCK_SETTLES {
+            self.watch.enabled_since = Some(now);
+            self.touch(ScrubKey::Watch);
+        }
+    }
+
+    /// The owner does not want to wait.
+    pub(super) fn retry_now(&mut self) {
+        self.failed.clear();
     }
 
     pub(super) fn charge(&mut self, target: ScrubTarget, now: MonoInstant, bytes: u64) {
@@ -157,6 +299,11 @@ impl ScrubState {
             new
         } else if self.findings.len() >= MAX_FINDINGS {
             self.repair.overflow = self.repair.overflow.saturating_add(1);
+            self.lost.insert(id.target);
+            self.target(id.target).flags |= LOST | LOSING;
+            if self.losing.insert(id.target) {
+                self.news.push((id, None));
+            }
             self.touch(ScrubKey::Repair);
             return true;
         } else {
@@ -175,6 +322,7 @@ impl ScrubState {
         };
         self.touch(ScrubKey::Finding(id));
         if new {
+            self.news.push((id, Some(class)));
             let m = &mut self.metrics;
             match class {
                 FindingClass::Unstable => m.unstable = m.unstable.saturating_add(1),
@@ -194,8 +342,37 @@ impl ScrubState {
         }
     }
 
-    /// Drops what the pass that just ended did not see any more.
+    /// A new pass of `target` begins.
+    pub(super) fn begin(&mut self, target: ScrubTarget, at: StoredCursor, now: Timestamp) {
+        self.pass_bytes.remove(&target);
+        self.losing.remove(&target);
+        // This pass has seen nothing yet. After a clock that was ahead some rows say otherwise, and they
+        // would stay for as long as it was ahead.
+        let before = now.as_unix_nanos().saturating_sub(1);
+        let before = Timestamp::from_unix_nanos(i64::try_from(before).unwrap_or(0));
+        for (&id, row) in &mut self.findings {
+            if id.target == target && row.last_seen >= now {
+                row.last_seen = before;
+                self.changed.insert(ScrubKey::Finding(id));
+            }
+        }
+        let row = self.target(target);
+        row.cursor = Some(at);
+        row.started = Some(now);
+        row.flags &= LOST;
+        row.repairs = 0;
+    }
+
+    /// Drops what the pass that just ended did not see any more. Once every target that lost findings had
+    /// a pass that kept all of its own, none is missing.
     pub(super) fn prune(&mut self, target: ScrubTarget, pass_start: Timestamp) {
+        if !self.losing.contains(&target) && self.lost.remove(&target) {
+            self.target(target).flags &= !(LOST | LOSING);
+            if self.lost.is_empty() && self.repair.overflow > 0 {
+                self.repair.overflow = 0;
+                self.touch(ScrubKey::Repair);
+            }
+        }
         let gone: Vec<FindingId> = self
             .findings
             .iter()
@@ -225,6 +402,8 @@ impl ScrubState {
             row.action = action;
             row.last_seen = now;
             self.metrics.repaired = self.metrics.repaired.saturating_add(1);
+            self.watch.last_repaired = Some(now);
+            self.touch(ScrubKey::Watch);
         }
         self.touch(ScrubKey::Finding(id));
     }
@@ -236,11 +415,48 @@ impl ScrubState {
             .fold(0, |n, t| n.saturating_add(t.repairs))
     }
 
+    /// The changed rows that fit into `room`, and how many of them are findings.
+    fn fitting(&self, room: RowRoom) -> (Vec<ScrubKey>, usize) {
+        let mut keys = Vec::new();
+        let mut left = room.findings;
+        let mut last = None;
+        let mut incomplete = BTreeSet::new();
+        for &key in &self.changed {
+            let ScrubKey::Finding(id) = key else {
+                continue;
+            };
+            // Rows next to each other share their pages; a row alone changes a page for itself.
+            let alone = last.is_none_or(|last| {
+                let between = (Bound::Excluded(last), Bound::Excluded(id));
+                self.findings.range(between).next().is_some()
+            });
+            let cost = ROW_ROOM + if alone { METADATA_PAGES } else { 0 };
+            last = Some(id);
+            if let Some(rest) = left.checked_sub(cost) {
+                left = rest;
+                keys.push(key);
+            } else {
+                left = 0;
+                incomplete.insert(id.target);
+            }
+        }
+        let findings = keys.len();
+        if room.state {
+            keys.extend(self.changed.iter().filter(|key| match key {
+                ScrubKey::State(target) => !incomplete.contains(target),
+                ScrubKey::Finding(_) => false,
+                ScrubKey::Repair | ScrubKey::Watch => true,
+            }));
+        }
+        (keys, findings)
+    }
+
     fn encode(&self, key: ScrubKey) -> Option<Vec<u8>> {
         match key {
             ScrubKey::State(t) => self.targets.get(&t).map(ScrubStateRow::encode),
             ScrubKey::Finding(id) => self.findings.get(&id).map(FindingRow::encode),
             ScrubKey::Repair => Some(self.repair.encode()),
+            ScrubKey::Watch => Some(self.watch.encode()),
         }
     }
 
@@ -257,6 +473,7 @@ impl ScrubState {
                 self.repair.paused = true;
                 self.repair = RepairStateRow::decode(&plain?)?;
             }
+            ScrubKey::Watch => self.watch = WatchRow::decode(&plain?)?,
         }
         Ok(())
     }
@@ -269,6 +486,10 @@ pub(in crate::vfs) struct ScrubRuntime<D: JournalDir> {
     journal: Mutex<Option<JournalPass<D>>>,
     /// Whether the next checkpoint has rows to write.
     dirty: AtomicBool,
+    /// The metadata lost its newest commit, and no checkpoint has stored the replay of the journal yet.
+    replaying: AtomicBool,
+    /// The last record that the journal held at the open.
+    replay_end: Lsn,
 }
 
 /// Marks a target as being scrubbed until it is dropped.
@@ -293,6 +514,7 @@ impl<D: JournalDir> ScrubRuntime<D> {
         data: &S,
         crypto: Option<&DatasetCrypto>,
         recovery: &RecoveryReport,
+        journal_end: Lsn,
         clock: &dyn Clock,
     ) -> Result<Self> {
         let mut st = ScrubState::default();
@@ -316,6 +538,46 @@ impl<D: JournalDir> ScrubRuntime<D> {
                 if let Err(e) = st.load_row(&k, plain) {
                     tracing::warn!(error = %e, "a row of scrub state is not readable; ignoring it");
                 }
+            }
+        }
+        let marked = |st: &ScrubState, mark: u8| -> BTreeSet<ScrubTarget> {
+            let rows = st.targets.iter().filter(|(_, row)| row.flags & mark != 0);
+            rows.map(|(&target, _)| target).collect()
+        };
+        if st.repair.overflow > 0 {
+            st.lost = marked(&st, LOST);
+            st.losing = marked(&st, LOSING);
+            if st.lost.is_empty() {
+                // The mark had no room, so nobody knows whose they were.
+                let open = st.findings.iter();
+                let open = open.filter(|(_, row)| row.state != FindingState::Repaired);
+                let mut owners: BTreeSet<_> = open.map(|(id, _)| id.target).collect();
+                if owners.is_empty() {
+                    // Only what is checked by itself in every dataset, or it would never end.
+                    owners.extend([
+                        ScrubTarget::LocalPacks,
+                        ScrubTarget::Journal,
+                        ScrubTarget::Metadata,
+                    ]);
+                    if data.scrub_data().is_some() {
+                        owners.insert(ScrubTarget::Manifests);
+                    }
+                }
+                // Marked now, or each restart would begin again with all of them.
+                for &target in &owners {
+                    let row = st.target(target);
+                    row.flags |= LOST;
+                    if row.cursor.is_some() {
+                        // The pass that goes on may be the one that lost them.
+                        row.flags |= LOSING;
+                        st.losing.insert(target);
+                    }
+                }
+                st.lost = owners;
+            }
+        } else {
+            for target in marked(&st, LOST | LOSING) {
+                st.target(target).flags &= !(LOST | LOSING);
             }
         }
         let now = clock.now();
@@ -356,12 +618,40 @@ impl<D: JournalDir> ScrubRuntime<D> {
                 now,
             );
         }
+        log_news(std::mem::take(&mut st.news));
         let dirty = AtomicBool::new(!st.changed.is_empty());
+        let mut classes = st.findings.values();
+        let replaying = classes.any(|row| {
+            row.class == FindingClass::RolledBack && row.state != FindingState::Repaired
+        });
         Ok(Self {
             state: Mutex::new(st),
             journal: Mutex::new(None),
             dirty,
+            replaying: AtomicBool::new(replaying),
+            replay_end: journal_end,
         })
+    }
+
+    /// A checkpoint has stored everything up to `applied`. If that is all that the journal brought back, a
+    /// lost commit is repaired.
+    pub(in crate::vfs) fn stored(&self, applied: Lsn, clock: &dyn Clock) {
+        if applied < self.replay_end || !self.replaying.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let now = clock.now();
+        let done = self.with(|st| {
+            let lost = st.findings.iter().filter(|(_, row)| {
+                row.class == FindingClass::RolledBack && row.state != FindingState::Repaired
+            });
+            let ids: Vec<FindingId> = lost.map(|(&id, _)| id).collect();
+            for id in ids {
+                st.settle(id, FindingState::Repaired, RepairAction::Replayed, now);
+            }
+        });
+        if let Err(e) = done {
+            tracing::warn!(error = %e, "scrub state was not updated");
+        }
     }
 
     /// Runs `f` on the state. Nothing in it may block or do I/O: this is a leaf lock.
@@ -371,6 +661,9 @@ impl<D: JournalDir> ScrubRuntime<D> {
         if !st.changed.is_empty() {
             self.dirty.store(true, Ordering::SeqCst);
         }
+        let news = std::mem::take(&mut st.news);
+        drop(st);
+        log_news(news);
         Ok(out)
     }
 
@@ -401,13 +694,26 @@ impl<D: JournalDir> ScrubRuntime<D> {
         self.dirty.load(Ordering::SeqCst)
     }
 
-    /// The rows changed since the last call, for the checkpoint transaction. If one cannot be
-    /// sealed they are kept for later: scrub state is never a reason to fail a checkpoint.
-    pub(in crate::vfs) fn take_rows(&self, crypto: Option<&DatasetCrypto>) -> Vec<Kv> {
+    /// What the rows that wait for a checkpoint may take from the metadata engine.
+    pub(in crate::vfs) fn waiting_room(&self) -> Result<u64> {
+        let rows = self.lock()?.changed.len() as u64;
+        Ok(rows.saturating_mul(ROW_ROOM))
+    }
+
+    /// The rows changed since the last call that fit into `room`, for the checkpoint transaction. The
+    /// others wait for a later one. The position of a pass is not stored before its findings, so that a
+    /// restart cannot pass over them. If a row cannot be sealed, all are kept for later: scrub state is
+    /// never a reason to fail a checkpoint.
+    pub(in crate::vfs) fn take_rows(
+        &self,
+        crypto: Option<&DatasetCrypto>,
+        room: RowRoom,
+    ) -> Vec<Kv> {
         let rows = || -> Result<Vec<Kv>> {
             let mut st = self.lock()?;
-            let mut out = Vec::with_capacity(st.changed.len());
-            for &key in &st.changed {
+            let (keys, findings) = st.fitting(room);
+            let mut out = Vec::with_capacity(keys.len());
+            for &key in &keys {
                 let raw = key.encode();
                 let value = match (st.encode(key), crypto) {
                     (Some(plain), Some(c)) => Some(c.with_rng(|rng| {
@@ -417,8 +723,24 @@ impl<D: JournalDir> ScrubRuntime<D> {
                 };
                 out.push((raw, value));
             }
-            st.changed.clear();
-            self.dirty.store(false, Ordering::SeqCst);
+            if keys.len() == st.changed.len() {
+                st.changed.clear();
+            } else {
+                for key in &keys {
+                    st.changed.remove(key);
+                }
+            }
+            let waiting = !st.changed.is_empty();
+            // Without progress another checkpoint is of no use before something changes.
+            self.dirty.store(waiting && findings > 0, Ordering::SeqCst);
+            let short = waiting && findings == 0;
+            if short && !st.short_of_room {
+                tracing::warn!(
+                    rows = st.changed.len(),
+                    "the metadata disk is nearly full: findings of the scrub are kept in memory only"
+                );
+            }
+            st.short_of_room = short;
             Ok(out)
         };
         rows().unwrap_or_else(|e| {

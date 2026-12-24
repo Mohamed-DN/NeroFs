@@ -29,8 +29,9 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use nerofs_api::{
     ApiError, BackupState, Bytes, DatasetState, DatasetStatus, Difference, ErrorReply, Job,
     JobAction, JobResult, JobState, LimitsPatch, MAX_PAGE, NeroNetSetting, NeroNetSubject,
-    NoOptions, Overview, Places, Problem, Quota, QuotaAccounting, QuotaChange, QuotaPage, Share,
-    ShareZone, Space, Status, Subject, Usage,
+    NoOptions, Overview, Places, Problem, Quota, QuotaAccounting, QuotaChange, QuotaPage, Scrub,
+    ScrubActivity as Activity, ScrubCheck, ScrubResult, ScrubStart, Share, ShareZone, Space,
+    Status, Subject, Usage,
 };
 use nerofs_core::config::{Config, ExportConfig, Protocol};
 use nerofs_core::rand::{OsRng, Rng};
@@ -39,6 +40,7 @@ use nerofs_metadata::schema::{QuotaLimits, QuotaSubject, QuotaUsage};
 use nerofs_nfs::audit::LogLimiter;
 use nerofs_vfs::FailureCause;
 use nerofs_vfs::vfs::QuotaStatus;
+use nerofs_vfs::vfs::scrub::ScrubOutcome;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::net::{UnixListener, UnixStream};
@@ -51,6 +53,7 @@ use crate::alerts_neronet::{NeroNetAlerts, NeroNetState, NotTaken};
 use crate::datasets::{AdminDataset, FailedDataset};
 use crate::logging::AUDIT_TARGET;
 use crate::metrics::cause_label;
+use crate::scrub::{ScrubActivity, ScrubView, check_name};
 use crate::server::wait_for_shutdown;
 use crate::snapshots::{SnapshotSample, SnapshotTrouble};
 
@@ -626,6 +629,28 @@ impl State {
                         self.start_job(caller, &slot, JobAction::QuotaCheck)
                             .map(|j| job_answer(&j))
                     }
+                    ["scrub"] => {
+                        only(Method::GET)?;
+                        let view = self.read(caller, &slot, |d| d.scrub()).await?;
+                        Ok(json(StatusCode::OK, &scrub(&view)))
+                    }
+                    ["scrub", "start"] => {
+                        only(Method::POST)?;
+                        let bytes = read_bytes(caller, body).await?;
+                        let options = if bytes.is_empty() {
+                            ScrubStart::default()
+                        } else {
+                            decode(caller, &bytes)?
+                        };
+                        let view = self.change_scrub(caller, &slot, Some(options)).await?;
+                        Ok(json(StatusCode::OK, &scrub(&view)))
+                    }
+                    ["scrub", "stop"] => {
+                        only(Method::POST)?;
+                        no_options(caller, body).await?;
+                        let view = self.change_scrub(caller, &slot, None).await?;
+                        Ok(json(StatusCode::OK, &scrub(&view)))
+                    }
                     ["jobs", id] => {
                         only(Method::GET)?;
                         let job = slot.job(id).ok_or_else(|| {
@@ -1016,6 +1041,51 @@ impl State {
         flatten(done.ok()).map_err(|e| caller.engine_error(slot.dataset.name(), &e))
     }
 
+    /// Starts the check of the stored data, or stops it without `start`. It is no job: other changes go on
+    /// for the days it can take.
+    async fn change_scrub(
+        &self,
+        caller: &Caller,
+        slot: &Arc<Slot>,
+        start: Option<ScrubStart>,
+    ) -> Answer<ScrubView> {
+        if start.is_some_and(|s| s.s3_full) {
+            let known = self.read(caller, slot, |d| d.scrub()).await?;
+            if known.remote_bytes.is_none() {
+                return Err(caller.refuse(
+                    StatusCode::CONFLICT,
+                    "no_s3",
+                    "this dataset has no copy in an S3 store",
+                    "Start the check without --s3-full.",
+                ));
+            }
+        }
+        let permit = self.work_permit(caller)?;
+        let (who, theirs) = (caller.clone(), Arc::clone(slot));
+        let done = tokio::task::spawn_blocking(move || {
+            let _held = permit;
+            let dataset = theirs.dataset.as_ref();
+            let change = Change {
+                action: if start.is_some() {
+                    "scrub_start"
+                } else {
+                    "scrub_stop"
+                },
+                subject: String::new(),
+                values: start.map_or_else(String::new, |s| format!("s3_full {}", s.s3_full)),
+            };
+            audited(&who, dataset.name(), &change, || {
+                match start {
+                    Some(options) => dataset.start_scrub(options.s3_full)?,
+                    None => dataset.pause_scrub()?,
+                }
+                dataset.scrub()
+            })
+        })
+        .await;
+        flatten(done.ok()).map_err(|e| caller.engine_error(slot.dataset.name(), &e))
+    }
+
     /// Starts `action`, or answers at once if there is nothing to do.
     fn start_job(&self, caller: &Caller, slot: &Arc<Slot>, action: JobAction) -> Answer<Job> {
         let busy = Self::busy_permit(caller, slot)?;
@@ -1072,6 +1142,48 @@ impl State {
         job.state = JobState::Done;
         job.result = Some(JobResult::default());
         Ok(job)
+    }
+}
+
+fn scrub(view: &ScrubView) -> Scrub {
+    let secs = |t: Option<nerofs_core::time::Timestamp>| t.map(|t| t.secs());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let (activity, resumes_in_seconds) = match view.activity {
+        ScrubActivity::Running => (Activity::Running, None),
+        ScrubActivity::Idle => (Activity::Idle, None),
+        ScrubActivity::Paused(left) => (Activity::Stopped, Some(left.as_secs())),
+        ScrubActivity::Off => (Activity::Off, None),
+        ScrubActivity::Ended => (Activity::ReadOnly, None),
+    };
+    let checks = view.targets.iter().map(|t| ScrubCheck {
+        part: check_name(t.target).to_owned(),
+        running: t.in_progress,
+        started_at: secs(t.started),
+        completed_at: secs(t.completed),
+        result: t.outcome.map(|o| match o {
+            ScrubOutcome::Clean => ScrubResult::Intact,
+            ScrubOutcome::Damaged if t.open_findings == 0 => ScrubResult::Repaired,
+            ScrubOutcome::Damaged => ScrubResult::Damaged,
+            ScrubOutcome::Inconclusive => ScrubResult::Unclear,
+            ScrubOutcome::Unverifiable => ScrubResult::NotCheckable,
+        }),
+    });
+    Scrub {
+        activity,
+        resumes_in_seconds,
+        enabled: view.config.enabled,
+        interval_days: view.config.interval_days,
+        max_mib_per_second: view.config.max_mib_per_second,
+        contents_checked: view.contents,
+        s3_bytes: view.remote_bytes.map(|n| Bytes(u128::from(n))),
+        checks: checks.collect(),
+        damaged: view.health.open_damage,
+        damage_incomplete: view.health.findings_lost,
+        unclear: view.health.unclear,
+        disk_silent: view.health.disk_silent,
+        late: secs(view.health.late_at).is_some_and(|at| at <= now),
+        last_repaired_at: secs(view.health.last_repaired),
     }
 }
 

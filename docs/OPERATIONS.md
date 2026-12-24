@@ -348,6 +348,7 @@ sudo nerofs quota set main --group 100 --files 200000
 sudo nerofs quota set main --total --space 2TB
 sudo nerofs quota set main --user 1000 --space none    # remove the limit
 sudo nerofs quota check main        # count again and compare; changes nothing
+sudo nerofs scrub status            # was the stored data checked, and is it intact (section 5.10)
 ```
 
 - **`quota on` and `quota repair` count every file, and everybody who writes to the dataset waits until the count is
@@ -384,7 +385,7 @@ sudo nerofs alerts neronet off
 
 For scripts, `--output json` prints the answer as JSON, `--yes` skips the question, and the exit status is 0 done,
 1 refused or failed, 2 wrong usage, 3 no server answers or it does not let you in, 4 a problem was found (`status` when a dataset is not writable or has an urgent alert, or the server no longer looks for alerts, `quota check`
-when numbers are wrong, `alerts neronet` when it is on and NeroNet does not take the list).
+when numbers are wrong, `scrub status` when something is damaged or a disk answers no read, `alerts neronet` when it is on and NeroNet does not take the list).
 
 *"no NeroFS server answers"* although the service runs: either the service was not restarted since an upgrade, or
 the configuration comes from an older package and does not have the socket. Add this and restart:
@@ -394,7 +395,7 @@ the configuration comes from an older package and does not have the socket. Add 
 socket = "/run/nerofs/admin.sock"
 ```
 
-Snapshots, secure erase and checking the stored data have no command yet. A dataset in object mode can take snapshots by schedule
+Snapshots and secure erase have no command yet. A dataset in object mode can take snapshots by schedule
 (`CONFIGURATION.md`), but nothing can list, open or delete them so far.
 
 ### 5.8 The web console
@@ -498,6 +499,75 @@ roles, removing somebody. You sign in apart at each of the two.
 was not you, your password is known: end all sessions, remove the account and invite it again.
 
 To close the door, remove `[public]` and restart the console.
+
+### 5.10 Checking the stored data
+
+Disks lose data silently. The server therefore reads what it stored again, slowly, and everything once in 30 days. It starts by itself, between 10 and
+70 minutes after the server; nothing has to be set up. The settings are in `[dataset.scrub]` (`CONFIGURATION.md`).
+
+```sh
+sudo nerofs scrub status            # what was checked, when, and what was found
+sudo nerofs scrub start main        # check everything now, at the same pace
+sudo nerofs scrub stop main         # stop for a day, for example while a disk is busy
+```
+
+- **In a dataset with plain files (`mode = "native"`, the default) the contents of the files are not checked.** The server has no checksum of them.
+  It checks its own journal, metadata and name index. Your protection for the files is a backup that passed its drill (section 6).
+- `stop` lasts a day, or until `start` or a restart of the server. The check goes on from where it was.
+- `start --s3-full` also reads every object in S3 completely. The command says how much that is and asks, because the store may charge for it.
+  After `stop` or a restart this part goes on only when you ask for it again, from where it was, or when `remote_full_interval_days` is set.
+- What a check finds is stored only while the metadata disk has room to spare. Until then it is in memory, and after a restart it is found again.
+- **Damage in the metadata makes the dataset read-only at once**, before a wrong page is copied into new ones. This is meant so; what to do is below.
+
+**If something is damaged**, `scrub status` says so and its exit status is 4. The log names each part:
+`journalctl -u nerofs --grep 'scrub finding'`.
+
+Start with two things, whatever it is. Look at the disk: `sudo smartctl -a /dev/...`, `journalctl -k`, its cable; one damaged part is often the
+first of several. And check that you have a backup that passed its drill: `sudo nerofs-backup status`. Do not delete older ones now.
+
+**Metadata.** The dataset is read-only, and every change that was confirmed is still in the metadata or the journal. Often only a page is damaged that is not
+needed any more, so try a restart before a backup:
+
+1. Copy what is newer than the backup to another computer, through the share. Reading works now, and after the restart the dataset may not open.
+2. If the disk gives errors, replace it before anything else, and go on with step 4 of section 5.6.
+3. `sudo systemctl restart nerofs`, then `sudo nerofs status`. If the dataset does not open, go on with step 4 of section 5.6.
+4. If it opens, run `sudo nerofs scrub start main` at once and look at the result. **The server does not remember this damage after a restart**, because it
+   could not write it down.
+
+**Data** or **S3** (object mode). The damaged chunks belong to one or more files, and reading such a file gives an error. Restore these files from the backup,
+then delete the damaged ones. The server does not name the files yet. Then run `sudo nerofs scrub start main`: a part that is no longer damaged leaves the list.
+
+**File lists** (object mode). The content of the file with the number in the log cannot be found any more. Restore it from the backup.
+
+**Name index** (only with `profile = "windows"` or `"mixed"`). A file can be missing when it is opened by its name, although its folder may still
+list it. The file itself is whole, and the server can build the index again while it is stopped:
+
+```sh
+sudo systemctl stop nerofs
+sudo -u nerofs nerofs-server switch-profile --config /etc/nerofs/nerofs.toml --dataset main --to posix
+# Go on only if this worked. The next command needs a file that says "posix"; the real one stays as it is.
+sed 's/^\( *profile *= *\).*/\1"posix"/' /etc/nerofs/nerofs.toml | sudo tee /etc/nerofs/index-repair.toml >/dev/null
+sudo -u nerofs nerofs-server switch-profile --config /etc/nerofs/index-repair.toml --dataset main --to mixed   # or windows, as it was
+sudo rm /etc/nerofs/index-repair.toml
+sudo systemctl start nerofs
+sudo nerofs scrub start main
+```
+
+A dataset with snapshots refuses the first command, and nothing changes: start the service again with `sudo systemctl start nerofs`. The server
+cannot build the index of such a dataset yet. Restore the files that cannot be opened from the backup under other names, and keep the dataset:
+nothing in it is lost.
+
+If the switch back is refused because of names that differ only by case, somebody made the second one while the index was wrong. The dataset is now `posix`:
+
+1. Remove `index-repair.toml`, set `profile = "posix"` in `/etc/nerofs/nerofs.toml` and start the service.
+2. Rename one of the two names in the message, from a client. Both files are whole.
+3. Stop the service, run the command with `--to mixed` (or `windows`) and `/etc/nerofs/nerofs.toml`, set the old `profile` there again and start the service.
+   Then run `sudo nerofs scrub start main`.
+
+**Journal.** Nothing to do. The server has stored what it describes elsewhere and removes the damaged part. `scrub status` says when something was last repaired.
+
+*"the disk of data_dir answers no read"* is about the disk or its cable, not about single files, so no file is reported as damaged. The check goes on when the
+disk answers again.
 
 ## 6. Backup
 

@@ -99,6 +99,16 @@ pub const DEFAULT_GC_INTERVAL_SECS: u32 = 3600;
 pub const DEFAULT_GC_GRACE_SECS: u32 = 3600;
 /// Default `drain_interval_secs` of a dataset with an S3 copy.
 pub const DEFAULT_DRAIN_INTERVAL_SECS: u32 = 60;
+/// Default `interval_days` of `[dataset.scrub]`.
+pub const DEFAULT_SCRUB_INTERVAL_DAYS: u32 = 30;
+/// Default `max_mib_per_second` of `[dataset.scrub]`.
+pub const DEFAULT_SCRUB_MIB_PER_SECOND: u32 = 32;
+/// Default `remote_interval_days` of `[dataset.scrub]`.
+pub const DEFAULT_SCRUB_REMOTE_INTERVAL_DAYS: u32 = 7;
+/// Longest accepted interval of `[dataset.scrub]`.
+pub const MAX_SCRUB_INTERVAL_DAYS: u32 = 365;
+/// Largest accepted `max_mib_per_second` of `[dataset.scrub]`.
+pub const MAX_SCRUB_MIB_PER_SECOND: u32 = 4096;
 /// Largest accepted maintenance interval or grace period (30 days).
 pub const MAX_MAINTENANCE_SECS: u32 = 30 * 24 * 3600;
 /// Most snapshots that a `[dataset.snapshots]` table keeps. The library has the same limit.
@@ -383,9 +393,58 @@ pub struct DatasetConfig {
     /// Seconds between uploads to the S3 store (only with `s3`; default 60).
     #[serde(default)]
     pub drain_interval_secs: Option<u32>,
+    /// How the stored data is checked in the background.
+    #[serde(default)]
+    pub scrub: ScrubConfig,
     /// Snapshots by schedule (object mode only; without this table none is taken and none removed).
     #[serde(default)]
     pub snapshots: Option<SnapshotsConfig>,
+}
+
+/// A `[dataset.scrub]` table: the check of the stored data (`plan/phase-3/WP-3-SCRUB.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct ScrubConfig {
+    /// Checks the dataset by itself (default `true`). `nerofs scrub start` works either way.
+    pub enabled: bool,
+    /// Days in which everything on the local disks is checked once (default 30).
+    pub interval_days: u32,
+    /// Most MiB read in one second (default 32).
+    pub max_mib_per_second: u32,
+    /// Days between two checks that every object in the S3 store is there and has the right size and
+    /// footer, 0 for never (only with `s3`; default 7). Read it with [`ScrubConfig::remote_interval`].
+    pub remote_interval_days: Option<u32>,
+    /// Days in which every object in the S3 store is read completely, 0 for never (only with `s3`; default
+    /// 0, because stores charge for it).
+    pub remote_full_interval_days: Option<u32>,
+}
+
+impl Default for ScrubConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_days: DEFAULT_SCRUB_INTERVAL_DAYS,
+            max_mib_per_second: DEFAULT_SCRUB_MIB_PER_SECOND,
+            remote_interval_days: None,
+            remote_full_interval_days: None,
+        }
+    }
+}
+
+impl ScrubConfig {
+    /// `remote_interval_days` with its default; 0 means never.
+    #[must_use]
+    pub fn remote_interval(&self) -> u32 {
+        self.remote_interval_days
+            .unwrap_or(DEFAULT_SCRUB_REMOTE_INTERVAL_DAYS)
+    }
+
+    /// `remote_full_interval_days` with its default; 0 means never.
+    #[must_use]
+    pub fn remote_full_interval(&self) -> u32 {
+        self.remote_full_interval_days.unwrap_or(0)
+    }
 }
 
 /// `[dataset.snapshots]`: how many snapshots of its own the schedule keeps. All four numbers are
@@ -1016,6 +1075,7 @@ impl Config {
         validate_key_holders(&self.key_holders, &self.datasets)?;
         validate_s3(&self.s3, &self.datasets)?;
         validate_storage_options(self)?;
+        validate_scrub(self)?;
         validate_exports(&self.exports, &self.zones, &self.datasets)?;
         match &self.neronet {
             Some(n) => validate_neronet(n, &self.zones, &self.listeners),
@@ -1497,6 +1557,56 @@ fn validate_s3(remotes: &[S3RemoteConfig], datasets: &[DatasetConfig]) -> Result
             return Err(ConfigError::new(format!(
                 "{owner}: request_timeout_secs must be 1 to 3600"
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Rules of each `[dataset.scrub]`.
+fn validate_scrub(config: &Config) -> Result<(), ConfigError> {
+    for d in &config.datasets {
+        let fail = |why: String| {
+            Err(ConfigError::new(format!(
+                "dataset \"{}\": scrub: {why}",
+                d.name
+            )))
+        };
+        let s = &d.scrub;
+        for (key, set) in [
+            ("remote_interval_days", s.remote_interval_days.is_some()),
+            (
+                "remote_full_interval_days",
+                s.remote_full_interval_days.is_some(),
+            ),
+        ] {
+            if set && d.s3.is_none() {
+                return fail(format!("{key} needs s3"));
+            }
+        }
+        for (key, value, min, max) in [
+            ("interval_days", s.interval_days, 1, MAX_SCRUB_INTERVAL_DAYS),
+            (
+                "max_mib_per_second",
+                s.max_mib_per_second,
+                1,
+                MAX_SCRUB_MIB_PER_SECOND,
+            ),
+            (
+                "remote_interval_days",
+                s.remote_interval(),
+                0,
+                MAX_SCRUB_INTERVAL_DAYS,
+            ),
+            (
+                "remote_full_interval_days",
+                s.remote_full_interval(),
+                0,
+                MAX_SCRUB_INTERVAL_DAYS,
+            ),
+        ] {
+            if !(min..=max).contains(&value) {
+                return fail(format!("{key} must be {min} to {max}"));
+            }
         }
     }
     Ok(())
@@ -2671,6 +2781,53 @@ cidrs = [\"{cidr}\"]
             }
         ));
         assert!(c.s3[0].path_style);
+    }
+
+    #[test]
+    fn scrub_is_on_by_default_and_its_rules_name_the_problem() {
+        use super::ScrubConfig;
+        let c = Config::from_toml_str(&storage_config("")).unwrap();
+        let scrub = &c.datasets[0].scrub;
+        assert_eq!(*scrub, ScrubConfig::default());
+        assert!(scrub.enabled);
+        assert_eq!((scrub.interval_days, scrub.max_mib_per_second), (30, 32));
+        assert_eq!(
+            (scrub.remote_interval(), scrub.remote_full_interval()),
+            (7, 0)
+        );
+
+        let with = |keys: &str| storage_config(&format!("[dataset.scrub]\n{keys}\n"));
+        let c = Config::from_toml_str(&with("enabled = false")).unwrap();
+        assert!(!c.datasets[0].scrub.enabled);
+        assert_eq!(c.datasets[0].scrub.interval_days, 30);
+        for (keys, want) in [
+            ("interval_days = 0", "interval_days must be 1 to 365"),
+            ("interval_days = 366", "interval_days must be 1 to 365"),
+            (
+                "max_mib_per_second = 0",
+                "max_mib_per_second must be 1 to 4096",
+            ),
+            ("remote_interval_days = 7", "remote_interval_days needs s3"),
+            (
+                "remote_full_interval_days = 0",
+                "remote_full_interval_days needs s3",
+            ),
+            ("repair = true", "repair"),
+        ] {
+            let e = Config::from_toml_str(&with(keys)).unwrap_err();
+            assert!(e.message().contains(want), "{keys}: {e}");
+        }
+        let far = "mode = \"object\"\nlocal_capacity_gib = 5\nkey_holder = \"disk\"\ns3 = \"far\"\n[dataset.scrub]\n";
+        let ok = format!("{far}remote_interval_days = 0\nremote_full_interval_days = 90\n");
+        let c = Config::from_toml_str(&storage_config(&ok)).unwrap();
+        let scrub = &c.datasets[0].scrub;
+        assert_eq!(
+            (scrub.remote_interval(), scrub.remote_full_interval()),
+            (0, 90)
+        );
+        let bad = format!("{far}remote_full_interval_days = 366\n");
+        let e = Config::from_toml_str(&storage_config(&bad)).unwrap_err();
+        assert!(e.message().contains("must be 0 to 365"), "{e}");
     }
 
     #[test]

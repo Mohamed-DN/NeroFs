@@ -8,6 +8,8 @@
 //! - `B ‖ 0x01 ‖ target ‖ item`: one finding ([`FindingRow`]).
 //! - `B ‖ 0x02`: whether automatic repair is paused, and how many findings did not fit
 //!   ([`RepairStateRow`]).
+//! - `B ‖ 0x03`: since when the dataset is checked, and when something was last repaired
+//!   ([`WatchRow`]).
 //!
 //! Losing these rows costs a repeated scan and never any data, so they need no incompat bit. They
 //! hold ids, addresses and times only: no names and no content.
@@ -28,6 +30,7 @@ pub const MAX_FINDINGS: usize = 65_536;
 const SUB_STATE: u8 = 0;
 const SUB_FINDING: u8 = 1;
 const SUB_REPAIR: u8 = 2;
+const SUB_WATCH: u8 = 3;
 const ROW_VERSION: u8 = 1;
 
 fn corrupt(what: &'static str) -> Error {
@@ -125,6 +128,8 @@ byte_enum! {
         IndexRebuild = 4,
         /// The segment was retired after a checkpoint.
         SegmentRetired = 5,
+        /// The journal brought back what the lost commit held.
+        Replayed = 6,
     }
 }
 
@@ -214,6 +219,8 @@ pub enum ScrubKey {
     Finding(FindingId),
     /// Repair state of the dataset.
     Repair,
+    /// Times for the alerts.
+    Watch,
 }
 
 impl ScrubKey {
@@ -228,6 +235,7 @@ impl ScrubKey {
                 id.item.encode_into(&mut out);
             }
             Self::Repair => out.push(SUB_REPAIR),
+            Self::Watch => out.push(SUB_WATCH),
         }
         out
     }
@@ -249,6 +257,7 @@ impl ScrubKey {
                 item: FindingItem::decode(&mut r)?,
             }),
             SUB_REPAIR => Self::Repair,
+            SUB_WATCH => Self::Watch,
             _ => return Err(corrupt("unknown scrub key")),
         };
         end(&r)?;
@@ -324,6 +333,15 @@ pub struct RepairStateRow {
     pub paused: bool,
     /// Findings that were dropped because [`MAX_FINDINGS`] were stored.
     pub overflow: u64,
+}
+
+/// Times that outlive the findings they come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WatchRow {
+    /// Since when the dataset is checked by itself; `None` while it is not.
+    pub enabled_since: Option<Timestamp>,
+    /// When something was last repaired.
+    pub last_repaired: Option<Timestamp>,
 }
 
 fn end(r: &Reader<'_>) -> Result<()> {
@@ -507,6 +525,33 @@ impl RepairStateRow {
     }
 }
 
+impl WatchRow {
+    /// The stored bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![ROW_VERSION];
+        put_opt_time(&mut out, self.enabled_since);
+        put_opt_time(&mut out, self.last_repaired);
+        out
+    }
+
+    /// Decodes strictly.
+    ///
+    /// # Errors
+    ///
+    /// As [`ScrubStateRow::decode`].
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes, "scrub watch row truncated");
+        version(&mut r)?;
+        let row = Self {
+            enabled_since: opt_time(&mut r)?,
+            last_repaired: opt_time(&mut r)?,
+        };
+        end(&r)?;
+        Ok(row)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,7 +582,7 @@ mod tests {
 
     #[test]
     fn keys_round_trip_strictly_and_stay_in_range() {
-        let mut keys = vec![ScrubKey::Repair];
+        let mut keys = vec![ScrubKey::Repair, ScrubKey::Watch];
         for &target in ScrubTarget::ALL {
             keys.push(ScrubKey::State(target));
             keys.extend(
@@ -631,6 +676,17 @@ mod tests {
                     assert_eq!(FindingRow::decode(&raw).unwrap(), row);
                     strict(&raw, FindingRow::decode);
                 }
+            }
+        }
+        for enabled_since in [None, Some(t)] {
+            for last_repaired in [None, Some(t)] {
+                let row = WatchRow {
+                    enabled_since,
+                    last_repaired,
+                };
+                let raw = row.encode();
+                assert_eq!(WatchRow::decode(&raw).unwrap(), row);
+                strict(&raw, WatchRow::decode);
             }
         }
         let mut newer = ScrubStateRow::default().encode();
