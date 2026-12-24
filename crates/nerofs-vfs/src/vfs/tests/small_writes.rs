@@ -811,6 +811,49 @@ fn collections_free_what_overwrites_left_in_a_tier() {
     overwrite_until_refused(1 << 20, 128, 84, false);
 }
 
+/// Two files share their chunks, and one of them changes. The other keeps all of them, so there is nothing
+/// to gain by writing anew what the first still uses.
+#[test]
+fn collections_do_not_fill_a_store_with_copies_of_shared_chunks() {
+    let s = ObjStack::new(128 * MIB, ChunkPolicy::DefaultFastCdc);
+    let (v, data) = s.open_with(manual_options()).unwrap();
+    let gc = GcPolicy {
+        grace_period: Duration::ZERO,
+        ..GcPolicy::default()
+    };
+    let mut rng = SeededRng::new(18);
+    let bytes = noise(&mut rng, 70 * MIB);
+    let files = [b"f", b"g"].map(|name| {
+        let f = v.create(&root(), ROOT, name, 0o600).unwrap().ino;
+        for (i, part) in bytes.chunks(MIB as usize).enumerate() {
+            v.write(&root(), f, i as u64 * MIB, part, Durability::LocalDurable)
+                .unwrap();
+        }
+        v.checkpoint().unwrap();
+        f
+    });
+    let used = || data.tier().used_bytes().unwrap();
+    assert!(used() < 75 * MIB, "{}", used());
+    let mut accepted = 0;
+    for _ in 0..12 {
+        for _ in 0..512 {
+            let off = below(&mut rng, 70 * MIB / 4096) * 4096;
+            let bytes = noise(&mut rng, 4096);
+            let done = v.write(&root(), files[0], off, &bytes, Durability::LocalDurable);
+            accepted += u32::from(done.is_ok());
+        }
+        v.checkpoint().unwrap();
+        let before = used();
+        v.run_gc(&gc).unwrap();
+        assert!(used() <= before, "{} {before}", used());
+    }
+    assert!((500..6000).contains(&accepted), "{accepted}");
+    for (i, part) in bytes.chunks(MIB as usize).enumerate() {
+        let got = v.read(&root(), files[1], i as u64 * MIB, 1 << 20).unwrap();
+        assert!(got == part, "{i}");
+    }
+}
+
 #[test]
 fn collections_free_what_overwrites_left_beside_a_snapshot() {
     overwrite_until_refused(1 << 20, 128, 72, true);

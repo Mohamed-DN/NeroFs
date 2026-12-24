@@ -97,7 +97,8 @@ flowchart LR
   pieces, which are joined where a later edit touches their block. Each takes about 250 bytes besides
   its data, so a tier that is nearly full of live data still fills up under small overwrites. Collections
   empty packs of which less than 7/8 is used; with more than about three quarters of live data they may
-  find none, and then writes are refused until something is removed.
+  find none, and then writes are refused until something is removed. Old chunks that a snapshot or an equal
+  file still uses whole count as live data here.
 - Versions from before manifests could exceed 16 MiB refuse a dataset with such a manifest and call it
   corrupt. The current version opens it.
 - A dataset that an older version could no longer open because of such a file may need more local
@@ -177,8 +178,9 @@ verify and reclaim storage cleanly. *(Residual limits are tracked in `ADR-0014`.
     `Record::RemoteGc` and before deleting superseded remote packs.
   - In a nearly full store (`Vfs::empty_packs`), packs of which files use less than 7/8 are emptied, the least used
     first: files write the parts they use of partly used chunks anew, the other chunks are copied, and the
-    pack is removed. Up to 16 rounds of at most 64 MiB each, as long as each frees something. Chunks that a snapshot
-    or a hold keeps are copied whole.
+    pack is removed. Up to 16 rounds of at most 64 MiB each, as long as each leaves less stored than before. Chunks that
+    a snapshot or a hold keeps, that another file uses whole, or whose domain has no key any more are copied
+    whole.
   - Remote reconcile lists `packs/<dataset_hex_32>/` (`page_len == 0` pagination termination):
     reclaims `NFRO` orphans after grace, surfaces `reconcile_missing_remote_packs` without silent
     deletion, leaves unrecognized keys untouched.

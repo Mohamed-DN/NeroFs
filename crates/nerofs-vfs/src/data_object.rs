@@ -892,19 +892,22 @@ struct Unwanted {
     files: BTreeSet<InodeId>,
 }
 
-/// Bytes and pieces that a file uses of each chunk of which it does not use all.
-fn partly_used(m: &Manifest) -> BTreeMap<ChunkAddress, (u64, u64)> {
-    let slices = m
-        .extents
-        .iter()
-        .filter(|e| matches!(e.kind, ExtentKind::Slice { .. }));
-    let mut out: BTreeMap<ChunkAddress, (u64, u64)> = slices
-        .filter_map(|e| Some((e.chunk_ref()?.address, (0, 0))))
-        .collect();
-    for e in &m.extents {
-        if let Some((len, pieces)) = e.chunk_ref().and_then(|c| out.get_mut(&c.address)) {
-            *len += u64::from(e.plain_len);
-            *pieces += 1;
+/// What it takes to write anew all that files use of each chunk that some file uses in part. Where another
+/// uses all of it, that is more than the chunk.
+fn cost_of_partly_used(manifests: &[(InodeId, Arc<Manifest>)]) -> BTreeMap<ChunkAddress, u64> {
+    let mut out: BTreeMap<ChunkAddress, u64> = BTreeMap::new();
+    for (_, m) in manifests {
+        let slices = m
+            .extents
+            .iter()
+            .filter(|e| matches!(e.kind, ExtentKind::Slice { .. }));
+        out.extend(slices.filter_map(|e| Some((e.chunk_ref()?.address, 0))));
+    }
+    for (_, m) in manifests {
+        for e in &m.extents {
+            if let Some(cost) = e.chunk_ref().and_then(|c| out.get_mut(&c.address)) {
+                *cost = cost.saturating_add(carve::cost_anew(u64::from(e.plain_len), 1));
+            }
         }
     }
     out
@@ -1672,6 +1675,8 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             });
             let m = match self.carve_file(&base, edits, &pass, &mut pin_guards) {
                 Ok(m) => m,
+                // The key was destroyed since the file was chosen. It can stay as it is.
+                Err(e) if edits.is_empty() && e.kind() == ErrorKind::PermissionDenied => continue,
                 Err(e) => {
                     staged_res = Err(e);
                     break;
@@ -1763,9 +1768,9 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         live: &BTreeSet<ChunkAddress>,
         kept: &BTreeSet<ChunkAddress>,
         pinned: &BTreeSet<u64>,
+        promised: &ReservedBytes<'_>,
     ) -> Result<BTreeSet<u64>> {
-        let nothing = || Ok(0);
-        let pass = CarvePass::new(self, &nothing, std::iter::empty());
+        let pass = CarvePass::new(self, promised, std::iter::empty());
         let free = pass.tier_free().min(pass.host_free());
         let enough = carve::Chunks::reserve(&pass).min(MAX_EMPTY_BELOW);
         if free.saturating_sub(pass.collection) >= enough {
@@ -1776,17 +1781,17 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             let all = st.committed.iter();
             all.map(|(id, m)| (*id, Arc::clone(m))).collect()
         };
-        // What it takes to write the used parts of a chunk anew, for those used in part.
-        let mut partly: BTreeMap<ChunkAddress, u64> = BTreeMap::new();
+        let mut partly = cost_of_partly_used(&manifests);
+        // Files that cannot be written: too many pieces, or their domain is being erased.
         for (_, m) in &manifests {
-            for (address, (len, pieces)) in partly_used(m) {
-                let cost = if m.extents.len() < MAX_EDITABLE_EXTENTS / 2 {
-                    carve::cost_anew(len, pieces)
-                } else {
-                    u64::MAX
-                };
-                let all = partly.entry(address).or_default();
-                *all = all.saturating_add(cost);
+            let no_key = self
+                .crypto
+                .as_ref()
+                .is_some_and(|c| c.write_epoch(m.domain_id).is_err());
+            if m.extents.len() >= MAX_EDITABLE_EXTENTS / 2 || no_key {
+                for c in m.extents.iter().filter_map(|e| e.chunk_ref()) {
+                    partly.remove(&c.address);
+                }
             }
         }
         partly.retain(|address, cost| {

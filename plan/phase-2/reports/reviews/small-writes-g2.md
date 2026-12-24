@@ -26,6 +26,8 @@ were about space, each reproduced by the reviewer and then fixed.
 | I-9 | The same could still happen when small writes beside the interrupted edits were waiting, because these change how the edits are cut, and in encrypted datasets, which seal chunks anew each time | Admission counts new chunks twice on the host until everything is settled |
 | I-10 | On a small disk, many random overwrites between two collections filled the last free space with chunks that were used in part. A collection then had no room for its copies, and writes were refused for good | Writes, and what a checkpoint stores beyond them, leave room to collections: one sixteenth of the tier and of the disk, at least 20 MiB (or an eighth), at most 64 MiB |
 | I-11 | With 47 to 68% of live data the same end was still reached: every pack was used to more than half, so no collection touched it, and full stores take no edits that would give up old chunks | In a nearly full store a collection empties the least used packs, below 7/8, and has files write anew what they use of partly used chunks |
+| I-12 | That cleaning chose files of a domain whose keys were already destroyed and that was not purged yet, and the dataset turned read-only | Such files are left alone |
+| I-13 | Where an equal file still used a chunk whole, the cleaning stored parts of it a second time and freed nothing | Such chunks are left alone, and the cleaning stops once a round does not reduce what is stored |
 
 The Minor findings are fixed, except that a tier nearly full of live data (above about three quarters) still
 fills up under small overwrites; writes are then refused (`NoSpace`) and the dataset stays usable. This is a known limit in

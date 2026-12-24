@@ -265,8 +265,8 @@ pub trait DataStore: Send + Sync {
     /// If the store is nearly full: chooses packs that hold much that no file uses, but in chunks that are
     /// still used in part, as many as there is room to empty. The next [`DataStore::sync_dirty`] writes the
     /// used parts of these chunks anew, so that a collection can remove the packs. `live` are the
-    /// chunks in use, `kept` those that stay as they are and `pinned` the packs that do. Returns
-    /// the packs.
+    /// chunks in use, `kept` those that stay as they are and `pinned` the packs that do. `promised` is as
+    /// for [`DataStore::sync_dirty_beside`]. Returns the packs.
     ///
     /// # Errors
     ///
@@ -276,8 +276,9 @@ pub trait DataStore: Send + Sync {
         live: &BTreeSet<ChunkAddress>,
         kept: &BTreeSet<ChunkAddress>,
         pinned: &BTreeSet<u64>,
+        promised: &ReservedBytes<'_>,
     ) -> Result<BTreeSet<u64>> {
-        let _ = (live, kept, pinned);
+        let _ = (live, kept, pinned, promised);
         Ok(BTreeSet::new())
     }
 

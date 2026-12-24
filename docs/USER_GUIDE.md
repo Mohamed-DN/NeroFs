@@ -728,7 +728,8 @@ To get more room:
 Leave room for growth: choose a value well above what you plan to store, and keep at least a quarter of
 `local_capacity_gib` and of the disk of `data_dir` free, half if files are changed in many small places. Garbage
 collection rewrites packs to free space. With little room it frees less at a time, and in a nearly full dataset it
-may find nothing to free: then writes are refused until you remove something or add room.
+may find nothing to free: then writes are refused until you remove something or add room. Old versions that a
+snapshot keeps, and data that an unchanged copy of the file still uses, cannot be freed either.
 
 ### 13.7 Limits you will notice
 

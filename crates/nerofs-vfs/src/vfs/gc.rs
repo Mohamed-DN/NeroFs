@@ -169,13 +169,19 @@ where
                 return Err(e);
             }
             let data = &self.inner.data;
-            let packs = data.choose_packs_to_empty(&live, &kept, &self.pinned_packs())?;
+            let packs = data.choose_packs_to_empty(&live, &kept, &self.pinned_packs(), &|| {
+                Ok(self.inner.promised_bytes())
+            })?;
             if packs.is_empty() {
                 return Ok(());
             }
+            let stored = || -> Result<u64> {
+                let packs = data.local_pack_summaries()?;
+                Ok(packs.iter().map(|s| s.byte_len).sum())
+            };
+            let before = stored()?;
             self.run_checkpoint(true)?;
             live = Cow::Owned(self.mark()?);
-            let before = report.local_bytes_reclaimed;
             let mut dead = data.local_pack_summaries()?;
             dead.retain(|s| {
                 packs.contains(&s.pack_id) && !s.chunks.iter().any(|(a, _)| live.contains(a))
@@ -191,7 +197,8 @@ where
                 Err(e) if e.kind() != ErrorKind::NoSpace => return Err(e),
                 _ => {}
             }
-            if report.local_bytes_reclaimed == before {
+            // Less what was written anew and copied for it.
+            if stored()? >= before {
                 return Ok(());
             }
         }
