@@ -228,7 +228,9 @@ and not yet applied.
   its file slots, at most 1 024. Removals and most attribute changes are never refused and may use it.
 - In Virtual Object Mode a write needs room for its new bytes and their framing. What the carve pass
   stores beyond that has to fit when it runs: it takes at most half of what the host has left after the
-  reserve, `min_free_bytes`, all changes that wait to be applied, and copies of packs under way. The configured limit of
+  reserve, `min_free_bytes`, all changes that wait to be applied, copies of packs under way, and the new bytes a
+  second time. The last is for a checkpoint that is cut short after its packs were written: the next open
+  stores the same edits once more. The configured limit of
   the local tier is checked at this point only; data that was acknowledged is always stored, also
   above the limit.
 - Free space is asked from the host at least once a second, and for every change below 1 GiB. Other

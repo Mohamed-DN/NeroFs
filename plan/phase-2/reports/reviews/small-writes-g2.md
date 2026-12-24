@@ -22,6 +22,7 @@ were about space, each reproduced by the reviewer and then fixed.
 | I-5 | Punches cost nothing at admission, but cut admitted writes into pieces | Counted, never refused |
 | I-6 | The room on the host did not include the pack still in memory | Taken off |
 | I-7 | With many acknowledged writes waiting on a nearly full disk, a checkpoint used their room for optional bytes; the dataset turned read-only until space was freed. No data was lost | The checkpoint leaves room for waiting changes, for copies of packs and for `min_free_bytes`, and takes at most half of the rest. Admission sees what a checkpoint is about to write |
+| I-8 | On a nearly full disk, a checkpoint cut short after its packs were written could leave a dataset that did not open until space was freed. The next open planned the edits otherwise, so it stored them again beside those packs. No data was lost | Optional bytes are written only if the edits also fit a second time; without them the next open finds the same chunks |
 
 The Minor findings are fixed, except that a tier nearly full of live data still fills up under small
 overwrites; writes are then refused (`NoSpace`) and the dataset stays usable. This is a known limit in
@@ -33,11 +34,15 @@ simulated remote: 539 674 reads checked, 2 634 collections, no wrong block. It a
 file with a long list of chunks was refused for want of room for data; it is now refused only if that
 list has no room.
 
-The fix of I-7 was checked again and approved: on simulated disks of 512 MiB to 8 GiB, 45 of 45 runs with
-an applier thread and default options kept the reserve, and all datasets opened again with the right bytes. Two of its
-minor findings were fixed after that: a dataset that only ever reached the checkpoint at the end of a
-recovery never gave up old chunks, and one test did not show what it needs. One stays: a write is admitted
-shortly before the checkpoint can see it. That is one record at most, which the reserve covers.
+The fix of I-7 was checked on simulated disks of 512 MiB to 8 GiB: 45 of 45 runs with an applier thread and
+default options kept the reserve, and all datasets opened again with the right bytes. Those runs had no
+crash; a later round found I-8 that way. Two minor findings of that check are fixed too: a dataset that
+only ever reached the checkpoint at the end of a recovery never gave up old chunks, and one test did not
+show what it needs. One stays: a write is admitted shortly before the checkpoint can see it. That is one
+record at most, which the reserve covers.
+
+**Open, already so before this change:** an encrypted dataset seals chunks anew each time, so there I-8 can
+happen without any optional bytes. It is fixed separately.
 
 **Already so before this change:** until the next checkpoint, new bytes that lie over a damaged chunk are
 not readable (`Corrupt`), although they are kept.

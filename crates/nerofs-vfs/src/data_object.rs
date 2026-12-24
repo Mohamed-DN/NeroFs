@@ -873,6 +873,8 @@ const CHUNK_FRAMING: u64 = (HEADER_LEN
 struct CarvePass<'a, B: PackBackend> {
     data: &'a ObjectData<B>,
     promised: &'a ReservedBytes<'a>,
+    /// What the edits of this pass have to store at most.
+    mandatory: u64,
     /// Room on the host for what is optional in this pass. Half of what there is: the metadata of the
     /// checkpoint may need the same room.
     host_share: u64,
@@ -881,10 +883,19 @@ struct CarvePass<'a, B: PackBackend> {
 }
 
 impl<'a, B: PackBackend> CarvePass<'a, B> {
-    fn new(data: &'a ObjectData<B>, promised: &'a ReservedBytes<'a>) -> Self {
+    fn new<'e>(
+        data: &'a ObjectData<B>,
+        promised: &'a ReservedBytes<'a>,
+        edits: impl Iterator<Item = &'e PendingEdit>,
+    ) -> Self {
+        let cost = |edit: &PendingEdit| match edit {
+            PendingEdit::Write { bytes, .. } => data.edit_cost(bytes.len() as u64),
+            _ => data.edit_cost(0),
+        };
         let mut pass = Self {
             data,
             promised,
+            mandatory: edits.map(cost).fold(0, u64::saturating_add),
             host_share: 0,
             spent: Cell::new(0),
         };
@@ -895,10 +906,13 @@ impl<'a, B: PackBackend> CarvePass<'a, B> {
     /// What acknowledged changes and copies of packs may still need. Unknown is taken as everything:
     /// what is optional can wait.
     fn promised(&self) -> u64 {
-        let staged = self.data.lock().map_or(u64::MAX, |st| st.staged_bytes);
-        staged.saturating_add((self.promised)().unwrap_or(u64::MAX))
+        let others = (self.promised)().unwrap_or(u64::MAX);
+        self.mandatory.saturating_add(others)
     }
 
+    /// The edits count twice: if this checkpoint is cut short after its packs were written, the next
+    /// open has to store them once more. It may plan them otherwise, for want of the room that is used
+    /// here, and then none of the chunks that are there already is the same.
     fn host_free(&self) -> u64 {
         match self.data.tier.host_room() {
             Ok(Some(h)) => {
@@ -907,6 +921,7 @@ impl<'a, B: PackBackend> CarvePass<'a, B> {
                     .saturating_sub(h.reserve_bytes())
                     .saturating_sub(unwritten)
                     .saturating_sub(self.promised())
+                    .saturating_sub(self.mandatory)
             }
             Ok(None) => u64::MAX,
             Err(_) => 0,
@@ -1546,7 +1561,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let mut carved_addrs = BTreeSet::new();
         let mut pin_guards: Vec<CarveHoldGuard> = Vec::new();
         let mut staged_res: Result<()> = Ok(());
-        let pass = CarvePass::new(self, promised);
+        let pass = CarvePass::new(self, promised, dirty_inodes.iter().flat_map(|(_, e)| e));
         for (ino, edits) in &dirty_inodes {
             if self.crypto.is_some()
                 && !base_manifests.contains_key(ino)

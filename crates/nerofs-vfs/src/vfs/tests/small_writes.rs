@@ -5,8 +5,9 @@
 //! Small edits in object mode: what the carve pass stores for them, that the bytes stay right
 //! across edits, garbage collection, faults and crashes, and that manifests stay readable.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nerofs_core::durability::Durability;
@@ -347,6 +348,8 @@ struct Disk {
     packs: SimObject,
     total: u64,
     others: u64,
+    /// Of the packs seen so far, which never change.
+    sizes: Arc<Mutex<BTreeMap<u64, u64>>>,
 }
 
 impl Disk {
@@ -356,6 +359,7 @@ impl Disk {
             packs,
             total,
             others: 0,
+            sizes: Arc::default(),
         };
         let host = disk.host_room().unwrap().unwrap();
         disk.others = host.avail_bytes - host.reserve_bytes() - room;
@@ -398,7 +402,11 @@ impl PackBackend for Disk {
     fn host_room(&self) -> Result<Option<HostRoom>> {
         let mut used = self.others;
         for id in self.packs.list_packs()? {
-            used += self.packs.read_pack(id)?.len() as u64;
+            let mut sizes = self.sizes.lock().unwrap();
+            used += match sizes.entry(id) {
+                Entry::Occupied(size) => *size.get(),
+                Entry::Vacant(new) => *new.insert(self.packs.read_pack(id)?.len() as u64),
+            };
         }
         Ok(Some(HostRoom {
             total_bytes: self.total,
@@ -582,6 +590,69 @@ fn a_checkpoint_leaves_the_room_of_a_copy() {
         let after = disk.host_room().unwrap().unwrap().avail_bytes;
         assert!(before - after > 5 * MIB, "{before} {after}");
     });
+}
+
+/// A checkpoint on a nearly full disk stops after its packs were written, once or again at the next open.
+/// There is room to store the same edits once more, or it finds the chunks that are there.
+#[test]
+fn a_checkpoint_cut_short_does_not_keep_the_dataset_closed() {
+    for room in [36, 43, 48, 100] {
+        let mut rng = SeededRng::new(15);
+        let s = ObjStack::new(1 << 40, ChunkPolicy::DefaultFastCdc);
+        let packs = SimObject::new();
+        let options = VfsOptions {
+            // The journal of a checkpoint that is undone below must still be there.
+            retain_journal_until_drained: true,
+            ..manual_options()
+        };
+        let open = |disk: &Disk, engine: &Arc<MemEngine>| {
+            let tier = LocalTier::open(disk.clone(), DATASET, 1 << 40, 4 << 20).unwrap();
+            let policy = ChunkPolicy::DefaultFastCdc;
+            let data = Arc::new(ObjectData::new(tier, DATASET, None, policy, 1 << 40));
+            let (engine, dir) = (Arc::clone(engine), s.dir.clone());
+            Vfs::open(
+                engine,
+                dir,
+                data,
+                DATASET,
+                dyn_clock(&s.clock),
+                options.clone(),
+            )
+        };
+        let v = open(&Disk::with_room(packs.clone(), 1 << 40, 1 << 30), &s.engine).unwrap();
+        let f = v.create(&root(), ROOT, b"f", 0o600).unwrap().ino;
+        let mut want = noise(&mut rng, 64 * MIB);
+        let write = |v: &Vfs<_, _, _>, off: u64, bytes: &[u8]| {
+            v.write(&root(), f, off, bytes, Durability::LocalDurable)
+                .unwrap();
+        };
+        for (i, part) in want.chunks(MIB as usize).enumerate() {
+            write(&v, i as u64 * MIB, part);
+        }
+        v.checkpoint().unwrap();
+        drop(v);
+
+        let disk = Disk::with_room(packs, 192 * MIB, room * MIB);
+        let v = open(&disk, &s.engine).unwrap();
+        for i in 0..128 {
+            let bytes = noise(&mut rng, 248 * KIB);
+            let off = i * MIB / 2 + 4 * KIB;
+            write(&v, off, &bytes);
+            want[off as usize..][..bytes.len()].copy_from_slice(&bytes);
+        }
+        v.make_durable().unwrap();
+        // The packs of both stay, their metadata does not.
+        let before = || Arc::new(s.engine.crash(&mut SeededRng::new(0)).unwrap());
+        let (second, third) = (before(), before());
+        v.checkpoint().unwrap();
+        drop(v);
+        drop(open(&disk, &second).unwrap_or_else(|e| panic!("room {room}: {e}")));
+        let v = open(&disk, &third).unwrap_or_else(|e| panic!("room {room}, again: {e}"));
+        for (i, part) in want.chunks(MIB as usize).enumerate() {
+            let got = v.read(&root(), f, i as u64 * MIB, 1 << 20).unwrap();
+            assert!(got == part, "{room} {i}");
+        }
+    }
 }
 
 /// Punches are never refused, and each can cut a write that was admitted as one piece. On a nearly
