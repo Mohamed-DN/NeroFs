@@ -226,7 +226,11 @@ fn a_failed_journal_turns_readiness_and_the_metric_and_leaks_no_name() {
 /// the log names it.
 #[test]
 fn a_dataset_that_did_not_open_is_loud() {
-    let dir = tempfile::tempdir().unwrap();
+    // Whatever the umask: a key in a directory that the group can write to is refused.
+    let dir = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
+        .unwrap();
     let r = dir.path().display().to_string();
     let extra = |name: &str| {
         format!(

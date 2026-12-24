@@ -1,8 +1,7 @@
 # Scheduled snapshots in the server
 
 > Status: **Accepted** (2026-12-23); the numbers in §2 are provisional until the owner has seen them. The part in the library
-> (`Vfs::run_snapshot_schedule`) is on `main` since PR 41; step 1 comes with this plan. Steps 2 to 5 also wait for the encryption branch, which brings object mode and
-> `maintenance.rs`. Builds on `WP-2.5c.md`, ADR-0016 and `WP-2.5d.md` §5.3. The codes and the command follow `ALERTS.md` and `WP-3A.2.md`.
+> (`Vfs::run_snapshot_schedule`) is on `main` since PR 41, step 1 since PR 59. Step 2 (`snapshots.rs` and `maintenance.rs` in the server) and step 3 (the alert, `alerts.rs`) are **Implemented**. Steps 4 to 6 are open. Builds on `WP-2.5c.md`, ADR-0016 and `WP-2.5d.md` §5.3. The codes and the command follow `ALERTS.md` and `WP-3A.2.md`.
 
 ## 1. What an owner should experience
 
@@ -52,7 +51,7 @@ Added by step 1:
 - **R2, announced.** At the start, and in `nerofs snapshot list`, the server says how many existing snapshots the present numbers do not need.
   Because of R1 there is an hour to react.
 - **R3, not after a restored backup.** With `expire = false`, or while `gc_interval_secs = 0`, the schedule takes snapshots but removes none.
-  The restore procedure in `OPERATIONS.md` must ask for it before the first start (step 2; today it does not name the setting).
+  The restore procedure in `OPERATIONS.md` asks for it before the first start.
   A backup carries its snapshots with it. When expiry is allowed again, it goes by order and slowly, so an old backup does not lose its
   history because of its age. After going back to a snapshot on the same dataset, the automatic ones, newer ones included, stay and count.
 - **R4, removing the block removes nothing.** The snapshots stay until a person deletes them, and the listing says that they no longer expire.
@@ -76,7 +75,7 @@ Added by step 1:
 
 No early deletion on a full disk, not even as an option for now: a client that fills the disk, by mistake or on purpose, could otherwise make
 the server delete the history that would undo it. The alerts `disk-low` and `disk-full` get one more sentence for such a dataset: space of
-deleted files may be held by snapshots; `nerofs snapshot list` shows them; the oldest is the first to delete.
+deleted files may be held by snapshots, and lower numbers let the oldest go sooner. Once there is a command (step 4), it names that too. The web console does not say it yet.
 
 Space comes back after the next garbage collection and its grace time, not at once. The command says that.
 
@@ -104,25 +103,29 @@ Space comes back after the next garbage collection and its grace time, not at on
   expire = true   # optional; false: take, but remove none
   ```
 
-  All four numbers are required: a missing `daily` must not mean "remove the daily ones". Unknown keys, all zeros, a sum above 200 and `mode = "native"` are refused by `check-config`. `gc_interval_secs = 0` gives a warning.
-- **One more task in `maintenance.rs`**, once a minute, in the same thread as uploads and collection. An upload pauses for it, as it does now for
-  a collection. A collection does not, so a snapshot can be late by one pass. A panic is a failed attempt.
+  All four numbers are required: a missing `daily` must not mean "remove the daily ones". Unknown keys, all zeros, a sum above 200 and `mode = "native"` are refused by `nerofs-server check`. `gc_interval_secs = 0` gives a warning.
+- **One more task in `maintenance.rs`**, once a minute, in the same thread as uploads and collection. An upload is interrupted when it has made
+  a snapshot that is due wait for half an hour, because it starts from the front each time. A collection is not, so a snapshot can be late by one pass. A panic is a failed attempt.
   A machine that sleeps most of the time gets fewer: the limit per hour counts only hours awake.
 - **State to read**: last success, last snapshot, last error, next due time ("not before"), numbers by origin, how many will go. Log lines when one is
-  taken or removed; metrics `nerofs_snapshots{origin}` and `nerofs_snapshot_schedule_last_success_seconds`.
+  taken or removed; metrics `nerofs_dataset_snapshots{origin}` and
+  `nerofs_dataset_snapshot_schedule_last_success_timestamp_seconds`. A run counts as a success only if removing worked too.
 - **Cost.** Writers wait for one flush and a checkpoint. That is measured before the default is switched on (§8).
 
 ### Alert
 
 `snapshots-stopped` (warning) judges a dataset with a schedule by what lasts, not by the last error, because a thread that hangs reports none:
 
-- **At once** when the list is full: that does not pass by itself.
+- **At once** when the list is full and none of it may go: that does not pass by itself.
 - **After 24 h** without a successful run. "Nothing changed, none needed" is a success; one that is due but not taken is none.
 - **After 24 h** in which removal did not work or waits for a wrong date (`Expired::WrongClock`, `Expired::Failed`), even if new ones are
-  taken. Otherwise one wrong reading, years ahead, would fill the list unnoticed. The text gives the date and the number of that snapshot.
+  taken. Otherwise one wrong reading, years ahead, would fill the list unnoticed. The text gives the name of that snapshot, which has the date.
 
 The start of each state is kept in the state file of the alerts, so a machine that runs a few hours a day gets the alert too. It closes with the
-next success. `nerofs snapshot list` shows the last result beside the next due time.
+next success. After a restart or a sleep the same trouble has to last for two hours before it counts (a schedule that says nothing: eight), or to be a week old, so that one bad moment does not
+join a trouble of yesterday. If an upload runs for days, it makes way every 6 and a half hours even if no snapshot is due, so that it does not look like a schedule that hangs.
+Not noticed: removal that fails while the server never runs for a day at a time, because none is due in the first hour and that hour counts as good.
+A dataset that has failed keeps the state it had; `dataset-read-only` says why nothing runs. `nerofs snapshot list` shows the last result beside the next due time.
 The advice depends on the cause, which `Taken` and `Expired` name: list full, list full **because expiry is paused**, clock, no room,
 unfinished erase, or see the log.
 

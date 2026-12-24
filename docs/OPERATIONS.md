@@ -395,7 +395,8 @@ the configuration comes from an older package and does not have the socket. Add 
 socket = "/run/nerofs/admin.sock"
 ```
 
-Snapshots and secure erase have no command yet.
+Snapshots and secure erase have no command yet. A dataset in object mode can take snapshots by schedule
+(`CONFIGURATION.md`), but nothing can list, open or delete them so far.
 
 ### 5.8 The web console
 
@@ -538,8 +539,8 @@ then delete the damaged ones. The server does not name the files yet. Then run `
 
 **File lists** (object mode). The content of the file with the number in the log cannot be found any more. Restore it from the backup.
 
-**Name index** (only with `profile = "windows"` or `"mixed"`). A file may not be found when its name is typed with other capitals. The files are not
-affected, and the server can build the index again while it is stopped:
+**Name index** (only with `profile = "windows"` or `"mixed"`). A file can be missing when it is opened by its name, although its folder may still
+list it. The file itself is whole, and the server can build the index again while it is stopped:
 
 ```sh
 sudo systemctl stop nerofs
@@ -551,6 +552,9 @@ sudo rm /etc/nerofs/index-repair.toml
 sudo systemctl start nerofs
 sudo nerofs scrub start main
 ```
+
+A dataset with snapshots refuses the first command, and nothing changes. The server cannot build the index of such a dataset yet. Restore the files that
+cannot be opened from the backup under other names, and keep the dataset: nothing in it is lost.
 
 If the switch back is refused because of names that differ only by case, somebody made the second one while the index was wrong. The dataset is now `posix`:
 
@@ -686,6 +690,9 @@ is for a server that does not run as `nerofs`.
 If one of your datasets is encrypted, in object mode or copied to S3, the backup does not hold it and the command above is refused. Do
 not move the whole `/var/lib/nerofs` away then: move only the directories of the datasets that you restore, and restore
 them one by one with `--dataset NAME`. A dataset whose directories are missing at the start of the server begins again as an empty one.
+
+For a dataset in object mode, from whatever copy it comes, set `gc_interval_secs = 0` before the first start and keep it until you have checked the
+files. Then the server deletes no data and removes no snapshot. When you allow it again, old snapshots go by their order and slowly, not because of their age.
 
 Everything written after the backup is gone. Clients must mount the share again: `nerofs-backup restore` leaves
 out the file `nfs-handle-keys`, so the server refuses every file handle from before the restore, and a client that stayed

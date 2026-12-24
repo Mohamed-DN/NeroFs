@@ -2,7 +2,7 @@
 
 > Status: **Accepted**; schema version 1 **Implemented** (WP-1.1c); schema version 2 (zones,
 > listeners, datasets, exports, rpcbind) **Implemented** (WP-MB1/MB-2, mini-beta lane). Object mode, encryption, S3 copies
-> and scheduled garbage collection **Experimental** (WP-2.2c): no lab evidence for the server yet. Keys are added by the work package
+> and scheduled garbage collection **Experimental** (WP-2.2c). Keys are added by the work package
 > that first reads them; a key that nothing reads does not exist.
 
 One declarative TOML file, `/etc/nerofs/nerofs.toml` by convention (`DEPLOYMENT_ARCHITECTURE.md`
@@ -183,6 +183,8 @@ so then nothing answers: alert on that too.
 | `nerofs_dataset_scrub_unclear` | `dataset` | Parts that could not be judged, because reads failed or gave different answers |
 | `nerofs_dataset_scrub_last_complete_timestamp_seconds` | `dataset`, `check` | When the last complete check of `data`, `s3`, `s3_full`, `file_lists`, `journal`, `metadata` or `name_index` ended; absent before the first, and for what cannot be checked |
 | `nerofs_dataset_scrub_read_bytes_total`, `nerofs_dataset_scrub_repaired_total` | `dataset` | Bytes read by the check (for names an estimate) and damage repaired, since the start |
+| `nerofs_dataset_snapshots` | `dataset`, `origin` | Snapshots by who took them: `manual`, `schedule`, `alarm`, `backup`, `before_restore`. Only for a dataset with a schedule |
+| `nerofs_dataset_snapshot_schedule_last_success_timestamp_seconds` | `dataset` | When the schedule last did all it had to, also when nothing was due; 0 if it has not since the start. **Alert when it is older than a day**, and wait a day before you believe a 0. Hours in which the machine sleeps do not count |
 | `nerofs_dataset_checkpoints_total`, `nerofs_dataset_journal_segments_retired_total` | `dataset` | Counters since the start |
 | `nerofs_connections_accepted_total`, `nerofs_connections_served_total` | | Connections of all listeners before and after the network gate and limits |
 | `nerofs_connections_refused_total` | `reason` | `unknown_zone`, `zone_not_allowed`, `not_vouched`, `connection_limit` |
@@ -225,6 +227,7 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 | `backup-late` | No backup of it that passed its drill is recent enough (the age in `/etc/nerofs/backup.env` and 6 hours more), the backups were not checked for 48 hours, or the note about them cannot be read. In the first 6 hours after a start or a sleep of the machine only if the backup is older than a week |
 | `backup-incomplete` | The newest backup had to leave it out |
 | `backup-unknown` | A notice: the check of the backups was never set up ([how](OPERATIONS.md)), so the server knows of none |
+| `snapshots-stopped` | The snapshot schedule has not done its work for a day, or the dataset has 256 snapshots and none of them may go, which is told at once. Also when new ones are taken and only the removal of old ones is stuck. `sudo nerofs status` names the reason: full list, wrong date, no room, an unfinished erase, or the log. It ends when the schedule has done all it had to |
 
 The backup codes need the note that the backup units of the package write to `/var/lib/nerofs-backup/status.json`. The unit of the server names that
 file in the environment variable `NEROFS_BACKUP_NOTE`. Without the variable these codes do not exist.
@@ -285,6 +288,7 @@ These keys need `mode = "object"`; with `native` they are refused (`encryption =
 | `s3` | string | none | A `[[s3]]` name. The store receives a second copy of file data | It can be added at any time. It cannot be removed, or point to another store, once set ("S3 target" below) |
 | `drain_interval_secs` | integer 1-2592000 | `60` | Seconds between uploads. Needs `s3` | Yes |
 | `allow_unencrypted_s3` | boolean | `false` | Must be `true` to use `s3` with `encryption = false`: the store then holds readable data | Not back to `false` while `s3` is set |
+| `[dataset.snapshots]` | table | none | Snapshots by schedule ("Snapshots" below) | Yes |
 
 A change takes effect at the next start. A dataset that was created in one mode is never opened in
 the other, and encryption cannot be switched on or off: make a new dataset and copy the files.
@@ -308,6 +312,35 @@ A pack that holds a damaged chunk is left as it is, the log names it, and the re
 Local space is freed whether or not the S3 store answers. Objects in the store are collected and
 rewritten by the same rules, at their own time: rewriting one uploads its used data again.
 Writers wait for short steps of a collection (`USER_GUIDE.md` 13.7).
+
+**Snapshots.** With this table right after the keys of the dataset, the server takes a snapshot in every hour in which
+something changed, and removes old ones of its own. Without it, none is taken and none is removed.
+
+```toml
+[dataset.snapshots]
+hourly = 24
+daily = 30
+weekly = 0
+monthly = 0
+expire = true      # optional; false: take new ones, remove none
+```
+
+- **For now this only prepares.** Nothing can list, open or delete a snapshot yet; those commands come next. Leave it off unless you test it.
+- The numbers say how many hours, days, weeks and months keep their last snapshot. They count periods *that have a snapshot*: a dataset
+  that changes on two days a week keeps its 30 daily ones for months. All four are required and make at most 200 together.
+  With `hourly = 0` one is taken each day at most. Days, weeks and months are in UTC.
+- **Only snapshots that the schedule took are ever removed**, the oldest first, at most two in an hour and none in the first hour after a
+  start. The log says at the start how many the numbers do not need, so there is time to correct a wrong one.
+- None is removed while `expire = false` or `gc_interval_secs = 0`, or while one is dated more than an hour in the future.
+  That happens when the clock was wrong while one was taken, or when it is wrong now. The log names that snapshot. Until it can be deleted by a command, removal then waits until
+  that date has come, and new ones are taken until there are 256.
+- **A snapshot is not a backup.** It is on the same disk. A deleted file takes up space, and can be read again by an administrator, until the last
+  snapshot that has it is gone.
+- With snapshots and a nearly full metadata disk, even deleting a file can be refused with "no space". Lower
+  numbers make room, but slowly: they need a restart, an hour after it the first two go, and only if removal is allowed.
+- A snapshot can be late: it waits for a collection, and up to about half an hour for an upload to the S3 store before it interrupts it. If the
+  store hangs, or another dataset collects in the same store, it waits longer.
+- If it has not worked for a day, or there is no place for another snapshot, the alert `snapshots-stopped` says so ("Health and metrics" above).
 
 **Uploads.** They run in batches of about a minute and make way for a collection that is due. A damaged
 pack is not uploaded as it is, but its readable data is. While some data has no readable copy, every
@@ -333,7 +366,7 @@ ended before the keys were in use, for example because the key holder did not an
 nothing if no file was stored; delete them only if this was not a copy of a dataset in use.
 
 **After any restore, set `gc_interval_secs = 0`** before the first start, and keep it until the files are
-checked. If `metadata_dir` and `journal_dir` are older than `data_dir` or the bucket, the newer data looks unused, and a
+checked. It also stops the snapshot schedule from removing any. If `metadata_dir` and `journal_dir` are older than `data_dir` or the bucket, the newer data looks unused, and a
 collection would delete it.
 
 A start is also refused if one of the directories looks new but another shows that the dataset was in

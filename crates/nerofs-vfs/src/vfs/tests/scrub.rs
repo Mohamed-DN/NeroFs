@@ -3178,6 +3178,11 @@ fn a_switch_of_the_profile_and_back_puts_the_name_index_right() {
         (n > 1).then_some(row)
     });
     assert_eq!(env.scrub(&v, ScrubTarget::NameIndex).open_findings, 1);
+    // The file is in the listing, but nobody can open it by any name.
+    for name in ["Alpha", "alpha"] {
+        let e = v.lookup(&root(), ROOT, name.as_bytes()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{name}");
+    }
     v.switch_profile(SemanticProfile::Posix).unwrap();
     v.switch_profile(SemanticProfile::Mixed).unwrap();
     assert_eq!(env.scrub(&v, ScrubTarget::NameIndex).open_findings, 0);
@@ -3264,4 +3269,91 @@ fn a_bad_end_of_the_only_pack_is_damage() {
     let report = env.scrub(&v, ScrubTarget::LocalPacks);
     assert_eq!(report.outcome, ScrubOutcome::Damaged);
     assert_eq!(report.open_findings, 2);
+}
+
+/// Snapshots come and go, by hand and by schedule, while everything is checked beside writers, garbage
+/// collection and uploads: nothing intact is taken for damage, and nobody waits for ever.
+#[test]
+fn a_scrub_beside_snapshots_finds_nothing_that_is_not_there() {
+    let mut env = Env::new(true, true);
+    env.capacity = 1 << 30;
+    let v = env.open_as(ApplierMode::Thread).unwrap();
+    v.set_scrub_rates(ScrubRates {
+        local_bytes_per_sec: u64::MAX,
+        remote_bytes_per_sec: u64::MAX,
+    })
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    let running = || !stop.load(Ordering::SeqCst);
+    let fine = |v: &ObjVfs, when: &str| {
+        assert!(v.failures().is_empty(), "{when}: {:?}", v.failures());
+        let found = v.scrub_findings(None, 10).unwrap();
+        assert!(found.is_empty(), "{when}: {found:?}");
+    };
+    let mut passes = 0;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while running() {
+                v.run_gc(&eager()).unwrap();
+                v.drain_remote().unwrap();
+            }
+        });
+        s.spawn(|| {
+            while running() {
+                for target in [
+                    ScrubTarget::LocalPacks,
+                    ScrubTarget::RemoteShallow,
+                    ScrubTarget::RemoteDeep,
+                    ScrubTarget::Manifests,
+                    ScrubTarget::Journal,
+                ] {
+                    scrub(&v, &env.clock, target);
+                    fine(&v, &format!("{target:?}"));
+                }
+                passes += 1;
+            }
+        });
+        s.spawn(|| {
+            let schedule = crate::vfs::SnapshotSchedule {
+                hourly: 2,
+                daily: 1,
+                weekly: 0,
+                monthly: 0,
+            };
+            let mut kept = Vec::new();
+            for i in 0..40 {
+                kept.push(v.create_snapshot(&format!("s{i}")).unwrap().snapshot_id);
+                env.clock.advance(Duration::from_secs(1800));
+                v.run_snapshot_schedule(&schedule, crate::vfs::Expiry::Allowed)
+                    .unwrap();
+                if kept.len() > 3 {
+                    v.delete_snapshot(kept.remove(0)).unwrap();
+                }
+            }
+            for id in kept {
+                assert!(v.verify_snapshot(id, true).unwrap().is_clean());
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        let mut i = 0u32;
+        while running() {
+            let name = format!("w{}", i % 7);
+            match v.create(&root(), ROOT, name.as_bytes(), 0o644) {
+                Ok(a) => {
+                    let bytes = vec![(i % 9) as u8 + 1; 12_000];
+                    v.write(&root(), a.ino, 0, &bytes, Durability::LocalDurable)
+                        .unwrap();
+                }
+                Err(_) => v.unlink(&root(), ROOT, name.as_bytes()).map(drop).unwrap(),
+            }
+            i += 1;
+        }
+    });
+    assert!(passes > 0);
+    fine(&v, "at the end");
+    v.close().unwrap();
+    let v = env.open().unwrap();
+    env.scrub(&v, ScrubTarget::Manifests);
+    env.scrub(&v, ScrubTarget::LocalPacks);
+    fine(&v, "after a restart");
 }

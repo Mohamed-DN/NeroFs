@@ -179,9 +179,12 @@ Steps 1 to 3 already help every owner of today. `findings` with paths is built i
 - **No key `repair` yet.** It would promise something the server does not do. Until step 4 it is an unknown key and refused. Only damage in the
   journal is put right inside the pass. The name index needs no second copy either, but its rebuild holds up all writes, so it waits for step 4;
   `OPERATIONS.md` 5.10 has the way by hand.
+  That way is closed for a dataset with snapshots, whose files with a lost row cannot be opened until step 4: the rebuild of the library, which allows
+  snapshots, comes first there.
 - **Object mode is checked from the start**, because the server can open such datasets since PR 60. Damage is reported and counts in `scrub_health()`.
 - `scrub stop` lasts a day, or until `start` or a restart. A stop without an end would be forgotten.
-- The check does not wait for a quota count or a restore. Both hold the same lock as a step, so a step waits by itself, and the pace is the protection.
+- The check does not wait for a quota count, a restore or a snapshot (tests `a_scrub_beside_snapshots_finds_nothing_that_is_not_there` and
+  `a_check_and_a_scheduled_snapshot_run_together`). Both hold the same lock as a step, so a step waits by itself, and the pace is the protection.
 - `scrub_health()` also returns `late_at`, the moment from which `check-late` holds, and `unclear`, the findings without a proof.
 - The two stored times are a new key under the prefix `B` and not a new version of the existing rows, so that older rows stay readable.
 - A disk that answers nothing any more, also in the middle of a step, is recognised by a probe of other packs before a finding is written.

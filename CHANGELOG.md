@@ -607,3 +607,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   the contents of files are not checked, because they have no checksum. Damage to file data is reported and not repaired yet;
   damage in the metadata makes the dataset read-only at once.
   - **Fixed**: thousands of findings on a small, nearly full metadata disk could use its last room, and the dataset then became read-only.
+- 2026-12-23 — Snapshots by schedule in the server (`nerofs-server`, `nerofs-core`): `[dataset.snapshots]` for datasets in object mode. Off without
+  the table. Only snapshots of the schedule are ever removed, slowly, and none while `gc_interval_secs = 0`. No command lists or opens them yet.
+- 2026-12-24 — Alert `snapshots-stopped` (`nerofs-server`, `nerofs-console`): says so when snapshots by schedule have not worked for a day,
+  or when a dataset has no place for another one. `nerofs status` names the cause and what to do. The disk alerts say when snapshots hold
+  what is deleted.

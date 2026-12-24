@@ -1055,6 +1055,15 @@ mod tests {
 
     use super::*;
 
+    /// Only its owner can write to it, whatever the umask: secrets in other directories are refused.
+    fn private_tempdir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
     struct Dirs {
         root: tempfile::TempDir,
         holder: Arc<dyn KeyHolder>,
@@ -1062,7 +1071,7 @@ mod tests {
 
     impl Dirs {
         fn new() -> Self {
-            let root = tempfile::tempdir().unwrap();
+            let root = private_tempdir();
             let keys = root.path().join("keys");
             for dir in [&keys, &root.path().join("m")] {
                 private_dir(dir).unwrap();
@@ -1212,7 +1221,7 @@ mod tests {
             // Only root can give a file away.
             return;
         }
-        let root = tempfile::tempdir().unwrap();
+        let root = private_tempdir();
         let kek = root.path().join("kek");
         generate_kek_file(&kek).unwrap();
         parse_kek(&kek).unwrap();
@@ -1223,7 +1232,7 @@ mod tests {
 
     #[test]
     fn only_a_plain_file_in_a_safe_directory_is_read() {
-        let root = tempfile::tempdir().unwrap();
+        let root = private_tempdir();
         let p = |n: &str| root.path().join(n);
         generate_kek_file(&p("kek")).unwrap();
         parse_kek(&p("kek")).unwrap();
@@ -1278,7 +1287,7 @@ mod tests {
     fn a_secret_in_a_directory_that_the_group_may_write_is_refused() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = tempfile::tempdir().unwrap();
+        let root = private_tempdir();
         let kek = root.path().join("kek");
         generate_kek_file(&kek).unwrap();
         for (mode, good) in [(0o750, true), (0o770, false), (0o700, true)] {
@@ -1313,7 +1322,7 @@ mod tests {
 
     #[test]
     fn a_secret_behind_a_symlink_into_a_dataset_is_refused() {
-        let root = tempfile::tempdir().unwrap();
+        let root = private_tempdir();
         let p = |n: &str| root.path().join(n);
         std::fs::create_dir(p("m")).unwrap();
         std::fs::create_dir(p("elsewhere")).unwrap();
@@ -1353,7 +1362,7 @@ mod tests {
     /// A key holder or store that is refused is the error of the datasets that name it.
     #[test]
     fn a_refused_service_concerns_only_its_datasets() {
-        let root = tempfile::tempdir().unwrap();
+        let root = private_tempdir();
         let p = |n: &str| root.path().join(n);
         generate_kek_file(&p("kek")).unwrap();
         let mut text = String::from("config_version = 2\n");

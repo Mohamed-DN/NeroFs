@@ -129,3 +129,10 @@ socket = "/run/nerofs/admin.sock"
 # s3 = "offsite"                        # optional; may be added later
 # drain_interval_secs = 60              # default; only with s3
 # allow_unencrypted_s3 = false          # default; true = the store may hold readable data
+#
+# [dataset.snapshots]                   # optional, belongs to the [[dataset]] above; without it none are taken
+# hourly = 24                           # all four numbers are required, at most 200 together
+# daily = 30
+# weekly = 0
+# monthly = 0
+# expire = true                         # default; false = take new ones, remove none

@@ -415,7 +415,11 @@ struct Lab {
 impl Lab {
     fn new() -> Self {
         Self {
-            dir: tempfile::tempdir().unwrap(),
+            // Whatever the umask: secrets in a directory that the group can write to are refused.
+            dir: tempfile::Builder::new()
+                .permissions(PermissionsExt::from_mode(0o700))
+                .tempdir()
+                .unwrap(),
             secrets: Mutex::default(),
         }
     }
@@ -1238,6 +1242,56 @@ fn damage_in_a_pack_is_found_by_a_check_on_request() {
         line.contains("tank") && line.contains("in pack 1"),
         "{line}"
     );
+    s.term();
+}
+
+/// The first snapshot by schedule comes with the start. A check at the same moment ends and finds nothing.
+#[test]
+fn a_check_and_a_scheduled_snapshot_run_together() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let table = "[dataset.snapshots]\nhourly = 24\ndaily = 30\nweekly = 0\nmonthly = 0\n";
+    let admin = "[admin]\nsocket = \"@/admin.sock\"\n";
+    let config = lab.config(
+        "",
+        &[OBJECT, SEALED, table].concat(),
+        &[DISK, admin].concat(),
+    );
+    let s = lab.start(&config);
+    let mut c = s.client();
+    for i in 0..4 {
+        let fh = c.create(&format!("f{i}"));
+        c.write(&fh, 0, &noise(i, 4 * MIB), true);
+    }
+    drop(c);
+    s.term();
+
+    let s = lab.start(&config);
+    let scrub = |verb: &str| {
+        Command::new(env!("CARGO_BIN_EXE_nerofs"))
+            .args(["scrub", verb, "tank", "--socket"])
+            .arg(lab.path("admin.sock"))
+            .output()
+            .unwrap()
+    };
+    assert!(scrub("start").status.success());
+    let mut c = s.client();
+    let fh = c.create("late");
+    c.write(&fh, 0, &noise(9, 4 * MIB), true);
+    let ended = "a check of the stored data ended";
+    wait_until("the check", || {
+        s.output().contains("target=LocalPacks") && s.output().matches(ended).count() >= 4
+    });
+    wait_until("the snapshot", || s.output().contains("by_the_schedule="));
+    let status = scrub("status");
+    let text = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert_eq!(status.status.code(), Some(0), "{text}");
+    assert!(
+        !text.contains("DAMAGE") && !text.contains("Note:"),
+        "{text}"
+    );
+    assert!(!s.output().contains("scrub finding"), "{}", s.output());
+    drop(c);
     s.term();
 }
 
@@ -2206,6 +2260,86 @@ fn the_nerofs_command_manages_an_encrypted_dataset() {
     s.term();
 }
 
+/// Off without its table. With it, the first run takes one, and a restart in the same hour none.
+#[test]
+fn snapshots_are_taken_only_when_the_configuration_says_so() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let (table, counts) = (
+        "[dataset.snapshots]\n",
+        "hourly = 24\ndaily = 30\nweekly = 0\nmonthly = 0\n",
+    );
+    let object = [OBJECT, SEALED].concat();
+    let off = lab.config("", &object, DISK);
+    let on = lab.config("", &[&object, table, counts].concat(), DISK);
+    let paused = lab.config("", &[&object, NO_GC, table, counts].concat(), DISK);
+    let mut tree = Tree::new();
+    // The lines of the thread may come before the server is ready or after.
+    let said = |s: &Serving<'_>, needle: &str| {
+        let find = || {
+            let log = lock(&s.log);
+            log.iter().find(|l| l.contains(needle)).cloned()
+        };
+        wait_until(needle, || find().is_some());
+        find().unwrap()
+    };
+
+    let s = lab.start(&off);
+    small_work(&mut s.client(), &mut tree);
+    assert!(!s.output().contains("snapshot"), "{}", s.output());
+    s.term();
+
+    let s = lab.start(&on);
+    let line = said(&s, "snapshots are taken by schedule");
+    assert!(
+        line.contains("by_the_schedule=0") && line.contains("not_needed=0"),
+        "{line}"
+    );
+    let line = said(&s, "snapshot taken");
+    assert!(line.contains("name=auto-"), "{line}");
+    let mut c = s.client();
+    let late = c.create("late");
+    c.write(&late, 0, b"after the snapshot", true);
+    s.kill();
+
+    // As after a restored backup.
+    let s = lab.start(&paused);
+    let line = said(&s, "snapshots are taken by schedule");
+    assert!(line.contains("by_the_schedule=1"), "{line}");
+    said(&s, "no snapshot is removed");
+    let mut c = s.client();
+    let late = c.find("late").unwrap();
+    assert_eq!(c.read_all(&late), b"after the snapshot");
+    c.remove("late");
+    verify(&mut c, &tree);
+    s.term();
+
+    // Without the table the ones that exist stay.
+    let s = lab.start(&off);
+    assert!(!s.output().contains("snapshot"), "{}", s.output());
+    s.term();
+    let s = lab.start(&on);
+    let line = said(&s, "snapshots are taken by schedule");
+    assert!(!line.contains("by_the_schedule=0"), "{line}");
+    s.term();
+
+    let check = |config: &Path| lab.run(&["check", "--config", config.to_str().unwrap()]);
+    let (code, text) = check(&paused);
+    assert!(
+        code == Some(0) && text.contains("none is removed"),
+        "{text}"
+    );
+    let (code, text) = check(&on);
+    assert!(
+        code == Some(0) && !text.contains("none is removed"),
+        "{text}"
+    );
+    lab.refused(
+        &lab.config("", &[table, counts].concat(), ""),
+        "needs mode = \"object\"",
+    );
+}
+
 /// The metadata file is there before the id. Without an id only an empty one is that of a first start.
 #[test]
 fn a_dataset_without_an_id_starts_only_if_it_is_empty() {
@@ -2478,6 +2612,9 @@ fn a_store_with_an_untrusted_certificate_is_named_as_such() {
         openssl(&format!(
             "req -x509 {new} -days 3650 -subj /CN={name} -keyout {name}.key -out {name}.pem"
         ));
+        // Whatever the umask: a CA file that the group can write to is refused.
+        let pem = lab.path(&format!("{name}.pem"));
+        std::fs::set_permissions(pem, PermissionsExt::from_mode(0o644)).unwrap();
     }
     openssl(&format!(
         "req -new {new} -subj /CN=store -keyout leaf.key -out leaf.csr"

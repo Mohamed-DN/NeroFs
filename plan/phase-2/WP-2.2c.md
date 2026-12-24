@@ -6,8 +6,8 @@
 - Depends on: WP-2.1a, WP-2.1b, WP-2.1c, WP-2.2a, WP-2.2b, WP-2.4b
 - Rules bound here: `Q2-07`, `Q2-12`, `Q2-13`, `Q2-17`, `INV-5`, `INV-6`, `R-1.1-3`, `ADR-0014` D1/D2/D7, `TM-CR-05`, `TM-CR-08`,
   `TM-CX-02`, `TM-CX-03`
-- Status: **Experimental**. The G2 reviews asked for changes, which are made
-  (`reports/reviews/wp-2.2c-g2.md`). Nothing has run on the lab VM.
+- Status: **Experimental**. Merged on 2026-12-23 (PR 60, `b7e6c67`) after the G2 reviews and the lab
+  (`reports/reviews/wp-2.2c-g2.md`). Object mode is not offered before the change for small writes.
 
 ## 1. Goal
 
