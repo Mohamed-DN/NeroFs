@@ -375,7 +375,8 @@ sudo nerofs snapshot delete main before-update    # asks for the name before it 
     but `df` and the alert do not change until the server is restarted. With `gc_interval_secs = 0` no room for files comes back at all.
   - **The disk is full to the last byte,** because something else filled it: then `delete` is refused as well, because the server might have to stop
     changing the dataset. First remove something there that does not belong to NeroFS; 100 MB are enough.
-    Until then the server goes on and keeps new changes in the journal; unused data is not collected.
+    Until then the server goes on for a while and keeps new changes in the journal, up to about 64 MiB of them; unused data is not collected
+    and nothing is uploaded to S3.
   - A dataset can have 256 snapshots; from 240 on the command warns. A new one or a deletion waits while the server collects unused data or counts for quotas.
 - Every change is in the log, with the number of the user who asked: `journalctl -u nerofs --grep admin_`.
 

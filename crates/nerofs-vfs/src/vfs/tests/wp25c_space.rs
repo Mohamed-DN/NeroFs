@@ -24,6 +24,7 @@ use nerofs_core::{ErrorKind, Result};
 use nerofs_journal::sim::SimDir;
 use nerofs_metadata::batch::BatchEngine;
 use nerofs_metadata::engine::MetadataEngine;
+use nerofs_metadata::profile::SemanticProfile;
 use nerofs_metadata::redb_engine::{self, RedbBackend};
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::gc::GcPolicy;
@@ -419,6 +420,43 @@ fn changes_that_wait_for_room_survive_a_restart() {
         }
         healthy(&v, "opened again");
     }
+}
+
+/// Switches that a dataset keeps in memory as well. The disk fills up before the switch, or right after its
+/// record was logged; in both cases memory and store must agree afterwards.
+#[test]
+fn a_switch_without_a_free_byte_is_refused_or_done() {
+    let Some(base) = small_dir() else { return };
+    let disk = Disk::new(&base);
+    let (v, _) = disk.filled(50);
+    v.checkpoint().unwrap();
+    for on in [true, false] {
+        // Nothing waits, so the first checkpoint of the switch has nothing to do.
+        let other = disk.fill_to_the_last_byte(&v);
+        let refused = v.set_quota_accounting(on).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::NoSpace, "{refused}");
+        let refused = v.switch_profile(SemanticProfile::Windows).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::NoSpace, "{refused}");
+        assert_eq!(v.quota_accounting(), !on);
+        assert_eq!(v.profile(), SemanticProfile::Posix);
+        Change::Unlink.make(&v, usize::from(on)).unwrap();
+        std::fs::remove_file(other).unwrap();
+        v.set_quota_accounting(on).unwrap();
+        assert_eq!(v.quota_accounting(), on);
+        if on {
+            Change::Unlink.make(&v, 2).unwrap();
+            assert!(v.verify_quotas().unwrap().is_empty());
+        }
+        healthy(&v, "after the switch");
+    }
+    // What was logged counts, although the checkpoint after it is put off.
+    v.reserve_ids(&mut v.begin().unwrap()).unwrap();
+    let other = disk.fill_to_the_last_byte(&v);
+    v.settle_logged().unwrap();
+    assert_eq!(v.checkpoint().unwrap_err().kind(), ErrorKind::NoSpace);
+    std::fs::remove_file(other).unwrap();
+    drop(v);
+    healthy(&disk.open(), "opened again");
 }
 
 /// While something reads, the pages that a cleanup frees cannot be used again. On a nearly full file

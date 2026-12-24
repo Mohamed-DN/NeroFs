@@ -1512,6 +1512,7 @@ where
 
 /// As [`checkpoint`], but puts it off while others have filled the file system of the metadata to the last
 /// bytes. A checkpoint that fails there would stop the dataset; without one the journal keeps everything.
+/// It is not put off for ever: see `maybe_checkpoint`.
 ///
 /// # Errors
 ///
@@ -1533,7 +1534,7 @@ where
         st.last_checkpoint = inner.clock.monotonic();
         if !std::mem::replace(&mut st.checkpoint_waits, true) {
             tracing::warn!(
-                "the disk of the metadata is full to the last bytes; the journal keeps the changes until there is room"
+                "the disk of the metadata is full to the last bytes; the journal keeps the changes for now, make room there soon"
             );
         }
         return Err(Error::new(

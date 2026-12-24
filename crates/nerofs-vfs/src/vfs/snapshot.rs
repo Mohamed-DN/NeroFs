@@ -531,17 +531,6 @@ where
         Ok(record)
     }
 
-    /// Makes a snapshot record that was just logged durable, and applies it. `NoSpace` promises callers that
-    /// nothing was changed, which is no longer true here.
-    fn settle_logged(&self) -> Result<()> {
-        self.make_durable()
-            .and_then(|_| self.run_checkpoint(true))
-            .map_err(|e| match e.kind() {
-                ErrorKind::NoSpace => Error::new(ErrorKind::Io, e.message().to_owned()),
-                _ => e,
-            })
-    }
-
     /// Every snapshot in ascending id order, which is their order in time. Those in state
     /// `Deleting` only wait for cleanup and cannot be used any more.
     ///

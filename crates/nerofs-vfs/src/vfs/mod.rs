@@ -1048,6 +1048,21 @@ where
         }
     }
 
+    /// Makes everything logged durable, applies it and checkpoints. That the checkpoint is put off for lack of
+    /// room is no error: what was logged counts, and whoever logged it must go on accordingly.
+    fn settle_logged(&self) -> Result<()> {
+        // `NoSpace` promises callers that nothing was changed.
+        let failed = |e: Error| match e.kind() {
+            ErrorKind::NoSpace => Error::new(ErrorKind::Io, e.message().to_owned()),
+            _ => e,
+        };
+        self.make_durable().map_err(failed)?;
+        match self.run_checkpoint(true) {
+            Err(e) if e.kind() == ErrorKind::NoSpace && !self.inner.failures.any() => Ok(()),
+            result => result.map_err(failed),
+        }
+    }
+
     fn stop_thread(&mut self) {
         if let Some(handle) = self.thread.take() {
             if let Ok(mut c) = self.inner.control.lock() {
