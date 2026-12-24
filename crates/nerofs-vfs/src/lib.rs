@@ -11,6 +11,7 @@
 //! independent reference model (`model`, feature `test-util`) that the property tests compare the
 //! production implementation against.
 
+mod carve;
 pub mod crypto;
 pub mod data;
 #[cfg(target_os = "linux")]

@@ -72,6 +72,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::RemotePackMeta;
 use nerofs_storage::object::gc::GcHolds;
 use nerofs_storage::object::remote_tier::{DrainBacklog, DrainBatch, RemoteBridge};
+use nerofs_storage::object::repair::ReservedBytes;
 use nerofs_storage::object::tier::{CompactionOutcome, LocalPackSummary};
 
 use crate::crypto::DatasetCrypto;
@@ -173,6 +174,26 @@ pub trait DataStore: Send + Sync {
     /// `ReadOnly` if the store has failed; `Io` (and the store fails) if the sync fails.
     fn sync_dirty(&self) -> Result<()>;
 
+    /// [`DataStore::sync_dirty`] while other changes wait: `promised` tells how much room the store must
+    /// leave for them if it writes more than it has to.
+    ///
+    /// # Errors
+    ///
+    /// As [`DataStore::sync_dirty`].
+    fn sync_dirty_beside(&self, promised: &ReservedBytes<'_>) -> Result<()> {
+        let _ = promised;
+        self.sync_dirty()
+    }
+
+    /// Bytes that `sync_dirty` is going to write and [`DataStore::host_room`] does not show yet.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    fn unwritten_bytes(&self) -> Result<u64> {
+        Ok(0)
+    }
+
     /// How many files and directories `sync_dirty` has synced since the start: a long call moves it. Must not wait.
     fn files_synced(&self) -> u64 {
         0
@@ -225,14 +246,51 @@ pub trait DataStore: Send + Sync {
         Ok(())
     }
 
-    /// Whether [`DataStore::edit_cost`] depends on the old size of the file.
+    /// Whether file data is kept as a list of chunks: every edit stores new ones, and holes are
+    /// entries of the list.
     fn rewrites_chunks(&self) -> bool {
         false
     }
 
-    /// The most bytes the store may need to apply `edit`, before anything is freed (OQ-5).
-    fn edit_cost(&self, edit: &DataEdit) -> u64 {
-        edit.payload
+    /// Room, on the host and below its own limit, that writes leave to collections: these have to copy what
+    /// is still used before they can free anything.
+    ///
+    /// # Errors
+    ///
+    /// As [`DataStore::host_room`].
+    fn collection_room(&self) -> Result<u64> {
+        Ok(0)
+    }
+
+    /// If the store is nearly full: chooses packs that hold much that no file uses, but in chunks that are
+    /// still used in part, as many as there is room to empty. The next [`DataStore::sync_dirty`] writes the
+    /// used parts of these chunks anew, so that a collection can remove the packs. `live` are the
+    /// chunks in use, `kept` those that stay as they are and `pinned` the packs that do. `promised` is as
+    /// for [`DataStore::sync_dirty_beside`]. Returns the packs.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    fn choose_packs_to_empty(
+        &self,
+        live: &BTreeSet<ChunkAddress>,
+        kept: &BTreeSet<ChunkAddress>,
+        pinned: &BTreeSet<u64>,
+        promised: &ReservedBytes<'_>,
+    ) -> Result<BTreeSet<u64>> {
+        let _ = (live, kept, pinned, promised);
+        Ok(BTreeSet::new())
+    }
+
+    /// Whether [`DataStore::sync_dirty`] still has something to write anew for that.
+    fn has_chunks_to_give_up(&self) -> bool {
+        false
+    }
+
+    /// The most bytes the store may need to apply an edit that brings `payload` new bytes, 0 for one
+    /// that only removes some, before anything is freed (OQ-5).
+    fn edit_cost(&self, payload: u64) -> u64 {
+        payload
     }
 
     /// What the metadata engine may need to store the list of the chunks of file `id` again, up to
@@ -632,19 +690,6 @@ pub trait DataStore: Send + Sync {
             "this data store has no manifests",
         ))
     }
-}
-
-/// A change to the bytes of one file, for [`DataStore::edit_cost`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DataEdit {
-    /// File size before it (0 if the store does not ask, see [`DataStore::rewrites_chunks`]).
-    pub old_size: u64,
-    /// First byte it changes.
-    pub start: u64,
-    /// End of the range it changes; `u64::MAX` for a truncate.
-    pub end: u64,
-    /// New bytes it brings.
-    pub payload: u64,
 }
 
 /// Space of the file system under a data store, in bytes and file slots.

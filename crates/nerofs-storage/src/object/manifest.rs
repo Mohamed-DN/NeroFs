@@ -230,6 +230,31 @@ impl Manifest {
         m
     }
 
+    /// Creates a manifest from extents that cover the file without gaps, joining adjacent holes.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Corrupt`] if the extents leave a gap or overlap.
+    pub fn from_extents(
+        inode: InodeId,
+        generation: Generation,
+        domain_id: DomainId,
+        chunk_policy_id: u16,
+        extents: Vec<Extent>,
+    ) -> Result<Self> {
+        let mut m = Self::empty(inode, generation, domain_id, chunk_policy_id);
+        m.extents = Self::coalesce_holes(extents);
+        m.file_size = match m.extents.last() {
+            Some(e) => e
+                .end()
+                .ok_or_else(|| corrupt("manifest extent end overflows u64"))?,
+            None => 0,
+        };
+        m.recompute_merkle();
+        m.validate()?;
+        Ok(m)
+    }
+
     /// Computes the keyless BLAKE3 commitment over header identity and `(offset, len, kind, address)`
     /// (`ADR-0014` D4, `I-01`). Note: keyed plaintext `tag` is intentionally excluded so scrub and
     /// snapshot checks run without any domain key.
@@ -314,7 +339,7 @@ impl Manifest {
     }
 
     /// Splits a contiguous hole into explicit <= `u32::MAX` extents and appends them to `out`.
-    fn push_hole_span(out: &mut Vec<Extent>, mut start: u64, end: u64) {
+    pub fn push_hole_span(out: &mut Vec<Extent>, mut start: u64, end: u64) {
         while start < end {
             let rem = end - start;
             let len = u32::try_from(rem.min(u64::from(u32::MAX))).unwrap_or(u32::MAX);
@@ -354,27 +379,6 @@ impl Manifest {
     /// [`ErrorKind::InvalidArgument`] if `new_chunks` do not exactly cover `[start, end)` or a
     /// non-hole chunk is partially overlapped.
     pub fn replace_range(&mut self, start: u64, end: u64, new_chunks: Vec<Extent>) -> Result<()> {
-        self.splice_range(start, end, new_chunks)?;
-        self.finish()
-    }
-
-    /// Completes a series of [`Self::splice_range`] and [`Self::splice_truncate`]: sets the Merkle
-    /// root and checks the extents.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::validate`].
-    pub fn finish(&mut self) -> Result<()> {
-        self.recompute_merkle();
-        self.validate()
-    }
-
-    /// [`Self::replace_range`] without [`Self::finish`], which costs more than the edit itself.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::replace_range`].
-    pub fn splice_range(&mut self, start: u64, end: u64, new_chunks: Vec<Extent>) -> Result<()> {
         if end < start {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
@@ -433,7 +437,8 @@ impl Manifest {
         }
         self.put_extents(old, next);
         self.file_size = self.file_size.max(end);
-        Ok(())
+        self.recompute_merkle();
+        self.validate()
     }
 
     /// Where the extents are that share a byte with `[start, end)`, by binary search. Without one it
@@ -474,16 +479,6 @@ impl Manifest {
     ///
     /// [`ErrorKind::InvalidArgument`] if shrinking cuts inside an existing chunk.
     pub fn truncate(&mut self, new_size: u64) -> Result<()> {
-        self.splice_truncate(new_size)?;
-        self.finish()
-    }
-
-    /// [`Self::truncate`] without [`Self::finish`].
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::truncate`].
-    pub fn splice_truncate(&mut self, new_size: u64) -> Result<()> {
         if new_size == self.file_size {
             return Ok(());
         }
@@ -493,7 +488,8 @@ impl Manifest {
             Self::push_hole_span(&mut next, self.file_size, new_size);
             self.put_extents(len..len, next);
             self.file_size = new_size;
-            return Ok(());
+            self.recompute_merkle();
+            return self.validate();
         }
         let keep = self.extents.partition_point(|e| e.file_offset < new_size);
         if let Some(last) = keep.checked_sub(1).and_then(|i| self.extents.get_mut(i)) {
@@ -513,7 +509,8 @@ impl Manifest {
         }
         self.extents.truncate(keep);
         self.file_size = new_size;
-        Ok(())
+        self.recompute_merkle();
+        self.validate()
     }
 
     /// Plans a read over `[off, min(off + len, file_size))`, failing closed on any missing or
@@ -939,7 +936,7 @@ mod tests {
                         .any(|e| e.chunk_ref().is_some() && e.file_offset < at)
                 };
                 if next(4) == 0 {
-                    let done = m.splice_truncate(start);
+                    let done = m.truncate(start);
                     assert_eq!(done.is_err(), cut(start), "seed {seed} step {step}");
                     if done.is_ok() {
                         model.resize(start as usize, None);
@@ -953,7 +950,7 @@ mod tests {
                         }],
                         _ => vec![chunk_ext(start, len as u32, step)],
                     };
-                    let done = m.splice_range(start, end, new.clone());
+                    let done = m.replace_range(start, end, new.clone());
                     assert_eq!(
                         done.is_err(),
                         cut(start) || cut(end),
@@ -973,7 +970,6 @@ mod tests {
                     !m.extents.windows(2).any(holes),
                     "holes stay apart: {seed} {step}"
                 );
-                m.finish().unwrap();
             }
         }
     }

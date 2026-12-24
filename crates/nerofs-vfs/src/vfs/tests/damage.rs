@@ -1301,13 +1301,14 @@ fn many_small_edits_beside_a_damaged_chunk_do_not_fill_the_tier() {
                 .unwrap();
             want[at..at + data.len()].copy_from_slice(data);
         };
-        // The first bytes are one chunk, alone in its pack.
-        for range in [0..VICTIM_LEN, VICTIM_LEN..LEN] {
-            put(&v, &mut want, range.start, &noise(3, LEN)[range]);
-            flush(&v).unwrap();
-        }
+        // The first bytes are one chunk, alone in its pack, and damaged before a write next to it
+        // could store them again.
+        put(&v, &mut want, 0, &noise(3, LEN)[..VICTIM_LEN]);
+        flush(&v).unwrap();
         let first = s.packs.list_packs().unwrap()[0];
         s.flip(first);
+        put(&v, &mut want, VICTIM_LEN, &noise(3, LEN)[VICTIM_LEN..]);
+        flush(&v).unwrap();
         let stored = || -> u64 {
             let packs = s.packs.list_packs().unwrap();
             packs

@@ -711,12 +711,12 @@ simulated store, not with a real one.
 
 A write fails with `No space left on device` when the data would not fit in `local_capacity_gib`, or on the
 host file systems of `data_dir`, `journal_dir` and `metadata_dir`, where the server keeps up to 64 MiB
-free. Everything that was accepted stays safe, and the server can be stopped and started as usual.
+free. Writes also leave up to 64 MiB of `local_capacity_gib` and of the disk of `data_dir` to garbage collection. Everything that was accepted stays safe, and the server can be stopped and started as usual.
 
-- Removing files always works. Cutting a file short may be refused when the dataset is full, because the
-  rest of the last chunk is stored again. Remove a file instead.
-- Overwriting needs room for the new data. Changes scattered over a large file use up to one chunk each
-  until garbage collection has removed the old ones.
+- Removing files always works. Cutting a file short may be refused when the disk of `metadata_dir` or `journal_dir`
+  is full. Remove a file instead.
+- Overwriting needs room for the new data, twice on the disk of `data_dir` until it is stored for good. What was
+  replaced uses space until garbage collection has removed it.
 - Deleted files count until garbage collection has removed them, one to two hours later with the defaults.
 
 To get more room:
@@ -725,18 +725,24 @@ To get more room:
 2. Raise `local_capacity_gib` in `nerofs.toml`.
 3. Restart the server.
 
-Leave room for growth: choose a value well above what you plan to store. Garbage collection also needs some
-free space to rewrite packs.
+Leave room for growth: choose a value well above what you plan to store, and keep at least a quarter of
+`local_capacity_gib` and of the disk of `data_dir` free, half if files are changed in many small places. Garbage
+collection rewrites packs to free space. With little room it frees less at a time, and in a nearly full dataset it
+may find nothing to free: then writes are refused until you remove something or add room. Old versions that a
+snapshot keeps, and data that an unchanged copy of the file still uses, cannot be freed either.
 
 ### 13.7 Limits you will notice
 
-- **Small random overwrites are slow.** A change of a few bytes rewrites whole chunks, about 256 KiB each,
-  or about 4 MiB with `chunking = "large"`. The old chunks use space until they are collected. Do not
-  put databases or virtual disks here.
+- **Small random overwrites cost more than their size.** A change of a few bytes stores the 64 KiB around it again. The
+  old bytes use space until less than half of their chunk is in use and it is collected, so such a file can take
+  about twice its size. Do not put databases or virtual disks here.
+- **Overwritten or cut off bytes can stay for a long time.** They remain inside their old chunk, also in the store, for
+  as long as the file uses at least half of it. In an encrypted dataset they are encrypted like the rest, and they go
+  when their domain is erased.
 - **A file written in many small, scattered pieces gets expensive.** The server keeps the list of pieces of such a file in
   memory, up to about 90 MB for one file, and reads it again at the next start. From 1,048,576 pieces on, the file takes no
-  more writes: that is 4 GiB in writes of 4 KiB. Copy the file to get a new one with few pieces. A change that is planned
-  joins small writes.
+  more writes. Neighbouring small writes are joined, so mostly files with very many holes get there. Copy the file to get
+  a new one with few pieces.
 - **Names are hidden, their lengths are not.** Someone who has the disk of an encrypted dataset sees the number of files,
   their sizes, the lengths of names (rounded up to 32 bytes), of link targets and of extended attribute values.
 - **The start gets slower as data grows.** The server reads all pack files in `data_dir` at every start.

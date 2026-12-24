@@ -75,8 +75,8 @@ None is met until its evidence is linked here.
 - Every start reads all local packs.
 - A file may have 2^20 extents. Its list takes about 90 MB of memory at that size and is loaded again at the start. A
   checkpoint writes the whole list of each changed file; the admission charges that before the write is
-  acknowledged, so a small metadata disk refuses writes to such files early. Joining small writes (WP-2.6 follow-up)
-  must land before object mode is offered to users.
+  acknowledged, so a small metadata disk refuses writes to such files early. Small writes are joined
+  (`STORAGE_ENGINE_DESIGN.md`, "Carve pass"), so mostly files with very many holes get there.
 - Metadata restored over newer data makes the newer packs look unused. Documented (`gc_interval_secs = 0` after a restore), not
   detected.
 - The support of the store for a conditional `PUT` is assumed, not tested at the start.
@@ -85,7 +85,8 @@ None is met until its evidence is linked here.
 - A preserved row of a snapshot that cannot be read stops every collection of that dataset and holds back
   `remote-durable`, until no snapshot needs that row (`WP-2.5c` §8).
 - The lookup of the OpenBao host name has no time limit of its own, only the resolver's.
-- A small overwrite rewrites whole chunks. Truncating inside a chunk may be refused on a full dataset.
+- A small overwrite stores its 64 KiB block again. The old bytes stay in their chunk until the file uses less than half of
+  it and it is collected.
 - A checkpoint that needs a chunk which is only in the store may wait for the store, and writers with it. So may
   a read of a file that has unapplied writes and whose chunks are only in the store.
 - During a rewrite the new pack counts as used beside the old ones, so a nearly full dataset may refuse a write for
