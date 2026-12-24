@@ -30,6 +30,7 @@ from smbclient import shutil as smbshutil
 from smbprotocol.connection import Connection, Dialects
 from smbprotocol.exceptions import SMBException, SMBOSError, SMBResponseException
 from smbprotocol.file_info import FileLinkInformation, InfoType
+from smbprotocol.ioctl import CtlCode, IOCTLFlags, SMB2IOCTLRequest
 from smbprotocol.open import (
     CreateDisposition,
     FilePipePrinterAccessMask,
@@ -47,6 +48,7 @@ SHARING_VIOLATION = 0xC0000043
 LOCK_NOT_GRANTED = 0xC0000055
 ACCESS_DENIED = 0xC0000022
 WRITE_PROTECTED = 0xC00000A2
+INVALID_DEVICE_REQUEST = 0xC0000010
 NOT_FOUND = (0xC0000034, 0xC000003A)
 
 
@@ -163,6 +165,29 @@ def test_no_guest_no_wrong_password(args, a, b, d):
             with contextlib.suppress(Exception):
                 c.disconnect(close=False)
         raise AssertionError(f"login as {user} succeeded")
+
+
+def test_other_addresses_are_not_offered(args, a, b, d):
+    c = raw_connect(args)
+    try:
+        s = Session(c, a.name, a.password, require_encryption=True)
+        s.connect()
+        t = TreeConnect(s, a.root)
+        t.connect()
+        ask = SMB2IOCTLRequest()
+        ask["ctl_code"] = CtlCode.FSCTL_QUERY_NETWORK_INTERFACE_INFO
+        ask["file_id"] = b"\xff" * 16
+        ask["max_output_response"] = 65536
+        ask["flags"] = IOCTLFlags.SMB2_0_IOCTL_IS_FSCTL
+        request = c.send(ask, sid=s.session_id, tid=t.tree_connect_id)
+        try:
+            c.receive(request)
+        except SMBResponseException as e:
+            assert e.status == INVALID_DEVICE_REQUEST, f"status {e.status:#x}"
+            return
+        raise AssertionError("the server told its addresses")
+    finally:
+        c.disconnect(close=False)
 
 
 def test_no_remote_administration(args, a, b, d):
