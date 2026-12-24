@@ -462,7 +462,14 @@ fn the_note_of_the_holder_is_read_back() {
         assert_eq!(KeyCopyNote::parse(bad), None, "{bad}");
     }
     let lab = Lab::new();
-    assert_eq!(lab.place().root_key_checked(), None);
-    lab.place().note_root_key_checked(1_700_000_000).unwrap();
-    assert_eq!(lab.place().root_key_checked(), Some(1_700_000_000));
+    let place = lab.place();
+    assert_eq!(place.root_key_checked(&kek()), None);
+    let at = 1_700_000_000;
+    place
+        .note_root_key_checked(at, &kek(), &mut SeededRng::new(4))
+        .unwrap();
+    assert_eq!(place.root_key_checked(&kek()), Some(at));
+    // It says nothing about another root key.
+    let other = SecretKey::from_bytes([0x5a; 32]);
+    assert_eq!(place.root_key_checked(&other), None);
 }

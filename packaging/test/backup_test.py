@@ -661,7 +661,7 @@ class BackupTest(unittest.TestCase):
         self.answer()
         result = self.put_back(backup, "--original-is-gone")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("key-copy prepare --take-over", result.stdout)
+        self.assertIn(f"nerofs-server key-copy prepare --config {self.config} --take-over", result.stdout)
         self.assertEqual([c[0] for c in self.calls()], [[
             "key-copy", "restore", "--config", str(self.config), "--dataset", "main", "--from", str(self.place)
         ]])
@@ -683,6 +683,12 @@ class BackupTest(unittest.TestCase):
         for keys in ({}, self.NEEDED | {"epoch": -1}, self.NEEDED | {"live": ["../x"]}, self.NEEDED | {"more": 1}):
             self.answer(keys=keys or {"none": 1})
             left_out("an answer that this tool does not understand")
+        # A server that hangs with the disk of the keys.
+        self.server.write_text("#!/bin/sh\nexec sleep 300\n")
+        tool = load_tool()
+        tool.KEY_COPY_PATIENCE = 0.2
+        with self.assertRaisesRegex(tool.Failure, "does not answer"):
+            tool.key_copy(str(self.server), self.config, None, "save", "--dataset", "main")
         self.answer()
         near = self.work / "near"
         near.mkdir()

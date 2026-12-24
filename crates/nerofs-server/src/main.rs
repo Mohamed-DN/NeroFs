@@ -49,6 +49,7 @@ Usage: nerofs-server serve --config <PATH>
        nerofs-server key-copy check --config <PATH> [--holder <NAME>] --kek <FILE>
        nerofs-server key-copy save --config <PATH> --dataset <NAME>
        nerofs-server key-copy restore --config <PATH> --dataset <NAME> [--from <DIR>]
+                      [--accept-older-keys]
        nerofs-server key-copy give-up --config <PATH> --dataset <NAME> --id <ID>
        nerofs-server --version | --help
 
@@ -115,6 +116,7 @@ enum KeyCopyCommand {
     Restore {
         dataset: String,
         from: Option<PathBuf>,
+        accept_older_keys: bool,
     },
 }
 
@@ -132,11 +134,15 @@ fn parse_key_copy(args: &[&str]) -> Result<Command, String> {
         other => return Err(format!("unknown command: key-copy {other}")),
     };
     let mut given: BTreeMap<&str, &str> = BTreeMap::new();
-    let mut take_over = false;
+    let (mut take_over, mut accept_older_keys) = (false, false);
     while let Some((name, after)) = rest.split_first() {
         rest = after;
         if *name == "--take-over" && *verb == "prepare" && !take_over {
             take_over = true;
+            continue;
+        }
+        if *name == "--accept-older-keys" && *verb == "restore" && !accept_older_keys {
+            accept_older_keys = true;
             continue;
         }
         if !known.contains(name) {
@@ -175,6 +181,7 @@ fn parse_key_copy(args: &[&str]) -> Result<Command, String> {
         _ => KeyCopyCommand::Restore {
             dataset: need("--dataset")?,
             from: may("--from").map(PathBuf::from),
+            accept_older_keys,
         },
     };
     Ok(Command::KeyCopy(config, command))
@@ -527,8 +534,8 @@ fn key_copy(path: &Path, command: KeyCopyCommand) -> Result<(), String> {
         KeyCopyCommand::Prepare { holder, take_over } => {
             let dir = prepare_key_copies(&config, holder.as_deref(), take_over).map_err(text)?;
             println!(
-                "{}: ready. The server writes the first copy when it starts. Then try the root key that you keep elsewhere: \
-                 nerofs-server key-copy check",
+                "{}: ready. The server writes the first copy when it starts. Then try the root key that you keep elsewhere, \
+                 with nerofs-server key-copy check (docs/OPERATIONS.md, section 6.2)",
                 dir.display()
             );
         }
@@ -550,11 +557,16 @@ fn key_copy(path: &Path, command: KeyCopyCommand) -> Result<(), String> {
                 "dataset \"{dataset}\": its keys have no copy from now on, and old wrapping keys are destroyed without one. \
                  A backup of it opens only with a key copy that you still have: if there is none, all backups made until \
                  now are lost. A key copy that turns up again still opens them, also what was erased since: destroy its disk. \
-                 For new copies, prepare a place: nerofs-server key-copy prepare"
+                 For new copies, prepare a place again: docs/OPERATIONS.md, section 6.2"
             );
         }
-        KeyCopyCommand::Restore { dataset, from } => {
-            print(&restore_keys(&config, &dataset, from.as_deref()).map_err(text)?)?;
+        KeyCopyCommand::Restore {
+            dataset,
+            from,
+            accept_older_keys,
+        } => {
+            let done = restore_keys(&config, &dataset, from.as_deref(), accept_older_keys);
+            print(&done.map_err(text)?)?;
         }
     }
     Ok(())

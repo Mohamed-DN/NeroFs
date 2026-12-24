@@ -39,6 +39,7 @@ use crate::keystore::FlatKeyStore;
 
 const KEY_COPY_MAGIC: [u8; 4] = *b"NFKC";
 const KEY_COPY_LABEL: &[u8] = b"nerofs key copy v1";
+const CHECKED_LABEL: &[u8] = b"nerofs root key checked v1";
 const KEY_COPY_STAMP: FormatSupport = FormatSupport {
     min_version: 1,
     max_version: 1,
@@ -484,6 +485,35 @@ impl LocalSealedKeyHolder {
         Ok(())
     }
 
+    /// When its root key, brought from elsewhere, last opened the copies in `place`.
+    #[must_use]
+    pub fn root_key_checked(&self, place: &KeyCopyPlace) -> Option<i64> {
+        place.root_key_checked(&self.kek)
+    }
+
+    /// The wrapping epochs of the dataset of `copy` that came after it. If there are any, its keys were changed
+    /// since, usually to erase something, and the key store in the copy could not roll again.
+    ///
+    /// # Errors
+    ///
+    /// `Io` after a panic in another call.
+    pub fn epochs_after(&self, copy: &KeyCopy) -> Result<Vec<WekEpoch>> {
+        let store = FlatKeyStore::decode_snapshot(&copy.contents)?;
+        let map = self
+            .state
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Io, "local key holder lock poisoned"))?;
+        Ok(map
+            .keys()
+            .filter(|(dataset, epoch)| {
+                *dataset == copy.fingerprint.dataset
+                    && *epoch > copy.fingerprint.epoch
+                    && !store.interrupted_epochs().contains(epoch)
+            })
+            .map(|(_, epoch)| *epoch)
+            .collect())
+    }
+
     /// The newest copy for `dataset` in `place`.
     ///
     /// # Errors
@@ -624,7 +654,9 @@ impl KeyCopyPlace {
         Ok(self.files()?.into_iter().map(|(d, _)| d).collect())
     }
 
+    /// Opens a copy, from the disk and not from memory, so that what the disk has lost is noticed.
     fn open_file(path: &Path, dataset: DatasetId, kek: &SecretKey) -> Result<KeyCopy> {
+        drop_from_memory(path);
         let copy = KeyCopy::open(&read_private_up_to(path, MAX_COPY_BYTES)?, kek)?;
         if copy.fingerprint.dataset != dataset {
             return Err(corrupt("the key copy is that of another dataset"));
@@ -701,7 +733,17 @@ impl KeyCopyPlace {
             None => {}
             Some(kek) => {
                 for dataset in self.datasets()? {
-                    self.newest(dataset, kek)?;
+                    self.newest(dataset, kek).map_err(|e| {
+                        Error::new(
+                            e.kind(),
+                            format!(
+                                "{}: no copy {dataset}-*{COPY_SUFFIX} opens: {}. If that dataset is gone for good, or its keys \
+                                 are safe on this server, delete these files and try again",
+                                self.dir.display(),
+                                e.message()
+                            ),
+                        )
+                    })?;
                 }
             }
         }
@@ -722,22 +764,30 @@ impl KeyCopyPlace {
         Ok(self.marker()?.is_some())
     }
 
-    /// Notes that a root key from elsewhere opened the copies here at `at`, in seconds since 1970.
+    /// Notes that `kek`, a root key from elsewhere, opened the copies here at `at`, in seconds since 1970.
+    ///
+    /// The note is sealed under that key, so it says nothing about another one.
     ///
     /// # Errors
     ///
     /// I/O errors.
-    pub fn note_root_key_checked(&self, at: i64) -> Result<()> {
+    pub fn note_root_key_checked(&self, at: i64, kek: &SecretKey, rng: &mut dyn Rng) -> Result<()> {
         let _lock = lock_private_dir(&self.dir, PLACE_LOCK)?;
-        let text = format!("{at}\n");
-        atomic_write_private(&self.dir, CHECKED_FILE, CHECKED_TMP, text.as_bytes())
+        let mut salt = [0u8; WRAP_SALT_LEN];
+        rng.fill_bytes(&mut salt)?;
+        let (key, nonce) = derive_labeled_aead(kek, &salt, CHECKED_LABEL)?;
+        let mut out = salt.to_vec();
+        out.extend(aead_seal(&key, &nonce, &salt, &at.to_be_bytes())?);
+        atomic_write_private(&self.dir, CHECKED_FILE, CHECKED_TMP, &out)
     }
 
-    /// When a root key from elsewhere last opened the copies here.
-    #[must_use]
-    pub fn root_key_checked(&self) -> Option<i64> {
-        let bytes = read_private_up_to(&self.dir.join(CHECKED_FILE), 64).ok()?;
-        std::str::from_utf8(&bytes).ok()?.trim_end().parse().ok()
+    /// When `kek`, brought from elsewhere, last opened the copies here.
+    fn root_key_checked(&self, kek: &SecretKey) -> Option<i64> {
+        let bytes = read_private_up_to(&self.dir.join(CHECKED_FILE), 256).ok()?;
+        let (salt, sealed) = bytes.split_first_chunk::<WRAP_SALT_LEN>()?;
+        let (key, nonce) = derive_labeled_aead(kek, salt, CHECKED_LABEL).ok()?;
+        let at = aead_open(&key, &nonce, salt, sealed).ok()?;
+        Some(i64::from_be_bytes(at.try_into().ok()?))
     }
 
     /// Makes `wanted` the only copy of its dataset here.
@@ -801,7 +851,7 @@ impl KeyCopyPlace {
         let path = self.dir.join(name);
         let mut file = create_private(&path)?;
         let sealed = wanted.seal(kek, rng)?;
-        let written = write_and_prove(&mut file, &sealed, &path, &self.dir, || {
+        let written = write_and_prove(&mut file, &sealed, &self.dir, || {
             if Self::open_file(&path, *dataset, kek)?.same_as(wanted) {
                 Ok(())
             } else {
@@ -827,7 +877,6 @@ impl KeyCopyPlace {
 fn write_and_prove(
     file: &mut File,
     sealed: &[u8],
-    path: &Path,
     dir: &Path,
     prove: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
@@ -838,16 +887,25 @@ fn write_and_prove(
     file.sync_all()?;
     sync_dir(dir)?;
     reach(Step::Synced)?;
-    // What is read next should come from the disk. A file system that cannot do this says so, and then the
-    // check is still one of what was written.
+    prove()?;
+    reach(Step::Proven)
+}
+
+/// Has the next read of a file come from its disk. Where this is not possible, that read is still one of
+/// what was written.
+fn drop_from_memory(path: &Path) {
     #[cfg(target_os = "linux")]
-    if let Err(e) = rustix::fs::fadvise(&*file, 0, None, rustix::fs::Advice::DontNeed) {
-        tracing::debug!(file = %path.display(), error = %e, "cannot drop the key copy from memory");
+    {
+        use rustix::fs::{Advice, Mode, OFlags, fadvise, open};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let dropped = open(path, flags, Mode::empty())
+            .and_then(|file| fadvise(&file, 0, None, Advice::DontNeed));
+        if let Err(e) = dropped {
+            tracing::debug!(file = %path.display(), error = %e, "cannot drop the key copy from memory");
+        }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = path;
-    prove()?;
-    reach(Step::Proven)
 }
 
 /// The key copies of one dataset, as the server makes them.
@@ -917,12 +975,14 @@ impl KeyCopies {
                     .to_owned(),
             ),
             (Some(dir), None, _) => Plan::Refused(format!(
-                "{} is not prepared yet: run `nerofs-server key-copy prepare` once, with the server stopped",
+                "{} is not prepared yet: run `nerofs-server key-copy prepare` once, with the server stopped \
+                 (docs/OPERATIONS.md, section 6.2)",
                 dir.display()
             )),
             (Some(dir), Some(_), Some(NoCopies::Restored)) => Plan::Refused(format!(
                 "the dataset was restored, so the copy in {} may belong to its original: if that is gone, run \
-                 `nerofs-server key-copy prepare --take-over` once, with the server stopped",
+                 `nerofs-server key-copy prepare --take-over` once, with the server stopped \
+                 (docs/OPERATIONS.md, section 6.2)",
                 dir.display()
             )),
             (Some(dir), Some(marker), None) => {
@@ -945,14 +1005,58 @@ impl KeyCopies {
     /// `InvalidArgument` if the copy there is newer; I/O errors. What was there is left then, unless only the
     /// removal of older copies failed.
     pub fn save(&self, contents: &[u8], rng: &mut dyn Rng) -> Result<()> {
+        self.prepare(contents)?.write(rng).map(drop)
+    }
+
+    /// The first half of [`Self::save`], which does not touch the place.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidConfig` if there is no usable place; `Corrupt` if `contents` do not open.
+    pub fn prepare(&self, contents: &[u8]) -> Result<PendingKeyCopy> {
         match &self.plan {
             Plan::Refused(why) => Err(Error::new(ErrorKind::InvalidConfig, why.clone())),
-            Plan::Into(place, marker, fit) => {
-                fit(&place.dir)?;
-                let wanted = self.holder.key_copy_of(self.root_domain, contents)?;
-                place.replace(marker, &wanted, &self.holder.kek, rng)
-            }
+            Plan::Into(place, marker, fit) => Ok(PendingKeyCopy {
+                place: place.clone(),
+                marker: marker.clone(),
+                fit: Arc::clone(fit),
+                wanted: self.holder.key_copy_of(self.root_domain, contents)?,
+                kek: self.holder.kek.clone_secret(),
+            }),
         }
+    }
+}
+
+/// The second half of [`KeyCopies::save`]. It waits for the disk of the place, which may hang for ever, and
+/// holds no lock of the key holder or the key store meanwhile.
+pub struct PendingKeyCopy {
+    place: KeyCopyPlace,
+    marker: String,
+    fit: Fit,
+    wanted: KeyCopy,
+    kek: SecretKey,
+}
+
+impl fmt::Debug for PendingKeyCopy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingKeyCopy")
+            .field("place", &self.place)
+            .field("wanted", &self.wanted)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingKeyCopy {
+    /// Writes the copy. Returns when the root key, brought from elsewhere, last opened the copies there.
+    ///
+    /// # Errors
+    ///
+    /// As [`KeyCopies::save`].
+    pub fn write(&self, rng: &mut dyn Rng) -> Result<Option<i64>> {
+        (self.fit)(&self.place.dir)?;
+        self.place
+            .replace(&self.marker, &self.wanted, &self.kek, rng)?;
+        Ok(self.place.root_key_checked(&self.kek))
     }
 }
 

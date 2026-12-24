@@ -856,8 +856,8 @@ the authors of NeroFS neither.
 Why the keys are not in the backup: backups live for years, and with keys in it an old one would bring back what was erased for good
 since. So only the newest key copy exists, and the server replaces it when keys change.
 
-**Set it up once.** A small disk or stick that stays connected is enough. A network disk is refused, because one that hangs would
-stop the server.
+**Set it up once.** A small disk or stick that stays connected is enough, formatted with ext4 or XFS (a new stick usually is not: FAT and
+exFAT know no owner of a file). A network disk is refused. A disk that hangs is given up after a minute, with the alert.
 
 ```sh
 sudo mkdir -m 0700 /mnt/keys/nerofs && sudo chown nerofs: /mnt/keys/nerofs   # /mnt/keys is the mounted disk
@@ -889,8 +889,9 @@ proven. After six months `nerofs status` asks you to try it again.
 
 **Restore.** `sudo nerofs-backup restore` as in section 7, with `--original-is-gone`: the restored dataset takes over the keys of its original,
 so the two must never be in use together. The root key must be at `kek_file` first (owner `nerofs`, mode 0600) and the disk with the key copy
-mounted; `--keys DIR` names it if it is somewhere else now. What was erased for good after the backup was made is erased again. If this
-stops half way, the dataset stays closed and the message names the command that ends it, `nerofs-server key-copy restore`; it can be repeated. Then make the
+mounted; `--keys DIR` names it if it is somewhere else now. What was erased for good after the backup was made
+is erased again, if the key copy was good at the time of that erase: while `key-copy-failed` is open it is not. A key holder that still knows newer keys
+makes the restore refuse such an old copy; `--accept-older-keys` overrules that. If the restore stops half way, the dataset stays closed and the message names the command that ends it, `nerofs-server key-copy restore`; it can be repeated. Then make the
 place yours, before you start the server:
 
 ```sh
@@ -900,6 +901,9 @@ sudo -u nerofs nerofs-server key-copy prepare --config /etc/nerofs/nerofs.toml -
 **The disk with the key copies is lost.** Nothing else is. Connect a new one, make the directory, and run `prepare` again.
 If there is to be none any more: `key-copy give-up --dataset NAME --id ID` for each dataset (the id is in `dataset-id` in its `metadata_dir`). After
 that no backup opens that was made until now, unless you still have a key copy.
+
+An old directory of the dataset that you moved away (section 7) uses the same keys. It is a way back only until something is erased for good in the
+restored one: then it never opens again.
 
 What this cannot do:
 

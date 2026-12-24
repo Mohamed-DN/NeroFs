@@ -13,8 +13,8 @@ use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, PoisonError, TryLockError, mpsc};
+use std::time::{Duration, SystemTime};
 
 use nerofs_core::config::{Config, DatasetConfig, KeyHolderBackend, KeyHolderConfig};
 use nerofs_core::crypto::SecretKey;
@@ -23,8 +23,8 @@ use nerofs_core::rand::OsRng;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_nfs::secure_file::{Created, create_private_file, read_private_file};
 use nerofs_security::{
-    FlatKeyStore, KeyCopies, KeyCopyPlace, KeyCopyPlan, KeyStoreFingerprint, LocalSealedKeyHolder,
-    NoCopies, SaveCopy,
+    FlatKeyStore, KeyCopies, KeyCopyPlace, KeyCopyPlan, KeyHolder as _, KeyStoreFingerprint,
+    LocalSealedKeyHolder, NoCopies, SaveCopy,
 };
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,9 @@ pub(crate) const RESTORING_FILE: &str = "restore-unfinished";
 const MAX_PRINT_BYTES: u64 = 64 * 1024 * 1024;
 /// After so long an administrator should try the root key kept elsewhere again.
 const CHECK_AGAIN: i64 = 183 * 86_400;
+
+/// So long a key copy may take. It is small, but a stick can be slow. A stop of the server waits as long at most.
+const DISK_PATIENCE: Duration = Duration::from_secs(60);
 
 /// Where a restore of the keys can be interrupted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,25 +198,70 @@ impl LocalHolder {
             KeyCopyPlan::Copies(copies) => copies,
         };
         let shown = KeyCopyShown::new(KeyCopyState::Waiting);
-        let (theirs, place) = (
-            shown.clone(),
-            self.copy_dir.as_deref().map(KeyCopyPlace::new),
-        );
+        let theirs = shown.clone();
+        let one_at_a_time = Arc::new(Mutex::new(()));
         let save = move |contents: &[u8]| {
-            let saved = copies.save(contents, &mut OsRng);
+            let saved = copies.prepare(contents).and_then(|pending| {
+                without_waiting_for_ever(&one_at_a_time, DISK_PATIENCE, move || {
+                    pending.write(&mut OsRng)
+                })
+            });
             theirs.set(match &saved {
-                Ok(()) => KeyCopySample {
+                Ok(root_key_checked) => KeyCopySample {
                     state: KeyCopyState::Good,
-                    root_key_checked: place.as_ref().and_then(KeyCopyPlace::root_key_checked),
+                    root_key_checked: *root_key_checked,
                 },
                 Err(e) => KeyCopySample {
                     state: KeyCopyState::Failing(e.message().into()),
                     ..theirs.get()
                 },
             });
-            saved
+            saved.map(drop)
         };
         Ok((Some(Box::new(save)), shown))
+    }
+}
+
+/// Runs `work`, which uses the disk of the key copies, in a thread of its own, and leaves it there if it takes
+/// longer than `patience`: a stick that hangs must not hold up a shutdown, erases or a backup. Until it has
+/// ended, the next one is refused.
+fn without_waiting_for_ever<T: Send + 'static>(
+    one_at_a_time: &Arc<Mutex<()>>,
+    patience: Duration,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let hangs = || {
+        Error::new(
+            ErrorKind::Unavailable,
+            "the disk of copy_dir does not answer. If it stays so, disconnect it and restart the server",
+        )
+    };
+    let (tell, told) = mpsc::sync_channel(1);
+    let turn = Arc::clone(one_at_a_time);
+    if turn
+        .try_lock()
+        .is_err_and(|e| matches!(e, TryLockError::WouldBlock))
+    {
+        return Err(hangs());
+    }
+    std::thread::Builder::new()
+        .name("nerofs-keycopy".to_owned())
+        .spawn(move || {
+            let _mine = turn.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = tell.send(work());
+        })
+        .map_err(Error::from)?;
+    match told.recv_timeout(patience) {
+        Ok(result) => {
+            // The thread is at its end; the next one must not find it still there.
+            drop(one_at_a_time.lock().unwrap_or_else(PoisonError::into_inner));
+            result
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(hangs()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::new(
+            ErrorKind::Io,
+            "a defect in the server ended this attempt (panic, see above)",
+        )),
     }
 }
 
@@ -233,6 +281,26 @@ pub(crate) fn others(config: &Config, holder: &KeyHolderConfig) -> Arc<[(String,
     out.into()
 }
 
+/// The block device under an existing path, by the list of mounts.
+fn disk_of(path: &Path, mounts: &str) -> Option<String> {
+    let path = std::fs::canonicalize(path).ok()?;
+    // Lines: id, parent, major:minor, root, mount point, options, ..., "-", type, source, ...
+    let mounted = |line: &str| {
+        let (left, right) = line.split_once(" - ")?;
+        let point = left.split(' ').nth(4)?;
+        let point = point
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\");
+        let source = right.split(' ').nth(1)?.to_owned();
+        path.starts_with(&point).then_some((point.len(), source))
+    };
+    // Of two mounts on one directory the later one is seen.
+    let (_, source) = mounts.lines().filter_map(mounted).max_by_key(|m| m.0)?;
+    source.starts_with("/dev/").then_some(source)
+}
+
 /// Refuses a directory for key copies on the file system of one of `others` or on another machine. One
 /// that is not there is for the caller to refuse.
 fn fit(dir: &Path, others: &[(String, PathBuf)]) -> Result<()> {
@@ -241,10 +309,18 @@ fn fit(dir: &Path, others: &[(String, PathBuf)]) -> Result<()> {
     let Ok(own) = std::fs::metadata(dir) else {
         return Ok(());
     };
+    // Subvolumes of btrfs have numbers of their own, but the same disk.
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let own_disk = disk_of(dir, &mounts);
     for (what, path) in others {
         // The directory that will hold it, if it is not there yet.
-        let there = path.ancestors().find_map(|p| std::fs::metadata(p).ok());
-        if there.is_some_and(|m| m.dev() == own.dev()) {
+        let there = path
+            .ancestors()
+            .find_map(|p| std::fs::metadata(p).ok().map(|m| (p, m)));
+        let same = there.is_some_and(|(p, m)| {
+            m.dev() == own.dev() || own_disk.is_some() && disk_of(p, &mounts) == own_disk
+        });
+        if same {
             return Err(invalid(format!(
                 "copy_dir {} is on the same file system as {what}: key copies belong on another disk. Is it mounted?",
                 dir.display()
@@ -603,7 +679,7 @@ pub fn check_root_key(
     if opened.is_empty() {
         return Err(invalid("no dataset uses this key holder".to_owned()));
     }
-    place.note_root_key_checked(unix_time(SystemTime::now()))?;
+    place.note_root_key_checked(unix_time(SystemTime::now()), &key, &mut OsRng)?;
     Ok(opened)
 }
 
@@ -641,11 +717,19 @@ pub fn give_up_key_copies(config: &Config, name: &str, id: &str) -> Result<()> {
 ///
 /// It can be repeated after any interruption, and until it has ended the dataset does not open.
 ///
+/// A key holder that already knows newer keys of the dataset shows that the copy is an old one: with
+/// `accept_older_keys` those are destroyed at the end.
+///
 /// # Errors
 ///
 /// `NotFound` without a copy; `InvalidArgument` if the copy is older than the backup; `Corrupt` if the root key
 /// does not open it; `AlreadyExists` if the key holder has another key in its place; errors of opening.
-pub fn restore_keys(config: &Config, name: &str, from: Option<&Path>) -> Result<KeyCopyReport> {
+pub fn restore_keys(
+    config: &Config,
+    name: &str,
+    from: Option<&Path>,
+    accept_older_keys: bool,
+) -> Result<KeyCopyReport> {
     let cfg = dataset(config, name)?;
     let holder = holder_of(config, cfg)?;
     let note = cfg.metadata_dir.join(RESTORING_FILE);
@@ -686,6 +770,15 @@ pub fn restore_keys(config: &Config, name: &str, from: Option<&Path>) -> Result<
             ),
         )
     })?;
+    let newer = local.holder.epochs_after(&copy)?;
+    if !newer.is_empty() && !accept_older_keys {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            "the key holder on this machine has newer keys of this dataset than this copy: something was erased for good after the \
+             copy was made, and it would come back. Use a newer key copy. If there is none, add --accept-older-keys: that \
+             destroys the newer keys, and an old directory of this dataset that you kept never opens again",
+        ));
+    }
     // Before the key, so that there is no moment in which the original's copy could be replaced.
     if local.holder.key_copy_note()?.place.is_some() {
         local.holder.note_no_key_copies(id, NoCopies::Restored)?;
@@ -713,10 +806,14 @@ pub fn restore_keys(config: &Config, name: &str, from: Option<&Path>) -> Result<
     OpenDataset::open_restored(cfg, &backend, &services, dirty_files_per_dataset(config))?
         .close()?;
     reach(Step::Opened)?;
+    // The key store in use does not know them, and could never destroy a key again.
+    for epoch in newer {
+        local.holder.destroy_wek(id, epoch)?;
+    }
     remove_durably(&note)?;
     Ok(KeyCopyReport {
         keys: KeysPrint::of(copy.fingerprint()),
-        root_key_checked: place.root_key_checked(),
+        root_key_checked: local.holder.root_key_checked(&place),
     })
 }
 
@@ -799,19 +896,66 @@ mod tests {
                 Step::Noted,
             ] {
                 STOP_AT.set(Some(step));
-                let e = restore_keys(&config, "tank", None).unwrap_err();
+                let e = restore_keys(&config, "tank", None, false).unwrap_err();
                 assert_eq!(e.message(), "stopped here", "{step:?}");
                 let e = open(&config).unwrap_err();
                 assert!(e.message().contains("key-copy restore"), "{step:?}: {e}");
                 save_key_copy(&config, "tank").unwrap_err();
             }
             STOP_AT.set(None);
-            restore_keys(&config, "tank", None).unwrap();
+            restore_keys(&config, "tank", None, false).unwrap();
             assert!(!note.exists());
             open(&config).unwrap();
         }
+
+        // The holder knows newer keys: an erase came after the copy.
+        std::fs::remove_dir_all(&keystore).unwrap();
+        create_private_file(&note, keys.as_bytes()).unwrap();
+        let id = id_of(&config.datasets[0]).unwrap();
+        let holder = || storage::open_local_holder(&config, &config.key_holders[0], false).unwrap();
+        let newer = WekEpoch::INITIAL.checked_next().unwrap();
+        holder().holder.create_wek(id, newer, &mut OsRng).unwrap();
+        let e = restore_keys(&config, "tank", None, false).unwrap_err();
+        assert!(e.message().contains("--accept-older-keys"), "{e}");
+        assert!(note.exists() && !keystore.exists());
+        restore_keys(&config, "tank", None, true).unwrap();
+        assert!(!holder().holder.wek_exists(id, newer).unwrap());
+        open(&config).unwrap();
         // The holder that had a place noted takes no copy from the original.
         assert!(save_key_copy(&config, "tank").is_err());
+    }
+
+    #[test]
+    fn a_disk_that_hangs_is_left_alone() {
+        let turn = Arc::new(Mutex::new(()));
+        let soon = Duration::from_millis(50);
+        let (go, wait) = mpsc::channel::<()>();
+        let hung = without_waiting_for_ever(&turn, soon, move || {
+            let _ = wait.recv();
+            Ok(1)
+        });
+        assert!(hung.unwrap_err().message().contains("does not answer"));
+        let next = || without_waiting_for_ever(&turn, Duration::from_secs(60), || Ok(2));
+        next().unwrap_err();
+        go.send(()).unwrap();
+        while next().is_err() {
+            std::thread::sleep(soon);
+        }
+        // One right after the other is not taken for a hung one.
+        for _ in 0..100 {
+            assert_eq!(next().unwrap(), 2);
+        }
+    }
+
+    #[test]
+    fn the_disk_of_a_path_is_that_of_the_nearest_mount() {
+        let mounts = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                      23 22 0:40 / /proc rw shared:1 - proc proc rw\n\
+                      24 22 0:41 /@a /usr rw - btrfs /dev/sdb1 rw\n";
+        let disk = |path: &str| disk_of(Path::new(path), mounts);
+        assert_eq!(disk("/"), Some("/dev/sda1".to_owned()));
+        assert_eq!(disk("/usr/bin"), Some("/dev/sdb1".to_owned()));
+        assert_eq!(disk("/proc"), None);
     }
 
     #[test]

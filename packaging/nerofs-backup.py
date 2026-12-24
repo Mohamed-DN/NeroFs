@@ -89,6 +89,8 @@ DEEPEST = 32
 LONGEST_HEADER = 1 << 20
 MEMORY = 2 << 30
 BLOCK = 4096
+# Seconds. nerofs-server gives up on the disk of the key copies after one minute.
+KEY_COPY_PATIENCE = 90
 # What nerofs-server accepts as the name of a dataset. It is also the start of a file name in the backup.
 DATASET_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -445,15 +447,25 @@ def readable_size(dataset):
 def key_copy(server, config, owner, *arguments):
     """Runs `nerofs-server key-copy` as the user of the server. Returns what it says about the keys."""
     action, *rest = arguments
-    result = subprocess.run(
+    child = subprocess.Popen(
         [server, "key-copy", action, "--config", os.path.abspath(config), *rest],
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, **run_as(owner),
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **run_as(owner),
     )
-    if result.returncode != 0:
-        lines = result.stderr.strip().splitlines() or [f"status {result.returncode}"]
+    try:
+        # The server is stopped during a save. A restore opens the dataset, which takes as long as it takes.
+        answer, errors = child.communicate(timeout=KEY_COPY_PATIENCE if action == "save" else None)
+    except subprocess.TimeoutExpired as e:
+        # Never waited for: a process that waits for a dead disk does not end when it is killed.
+        child.kill()
+        raise Failure("the disk with the key copies does not answer") from e
+    except BaseException:
+        child.kill()
+        raise
+    if child.returncode != 0:
+        lines = errors.strip().splitlines() or [f"status {child.returncode}"]
         raise Failure(lines[-1].removeprefix("nerofs-server: "))
     try:
-        report = json.loads(result.stdout)
+        report = json.loads(answer)
         if valid_keys(report["keys"]) and type(report["root_key_checked"]) in (int, type(None)):
             return report
     except (ValueError, KeyError, TypeError, RecursionError):
@@ -1221,6 +1233,12 @@ def check_same_encryption(source, manifest, datasets):
             )
 
 
+def by_hand(args, action):
+    """The start of a command for the administrator to type."""
+    user = f"sudo -u {args.owner} " if os.geteuid() == 0 else ""
+    return f"{user}nerofs-server key-copy {action} --config {os.path.abspath(args.config)}"
+
+
 def restore_keys(server, config, owner, dataset, place):
     """Gives an unpacked dataset its keys and opens it once. Returns when the root key was last tried."""
     say(f"looking for the keys of dataset \"{dataset['name']}\" in {place}")
@@ -1283,8 +1301,7 @@ def restore(args):
             except Failure as e:
                 problems.append(
                     f"the files of dataset \"{d['name']}\" are in place, but it has no keys yet: {e}. Solve that and "
-                    f"run, as the user of the server: nerofs-server key-copy restore --config {args.config} --dataset "
-                    f"{d['name']} --from {place}"
+                    f"run: {by_hand(args, 'restore')} --dataset {d['name']} --from {place}"
                 )
     if problems:
         raise Failure("; ".join(problems))
@@ -1295,8 +1312,8 @@ def restore(args):
         say("the schedule goes on with the old snapshots; 'expire = false' keeps it from removing any")
     if places:
         say(
-            "this copy is now the original: run 'nerofs-server key-copy prepare --take-over' before the server "
-            "starts, or its keys have no copy (docs/OPERATIONS.md, section 6.2)"
+            "this copy is now the original. Run this before the server starts, or its keys have no copy "
+            f"(docs/OPERATIONS.md, section 6.2): {by_hand(args, 'prepare')} --take-over"
         )
     say("clients that had the share mounted must unmount it and mount it again")
 

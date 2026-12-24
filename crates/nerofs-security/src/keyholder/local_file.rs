@@ -30,6 +30,7 @@ use super::{
 
 pub use key_copy::{
     Fit, KeyCopies, KeyCopy, KeyCopyNote, KeyCopyPlace, KeyCopyPlan, KeyStoreFingerprint, NoCopies,
+    PendingKeyCopy,
 };
 
 const FILE_MAGIC: [u8; 4] = *b"NFKH";
