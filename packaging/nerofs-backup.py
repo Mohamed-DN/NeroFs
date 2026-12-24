@@ -444,6 +444,15 @@ def readable_size(dataset):
         raise Failure(f"dataset \"{dataset['name']}\" was not backed up: {e}") from e
 
 
+def only_waits_for_a_disk(pid):
+    """Whether a program has ended but for a thread that cannot, so that nobody is told of its end."""
+    try:
+        status = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        return status.rpartition(")")[2].split()[0] == "Z" and len(os.listdir(f"/proc/{pid}/task")) > 1
+    except (OSError, IndexError):
+        return False
+
+
 def key_copy(server, config, owner, *arguments):
     """Runs `nerofs-server key-copy` as the user of the server. Returns what it says about the keys."""
     action, *rest = arguments
@@ -451,13 +460,17 @@ def key_copy(server, config, owner, *arguments):
         [server, "key-copy", action, "--config", os.path.abspath(config), *rest],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **run_as(owner),
     )
+    # The server is stopped during a save. A restore opens the dataset, which takes as long as it takes.
+    end = time.monotonic() + KEY_COPY_PATIENCE if action == "save" else float("inf")
     try:
-        # The server is stopped during a save. A restore opens the dataset, which takes as long as it takes.
-        answer, errors = child.communicate(timeout=KEY_COPY_PATIENCE if action == "save" else None)
-    except subprocess.TimeoutExpired as e:
-        # Never waited for: a process that waits for a dead disk does not end when it is killed.
-        child.kill()
-        raise Failure("the disk with the key copies does not answer") from e
+        while True:
+            try:
+                answer, errors = child.communicate(timeout=min(5, max(end - time.monotonic(), 0)))
+                break
+            except subprocess.TimeoutExpired as e:
+                # Never waited for: a process that waits for a dead disk does not end when it is killed.
+                if time.monotonic() >= end or only_waits_for_a_disk(child.pid):
+                    raise Failure("the disk with the key copies does not answer") from e
     except BaseException:
         child.kill()
         raise

@@ -858,6 +858,7 @@ since. So only the newest key copy exists, and the server replaces it when keys 
 
 **Set it up once.** A small disk or stick that stays connected is enough, formatted with ext4 or XFS (a new stick usually is not: FAT and
 exFAT know no owner of a file). A network disk is refused. A disk that hangs is given up after a minute, with the alert.
+While it hangs, systemd can need some minutes more to stop the server, because it waits for the process that waits for the disk: disconnect it.
 
 ```sh
 sudo mkdir -m 0700 /mnt/keys/nerofs && sudo chown nerofs: /mnt/keys/nerofs   # /mnt/keys is the mounted disk

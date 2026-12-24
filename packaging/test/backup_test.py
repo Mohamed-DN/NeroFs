@@ -689,6 +689,14 @@ class BackupTest(unittest.TestCase):
         tool.KEY_COPY_PATIENCE = 0.2
         with self.assertRaisesRegex(tool.Failure, "does not answer"):
             tool.key_copy(str(self.server), self.config, None, "save", "--dataset", "main")
+        # It has ended, but for a thread that waits for the disk.
+        self.server.write_text(
+            f"#!{sys.executable}\nimport ctypes, os, threading, time\n"
+            "threading.Thread(target=time.sleep, args=(300,)).start()\n"
+            "ctypes.CDLL(None).syscall({'x86_64': 60}.get(os.uname().machine, 93), 1)\n"
+        )
+        with self.assertRaisesRegex(tool.Failure, "does not answer"):
+            tool.key_copy(str(self.server), self.config, None, "restore", "--dataset", "main")
         self.answer()
         near = self.work / "near"
         near.mkdir()

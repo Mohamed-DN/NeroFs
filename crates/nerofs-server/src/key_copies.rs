@@ -47,6 +47,8 @@ const CHECK_AGAIN: i64 = 183 * 86_400;
 
 /// So long a key copy may take. It is small, but a stick can be slow. A stop of the server waits as long at most.
 const DISK_PATIENCE: Duration = Duration::from_secs(60);
+/// So long a start waits for that disk.
+const START_PATIENCE: Duration = Duration::from_secs(10);
 
 /// Where a restore of the keys can be interrupted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +222,14 @@ impl LocalHolder {
         };
         Ok((Some(Box::new(save)), shown))
     }
+}
+
+/// Where `copy_dir` leads, or its own path if that cannot be found out, also because its disk hangs.
+pub(crate) fn real_place(dir: &Path) -> PathBuf {
+    let path = dir.to_owned();
+    let look = move || storage::real_path(&path);
+    without_waiting_for_ever(&Arc::default(), START_PATIENCE, look)
+        .unwrap_or_else(|_| dir.to_owned())
 }
 
 /// Runs `work`, which uses the disk of the key copies, in a thread of its own, and leaves it there if it takes
@@ -760,7 +770,10 @@ pub fn restore_keys(
             "the backup names the keys of another dataset",
         ));
     }
-    let copy = local.holder.newest_copy(&place, id)?;
+    let (holder, from) = (Arc::clone(&local.holder), place.clone());
+    let copy = without_waiting_for_ever(&Arc::default(), DISK_PATIENCE, move || {
+        holder.newest_copy(&from, id)
+    })?;
     copy.fingerprint().covers(&needed).map_err(|e| {
         Error::new(
             e.kind(),

@@ -356,7 +356,7 @@ impl std::fmt::Debug for StorageServices {
 }
 
 /// `path` with the symlinks of the part that exists resolved.
-fn real_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn real_path(path: &Path) -> Result<PathBuf> {
     for known in path.ancestors() {
         match known.canonicalize() {
             Ok(real) => {
@@ -404,7 +404,7 @@ fn check_secret_places(config: &Config) -> Result<()> {
                         "{owner}: dir overlaps a directory of {other} (after following symlinks)"
                     )));
                 }
-                if let Some(copies) = copy_dir.map(real_path) {
+                if let Some(copies) = copy_dir.map(key_copies::real_place) {
                     let mut all = dirs.iter().chain(&holders);
                     let near = |d: &Path| copies.starts_with(d) || d.starts_with(&copies);
                     let other = all.find(|(_, d)| near(d)).map(|(name, _)| name);

@@ -620,6 +620,20 @@ impl KeyCopyPlace {
         }
     }
 
+    fn lock(&self) -> Result<File> {
+        lock_private_dir(&self.dir, PLACE_LOCK).map_err(|e| match e.kind() {
+            ErrorKind::Unavailable => Error::new(
+                e.kind(),
+                format!(
+                    "another process uses {}, perhaps an earlier one that still waits for its disk; if it stays so, \
+                     disconnect the disk and connect it again",
+                    self.dir.display()
+                ),
+            ),
+            _ => e,
+        })
+    }
+
     /// The files that are named as copies, with their dataset.
     fn files(&self) -> Result<Vec<(DatasetId, PathBuf)>> {
         let mut out = Vec::new();
@@ -727,7 +741,7 @@ impl KeyCopyPlace {
         if take_over.is_none() && used()? {
             return refused;
         }
-        let _lock = lock_private_dir(&self.dir, PLACE_LOCK)?;
+        let _lock = self.lock()?;
         match take_over {
             None if used()? => return refused,
             None => {}
@@ -772,7 +786,7 @@ impl KeyCopyPlace {
     ///
     /// I/O errors.
     pub fn note_root_key_checked(&self, at: i64, kek: &SecretKey, rng: &mut dyn Rng) -> Result<()> {
-        let _lock = lock_private_dir(&self.dir, PLACE_LOCK)?;
+        let _lock = self.lock()?;
         let mut salt = [0u8; WRAP_SALT_LEN];
         rng.fill_bytes(&mut salt)?;
         let (key, nonce) = derive_labeled_aead(kek, &salt, CHECKED_LABEL)?;
@@ -799,7 +813,7 @@ impl KeyCopyPlace {
         rng: &mut dyn Rng,
     ) -> Result<()> {
         self.require(noted)?;
-        let _lock = lock_private_dir(&self.dir, PLACE_LOCK)?;
+        let _lock = self.lock()?;
         self.require(noted)?;
         let dataset = wanted.fingerprint.dataset;
         let mut others = Vec::new();
