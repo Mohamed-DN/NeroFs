@@ -394,7 +394,8 @@ the configuration comes from an older package and does not have the socket. Add 
 socket = "/run/nerofs/admin.sock"
 ```
 
-Snapshots, secure erase and checking the stored data have no command yet, because the server cannot offer them yet.
+Snapshots, secure erase and checking the stored data have no command yet. A dataset in object mode can take snapshots by schedule
+(`CONFIGURATION.md`), but nothing can list, open or delete them so far.
 
 ### 5.8 The web console
 
@@ -620,6 +621,9 @@ is for a server that does not run as `nerofs`.
 If one of your datasets is encrypted, in object mode or copied to S3, the backup does not hold it and the command above is refused. Do
 not move the whole `/var/lib/nerofs` away then: move only the directories of the datasets that you restore, and restore
 them one by one with `--dataset NAME`. A dataset whose directories are missing at the start of the server begins again as an empty one.
+
+For a dataset in object mode, from whatever copy it comes, set `gc_interval_secs = 0` before the first start and keep it until you have checked the
+files. Then the server deletes no data and removes no snapshot. When you allow it again, old snapshots go by their order and slowly, not because of their age.
 
 Everything written after the backup is gone. Clients must mount the share again: `nerofs-backup restore` leaves
 out the file `nfs-handle-keys`, so the server refuses every file handle from before the restore, and a client that stayed

@@ -101,6 +101,8 @@ pub const DEFAULT_GC_GRACE_SECS: u32 = 3600;
 pub const DEFAULT_DRAIN_INTERVAL_SECS: u32 = 60;
 /// Largest accepted maintenance interval or grace period (30 days).
 pub const MAX_MAINTENANCE_SECS: u32 = 30 * 24 * 3600;
+/// Most snapshots that a `[dataset.snapshots]` table keeps. The library has the same limit.
+pub const MAX_SCHEDULED_SNAPSHOTS: u32 = 200;
 /// Largest accepted `local_capacity_gib` (1 PiB).
 pub const MAX_LOCAL_CAPACITY_GIB: u64 = 1024 * 1024;
 /// Default `request_timeout_secs` of an `[[s3]]` table.
@@ -381,6 +383,31 @@ pub struct DatasetConfig {
     /// Seconds between uploads to the S3 store (only with `s3`; default 60).
     #[serde(default)]
     pub drain_interval_secs: Option<u32>,
+    /// Snapshots by schedule (object mode only; without this table none is taken and none removed).
+    #[serde(default)]
+    pub snapshots: Option<SnapshotsConfig>,
+}
+
+/// `[dataset.snapshots]`: how many snapshots of its own the schedule keeps. All four numbers are
+/// required, because a forgotten one would mean "remove those".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotsConfig {
+    /// The last one of each of this many hours that have one.
+    pub hourly: u16,
+    /// Days, in UTC.
+    pub daily: u16,
+    /// Weeks, from Monday.
+    pub weekly: u16,
+    /// Months.
+    pub monthly: u16,
+    /// `false`: take new ones and remove none.
+    #[serde(default = "default_expire")]
+    pub expire: bool,
+}
+
+const fn default_expire() -> bool {
+    true
 }
 
 /// How a dataset stores file data.
@@ -1490,6 +1517,7 @@ fn validate_storage_options(config: &Config) -> Result<(), ConfigError> {
                 ("gc_interval_secs", d.gc_interval_secs.is_some()),
                 ("gc_grace_secs", d.gc_grace_secs.is_some()),
                 ("drain_interval_secs", d.drain_interval_secs.is_some()),
+                ("[dataset.snapshots]", d.snapshots.is_some()),
             ] {
                 if set {
                     return fail(format!("{key} needs mode = \"object\""));
@@ -1540,6 +1568,16 @@ fn validate_storage_options(config: &Config) -> Result<(), ConfigError> {
                 );
             }
             _ => {}
+        }
+        if let Some(s) = &d.snapshots {
+            let keep = [s.hourly, s.daily, s.weekly, s.monthly];
+            let total: u32 = keep.into_iter().map(u32::from).sum();
+            if !(1..=MAX_SCHEDULED_SNAPSHOTS).contains(&total) {
+                return fail(format!(
+                    "[dataset.snapshots] keeps {total} snapshots; hourly, daily, weekly and monthly together must be 1 to \
+                     {MAX_SCHEDULED_SNAPSHOTS}. To take none, remove the table"
+                ));
+            }
         }
         for (key, value, min) in [
             ("gc_interval_secs", d.gc_interval(), 0),
@@ -2670,6 +2708,49 @@ cidrs = [\"{cidr}\"]
         ] {
             let e = Config::from_toml_str(&storage_config(&extra)).unwrap_err();
             assert!(e.message().contains(want), "{extra:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_schedule_has_all_its_numbers_or_is_refused() {
+        let object = "mode = \"object\"\nlocal_capacity_gib = 5\nkey_holder = \"disk\"\n";
+        let decode = |mode: &str, table: &str| {
+            Config::from_toml_str(&storage_config(&format!(
+                "{mode}[dataset.snapshots]\n{table}"
+            )))
+        };
+        let numbers =
+            |h, d, w, m| format!("hourly = {h}\ndaily = {d}\nweekly = {w}\nmonthly = {m}\n");
+        let good = decode(object, &numbers(24, 30, 0, 0)).unwrap();
+        let s = good.datasets[0].snapshots.unwrap();
+        assert_eq!((s.hourly, s.daily, s.weekly, s.monthly), (24, 30, 0, 0));
+        assert!(s.expire);
+        let s = decode(object, &(numbers(0, 200, 0, 0) + "expire = false\n")).unwrap();
+        assert!(!s.datasets[0].snapshots.unwrap().expire);
+        let none = Config::from_toml_str(&storage_config(object)).unwrap();
+        assert_eq!(none.datasets[0].snapshots, None);
+        for (mode, table, why) in [
+            (
+                object,
+                numbers(24, 30, 0, 0).replace("daily = 30\n", ""),
+                "missing field `daily`",
+            ),
+            (
+                object,
+                numbers(24, 30, 0, 0) + "yearly = 1\n",
+                "unknown field",
+            ),
+            (
+                object,
+                numbers(24, 30, 0, 0).replace("30", "-1"),
+                "invalid value",
+            ),
+            (object, numbers(0, 0, 0, 0), "remove the table"),
+            (object, numbers(100, 100, 1, 0), "1 to 200"),
+            ("", numbers(24, 30, 0, 0), "needs mode = \"object\""),
+        ] {
+            let e = decode(mode, &table).unwrap_err();
+            assert!(e.message().contains(why), "{table}: {e}");
         }
     }
 

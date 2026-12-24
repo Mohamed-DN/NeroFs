@@ -34,6 +34,7 @@ mod metrics;
 mod neronet;
 mod nfs_stack;
 mod server;
+mod snapshots;
 mod storage;
 mod verify_copy;
 

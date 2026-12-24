@@ -26,8 +26,10 @@ use nerofs_vfs::FailureCause;
 use serde::{Deserialize, Serialize};
 
 use crate::datasets::DATASET_ID_FILE;
+use crate::maintenance::SNAPSHOT_PATIENCE;
 use crate::metrics::{DatasetSample, HealthSource};
 use crate::nfs_stack::NfsStack;
+use crate::snapshots::{LOOK_AGAIN, SnapshotSample, SnapshotTrouble};
 
 /// Time between two looks.
 const TICK: Duration = Duration::from_secs(15);
@@ -62,6 +64,24 @@ const CLOCK_SLACK: i64 = 300;
 const BACKUP_GRACE: Duration = Duration::from_secs(6 * 3600);
 /// So old a backup is worth a word also right after the start: some machines never run for long.
 const BACKUP_TOO_OLD: i64 = 7 * 86_400;
+
+/// The snapshot schedule may fail for this long before it is worth a word.
+const SNAPSHOTS_STOPPED: Duration = Duration::from_secs(86_400);
+/// By the wall clock, which goes on while the machine is off or asleep, only a trouble counts that lasts for this
+/// long after the start or the waking up too. Otherwise one bad moment before the night would be one of a day.
+const SNAPSHOTS_AGAIN: Duration = Duration::from_secs(2 * 3600);
+/// Without a word from the schedule for this long the time begins to count, for example because an upload runs.
+const SNAPSHOTS_QUIET: Duration = Duration::from_secs(3600);
+/// An upload keeps the schedule waiting for six hours and a half at most, so silence is a trouble only after this.
+pub(crate) const SNAPSHOTS_SILENT: Duration = Duration::from_secs(8 * 3600);
+const _: () =
+    assert!(LOOK_AGAIN.as_secs() + SNAPSHOT_PATIENCE.as_secs() < SNAPSHOTS_SILENT.as_secs());
+/// So old a trouble is worth a word also soon after the start: some machines never run for long.
+const SNAPSHOTS_LONG_AGO: i64 = 7 * 86_400;
+/// How soon. By then the clock is set.
+const CLOCK_SET: Duration = Duration::from_secs(300);
+/// 2020: an earlier date comes from a clock that is not set.
+const NO_DATE: i64 = 1_577_836_800;
 
 const GIB: u64 = 1 << 30;
 
@@ -114,6 +134,8 @@ pub enum AlertCode {
     BackupIncomplete,
     /// Nobody checks the backups for the server.
     BackupUnknown,
+    /// Snapshots are no longer taken by schedule, or old ones no longer removed.
+    SnapshotsStopped,
 }
 
 impl AlertCode {
@@ -132,6 +154,7 @@ impl AlertCode {
             Self::BackupLate => "backup-late",
             Self::BackupIncomplete => "backup-incomplete",
             Self::BackupUnknown => "backup-unknown",
+            Self::SnapshotsStopped => "snapshots-stopped",
         }
     }
 
@@ -139,7 +162,9 @@ impl AlertCode {
     #[must_use]
     pub const fn severity(self) -> Severity {
         match self {
-            Self::DiskLow | Self::BackupLate | Self::BackupIncomplete => Severity::Warning,
+            Self::DiskLow | Self::BackupLate | Self::BackupIncomplete | Self::SnapshotsStopped => {
+                Severity::Warning
+            }
             Self::BackupUnknown => Severity::Notice,
             _ => Severity::Urgent,
         }
@@ -207,6 +232,11 @@ impl AlertCode {
                 "Turn on the backup of every night: docs/OPERATIONS.md, section 6. It cannot save a dataset that is \
                  encrypted, in object mode or copied to S3: section 13.4 of docs/USER_GUIDE.md. If you save this dataset in \
                  another way, there is nothing to do.",
+            ),
+            // The cause is known only after a run: `SnapshotTrouble::explain`.
+            Self::SnapshotsStopped => (
+                "its snapshots by schedule do not work: none is taken, or no old one removed",
+                "The server's log may say why: journalctl -u nerofs",
             ),
         }
     }
@@ -330,6 +360,7 @@ struct Seen<'a> {
     errors: Sign,
     space: &'a [SpaceAnswer],
     backup: [(AlertCode, Sign); 3],
+    snapshots: Sign,
 }
 
 /// What the file of the backup tool says.
@@ -412,7 +443,7 @@ struct NoteFile {
 }
 
 /// The rules: what `seen` says about every code.
-fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 11] {
+fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 12] {
     let is = |yes: bool| if yes { Sign::On } else { Sign::Off };
     // The worst disk decides. One that cannot say keeps the alert it has.
     let worst = |of: fn(Space) -> Sign| {
@@ -458,7 +489,66 @@ fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 11] {
         late,
         incomplete,
         unknown,
+        (AlertCode::SnapshotsStopped, seen.snapshots),
     ]
+}
+
+/// Since when the snapshot schedule has not worked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stalled {
+    /// By the wall clock.
+    since: i64,
+    /// It was so in an earlier run of the server, or before the machine slept.
+    earlier: bool,
+}
+
+/// What the snapshot schedule says. `stalled` outlives the server, so that a machine that runs for some hours a
+/// day gets the alert too. `up` is how long the server runs, or since the machine was last asleep or its
+/// clock was set forward.
+fn judge_snapshots(
+    health: Option<&DatasetSample>,
+    stalled: &mut Option<Stalled>,
+    up: Duration,
+    wall: i64,
+) -> Sign {
+    let Some(health) = health else {
+        return Sign::Between;
+    };
+    let Some(s) = &health.snapshots else {
+        *stalled = None;
+        return Sign::Off;
+    };
+    if !health.failures.is_empty() {
+        // Nothing runs until the next start, and another alert says so.
+        return Sign::Between;
+    }
+    if s.trouble.is_none() && s.quiet < SNAPSHOTS_QUIET {
+        if s.last_success.is_none() {
+            return Sign::Between;
+        }
+        *stalled = None;
+        return Sign::Off;
+    }
+    let stays = s.trouble.is_some_and(SnapshotTrouble::stays);
+    if up < CLOCK_SET {
+        // What was known is not to be replaced by the date of a clock that is not set yet.
+        return if stays { Sign::On } else { Sign::Between };
+    }
+    let secs = |d: Duration| i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+    let known = stalled.filter(|s| (NO_DATE..=wall).contains(&s.since));
+    let Stalled { since, earlier } = *stalled.insert(known.unwrap_or(Stalled {
+        since: wall.saturating_sub(secs(s.quiet)),
+        earlier: false,
+    }));
+    let passed = wall.saturating_sub(since);
+    // One bad run is no trouble that lasts, however long it had to wait for its turn.
+    let lasting = |least: Duration| s.failing.min(up) >= least;
+    let on = stays
+        || s.quiet >= SNAPSHOTS_STOPPED
+        || (passed >= secs(SNAPSHOTS_STOPPED)
+            && (lasting(SNAPSHOTS_AGAIN) || s.quiet.min(up) >= SNAPSHOTS_SILENT))
+        || (passed >= SNAPSHOTS_LONG_AGO && earlier && lasting(CLOCK_SET));
+    if on { Sign::On } else { Sign::Between }
 }
 
 /// The open alerts, with what is needed to end them.
@@ -523,6 +613,9 @@ struct Stored {
     dataset: String,
     code: AlertCode,
     since: i64,
+    /// Not an alert yet: it has not lasted long enough.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    waiting: bool,
 }
 
 /// The alerts of an earlier run. Anything that is not a list of them counts as none: one message
@@ -770,10 +863,17 @@ struct Watched {
     errors: Errors,
     /// When it was made, by the wall clock; `None` if that cannot be told.
     created: Option<i64>,
+    stalled: Option<Stalled>,
 }
 
 impl Watched {
-    fn look(&mut self, now: Duration, backup: [(AlertCode, Sign); 3]) -> [(AlertCode, Sign); 11] {
+    fn look(
+        &mut self,
+        now: Duration,
+        up: Duration,
+        wall: i64,
+        backup: [(AlertCode, Sign); 3],
+    ) -> [(AlertCode, Sign); 12] {
         let health = self.health.as_ref().and_then(|h| h.sample());
         let pieces = health.as_ref().map_or([None; 4], |h| {
             let [applying, changing, appending] = h.disk_work;
@@ -801,7 +901,9 @@ impl Watched {
         let errors = health
             .as_ref()
             .map_or(Sign::Between, |_| self.errors.look(count, failing, now));
+        let snapshots = judge_snapshots(health.as_ref(), &mut self.stalled, up, wall);
         judge(&Seen {
+            snapshots,
             errors,
             opened: self.health.is_some(),
             health: health.as_ref(),
@@ -837,6 +939,8 @@ pub(crate) struct Facts {
     pub(crate) rooms: Vec<Option<(u64, u64)>>,
     /// Its backup; `None` if nothing is known about backups.
     pub(crate) backup: Option<BackupFacts>,
+    /// Its snapshot schedule, if it is open and has one.
+    pub(crate) snapshots: Option<SnapshotSample>,
 }
 
 /// What the note of the backup tool says about a dataset, in seconds.
@@ -964,9 +1068,18 @@ impl Watcher {
     fn remember(&mut self, stored: Vec<Stored>) {
         for s in stored {
             // A dataset that is no longer configured cannot be looked at.
-            let Some(d) = self.datasets.iter().find(|d| *d.name == *s.dataset) else {
+            let Some(d) = self.datasets.iter_mut().find(|d| *d.name == *s.dataset) else {
                 continue;
             };
+            if s.code == AlertCode::SnapshotsStopped {
+                d.stalled = Some(Stalled {
+                    since: s.since,
+                    earlier: true,
+                });
+            }
+            if s.waiting {
+                continue;
+            }
             let entry = Entry {
                 since: s.since,
                 over: None,
@@ -983,6 +1096,9 @@ impl Watcher {
             let passed = i64::try_from(now.saturating_sub(then).as_secs()).unwrap_or(i64::MAX);
             if wall.saturating_sub(wall_then) > passed.saturating_add(CLOCK_SLACK) {
                 self.awake = now;
+                for stalled in self.datasets.iter_mut().filter_map(|d| d.stalled.as_mut()) {
+                    stalled.earlier = true;
+                }
             }
         }
         if let Some(stored) = self.earlier.take() {
@@ -1017,8 +1133,15 @@ impl Watcher {
         let up = now.saturating_sub(self.awake);
         for d in &mut self.datasets {
             let backup = self.backups.judge(&d.name, d.created, up, wall);
-            for (code, sign) in d.look(now, backup) {
-                match self.list.apply(&d.name, code, sign, now, wall) {
+            let stalled = d.stalled;
+            let signs = d.look(now, up, wall, backup);
+            self.unsaved |= d.stalled != stalled;
+            for (code, sign) in signs {
+                let began = match code {
+                    AlertCode::SnapshotsStopped => d.stalled.map_or(wall, |s| s.since),
+                    _ => wall,
+                };
+                match self.list.apply(&d.name, code, sign, now, began) {
                     None => continue,
                     Some(Change::Began) => {
                         tracing::warn!(dataset = %d.name, code = code.as_str(), "alert");
@@ -1091,6 +1214,11 @@ impl Watcher {
                 }),
                 _ => None,
             },
+            snapshots: d
+                .health
+                .as_ref()
+                .and_then(|h| h.sample())
+                .and_then(|s| s.snapshots),
         });
         self.open
             .publish(alerts, facts.collect(), wall, self.early(now));
@@ -1112,6 +1240,17 @@ impl Watcher {
         if !self.unsaved || self.earlier.running.is_some() {
             return;
         }
+        let waiting = self.datasets.iter().filter_map(|d| {
+            let code = AlertCode::SnapshotsStopped;
+            let since = d.stalled?.since;
+            let open = self.list.0.contains_key(&(Arc::clone(&d.name), code));
+            (!open).then(|| Stored {
+                dataset: d.name.to_string(),
+                code,
+                since,
+                waiting: true,
+            })
+        });
         let stored: Vec<_> = self
             .list
             .0
@@ -1120,7 +1259,9 @@ impl Watcher {
                 dataset: dataset.to_string(),
                 code: *code,
                 since: entry.since,
+                waiting: false,
             })
+            .chain(waiting)
             .collect();
         let Ok(bytes) = serde_json::to_vec(&stored) else {
             return;
@@ -1205,6 +1346,7 @@ impl Alerts {
                         .and_then(|m| m.modified())
                         .ok()
                         .map(unix_time),
+                    stalled: None,
                 }
             })
             .collect();
@@ -1286,10 +1428,11 @@ mod tests {
             errors: Sign::Off,
             space,
             backup: Backups::NotAsked.judge("d", None, Duration::ZERO, 0),
+            snapshots: Sign::Off,
         }
     }
 
-    fn on(signs: [(AlertCode, Sign); 11]) -> Vec<AlertCode> {
+    fn on(signs: [(AlertCode, Sign); 12]) -> Vec<AlertCode> {
         let on = signs.into_iter().filter(|(_, s)| *s == Sign::On);
         on.map(|(c, _)| c).collect()
     }
@@ -1305,6 +1448,7 @@ mod tests {
             work: [None; 4],
             errors: Errors::default(),
             created: None,
+            stalled: None,
         };
         (watched, fake)
     }
@@ -1356,6 +1500,7 @@ mod tests {
             errors: Sign::Off,
             space: &[],
             backup: Backups::NotAsked.judge("d", None, Duration::ZERO, 0),
+            snapshots: Sign::Between,
         };
         assert_eq!(on(judge(&closed)), [DatasetClosed]);
         let h = healthy();
@@ -1661,6 +1806,213 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
     }
 
+    /// `trouble` and for how long nothing succeeded; `last`: whether anything did since the start.
+    fn schedule(trouble: Option<SnapshotTrouble>, quiet: u64, last: bool) -> DatasetSample {
+        DatasetSample {
+            snapshots: Some(SnapshotSample {
+                last_success: last.then_some(1),
+                quiet: S(quiet),
+                trouble,
+                failing: S(if trouble.is_some() { quiet } else { 0 }),
+                ..SnapshotSample::default()
+            }),
+            ..healthy()
+        }
+    }
+
+    #[test]
+    fn a_snapshot_schedule_has_stopped_after_a_day_or_when_the_list_is_full() {
+        use Sign::{Between, Off, On};
+        use SnapshotTrouble::*;
+        const HOUR: u64 = 3600;
+        const NOW: i64 = 1_800_000_000;
+        let ago = |hours: i64| {
+            Some(Stalled {
+                since: NOW - hours * 3600,
+                earlier: false,
+            })
+        };
+        let before = |hours: i64| ago(hours).map(|s| Stalled { earlier: true, ..s });
+        for (trouble, quiet, last, known, sign, then) in [
+            // Works, or worked just now.
+            (None, 60, true, before(90), Off, None),
+            // Nothing is known yet, so what was known stays.
+            (None, 60, false, None, Between, None),
+            (None, 60, false, before(900), Between, before(900)),
+            // It does not come back: an upload of hours, or something that hangs.
+            (None, HOUR, true, None, Between, ago(1)),
+            (None, 24 * HOUR - 1, true, ago(23), Between, ago(23)),
+            (None, 24 * HOUR, true, ago(24), On, ago(24)),
+            // It fails.
+            (Some(WrongDate), 60, true, None, Between, None),
+            (Some(WrongDate), HOUR, true, None, Between, ago(1)),
+            (Some(Erasing), 24 * HOUR, true, ago(24), On, ago(24)),
+            // It failed before the restart too. The first bad moment after it is not enough.
+            (
+                Some(NoRoom),
+                2 * HOUR - 1,
+                false,
+                before(30),
+                Between,
+                before(30),
+            ),
+            (Some(NoRoom), 2 * HOUR, false, before(30), On, before(30)),
+            (
+                Some(NoRoom),
+                2 * HOUR,
+                false,
+                before(23),
+                Between,
+                before(23),
+            ),
+            (None, 7 * HOUR, false, before(30), Between, before(30)),
+            (None, 8 * HOUR, false, before(30), On, before(30)),
+            // Never for two hours, but for a week.
+            (Some(NoRoom), 299, false, before(200), Between, before(200)),
+            (Some(NoRoom), 300, false, before(200), On, before(200)),
+            (Some(NoRoom), 300, false, ago(200), Between, ago(200)),
+            // The clock was ahead or not set when it began.
+            (Some(NoRoom), HOUR, false, ago(-500), Between, ago(1)),
+            (Some(NoRoom), 2 * HOUR, false, ago(400_000), Between, ago(2)),
+            // That does not pass by itself.
+            (Some(Full), 0, false, None, On, None),
+            (Some(Full), HOUR, false, None, On, ago(1)),
+            (Some(FullPaused), 0, false, None, On, None),
+            (Some(FullWrongDate), 0, false, None, On, None),
+            (Some(FullForNow), HOUR, true, None, Between, ago(1)),
+            // The clock is not set yet.
+            (
+                Some(WrongDate),
+                60,
+                false,
+                before(-500),
+                Between,
+                before(-500),
+            ),
+        ] {
+            let mut stalled = known;
+            let sample = schedule(trouble, quiet, last);
+            let got = judge_snapshots(Some(&sample), &mut stalled, S(quiet), NOW);
+            assert_eq!(
+                (got, stalled),
+                (sign, then),
+                "{trouble:?} {quiet} {known:?}"
+            );
+        }
+        let sign = |health: Option<&DatasetSample>| {
+            let mut stalled = ago(30);
+            let sign = judge_snapshots(health, &mut stalled, S(90 * HOUR), NOW);
+            (sign, stalled)
+        };
+        assert_eq!(sign(None), (Between, ago(30)), "closed");
+        assert_eq!(sign(Some(&healthy())), (Off, None), "without a schedule");
+        let failed = DatasetSample {
+            failures: vec![FailureCause::Journal],
+            ..schedule(Some(Full), 90 * HOUR, true)
+        };
+        assert_eq!(sign(Some(&failed)), (Between, ago(30)));
+    }
+
+    #[test]
+    fn a_night_asleep_is_no_day_of_trouble() {
+        const NOW: i64 = 1_800_000_000;
+        for (trouble, again) in [
+            (None, SNAPSHOTS_SILENT),
+            (Some(SnapshotTrouble::NoRoom), SNAPSHOTS_AGAIN),
+        ] {
+            let (d, fake) = watched("d");
+            let mut w = Watcher::new(vec![d], None, OpenAlerts::default());
+            // `up` by the clock that stands still during the sleep.
+            let mut look = |up: u64, asleep: i64| {
+                *fake.1.lock().unwrap() = Some(schedule(trouble, up, true));
+                w.tick(S(up), NOW + i64::try_from(up).unwrap() + asleep);
+                codes(&w.open)
+            };
+            assert_eq!(look(3600, 0), []);
+            assert_eq!(look(7200, 0), []);
+            let night = 30 * 3600;
+            assert_eq!(look(7215, night), [], "{trouble:?}");
+            let later = 7215 + again.as_secs();
+            assert_eq!(look(later - 1, night), []);
+            assert_eq!(look(later, night), [AlertCode::SnapshotsStopped]);
+        }
+    }
+
+    #[test]
+    fn one_bad_run_after_a_long_wait_is_no_day_of_trouble() {
+        const NOW: i64 = 1_800_000_000;
+        let mut stalled = Some(Stalled {
+            since: NOW - 90_000,
+            earlier: true,
+        });
+        let mut sample = schedule(Some(SnapshotTrouble::Erasing), 4 * 3600, true);
+        sample.snapshots.as_mut().unwrap().failing = S(60);
+        let sign = judge_snapshots(Some(&sample), &mut stalled, S(3 * 3600), NOW);
+        assert_eq!(sign, Sign::Between);
+    }
+
+    #[test]
+    fn a_clock_that_is_set_late_forgets_no_trouble() {
+        const NOW: i64 = 1_800_000_000;
+        let (mut d, fake) = watched("d");
+        let known = Stalled {
+            since: NOW - 90_000,
+            earlier: true,
+        };
+        d.stalled = Some(known);
+        let mut w = Watcher::new(vec![d], None, OpenAlerts::default());
+        let mut look = |up: u64, wall: i64, trouble| {
+            *fake.1.lock().unwrap() = Some(schedule(Some(trouble), up, false));
+            w.tick(S(up), wall);
+            (codes(&w.open), w.datasets[0].stalled)
+        };
+        assert_eq!(
+            look(15, 15, SnapshotTrouble::WrongDate),
+            (vec![], Some(known))
+        );
+        assert_eq!(
+            look(30, NOW, SnapshotTrouble::NoRoom),
+            (vec![], Some(known))
+        );
+        let later = look(7230, NOW + 7200, SnapshotTrouble::NoRoom);
+        assert_eq!(later, (vec![AlertCode::SnapshotsStopped], Some(known)));
+    }
+
+    #[test]
+    fn a_schedule_that_fails_in_every_short_run_is_noticed() {
+        const DAY: i64 = 86_400;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("alerts.json");
+        // Two hours each day. Returns the alerts at the end.
+        let day = |n: i64, sample: &dyn Fn(u64) -> DatasetSample| {
+            let (d, fake) = watched("d");
+            let mut w = Watcher::new(vec![d], Some(file.clone()), OpenAlerts::default());
+            for quarter in 0..=8 {
+                let up = quarter * 900;
+                *fake.1.lock().unwrap() = Some(sample(up));
+                w.tick(S(up), n * DAY + i64::try_from(up).unwrap());
+            }
+            w.finish();
+            w.open.get().to_vec()
+        };
+        let bad = |up| schedule(Some(SnapshotTrouble::NoRoom), up, false);
+        assert_eq!(day(20_000, &bad), []);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"waiting\":true"), "{text}");
+        let open = day(20_001, &bad);
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert_eq!(
+            (open[0].code, open[0].since),
+            (AlertCode::SnapshotsStopped, 20_000 * DAY)
+        );
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("waiting"), "{text}");
+        assert_eq!(day(20_002, &bad), open, "still the same one");
+        assert_eq!(day(20_003, &|_| schedule(None, 0, true)), []);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
+        assert_eq!(day(20_004, &bad), []);
+    }
+
     #[test]
     fn a_damaged_or_foreign_state_file_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
@@ -1827,6 +2179,7 @@ mod tests {
             dataset: "d".to_owned(),
             code: AlertCode::NewFilesRefused,
             since: 500,
+            waiting: false,
         };
         answer.send(vec![stored]).unwrap();
         while w.earlier.running.is_some() {

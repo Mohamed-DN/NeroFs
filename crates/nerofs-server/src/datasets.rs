@@ -28,7 +28,7 @@ use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, InodeId};
 use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::rand::OsRng;
-use nerofs_core::time::SystemClock;
+use nerofs_core::time::{Clock, SystemClock};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::FsDir;
 use nerofs_journal::journal::SEGMENT_SUFFIX;
@@ -62,6 +62,7 @@ use nerofs_vfs::{
 
 use crate::maintenance::{Maintenance, Schedule};
 use crate::metrics::{DatasetSample, HealthSource};
+use crate::snapshots::{Shown, Snapshots};
 use crate::storage::{self, StoppableRemote, StorageServices, check_services};
 
 /// The metadata engine of the real stack.
@@ -595,6 +596,16 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
             "dataset \"{}\": object mode is experimental; keep another copy of the data",
             d.name
         ));
+        if let Some(s) = &d.snapshots
+            && (!s.expire || d.gc_interval() == 0)
+        {
+            notes.push(format!(
+                "dataset \"{}\": snapshots are taken but none is removed (expire = false or gc_interval_secs = 0); at {} no \
+                 more can be taken",
+                d.name,
+                nerofs_vfs::vfs::MAX_LIVE_SNAPSHOTS
+            ));
+        }
         if !d.encrypted() && d.s3.is_some() {
             notes.push(format!(
                 "dataset \"{}\": not encrypted; the S3 store will hold readable data",
@@ -868,7 +879,16 @@ impl OpenDataset {
         };
         let mut maintenance = None;
         let plane = if object {
-            let (vfs, stopping) = Self::open_object(cfg, id, engine, services, options, fresh)?;
+            let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+            let (vfs, stopping) = Self::open_object(
+                cfg,
+                id,
+                engine,
+                services,
+                Arc::clone(&clock),
+                options,
+                fresh,
+            )?;
             if background {
                 let secs = |n: u32| Duration::from_secs(u64::from(n));
                 maintenance = Some(Maintenance::start(
@@ -879,6 +899,10 @@ impl OpenDataset {
                         gc: (cfg.gc_interval() > 0).then(|| secs(cfg.gc_interval())),
                         gc_grace: secs(cfg.gc_grace()),
                         low_space: low_space(capacity(cfg)),
+                        snapshots: cfg
+                            .snapshots
+                            .as_ref()
+                            .map(|s| Snapshots::new(s, cfg.gc_interval() > 0, clock)),
                     },
                     stopping,
                 )?);
@@ -942,6 +966,7 @@ impl OpenDataset {
         id: DatasetId,
         engine: Arc<RealEngine>,
         services: &StorageServices,
+        clock: Arc<dyn Clock>,
         options: VfsOptions,
         fresh: bool,
     ) -> Result<(Arc<ObjectVfs>, Arc<AtomicBool>)> {
@@ -963,7 +988,6 @@ impl OpenDataset {
             Some(ChunkingConfig::Large) => ChunkPolicy::DefaultFastCdc,
             _ => ChunkPolicy::SmallFileFastCdc,
         };
-        let clock = Arc::new(SystemClock::new());
         let mut data = ObjectData::new(
             tier,
             id,
@@ -1093,10 +1117,12 @@ impl OpenDataset {
             Plane::Native(vfs) => Arc::new(RealHealth {
                 id: self.id,
                 vfs: Arc::downgrade(vfs),
+                snapshots: None,
             }),
             Plane::Object(vfs) => Arc::new(RealHealth {
                 id: self.id,
                 vfs: Arc::downgrade(vfs),
+                snapshots: self.maintenance.as_ref().and_then(Maintenance::snapshots),
             }),
         }
     }
@@ -1180,6 +1206,7 @@ fn switch<S: DataStore + 'static>(vfs: &AnyVfs<S>, target: SemanticProfile) -> R
 struct RealHealth<S: DataStore + 'static> {
     id: DatasetId,
     vfs: Weak<AnyVfs<S>>,
+    snapshots: Option<Shown>,
 }
 
 impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
@@ -1201,6 +1228,7 @@ impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
             checkpoints: stats.checkpoints,
             retired_segments: stats.retired_segments,
             recovery_truncated_bytes: vfs.recovery_report().truncated_bytes,
+            snapshots: self.snapshots.as_ref().map(Shown::get),
         })
     }
 }

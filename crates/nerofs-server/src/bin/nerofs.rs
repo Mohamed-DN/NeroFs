@@ -86,17 +86,18 @@ not let you in, 4 the command worked and found a problem.";
 const NOT_YET: [(&str, &str); 4] = [
     (
         "snapshot",
-        "Snapshots are not available yet: they need object mode, and this server keeps plain files. \
-         To be able to go back, make backups: nerofs-backup --help",
+        "Snapshots have no command yet. A dataset in object mode can take them by schedule, but nothing can \
+         list, open or delete them so far. To be able to go back, make backups: nerofs-backup --help",
     ),
     (
         "erase",
-        "Secure erase is not available yet: it needs encryption, and this server keeps plain files.",
+        "Secure erase has no command yet. It needs an encrypted dataset in object mode.",
     ),
     ("scrub", "Checking the stored data is not available yet."),
     (
         "gc",
-        "There is nothing to collect: this server keeps plain files, and a deleted file is gone at once.",
+        "There is no command for this. A dataset in object mode frees the space of deleted files by itself, see \
+         gc_interval_secs; a native one frees it at once.",
     ),
 ];
 
