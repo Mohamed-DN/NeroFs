@@ -3143,3 +3143,81 @@ fn a_store_with_an_untrusted_certificate_is_named_as_such() {
         store.wait().unwrap();
     }
 }
+
+/// The real tool: a dataset in object mode comes back with its old versions, and a backup without one of
+/// them does not pass its drill.
+#[test]
+fn a_backup_has_the_old_versions_too() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("SKIPPED: the drill wants another user for the server than root");
+        return;
+    }
+    let lab = Lab::new();
+    let config = lab.config("", &[OBJECT, PLAIN].concat(), ADMIN);
+    let s = lab.start(&config);
+    let mut c = s.client();
+    let plan = c.create("plan");
+    let old = noise(1, 300_000);
+    c.write(&plan, 0, &old, true);
+    let (code, out) = lab.nerofs("snapshot create tank monday");
+    assert_eq!(code, Some(0), "{out}");
+    let packs = || -> Vec<PathBuf> {
+        let all = std::fs::read_dir(lab.path("d")).unwrap();
+        let mut packs: Vec<_> = all.map(|e| e.unwrap().path()).collect();
+        packs.retain(|p| p.extension().is_some_and(|e| e == "nfpk"));
+        packs
+    };
+    let of_monday = packs();
+    assert!(!of_monday.is_empty());
+    let new = noise(2, 300_000);
+    c.write(&plan, 0, &new, true);
+    s.term();
+
+    let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/nerofs-backup.py");
+    let run = |args: &[&str]| {
+        let out = Command::new("python3").arg(&tool).args(args).output();
+        let out = out.unwrap();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        (out.status.code(), text)
+    };
+    let backup = |name: &str| {
+        std::fs::create_dir(lab.path(name)).unwrap();
+        let (to, config) = (lab.path(name), config.to_str().unwrap());
+        let server = env!("CARGO_BIN_EXE_nerofs-server");
+        let work = lab.dir.path().to_str().unwrap();
+        let line = ["create", "--to", to.to_str().unwrap(), "--config", config];
+        run(&[
+            &line[..],
+            &["--drill", "--server", server, "--workdir", work],
+        ]
+        .concat())
+    };
+    let (code, out) = backup("good");
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("1 files and 1 snapshots checked"), "{out}");
+
+    for pack in &of_monday {
+        std::fs::remove_file(pack).unwrap();
+    }
+    let (code, out) = backup("bad");
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("snapshot monday"), "{out}");
+
+    empty_dirs(&lab);
+    let from = std::fs::read_dir(lab.path("good")).unwrap().next();
+    let from = from.unwrap().unwrap().path();
+    let config_path = config.to_str().unwrap();
+    let from = from.to_str().unwrap();
+    let (code, out) = run(&["restore", "--from", from, "--config", config_path]);
+    assert_eq!(code, Some(0), "{out}");
+    let s = lab.start(&config);
+    let mut c = s.client();
+    let plan = c.find("plan").unwrap();
+    assert!(c.read_all(&plan) == new);
+    let (code, out) = lab.nerofs("snapshot recover tank monday /plan");
+    assert_eq!(code, Some(0), "{out}");
+    let name = out.lines().next().unwrap().split_once(": /").unwrap().1;
+    let copy = c.find(name).unwrap();
+    assert!(c.read_all(&copy) == old);
+    s.term();
+}

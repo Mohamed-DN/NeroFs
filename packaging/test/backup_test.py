@@ -22,6 +22,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -488,7 +489,7 @@ class BackupTest(unittest.TestCase):
     def test_a_dataset_with_other_settings_does_not_cost_the_others_their_backup(self):
         self.write_config("main", "extra", extra='mode = "object"\nkey_holder = "disk"\nencryption = true\n')
         result = self.tool("create", "--to", self.work / "backups", "--config", self.config)
-        self.refused(result, 'dataset "extra" uses encryption, key_holder, mode')
+        self.refused(result, 'dataset "extra" uses encryption, key_holder')
         backup = next((self.work / "backups").iterdir())
         manifest = json.loads((backup / "manifest.json").read_text())
         self.assertEqual((list(manifest["datasets"]), manifest["left_out"]), (["main"], ["extra"]))
@@ -508,6 +509,54 @@ class BackupTest(unittest.TestCase):
         self.write_config("main", extra='mode = "native"\nencryption = false\nprofile = "windows"\n')
         backup = self.create()
         self.assertEqual(self.drill(backup).returncode, 0)
+
+    OBJECT = 'mode = "object"\nencryption = false\nlocal_capacity_gib = 5\n'
+
+    def test_object_mode_is_saved_with_its_store_and_tables(self):
+        """The drill's configuration must be one that the server accepts."""
+        kept = self.work / "drill.toml"
+        kept.touch()
+        kept.chmod(0o666)
+        self.server.write_text(f'#!/bin/sh\ncat "$3" > {kept}\n')
+        extra = (
+            's3 = "far"\nallow_unencrypted_s3 = true\n[dataset.snapshots]\nhourly = 24\ndaily = 30\nweekly = 0\n'
+            'monthly = 0\n[dataset.scrub]\nenabled = false\n'
+            '[[s3]]\nname = "far"\nendpoint = "https://s3.example"\npath_style = false\n'
+            '[[s3]]\nname = "other"\n[[zone]]\nname = "lan"\n'
+        )
+        self.write_config("main", extra=self.OBJECT + extra)
+        backup = self.create()
+        result = self.drill(backup)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = tomllib.loads(kept.read_text())
+        self.assertEqual(sorted(config), ["config_version", "dataset", "s3"])
+        self.assertEqual(config["s3"], [{"name": "far", "endpoint": "https://s3.example", "path_style": False}])
+        dataset = config["dataset"][0]
+        self.assertEqual((dataset["mode"], dataset["encryption"], dataset["s3"]), ("object", False, "far"))
+        self.assertNotIn("snapshots", dataset)
+
+        # Newer objects in the bucket would look unused to the restored dataset.
+        def restore(more, *args):
+            self.write_config("main", base="restored", extra=self.OBJECT + more + 's3 = "far"\n')
+            return self.tool("restore", "--from", backup, "--config", self.config, "--owner", "nobody", *args)
+
+        gone = "--original-is-gone"
+        self.refused(restore("", gone), "gc_interval_secs = 0")
+        self.refused(restore("gc_interval_secs = 60\n", gone), "gc_interval_secs = 0")
+        self.refused(restore("gc_interval_secs = 0\n"), "--original-is-gone")
+        self.nothing_restored()
+        result = restore("gc_interval_secs = 0\n", gone)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("never run the original beside", result.stdout)
+
+    def test_encryption_that_is_on_by_itself_is_left_out(self):
+        for extra in ('mode = "object"\n', 'mode = "other"\nencryption = false\n', "encryption = true\n"):
+            self.write_config("main", extra=extra)
+            result = self.tool("create", "--to", self.work / "backups", "--config", self.config)
+            self.refused(result, "cannot back up or restore completely")
+        self.write_config("main", extra=self.OBJECT + "scrub = 3\n")
+        result = self.tool("create", "--to", self.work / "backups", "--config", self.config)
+        self.refused(result, "scrub must be a table")
 
     def test_the_drill_fails_on_a_subset(self):
         self.make_dataset("extra")

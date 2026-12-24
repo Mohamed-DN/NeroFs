@@ -13,18 +13,22 @@ This tool copies the three while the server is stopped, so they belong to the sa
   nerofs-backup verify  --from BACKUP [--manifest-sha256 SUM]
   nerofs-backup drill   --from BACKUP [--workdir DIR] [--server PATH] [--owner USER] [--manifest-sha256 SUM]
   nerofs-backup restore --from BACKUP [--config FILE] [--dataset NAME] [--owner USER] [--manifest-sha256 SUM]
+                        [--original-is-gone]
 
 create   writes a new directory below DIR. With --service it stops that systemd unit first and
          starts it again afterwards, also when the backup fails. With --drill it then runs the drill
          on the new backup. --other-disk refuses a DIR on the system disk or on the disk of a
          dataset, for example because the backup disk is not mounted. A dataset that cannot be read,
-         or has settings this tool does not know (encryption, object mode, S3), is left out, and the command fails after it saved the others.
+         or that is encrypted or has settings this tool does not know, is left out, and the command fails after
+         it saved the others. An S3 store is never used: what only the bucket has is not in the backup, and the
+         drill then fails.
 status   says when the last backup was made and when one last passed its drill, and fails when the
          newest backup, or the newest one that passed, is older than --max-age.
 verify   checks every archive against the checksums in the backup, and that it holds only what a dataset
          can hold.
 drill    restores into a scratch directory and runs `nerofs-server verify-copy` on it: every dataset
-         must open, and every file in the metadata must have its data. The result is noted in the
+         must open, and every file in the metadata must have its data, also those that only a snapshot
+         still has. The result is noted in the
          backup, for status. It fails when a dataset of the saved configuration is not in the backup.
 restore  fills the dataset directories named in the configuration. They must be missing or empty:
          this tool never deletes or overwrites a dataset.
@@ -79,14 +83,15 @@ DATASET_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 # metadata last: while it is missing, a restore is visibly unfinished.
 PARTS = ("journal", "data", "metadata")
-# Every key this tool knows how to handle. A dataset with any other key (a remote tier or a key
-# holder, for example) may keep part of its state elsewhere, so it is refused, not half saved.
+# Every key this tool knows how to handle. A dataset with any other key may keep part of its state
+# elsewhere, so it is refused, not half saved.
 DATASET_KEYS = {
     "name", "journal_dir", "metadata_dir", "data_dir", "root_uid", "root_gid", "root_mode",
-    "profile", "mode", "encryption",
+    "profile", "mode", "encryption", "s3", "allow_unencrypted_s3", "local_capacity_gib", "chunking",
+    "gc_interval_secs", "gc_grace_secs", "drain_interval_secs",
 }
-# Any other value of these keys keeps a part of the dataset in another place.
-ONLY_VALUE = {"mode": "native", "encryption": False}
+# Tables of a dataset. They say what a running server does by itself, so a drill needs none of them.
+DATASET_TABLES = {"scrub", "snapshots"}
 
 
 class Failure(Exception):
@@ -115,8 +120,8 @@ def say(text):
     show(f"nerofs-backup: {text}")
 
 
-def load_config(path, checksum=None):
-    """Reads the datasets of a configuration; with a checksum, only if the file still has it."""
+def read_config(path, checksum=None):
+    """Reads a configuration; with a checksum, only if the file still has it."""
     try:
         content = path.read_bytes()
         config = tomllib.loads(content.decode("utf-8"))
@@ -126,6 +131,12 @@ def load_config(path, checksum=None):
         raise Failure(f"{path}: changed after it was checked")
     if config.get("config_version") != 2:
         raise Failure(f"{path}: this tool reads config_version 2 only")
+    return config
+
+
+def load_config(path, checksum=None):
+    """Reads the datasets of a configuration; with a checksum, only if the file still has it."""
+    config = read_config(path, checksum)
     datasets = config.get("dataset", [])
     if not datasets:
         raise Failure(f"{path}: no [[dataset]] is configured")
@@ -149,13 +160,24 @@ def load_config(path, checksum=None):
         for key, value in d.items():
             if key in DATASET_KEYS and not isinstance(value, (str, int)):
                 raise Failure(f"{path}: dataset \"{name}\": {key} must be a text or a whole number")
+            if key in DATASET_TABLES and not isinstance(value, dict):
+                raise Failure(f"{path}: dataset \"{name}\": {key} must be a table")
     return datasets
+
+
+def is_object(dataset):
+    return dataset.get("mode", "native") == "object"
 
 
 def check_supported(path, dataset):
     """A dataset with other settings may keep a part of itself where this tool does not look."""
-    changed = {key for key, value in ONLY_VALUE.items() if dataset.get(key, value) != value}
-    unknown = sorted(set(dataset) - DATASET_KEYS | changed)
+    unknown = set(dataset) - DATASET_KEYS - DATASET_TABLES
+    if dataset.get("mode", "native") not in ("native", "object"):
+        unknown.add("mode")
+    # In object mode it is on unless it is switched off.
+    if dataset.get("encryption", is_object(dataset)) is not False:
+        unknown.add("encryption")
+    unknown = sorted(unknown)
     if unknown:
         raise Failure(
             f"{path}: dataset \"{dataset['name']}\" uses {', '.join(unknown)}, which this tool "
@@ -1082,6 +1104,17 @@ def restore(args):
             raise Failure(f"{args.config}: no dataset \"{args.dataset}\"")
     for d in datasets:
         check_supported(args.config, d)
+        if "s3" in d and not args.original_is_gone:
+            raise Failure(
+                f"dataset \"{d['name']}\" uses the bucket of the one it was copied from, and two servers on one "
+                "bucket destroy each other's data; if the other one is gone for good, say --original-is-gone"
+            )
+        if "s3" in d and d.get("gc_interval_secs") != 0:
+            # What was uploaded after the backup looks unused to it, and would be deleted.
+            raise Failure(
+                f"{args.config}: set gc_interval_secs = 0 for dataset \"{d['name']}\" before you restore it, "
+                "or the server deletes from the bucket what is newer than this backup"
+            )
     owner = owner_ids(args.owner)
     manifest = verify(args.source, args.manifest_sha256)
     for d in datasets:
@@ -1097,6 +1130,10 @@ def restore(args):
         need_space(place, room, "this restore")
     restore_into(args.source, manifest, datasets, owner)
     say("done; the configuration file was not changed (the backup holds a copy of the old one)")
+    if any("s3" in d for d in datasets):
+        say("keep gc_interval_secs = 0 until you have checked the files, and never run the original beside this copy")
+    if any("snapshots" in d for d in datasets):
+        say("the schedule goes on with the old snapshots; 'expire = false' keeps it from removing any")
     say("clients that had the share mounted must unmount it and mount it again")
 
 
@@ -1143,6 +1180,21 @@ def prove(source, args):
         raise Failure(f"{e}{stale}") from e
 
 
+def toml_lines(table):
+    # A JSON string, integer or boolean is also one of TOML.
+    return [f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in table.items()]
+
+
+def stores(path, checksum, names):
+    """The tables of these S3 stores. verify-copy wants to know their names, and never uses them."""
+    lines = []
+    for store in read_config(path, checksum).get("s3", []) if names else []:
+        if store.get("name") in names:
+            lines.append("[[s3]]")
+            lines += toml_lines({k: v for k, v in store.items() if isinstance(v, (str, int))})
+    return lines
+
+
 def run_drill(source, args):
     server = find_server(args.server)
     workdir = scratch_parent(args.workdir)
@@ -1171,8 +1223,8 @@ def run_drill(source, args):
         for number, d in enumerate(saved):
             lines.append("[[dataset]]")
             d.update({f"{part}_dir": f"{scratch}/{number}/{part}" for part in PARTS})
-            # A JSON string or integer is also a TOML string or integer.
-            lines += [f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in d.items()]
+            lines += toml_lines({key: value for key, value in d.items() if key not in DATASET_TABLES})
+        lines += stores(source / CONFIG_COPY, manifest["config_sha256"], {d["s3"] for d in saved if "s3" in d})
         if owner is not None:
             # Root keeps the directory that holds the configuration; the owner only passes through.
             os.chmod(scratch, 0o711)
@@ -1263,6 +1315,7 @@ def main():
     p.add_argument("--from", **source)
     p.add_argument("--manifest-sha256", **noted)
     p.add_argument("--config", **config)
+    p.add_argument("--original-is-gone", action="store_true")
     p.add_argument("--dataset")
     p.add_argument("--owner", default="nerofs")
     args = parser.parse_args()

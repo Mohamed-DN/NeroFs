@@ -146,8 +146,8 @@ identity, see the [export options](CONFIGURATION.md).
 
 **Experimental:** encryption, object mode and S3 copies are off unless you configure them
 ([user guide, section 13](USER_GUIDE.md#13-encrypted-datasets-and-s3-copies-experimental)).
-`nerofs-backup` leaves out a dataset with any of those settings, because it does not know about the key
-holder and the store. It saves the others and then fails, so the alert about it stays. Back it up as described there.
+`nerofs-backup` saves a dataset in object mode with its snapshots, but leaves out an encrypted one, because it does not know about
+its keys. It saves the others and then fails, so the alert about it stays. Back it up as described there.
 
 ## 5. Run the service
 
@@ -790,6 +790,8 @@ that every file still has its data to the end, and removes the copy. **Never del
 before the newest one has passed its drill:** `create` copies a dataset as it is, also one that has
 already lost files, for example because the data disk was not mounted. The drill cannot find bytes
 that changed on the disk before the backup; NeroFS does not checksum file contents in this mode.
+In object mode it can: the drill reads every byte, and also what only a snapshot still has. A dataset with an S3 store is saved from
+`data_dir` alone. The bucket is never asked, so the drill fails if only the bucket has a part of a file.
 `nerofs-backup verify --from ...` checks only the checksums and the contents list of the copy: it says that the
 copy is unchanged, the drill says that it is complete.
 
@@ -857,12 +859,13 @@ On a new machine, install the package first and copy `nerofs.toml` from the back
 backup; the directories may be elsewhere. `--dataset NAME` restores one dataset, and `--owner USER`
 is for a server that does not run as `nerofs`.
 
-If one of your datasets is encrypted, in object mode or copied to S3, the backup does not hold it and the command above is refused. Do
+If one of your datasets is encrypted, the backup does not hold it and the command above is refused. Do
 not move the whole `/var/lib/nerofs` away then: move only the directories of the datasets that you restore, and restore
 them one by one with `--dataset NAME`. A dataset whose directories are missing at the start of the server begins again as an empty one.
 
 For a dataset in object mode, from whatever copy it comes, set `gc_interval_secs = 0` before the first start and keep it until you have checked the
-files. Then the server deletes no data and removes no snapshot. When you allow it again, old snapshots go by their order and slowly, not because of their age.
+files. Then the server deletes no data and removes no snapshot. For one with an S3 store the tool insists on it, and on `--original-is-gone`: a copy uses the same bucket as its original, and two servers on
+one bucket destroy each other's data. When you allow it again, old snapshots go by their order and slowly, not because of their age.
 
 Everything written after the backup is gone. Clients must mount the share again: `nerofs-backup restore` leaves
 out the file `nfs-handle-keys`, so the server refuses every file handle from before the restore, and a client that stayed

@@ -385,8 +385,8 @@ fn verify_copy(path: &Path) -> ExitCode {
                     eprintln!("dataset \"{}\": damaged: {line}", r.dataset);
                 }
                 println!(
-                    "dataset \"{}\": {} files checked, {} damaged",
-                    r.dataset, r.files, r.damaged
+                    "dataset \"{}\": {} files and {} snapshots checked, {} damaged",
+                    r.dataset, r.files, r.snapshots, r.damaged
                 );
             }
             if damaged == 0 {

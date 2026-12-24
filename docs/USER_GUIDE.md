@@ -668,8 +668,8 @@ tail --pid="$(cat "$NERO_DIR/server.pid")" -f /dev/null      # wait until it has
 
 - Move both archives off this machine, to different places. Whoever has both can read everything. The
   first one also holds the S3 credentials.
-- `nerofs-backup` ([`OPERATIONS.md`](OPERATIONS.md)) cannot save these datasets for now, because it does not know
-  about the key holder and the store. It saves the others, names what it left out, and ends with an error every night,
+- `nerofs-backup` ([`OPERATIONS.md`](OPERATIONS.md)) cannot save an encrypted dataset for now, because it does not
+  know about its keys. It saves the others, also those in object mode, names what it left out, and ends with an error every night,
   so that nobody takes the backup for complete. `verify-copy` does check a restored one. It never contacts the
   bucket, so it finds out whether `data_dir` alone holds everything.
 - `metadata_dir`, `journal_dir` and `data_dir` belong together. Always copy and restore all three from

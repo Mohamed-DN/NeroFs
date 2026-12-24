@@ -9,7 +9,8 @@
 //! without an error and fails only when a client reads. This walk finds that: it visits every
 //! directory entry and reads the last byte of every regular file, which fails when the data is
 //! missing or shorter than the metadata says. In object mode the pieces of one file can be in many
-//! packs, so every file is read whole; that also checks every byte. A directory with two entries, or
+//! packs, so every file is read whole; that also checks every byte, and the old versions that the
+//! snapshots keep are read too. A directory with two entries, or
 //! inside itself, is damage too.
 //!
 //! The S3 store of a dataset is not used, not even its credentials: a copy must not reach the bucket of
@@ -56,7 +57,9 @@ pub struct VerifyReport {
     pub dataset: String,
     /// Names of regular files visited (a hard-linked file counts once per name).
     pub files: u64,
-    /// Entries that could not be read.
+    /// Snapshots whose files were checked too.
+    pub snapshots: u64,
+    /// Entries that could not be read, also those of snapshots.
     pub damaged: u64,
     /// The first damaged paths, each with its error.
     pub listed: Vec<String>,
@@ -86,6 +89,7 @@ pub fn verify_copies(config: &Config) -> Result<Vec<VerifyReport>> {
         let mut report = VerifyReport {
             dataset: cfg.name.clone(),
             files: 0,
+            snapshots: 0,
             damaged: 0,
             listed: Vec::new(),
         };
@@ -94,11 +98,35 @@ pub fn verify_copies(config: &Config) -> Result<Vec<VerifyReport>> {
         }
         if let Some(vfs) = dataset.object_vfs() {
             walk(vfs, read_all, &mut report);
+            old_versions(vfs, &mut report)?;
         }
         dataset.close()?;
         reports.push(report);
     }
     Ok(reports)
+}
+
+/// Checks what only snapshots have.
+fn old_versions<S: DataStore + 'static>(
+    vfs: &RealStack<S>,
+    report: &mut VerifyReport,
+) -> Result<()> {
+    for (snapshot, found) in vfs.verify_snapshots()? {
+        report.snapshots += 1;
+        let place = format!("snapshot {}", snapshot.name);
+        if found.root_matches == Some(false) {
+            let e = Error::new(
+                ErrorKind::Corrupt,
+                "its names or attributes are not those it was taken with",
+            );
+            damaged(report, &place, &e);
+        }
+        for ino in found.damaged_files {
+            let e = Error::new(ErrorKind::Corrupt, "a file cannot be read");
+            damaged(report, &format!("{place}, file number {ino}"), &e);
+        }
+    }
+    Ok(())
 }
 
 /// Refuses to open what an offline command would have to create first.
