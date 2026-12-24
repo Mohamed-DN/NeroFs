@@ -262,6 +262,30 @@ pub trait DataStore: Send + Sync {
         Ok(0)
     }
 
+    /// If the store is nearly full: chooses packs that hold much that no file uses, but in chunks that are
+    /// still used in part, as many as there is room to empty. The next [`DataStore::sync_dirty`] writes the
+    /// used parts of these chunks anew, so that a collection can remove the packs. `live` are the
+    /// chunks in use, `kept` those that stay as they are and `pinned` the packs that do. Returns
+    /// the packs.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    fn choose_packs_to_empty(
+        &self,
+        live: &BTreeSet<ChunkAddress>,
+        kept: &BTreeSet<ChunkAddress>,
+        pinned: &BTreeSet<u64>,
+    ) -> Result<BTreeSet<u64>> {
+        let _ = (live, kept, pinned);
+        Ok(BTreeSet::new())
+    }
+
+    /// Whether [`DataStore::sync_dirty`] still has something to write anew for that.
+    fn has_chunks_to_give_up(&self) -> bool {
+        false
+    }
+
     /// The most bytes the store may need to apply an edit that brings `payload` new bytes, 0 for one
     /// that only removes some, before anything is freed (OQ-5).
     fn edit_cost(&self, payload: u64) -> u64 {

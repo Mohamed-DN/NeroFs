@@ -69,8 +69,14 @@ const MAX_EDITABLE_EXTENTS: usize = 1 << 20;
 const CARVE_RESERVE_PART: u64 = 8;
 /// What writes leave to collections, see [`DataStore::collection_room`]: one part in this many.
 const COLLECTION_ROOM_PART: u64 = 16;
+/// Room for one pack at least, unless that is more than one part in [`CARVE_RESERVE_PART`].
+const MIN_COLLECTION_ROOM: u64 = 20 << 20;
 /// The most of it.
 const MAX_COLLECTION_ROOM: u64 = 64 << 20;
+/// The most that is written anew to empty packs at a time. Writers wait for it.
+const MAX_EMPTIED_BYTES: u64 = 64 << 20;
+/// Packs are emptied while less than one part in [`CARVE_RESERVE_PART`] is free, at most this much.
+const MAX_EMPTY_BELOW: u64 = 256 << 20;
 /// Fixed file-slot count reported in `DataSpace`.
 const REPORTED_FILE_SLOTS: u64 = 1 << 24;
 
@@ -114,6 +120,8 @@ struct State {
     manifest_updates: BTreeMap<InodeId, Option<Vec<u8>>>,
     /// Approximate bytes held in `staged`.
     staged_bytes: u64,
+    /// See [`DataStore::choose_packs_to_empty`].
+    unwanted: Option<Arc<Unwanted>>,
     /// Manifests and catalog rows that could not be decoded.
     unreadable: Unreadable,
     /// Sticky failure flag (`INV-2`).
@@ -164,6 +172,8 @@ pub struct ObjectData<B: PackBackend> {
     state: Mutex<State>,
     /// Whether some manifest is unknown, readable without the lock.
     any_unreadable: AtomicBool,
+    /// Whether [`State::unwanted`] is there, readable without the lock.
+    any_unwanted: AtomicBool,
     /// Chunks the carve pass found damaged. It does not try them again before the next open.
     damaged: Mutex<BTreeSet<ChunkAddress>>,
     /// See [`Announced`].
@@ -191,6 +201,7 @@ impl<B: PackBackend> ObjectData<B> {
             holds: Arc::new(GcHolds::new()),
             state: Mutex::new(State::default()),
             any_unreadable: AtomicBool::new(false),
+            any_unwanted: AtomicBool::new(false),
             damaged: Mutex::default(),
             announced: AtomicU64::new(0),
         }
@@ -873,6 +884,32 @@ const CHUNK_FRAMING: u64 = (HEADER_LEN
     + PACK_FOOTER_LEN
     + 4) as u64;
 
+/// What files give up so that packs can be removed, see [`DataStore::choose_packs_to_empty`].
+#[derive(Debug, Default)]
+struct Unwanted {
+    chunks: BTreeSet<ChunkAddress>,
+    /// The files that use them.
+    files: BTreeSet<InodeId>,
+}
+
+/// Bytes and pieces that a file uses of each chunk of which it does not use all.
+fn partly_used(m: &Manifest) -> BTreeMap<ChunkAddress, (u64, u64)> {
+    let slices = m
+        .extents
+        .iter()
+        .filter(|e| matches!(e.kind, ExtentKind::Slice { .. }));
+    let mut out: BTreeMap<ChunkAddress, (u64, u64)> = slices
+        .filter_map(|e| Some((e.chunk_ref()?.address, (0, 0))))
+        .collect();
+    for e in &m.extents {
+        if let Some((len, pieces)) = e.chunk_ref().and_then(|c| out.get_mut(&c.address)) {
+            *len += u64::from(e.plain_len);
+            *pieces += 1;
+        }
+    }
+    out
+}
+
 /// The view of one carve pass on the store, see [`carve::Chunks`].
 struct CarvePass<'a, B: PackBackend> {
     data: &'a ObjectData<B>,
@@ -883,9 +920,11 @@ struct CarvePass<'a, B: PackBackend> {
     collection: u64,
     /// Room on the host for what is optional in this pass. Half of what there is: the metadata of the
     /// checkpoint may need the same room.
-    host_share: u64,
+    share: u64,
     /// What the files so far took of it.
     spent: Cell<u64>,
+    /// The chunks to give up. If there are any, `share` is the room for them.
+    unwanted: Option<Arc<Unwanted>>,
 }
 
 impl<'a, B: PackBackend> CarvePass<'a, B> {
@@ -903,11 +942,36 @@ impl<'a, B: PackBackend> CarvePass<'a, B> {
             promised,
             mandatory: edits.map(cost).fold(0, u64::saturating_add),
             collection: data.collection_room().unwrap_or(u64::MAX),
-            host_share: 0,
+            share: 0,
             spent: Cell::new(0),
+            unwanted: None,
         };
-        pass.host_share = pass.host_free() / 2;
+        pass.share = pass.host_free() / 2;
         pass
+    }
+
+    /// The same pass, which only gives up these chunks beside its edits.
+    fn giving_up(mut self, unwanted: Option<Arc<Unwanted>>) -> Self {
+        if unwanted.is_some() {
+            self.share = self.room_to_empty();
+            self.collection = 0;
+            self.unwanted = unwanted;
+        }
+        self
+    }
+
+    /// Room to empty packs: that of the collection too. A rest is for the framing of what is copied, and
+    /// for the metadata.
+    fn room_to_empty(&self) -> u64 {
+        let free = self.tier_free().min(self.host_free());
+        (free - free / 8).min(MAX_EMPTIED_BYTES)
+    }
+
+    fn tier_free(&self) -> u64 {
+        let tier = &self.data.tier;
+        let used = tier.used_bytes().unwrap_or(u64::MAX);
+        let free = tier.capacity_bytes().saturating_sub(used);
+        free.saturating_sub(self.promised())
     }
 
     /// What acknowledged changes and copies of packs may still need. Unknown is taken as everything:
@@ -962,19 +1026,20 @@ impl<B: PackBackend> carve::Chunks for CarvePass<'_, B> {
     }
 
     fn free(&self) -> u64 {
-        let tier = &self.data.tier;
-        let used = tier.used_bytes().unwrap_or(u64::MAX);
-        let free = tier.capacity_bytes().saturating_sub(used);
-        free.saturating_sub(self.promised())
+        self.tier_free()
             .min(self.host_free())
             .saturating_sub(self.collection)
-            .min(self.host_share.saturating_sub(self.spent.get()))
+            .min(self.share.saturating_sub(self.spent.get()))
     }
 
     fn reserve(&self) -> u64 {
         let host = self.data.tier.host_room().ok().flatten();
         let total = host.map_or(u64::MAX, |h| h.total_bytes);
         self.data.tier.capacity_bytes().min(total) / CARVE_RESERVE_PART
+    }
+
+    fn unwanted(&self) -> Option<&BTreeSet<ChunkAddress>> {
+        self.unwanted.as_ref().map(|u| &u.chunks)
     }
 }
 
@@ -1543,23 +1608,33 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
     }
 
     fn sync_dirty_beside(&self, promised: &ReservedBytes<'_>) -> Result<()> {
-        let (dirty_inodes, removed_inodes, base_manifests) = {
+        let (dirty_inodes, removed_inodes, base_manifests, unwanted) = {
             let st = self.lock()?;
             Self::writable(&st)?;
-            if st.staged.is_empty() && st.removed.is_empty() {
+            if st.staged.is_empty() && st.removed.is_empty() && st.unwanted.is_none() {
                 return Ok(());
             }
-            let dirty: Vec<(InodeId, Vec<PendingEdit>)> = st
+            let mut dirty: Vec<(InodeId, Vec<PendingEdit>)> = st
                 .staged
                 .iter()
                 .map(|(&id, ops)| (id, ops.clone()))
                 .collect();
+            let unwanted = st.unwanted.clone();
+            // After the edits, with what these leave.
+            for id in unwanted.iter().flat_map(|u| &u.files) {
+                if st.committed.contains_key(id)
+                    && !st.staged.contains_key(id)
+                    && !st.removed.contains(id)
+                {
+                    dirty.push((*id, Vec::new()));
+                }
+            }
             let removed: Vec<InodeId> = st.removed.iter().copied().collect();
             let bases: BTreeMap<InodeId, Arc<Manifest>> = dirty
                 .iter()
                 .filter_map(|(id, _)| st.committed.get(id).cloned().map(|m| (*id, m)))
                 .collect();
-            (dirty, removed, bases)
+            (dirty, removed, bases, unwanted)
         };
 
         // Carve pass (Q2-30): re-chunk and seal fresh NFCE envelopes before updating manifests.
@@ -1569,7 +1644,8 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let mut carved_addrs = BTreeSet::new();
         let mut pin_guards: Vec<CarveHoldGuard> = Vec::new();
         let mut staged_res: Result<()> = Ok(());
-        let pass = CarvePass::new(self, promised, dirty_inodes.iter().flat_map(|(_, e)| e));
+        let pass = CarvePass::new(self, promised, dirty_inodes.iter().flat_map(|(_, e)| e))
+            .giving_up(unwanted);
         for (ino, edits) in &dirty_inodes {
             if self.crypto.is_some()
                 && !base_manifests.contains_key(ino)
@@ -1601,6 +1677,9 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                     break;
                 }
             };
+            if edits.is_empty() && m.extents == base.extents {
+                continue;
+            }
             for ext in &m.extents {
                 if let Some(ChunkRef { address, .. }) = ext.chunk_ref() {
                     carved_addrs.insert(address);
@@ -1648,6 +1727,8 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         }
         st.staged.clear();
         st.staged_bytes = 0;
+        st.unwanted = None;
+        self.any_unwanted.store(false, Ordering::SeqCst);
         self.publish_unreadable(&st);
         Ok(())
     }
@@ -1668,7 +1749,95 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
 
     fn collection_room(&self) -> Result<u64> {
         let total = self.tier.host_room()?.map_or(u64::MAX, |h| h.total_bytes);
-        Ok((self.tier.capacity_bytes().min(total) / COLLECTION_ROOM_PART).min(MAX_COLLECTION_ROOM))
+        let total = self.tier.capacity_bytes().min(total);
+        let pack = MIN_COLLECTION_ROOM.min(total / CARVE_RESERVE_PART);
+        Ok((total / COLLECTION_ROOM_PART).clamp(pack, MAX_COLLECTION_ROOM))
+    }
+
+    fn has_chunks_to_give_up(&self) -> bool {
+        self.any_unwanted.load(Ordering::SeqCst)
+    }
+
+    fn choose_packs_to_empty(
+        &self,
+        live: &BTreeSet<ChunkAddress>,
+        kept: &BTreeSet<ChunkAddress>,
+        pinned: &BTreeSet<u64>,
+    ) -> Result<BTreeSet<u64>> {
+        let nothing = || Ok(0);
+        let pass = CarvePass::new(self, &nothing, std::iter::empty());
+        let free = pass.tier_free().min(pass.host_free());
+        let enough = carve::Chunks::reserve(&pass).min(MAX_EMPTY_BELOW);
+        if free.saturating_sub(pass.collection) >= enough {
+            return Ok(BTreeSet::new());
+        }
+        let manifests: Vec<(InodeId, Arc<Manifest>)> = {
+            let st = self.lock()?;
+            let all = st.committed.iter();
+            all.map(|(id, m)| (*id, Arc::clone(m))).collect()
+        };
+        // What it takes to write the used parts of a chunk anew, for those used in part.
+        let mut partly: BTreeMap<ChunkAddress, u64> = BTreeMap::new();
+        for (_, m) in &manifests {
+            for (address, (len, pieces)) in partly_used(m) {
+                let cost = if m.extents.len() < MAX_EDITABLE_EXTENTS / 2 {
+                    carve::cost_anew(len, pieces)
+                } else {
+                    u64::MAX
+                };
+                let all = partly.entry(address).or_default();
+                *all = all.saturating_add(cost);
+            }
+        }
+        partly.retain(|address, cost| {
+            let len = self.usable_len(*address);
+            !kept.contains(address) && len.is_some_and(|len| carve::may_go(*cost, len))
+        });
+        // What it takes to empty each pack: the rest of these chunks, and a copy of the others. Those that
+        // gain most for it go first.
+        let mut packs: Vec<(u64, u64, LocalPackSummary)> = Vec::new();
+        for pack in self.tier.pack_summaries()? {
+            if pinned.contains(&pack.pack_id) {
+                continue;
+            }
+            let in_use = || pack.chunks.iter().filter(|(a, _)| live.contains(a));
+            // A pack with a damaged chunk is never copied.
+            if in_use().any(|(a, _)| self.usable_len(*a).is_none()) {
+                continue;
+            }
+            let cost = in_use()
+                .map(|(a, len)| partly.get(a).copied().unwrap_or(u64::from(*len)))
+                .fold(0, u64::saturating_add);
+            if cost < pack.byte_len - pack.byte_len / 8 {
+                packs.push((cost.saturating_mul(1024) / pack.byte_len, cost, pack));
+            }
+        }
+        packs.sort_unstable_by_key(|(part, cost, pack)| (*part, *cost, pack.pack_id));
+        let mut room = pass.room_to_empty();
+        let mut chosen = BTreeSet::new();
+        let mut unwanted = Unwanted::default();
+        for (_, cost, pack) in packs {
+            if cost > room {
+                continue;
+            }
+            room -= cost;
+            chosen.insert(pack.pack_id);
+            let addresses = pack.chunks.iter().map(|(a, _)| *a);
+            unwanted
+                .chunks
+                .extend(addresses.filter(|a| partly.contains_key(a)));
+        }
+        for (id, m) in &manifests {
+            let mut chunks = m.extents.iter().filter_map(|e| e.chunk_ref());
+            if chunks.any(|c| unwanted.chunks.contains(&c.address)) {
+                unwanted.files.insert(*id);
+            }
+        }
+        let any = !unwanted.chunks.is_empty();
+        let mut st = self.lock()?;
+        st.unwanted = any.then(|| Arc::new(unwanted));
+        self.any_unwanted.store(any, Ordering::SeqCst);
+        Ok(chosen)
     }
 
     fn chunk_list_room(&self, id: InodeId, size: u64) -> Result<u64> {

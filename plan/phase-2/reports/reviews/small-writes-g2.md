@@ -24,10 +24,11 @@ were about space, each reproduced by the reviewer and then fixed.
 | I-7 | With many acknowledged writes waiting on a nearly full disk, a checkpoint used their room for optional bytes; the dataset turned read-only until space was freed. No data was lost | The checkpoint leaves room for waiting changes, for copies of packs and for `min_free_bytes`, and takes at most half of the rest. Admission sees what a checkpoint is about to write |
 | I-8 | On a nearly full disk, a checkpoint cut short after its packs were written could leave a dataset that did not open until space was freed. The next open planned the edits otherwise, so it stored them again beside those packs. No data was lost | Optional bytes are written only if the edits also fit a second time |
 | I-9 | The same could still happen when small writes beside the interrupted edits were waiting, because these change how the edits are cut, and in encrypted datasets, which seal chunks anew each time | Admission counts new chunks twice on the host until everything is settled |
-| I-10 | On a small disk, many random overwrites between two collections filled the last free space with chunks that were used in part. A collection then had no room for its copies, and writes were refused for good | Writes, and what a checkpoint stores beyond them, leave one sixteenth of the tier and of the disk (at most 64 MiB) to collections |
+| I-10 | On a small disk, many random overwrites between two collections filled the last free space with chunks that were used in part. A collection then had no room for its copies, and writes were refused for good | Writes, and what a checkpoint stores beyond them, leave room to collections: one sixteenth of the tier and of the disk, at least 20 MiB (or an eighth), at most 64 MiB |
+| I-11 | With 47 to 68% of live data the same end was still reached: every pack was used to more than half, so no collection touched it, and full stores take no edits that would give up old chunks | In a nearly full store a collection empties the least used packs, below 7/8, and has files write anew what they use of partly used chunks |
 
-The Minor findings are fixed, except that a tier nearly full of live data still fills up under small
-overwrites; writes are then refused (`NoSpace`) and the dataset stays usable. This is a known limit in
+The Minor findings are fixed, except that a tier nearly full of live data (above about three quarters) still
+fills up under small overwrites; writes are then refused (`NoSpace`) and the dataset stays usable. This is a known limit in
 the design document. When the tier or its disk is full, a trim forces checkpoints: in the largest case
 the reviewer ran (130 000 punches in 1 GiB) it took 42 s instead of 22 s.
 

@@ -711,12 +711,12 @@ simulated store, not with a real one.
 
 A write fails with `No space left on device` when the data would not fit in `local_capacity_gib`, or on the
 host file systems of `data_dir`, `journal_dir` and `metadata_dir`, where the server keeps up to 64 MiB
-free. Everything that was accepted stays safe, and the server can be stopped and started as usual.
+free. Writes also leave up to 64 MiB of `local_capacity_gib` and of the disk of `data_dir` to garbage collection. Everything that was accepted stays safe, and the server can be stopped and started as usual.
 
-- Removing files always works. Cutting a file short may be refused when the dataset is full, because the
-  rest of the last chunk is stored again. Remove a file instead.
-- Overwriting needs room for the new data. Changes scattered over a large file use up to one chunk each
-  until garbage collection has removed the old ones.
+- Removing files always works. Cutting a file short may be refused when the disk of `metadata_dir` or `journal_dir`
+  is full. Remove a file instead.
+- Overwriting needs room for the new data, twice on the disk of `data_dir` until it is stored for good. What was
+  replaced uses space until garbage collection has removed it.
 - Deleted files count until garbage collection has removed them, one to two hours later with the defaults.
 
 To get more room:
@@ -726,9 +726,9 @@ To get more room:
 3. Restart the server.
 
 Leave room for growth: choose a value well above what you plan to store, and keep at least a quarter of
-`local_capacity_gib` and of the disk of `data_dir` free, more if files are changed in many small places. Garbage
-collection needs free space to rewrite packs, so writes are refused a little before the disk is full (one sixteenth
-of it, at most 64 MiB).
+`local_capacity_gib` and of the disk of `data_dir` free, half if files are changed in many small places. Garbage
+collection rewrites packs to free space. With little room it frees less at a time, and in a nearly full dataset it
+may find nothing to free: then writes are refused until you remove something or add room.
 
 ### 13.7 Limits you will notice
 

@@ -111,6 +111,21 @@ pub(crate) trait Chunks {
 
     /// With less than this free, the local tier counts as nearly full.
     fn reserve(&self) -> u64;
+
+    /// The chunks to give up for a collection. If there are any, nothing else that is optional is done.
+    fn unwanted(&self) -> Option<&BTreeSet<ChunkAddress>> {
+        None
+    }
+}
+
+/// What it takes to store `len` bytes of old chunks in `pieces` new ones.
+pub(crate) const fn cost_anew(len: u64, pieces: u64) -> u64 {
+    len.saturating_add(pieces.saturating_mul(PIECE_COST))
+}
+
+/// Whether the rest of a chunk of `len` may be written anew at this cost.
+pub(crate) const fn may_go(cost: u64, len: u64) -> bool {
+    cost < len.saturating_add(PIECE_COST)
 }
 
 /// The new version of a file: contiguous parts covering `[0, size)`.
@@ -349,7 +364,8 @@ fn touched(
     join(out)
 }
 
-/// Plans the new version of the file described by `base` after `edits`.
+/// Plans the new version of the file described by `base` after `edits`. Without any it only gives up
+/// what is [`Chunks::unwanted`].
 ///
 /// # Errors
 ///
@@ -379,13 +395,19 @@ pub(crate) fn plan<'a>(
     let reserve = chunks.reserve();
     // The overhead of the new pieces was not admitted. The margin is for that of other files in the
     // same checkpoint.
-    let mut free = chunks.free().saturating_sub(new_cost + reserve / 8);
+    let unwanted = chunks.unwanted();
+    let margin = if unwanted.is_some() { 0 } else { reserve / 8 };
+    let mut free = chunks.free().saturating_sub(new_cost + margin);
     let nearly_full = free < reserve;
     // One window at least, or a chunk could be too large for ever.
     let slow = MIN_WINDOW + OPTIONAL_PER_NEW * new;
-    let allowed = |free: u64| free.saturating_sub(reserve).max(free.min(slow));
+    let allowed = |free: u64| match unwanted {
+        Some(_) => free,
+        None => free.saturating_sub(reserve).max(free.min(slow)),
+    };
     let mut rewrite = touched(&pieces, grain, |s| {
-        matches!(s, Source::Base(ext) if grain.fetch
+        unwanted.is_none()
+            && matches!(s, Source::Base(ext) if grain.fetch
             || chunk_of(*ext).is_some_and(|a| chunks.local_len(a).is_some()))
     });
     let mut parts = split_parts(&pieces, &rewrite)?;
@@ -435,12 +457,12 @@ pub(crate) fn plan<'a>(
         .into_iter()
         .filter_map(|(a, (used, cost))| {
             let len = chunks.local_len(a)?;
-            let few = if nearly_full {
-                used.saturating_mul(4) < len.saturating_mul(3)
-            } else {
-                used.saturating_mul(2) < len
+            let few = match unwanted {
+                Some(set) => set.contains(&a),
+                None if nearly_full => used.saturating_mul(4) < len.saturating_mul(3),
+                None => used.saturating_mul(2) < len,
             };
-            (few && cost < len + PIECE_COST).then(|| (len - used, cost, a))
+            (few && may_go(cost, len)).then(|| (len - used, cost, a))
         })
         .collect();
     old.sort_unstable_by(|x, y| y.cmp(x));

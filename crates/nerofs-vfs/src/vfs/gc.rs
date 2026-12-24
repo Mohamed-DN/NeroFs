@@ -8,6 +8,7 @@
 //! Strict lock ordering: `drain_lock` → turn at the store → VFS `mutation`/applier →
 //! `ObjectData::state` → `LocalTier::state`.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::sync::{Arc, MutexGuard, PoisonError};
@@ -38,6 +39,8 @@ const MAX_COMPACTED_BYTES: u64 = 64 << 20;
 const MAX_COMPACTED_CHUNKS: usize = 64 * 1024;
 /// Packs that are checked and deleted while writers wait.
 const SWEEP_BATCH_PACKS: usize = 64;
+/// Rounds of [`Vfs::empty_packs`] in one collection.
+const MAX_EMPTY_ROUNDS: usize = 16;
 
 /// Packs that are compacted into one.
 #[derive(Debug, Default)]
@@ -129,6 +132,8 @@ where
         self.inner.failures.check_mutable()?;
         let compacted = self.compact_local(policy, &mark_set, &mut report);
         self.inner.failures.check_mutable()?;
+        let emptied = self.empty_packs(&mark_set, &mut report);
+        self.inner.failures.check_mutable()?;
         let remote = self.inner.data.remote_bridge();
         let remote_done = match (remote, self.inner.data.dataset_id()) {
             (Some(rb), Some(ds)) => {
@@ -139,8 +144,58 @@ where
             }
             _ => Ok(()),
         };
-        swept.and(spared).and(compacted).and(remote_done)?;
+        swept
+            .and(spared)
+            .and(compacted)
+            .and(emptied)
+            .and(remote_done)?;
         Ok(report)
+    }
+
+    /// In a nearly full store, frees packs whose chunks are mostly used in part: has the files write anew
+    /// what they use of them, copies the other chunks and removes the packs. Edits alone would do the
+    /// first, but a full store takes no more of them. Room is short, so it goes on in rounds as long as
+    /// each frees something. As with any copied pack, there is no grace period.
+    fn empty_packs(&self, live: &BTreeSet<ChunkAddress>, report: &mut GcReport) -> Result<()> {
+        let mut live = Cow::Borrowed(live);
+        for _ in 0..MAX_EMPTY_ROUNDS {
+            let mut kept = self
+                .inner
+                .data
+                .gc_holds()
+                .map(|holds| holds.snapshot_held_chunks())
+                .unwrap_or_default();
+            if let Some(e) = self.add_preserved_chunks(&self.inner.engine.read()?, &mut kept)? {
+                return Err(e);
+            }
+            let data = &self.inner.data;
+            let packs = data.choose_packs_to_empty(&live, &kept, &self.pinned_packs())?;
+            if packs.is_empty() {
+                return Ok(());
+            }
+            self.run_checkpoint(true)?;
+            live = Cow::Owned(self.mark()?);
+            let before = report.local_bytes_reclaimed;
+            let mut dead = data.local_pack_summaries()?;
+            dead.retain(|s| {
+                packs.contains(&s.pack_id) && !s.chunks.iter().any(|(a, _)| live.contains(a))
+            });
+            let dead: Vec<(u64, BTreeSet<ChunkAddress>)> = dead
+                .into_iter()
+                .map(|s| (s.pack_id, s.chunks.into_iter().map(|(a, _)| a).collect()))
+                .collect();
+            for batch in dead.chunks(SWEEP_BATCH_PACKS) {
+                self.remove_dead_packs(batch, report)?;
+            }
+            match self.compact_packs(|s, _| packs.contains(&s.pack_id), &live, report) {
+                Err(e) if e.kind() != ErrorKind::NoSpace => return Err(e),
+                _ => {}
+            }
+            if report.local_bytes_reclaimed == before {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     /// The chunks that a manifest, one that a snapshot preserved, or a hold refers to.
@@ -243,14 +298,24 @@ where
         let keep = self.pinned_packs();
         let spare = self.inner.data.spare_local_packs(&keep, mark_set)?;
         for batch in spare.chunks(SWEEP_BATCH_PACKS) {
-            let _mutation = self.quiesce()?;
             // Those of their chunks that have no copy were dead.
-            let swept = self.still_dead(batch)?;
-            let ids: Vec<u64> = swept.iter().map(|(pid, _)| *pid).collect();
-            let reclaimed = self.inner.data.remove_local_packs(&ids)?;
-            report.local_packs_swept += ids.len();
-            report.local_bytes_reclaimed = report.local_bytes_reclaimed.saturating_add(reclaimed);
+            self.remove_dead_packs(batch, report)?;
         }
+        Ok(())
+    }
+
+    /// Removes those packs of which none of these chunks, dead at the last mark, came back into use.
+    fn remove_dead_packs(
+        &self,
+        packs: &[(u64, BTreeSet<ChunkAddress>)],
+        report: &mut GcReport,
+    ) -> Result<()> {
+        let _mutation = self.quiesce()?;
+        let swept = self.still_dead(packs)?;
+        let ids: Vec<u64> = swept.iter().map(|(pid, _)| *pid).collect();
+        let reclaimed = self.inner.data.remove_local_packs(&ids)?;
+        report.local_packs_swept += ids.len();
+        report.local_bytes_reclaimed = report.local_bytes_reclaimed.saturating_add(reclaimed);
         Ok(())
     }
 
@@ -259,6 +324,20 @@ where
     fn compact_local(
         &self,
         policy: &GcPolicy,
+        mark_set: &BTreeSet<ChunkAddress>,
+        report: &mut GcReport,
+    ) -> Result<()> {
+        let worth = |s: &LocalPackSummary, live_bytes: u64| {
+            let dead_pct = s.byte_len.saturating_sub(live_bytes).saturating_mul(100) / s.byte_len;
+            dead_pct >= u64::from(policy.compaction_dead_ratio_pct)
+        };
+        self.compact_packs(worth, mark_set, report)
+    }
+
+    /// Those that are `worth` it, given their live bytes.
+    fn compact_packs(
+        &self,
+        worth: impl Fn(&LocalPackSummary, u64) -> bool,
         mark_set: &BTreeSet<ChunkAddress>,
         report: &mut GcReport,
     ) -> Result<()> {
@@ -274,8 +353,7 @@ where
             if live_bytes == 0 {
                 continue;
             }
-            let dead_pct = s.byte_len.saturating_sub(live_bytes).saturating_mul(100) / s.byte_len;
-            if dead_pct < u64::from(policy.compaction_dead_ratio_pct) {
+            if !worth(&s, live_bytes) {
                 continue;
             }
             // Each group becomes one new pack, built in memory.

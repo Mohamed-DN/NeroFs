@@ -226,7 +226,9 @@ fn a_huge_sparse_file_in_a_small_tier_stays_writable() {
     data.sync_dirty().unwrap();
     // No collection runs here. At one stored chunk per write, 15 MiB would take 15.
     assert!(done > 400, "{done}");
-    assert_eq!(data.tier().used_bytes().unwrap() / MIB, 79);
+    // Full, but for the edits of the last checkpoint, which the free space did not show yet.
+    let used = data.tier().used_bytes().unwrap();
+    assert!(used.abs_diff(cap) < 8 * data.edit_cost(4096), "{used}");
     for (i, part) in want.chunks(MIB as usize).enumerate() {
         let got = data.read_at(id, i as u64 * MIB, MIB as usize).unwrap();
         assert!(got == part, "{i}");
@@ -722,14 +724,15 @@ fn a_checkpoint_cut_short_does_not_keep_the_dataset_closed() {
     }
 }
 
-/// Random overwrites with much of them waiting at each checkpoint fill a disk with chunks that are used
-/// in part, until some are refused. There is still room for the copies of a collection, which makes room
-/// again.
-#[test]
-fn collections_free_what_overwrites_left_behind() {
+/// Random overwrites, with much of them waiting at each checkpoint, fill a disk of `disk` MiB or a tier of
+/// `tier` MiB with chunks that are used in part, until writes are refused. Collections make room again,
+/// however little is dead in each pack.
+fn overwrite_until_refused(disk: u64, tier: u64, live: u64, snapshot: bool) {
+    let ctx = format!("disk {disk}, tier {tier}, live {live}, snapshot {snapshot}");
     let s = ObjStack::new(1 << 40, ChunkPolicy::DefaultFastCdc);
-    let disk = Disk::with_room(SimObject::new(), 128 * MIB, 119 * MIB);
-    let tier = LocalTier::open(disk.clone(), DATASET, 1 << 40, 4 << 20).unwrap();
+    // Less the reserve, and a bit for others.
+    let host = Disk::with_room(SimObject::new(), disk * MIB, disk / 16 * 15 * MIB - MIB);
+    let tier = LocalTier::open(host, DATASET, tier * MIB, 16 << 20).unwrap();
     let data = ObjectData::new(tier, DATASET, None, ChunkPolicy::DefaultFastCdc, 1 << 40);
     let v = Vfs::open(
         Arc::clone(&s.engine),
@@ -745,7 +748,7 @@ fn collections_free_what_overwrites_left_behind() {
         ..GcPolicy::default()
     };
     let mut rng = SeededRng::new(16);
-    let size = 64 * MIB;
+    let size = live * MIB;
     let f = v.create(&root(), ROOT, b"f", 0o600).unwrap().ino;
     let mut want = noise(&mut rng, size);
     for (i, part) in want.chunks(MIB as usize).enumerate() {
@@ -753,8 +756,8 @@ fn collections_free_what_overwrites_left_behind() {
             .unwrap();
     }
     v.checkpoint().unwrap();
-    let mut overwrite = |want: &mut Vec<u8>| {
-        let off = below(&mut rng, size / 4096) * 4096;
+    let mut overwrite = |want: &mut Vec<u8>, range: u64| {
+        let off = below(&mut rng, range / 4096) * 4096;
         let bytes = noise(&mut rng, 4096);
         match v.write(&root(), f, off, &bytes, Durability::LocalDurable) {
             Ok(_) => {
@@ -762,28 +765,55 @@ fn collections_free_what_overwrites_left_behind() {
                 true
             }
             Err(e) => {
-                assert_eq!(e.kind(), ErrorKind::NoSpace);
+                assert_eq!(e.kind(), ErrorKind::NoSpace, "{ctx}: {e}");
                 false
             }
         }
     };
+    let snapshot = snapshot.then(|| {
+        // It keeps chunks that the file uses in part.
+        for _ in 0..64 {
+            assert!(overwrite(&mut want, 8 * MIB));
+        }
+        v.create_snapshot("s").unwrap().snapshot_id
+    });
     let mut refused = 0;
     for _ in 0..4 {
         for _ in 0..4096 {
-            refused += u32::from(!overwrite(&mut want));
+            refused += u32::from(!overwrite(&mut want, size));
         }
         v.checkpoint().unwrap();
     }
-    assert!(refused > 0);
+    assert!(refused > 0, "{ctx}");
     for i in 0..4 {
         v.run_gc(&gc).unwrap();
-        assert!(overwrite(&mut want), "{i}, after {refused}");
+        assert!(overwrite(&mut want, size), "{ctx}: {i}, after {refused}");
     }
     assert!(v.failures().is_empty());
     for (i, part) in want.chunks(MIB as usize).enumerate() {
         let got = v.read(&root(), f, i as u64 * MIB, 1 << 20).unwrap();
-        assert!(got == part, "{i}");
+        assert!(got == part, "{ctx}: {i}");
     }
+    if let Some(id) = snapshot {
+        let report = v.verify_snapshot(id, true).unwrap();
+        assert!(report.is_clean(), "{ctx}: {report:?}");
+    }
+}
+
+#[test]
+fn collections_free_what_overwrites_left_on_a_disk() {
+    overwrite_until_refused(128, 1 << 20, 87, false);
+}
+
+#[test]
+fn collections_free_what_overwrites_left_in_a_tier() {
+    overwrite_until_refused(1 << 20, 64, 30, false);
+    overwrite_until_refused(1 << 20, 128, 84, false);
+}
+
+#[test]
+fn collections_free_what_overwrites_left_beside_a_snapshot() {
+    overwrite_until_refused(1 << 20, 128, 72, true);
 }
 
 /// Punches are never refused, and each can cut a write that was admitted as one piece. On a nearly
@@ -791,7 +821,7 @@ fn collections_free_what_overwrites_left_behind() {
 #[test]
 fn punches_into_new_bytes_do_not_fill_the_disk() {
     let s = ObjStack::new(1 << 40, ChunkPolicy::DefaultFastCdc);
-    let disk = Disk::with_room(SimObject::new(), 64 * MIB, 9 * MIB);
+    let disk = Disk::with_room(SimObject::new(), 64 * MIB, 13 * MIB);
     let open = || {
         let tier = LocalTier::open(disk.clone(), DATASET, 1 << 40, 4 << 20).unwrap();
         let policy = ChunkPolicy::DefaultFastCdc;

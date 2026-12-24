@@ -95,7 +95,9 @@ flowchart LR
 - The bound of twice the data does not hold for chunks that are only on the remote, nor for
   damaged ones. Files edited while the local tier was more than 7/8 full can be left in small
   pieces, which are joined where a later edit touches their block. Each takes about 250 bytes besides
-  its data, so a tier that is nearly full of live data still fills up under small overwrites.
+  its data, so a tier that is nearly full of live data still fills up under small overwrites. Collections
+  empty packs of which less than 7/8 is used; with more than about three quarters of live data they may
+  find none, and then writes are refused until something is removed.
 - Versions from before manifests could exceed 16 MiB refuse a dataset with such a manifest and call it
   corrupt. The current version opens it.
 - A dataset that an older version could no longer open because of such a file may need more local
@@ -173,6 +175,10 @@ verify and reclaim storage cleanly. *(Residual limits are tracked in `ADR-0014`.
   - Copy-before-delete compaction (`LocalTier::stage_compacted_pack`, `INV-5`/`INV-6` BLAKE3 check,
     in-memory `chunks` rebuild in `remove_packs`), remote upload + `HEAD`/footer verification before
     `Record::RemoteGc` and before deleting superseded remote packs.
+  - In a nearly full store (`Vfs::empty_packs`), packs of which files use less than 7/8 are emptied, the least used
+    first: files write the parts they use of partly used chunks anew, the other chunks are copied, and the
+    pack is removed. Up to 16 rounds of at most 64 MiB each, as long as each frees something. Chunks that a snapshot
+    or a hold keeps are copied whole.
   - Remote reconcile lists `packs/<dataset_hex_32>/` (`page_len == 0` pagination termination):
     reclaims `NFRO` orphans after grace, surfaces `reconcile_missing_remote_packs` without silent
     deletion, leaves unrecognized keys untouched.
@@ -230,8 +236,9 @@ and not yet applied.
   everything is settled. The second time is for a checkpoint that is cut short after its packs were
   written: the next open stores the same edits once more, sealed anew or cut otherwise. This covers one
   such interruption, not several in a row on a disk that stays full.
-- Writes there also leave 1/16 of the tier and of the host, at most 64 MiB, to collections, which have to
-  copy what is still used before they can free a pack. Removals may use that room.
+- Writes there also leave 1/16 of the tier and of the host, at most 64 MiB and at least 20 MiB (or 1/8 if that is
+  less), to collections, which have to copy what is still used before they can free a pack. Removals may use
+  that room. The host is asked for its size at each write.
 - What the carve pass stores beyond the new bytes has to fit when it runs: it takes at most half of what the
   host has left after the reserve, `min_free_bytes`, all changes that wait to be applied, copies of packs under way
   and the new bytes twice, and leaves the room of collections alone. The configured limit of the local tier is
