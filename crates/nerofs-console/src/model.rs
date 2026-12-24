@@ -286,7 +286,9 @@ pub enum Event {
     /// The shared sign-in no longer lets somebody in, so their session ended.
     SharedEnded,
     /// Somebody connected their account with the shared sign-in.
-    Connected,
+    Connected(String),
+    /// Too many wrong codes after the shared sign-in: only their password opens it again.
+    ClosedShared,
     /// Somebody took that back.
     Disconnected,
     /// An owner turned the shared sign-in on, or accepted its keys anew.

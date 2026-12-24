@@ -1108,7 +1108,7 @@ pub fn people(
             h2 { (w.t("Cosa è successo", "What happened")) }
             ol.log {
                 @for e in log {
-                    li class=[matches!(e.what, Event::Failed(_) | Event::WrongCode(_) | Event::ClosedOutside | Event::NotWelcome(_)).then_some("bad")] {
+                    li class=[matches!(e.what, Event::Failed(_) | Event::WrongCode(_) | Event::ClosedOutside | Event::ClosedShared | Event::NotWelcome(_)).then_some("bad")] {
                         time datetime=(Words::iso(e.at)) { (w.moment(e.at, now)) }
                         span { strong { @if e.who.is_empty() { (w.t("Uno sconosciuto", "Somebody unknown")) } @else { (e.who) } } " " (event(w, &e.what)) }
                         span.addr { (e.from) }
@@ -1195,10 +1195,17 @@ fn event(w: &Words, e: &Event) -> String {
                 "was signed out, because the shared sign-in no longer confirms them",
             )
             .to_owned(),
-        Event::Connected => w
+        Event::Connected(theirs) => format!(
+            "{}: {theirs}",
+            w.t(
+                "ha collegato l'accesso condiviso, dove si chiama",
+                "connected the shared sign-in, where they are called"
+            )
+        ),
+        Event::ClosedShared => w
             .t(
-                "ha collegato l'accesso condiviso",
-                "connected the shared sign-in",
+                "non entra più con l'accesso condiviso, dopo troppi codici sbagliati, finché non usa la password di qui",
+                "cannot use the shared sign-in after too many wrong codes, until they use their password here",
             )
             .to_owned(),
         Event::Disconnected => w

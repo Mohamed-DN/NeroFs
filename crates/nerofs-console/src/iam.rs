@@ -84,8 +84,13 @@ pub enum Trouble {
 pub enum Purpose {
     /// Somebody wants to come in.
     SignIn,
-    /// Somebody who is signed in, with this token, connects their account.
-    Connect(String),
+    /// Somebody who is signed in connects their account.
+    Connect {
+        /// The token of their session.
+        token: String,
+        /// When they began, in seconds.
+        asked: i64,
+    },
 }
 
 /// Somebody who is on their way through the shared sign-in.
@@ -96,6 +101,8 @@ pub enum Attempt {
     Code {
         /// Who it is.
         link: Link,
+        /// What was accepted when they came back.
+        mark: String,
         /// For the session.
         nonce: String,
         /// For the session.
@@ -295,7 +302,7 @@ impl Iam {
     /// # Errors
     ///
     /// Why nobody comes in with it.
-    pub async fn exchange(&self, code: &str, s: &Secrets) -> Result<(Claims, String), Refused> {
+    pub async fn exchange(&self, code: &str, s: &Secrets) -> Result<Came, Refused> {
         let c = self.connection().ok_or(Refused::Away)?;
         let Ok(_turn) = self.exchanges.try_acquire() else {
             return Err(Refused::Away);
@@ -314,7 +321,11 @@ impl Iam {
             .await;
         match answer {
             Answer::Tokens(t) => match c.check(&t.id_token, &s.nonce, now()) {
-                Ok(claims) => Ok((claims, t.refresh_token)),
+                Ok(claims) => Ok(Came {
+                    claims,
+                    mark: c.mark(),
+                    refresh: t.refresh_token,
+                }),
                 Err(bad) => {
                     self.forget(t.refresh_token);
                     Err(Refused::Bad(self.bad(bad)))
@@ -400,8 +411,9 @@ impl Iam {
 
     /// What a new session needs to go on.
     #[must_use]
-    pub fn stay(link: Link, nonce: String, refresh: String, good: Instant) -> Stay {
+    pub fn stay(link: Link, mark: String, nonce: String, refresh: String, good: Instant) -> Stay {
         Stay {
+            mark,
             link,
             nonce,
             turn: Arc::new(tokio::sync::Mutex::new(Held {
@@ -467,9 +479,11 @@ impl Iam {
                     Ok(Claims {
                         role: Some(role), ..
                     }) => {
-                        let (door, link, m) = (Arc::clone(door), stay.link.clone(), *m);
+                        let (door, link, m, mark) =
+                            (Arc::clone(door), stay.link.clone(), *m, c.mark());
                         let done =
-                            tokio::task::spawn_blocking(move || door.stays(&link, role, &m)).await;
+                            tokio::task::spawn_blocking(move || door.stays(&link, role, &mark, &m))
+                                .await;
                         // A role that could not be saved must not go on as the old one.
                         if matches!(done, Ok(Ok(()))) {
                             held.good = held.tried;
@@ -494,6 +508,16 @@ impl Iam {
             let _ = end(why).await;
         }
     }
+}
+
+/// Somebody whom the shared sign-in confirmed.
+pub struct Came {
+    /// Who it is there.
+    pub claims: Claims,
+    /// What was accepted when it was asked.
+    pub mark: String,
+    /// For the next question.
+    pub refresh: String,
 }
 
 /// Why nobody comes in with a code.

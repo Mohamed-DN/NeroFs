@@ -605,6 +605,7 @@ one owner with a password here: that is the way in when the shared sign-in is do
   remove an owner here too.
 - **"It signs with a key that nobody accepted"**: if somebody renewed the key there, compare and accept the new one under *People*, *NeroID*. If nobody did, do not.
 - **"It refuses this page"**: the secret is wrong or was changed. Repeat step 2 and restart the page.
+- **"Too many wrong codes"**: an owner typed 10 wrong codes of the app after the shared sign-in, or somebody who uses theirs did. Their password here still works and opens this way again.
 - **Turn it off** in the page, or remove `[login]`. Whoever came in from there is signed out, and connected people can use their password here again, also those who are blocked there.
 - **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of
   `/var/lib/nerofs-console` that you made before.

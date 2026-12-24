@@ -196,7 +196,7 @@ impl NeroId {
         let refresh = format!("refresh-{}", t.count);
         t.refresh.insert(refresh.clone(), nonce.clone());
         let mut body = json!({"iss": ISSUER, "sub": t.sub, "aud": "nerofs", "azp": "nerofs", "nonce": nonce,
-            "iat": now(), "exp": now() + 900, "groups": t.groups,
+            "auth_time": now(), "iat": now(), "exp": now() + 900, "groups": t.groups,
             "preferred_username": format!("{}@iam.example.org", t.name)});
         if let Mood::Says(name, value) = &t.mood {
             body[*name] = value.clone();
@@ -786,7 +786,7 @@ async fn a_server_that_errs_lets_nobody_in() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_account_is_connected_only_by_whoever_is_signed_in_to_it() {
     let h = Home::new(CALM).await;
-    let _ada = h.on(false).await;
+    let mut ada = h.on(false).await;
     let mut vera = h.local("Vera", Role::Viewer, None).await;
     h.iam.is("s-vera", "v.rossi", &[VIEWER]);
     // Not without password and code.
@@ -799,9 +799,12 @@ async fn an_account_is_connected_only_by_whoever_is_signed_in_to_it() {
     assert_eq!(r.status, 200, "{}", r.body);
     let to = r.body.split("content=\"0;url=").nth(1).unwrap();
     let to = to.split('"').next().unwrap().replace("&amp;", "&");
+    // They have to prove there who they are, and the page says who that was.
+    assert!(to.contains("&prompt=login"), "{to}");
     let back = h.iam.signs_in(&to);
     let r = h.get(&mut vera, &back).await;
     assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("v.rossi") && !r.body.contains("http-equiv"));
     let page = h.get(&mut vera, "/me").await;
     assert!(page.body.contains("Connected with"), "{}", page.body);
     // From now on a block there counts here, so the password alone is no way around it.
@@ -812,6 +815,12 @@ async fn an_account_is_connected_only_by_whoever_is_signed_in_to_it() {
     let mut again = Browser::default();
     h.through(&mut again).await;
     assert!(h.get(&mut again, "/me").await.body.contains("Vera"));
+    // As an owner she needs the code of the app, which this session never gave.
+    let r = h
+        .post(&mut ada, "/people/role", "name=Vera&role=owner&uid=")
+        .await;
+    assert_eq!(r.status, 303, "{}", r.body);
+    assert_eq!(h.get(&mut again, "/people").await.location, "/sign-in");
 
     // Nobody else can be connected with the same person there.
     let mut carl = h.local("Carl", Role::Viewer, None).await;
@@ -823,6 +832,27 @@ async fn an_account_is_connected_only_by_whoever_is_signed_in_to_it() {
     assert_eq!(h.get(&mut carl, &back).await.status, 409);
     let page = h.get(&mut carl, "/me").await;
     assert!(!page.body.contains("Connected with"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_connects_a_session_that_somebody_else_left_open() {
+    let h = Home::new(CALM).await;
+    let _ada = h.on(false).await;
+    let mut vera = h.local("Vera", Role::Viewer, None).await;
+    h.iam.is("s-bob", "bob", &[VIEWER]);
+    for (ahead, proved) in [(0, json!(now() - 3600)), (1, json!(null))] {
+        h.iam.mood(Mood::Says("auth_time", proved));
+        let form = proof(&vera, ahead);
+        let r = h.post(&mut vera, "/me/connect", &form).await;
+        let to = r.body.split("content=\"0;url=").nth(1).unwrap();
+        let to = to.split('"').next().unwrap().replace("&amp;", "&");
+        // The question can be taken out on the way.
+        let back = h.iam.signs_in(&to.replace("&prompt=login", ""));
+        let r = h.get(&mut vera, &back).await;
+        assert_eq!(r.status, 403, "{}", r.body);
+        let page = h.get(&mut vera, "/me").await;
+        assert!(!page.body.contains("Connected with"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

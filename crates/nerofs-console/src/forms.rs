@@ -61,6 +61,20 @@ pub fn onward(w: &Words, to: &str, title: &str) -> Html {
     leading(w, title, "out", Some(to), body)
 }
 
+/// After an account was connected: with whom. It does not go on by itself, so that a mistake is seen.
+#[must_use]
+pub fn connected(w: &Words, shared: &str, theirs: &str) -> Html {
+    let title = w.t("Collegato", "Connected");
+    let body = html! {
+        main #main.door { p.word { (MARK) "NeroFS" } h1 { (title) }
+            p { (w.t("Da adesso ti riconosce", "From now on you are known by")) " " (shared) (w.t(", dove sei ", ", where you are ")) strong { (theirs) } "." }
+            p { (w.t("Non sei tu? Scollega subito nella tua pagina, o chiedi a un proprietario di toglierti e invitarti di nuovo.", "Is that not you? Disconnect at once on your page, or ask an owner to remove and invite you again.")) }
+            p { a.button href="/me" { (w.t("Continua", "Continue")) } }
+        }
+    };
+    document(w, title, "out", body)
+}
+
 /// The code of the app, for an owner whom the shared sign-in sent.
 #[must_use]
 pub fn owner_code(w: &Words, server: &str, shared: &str, t: Trouble<'_>) -> Html {

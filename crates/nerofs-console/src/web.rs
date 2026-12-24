@@ -30,9 +30,9 @@ use tokio_rustls::TlsAcceptor;
 use crate::auth::{Arrived, Came, Denied, Door, Moment, Who, place};
 use crate::config::Config;
 use crate::forms;
-use crate::iam::{Attempt, CODES, Iam, Purpose, Refused, Trouble};
+use crate::iam::{self, Attempt, CODES, Iam, Purpose, Refused, Trouble};
 use crate::model::{Reason, Role, View};
-use crate::oidc::{Claims, Secrets};
+use crate::oidc::Secrets;
 use crate::pages::{self, Me};
 use crate::secret;
 use crate::source::Source;
@@ -340,6 +340,8 @@ impl Visit {
             Denied::Busy => (StatusCode::SERVICE_UNAVAILABLE, w.t("Troppi accessi insieme. Riprova tra poco.", "Too many sign-ins at once. Try again soon.")),
             Denied::OnlyHome => (StatusCode::FORBIDDEN, w.t("Da internet questo accesso è chiuso: troppi codici sbagliati con la password giusta. Entra una volta da casa e si riapre. Se non eri tu, qualcuno conosce la tua password.", "From the internet this account is closed: too many wrong codes with the right password. Sign in once at home to open it again. If it was not you, somebody knows your password.")),
             Denied::OnlyShared => (StatusCode::FORBIDDEN, w.t("Il tuo accesso è collegato: da casa entra con il pulsante dell'accesso condiviso.", "Your account is connected: at home, use the button of the shared sign-in.")),
+            Denied::OnlyPassword => (StatusCode::FORBIDDEN, w.t("Troppi codici sbagliati. Entra una volta con la password di qui e questa strada si riapre. Se non eri tu, qualcuno usa il tuo accesso condiviso.", "Too many wrong codes. Sign in once with your password here to open this way again. If it was not you, somebody uses your shared sign-in.")),
+            Denied::NotFresh => (StatusCode::FORBIDDEN, w.t("L'accesso condiviso non ti ha chiesto di nuovo chi sei. Esci anche lì e riprova.", "The shared sign-in did not ask you again who you are. Sign out there too and try again.")),
             Denied::OnlyLocal => (StatusCode::FORBIDDEN, w.t("Per questo esci ed entra con la password di qui.", "For this, sign out and sign in with your password here.")),
             Denied::NoRole => (StatusCode::FORBIDDEN, w.t("L'accesso condiviso ti conosce, ma non ti dà un ruolo per questa pagina. Chiedilo a chi lo gestisce.", "The shared sign-in knows you, but gives you no role for this page. Ask whoever manages it.")),
             Denied::NameTaken => (StatusCode::CONFLICT, w.t("Qui c'è già una persona con il tuo nome. Se sei tu, entra come prima e collega l'accesso condiviso nella tua pagina.", "Somebody with your name is here already. If that is you, sign in as before and connect the shared sign-in on your own page.")),
@@ -486,9 +488,7 @@ impl Site {
     #[must_use]
     pub fn with_login(mut self, iam: Iam) -> Self {
         let on = iam.connection();
-        let issuer = on.as_ref().map(|c| c.issuer.as_str());
-        let passwords = on.as_ref().is_some_and(|c| c.passwords);
-        self.door.sharing(issuer, passwords);
+        self.door.sharing(on.as_deref());
         self.iam = Some(Arc::new(iam));
         self
     }
@@ -668,7 +668,8 @@ impl Site {
     fn set_out(iam: &Iam, purpose: Purpose, m: &Moment) -> Result<(String, String), Denied> {
         let c = iam.connection().ok_or(Denied::Away)?;
         let secrets = Secrets::new()?;
-        let to = secrets.address(&c, &iam.login.back());
+        let again = matches!(purpose, Purpose::Connect { .. });
+        let to = secrets.address(&c, &iam.login.back(), again);
         let token = iam.remember(Attempt::Away(purpose, secrets), m.from)?;
         Ok((to, token))
     }
@@ -704,7 +705,7 @@ impl Site {
             return self.back(v, &Denied::NotValid);
         }
         let asked = Instant::now();
-        let (claims, refresh) = match iam.exchange(field(&q, "code"), &secrets).await {
+        let came = match iam.exchange(field(&q, "code"), &secrets).await {
             Ok(came) => came,
             Err(Refused::Over) => return self.back(v, &Denied::NotValid),
             Err(Refused::Away) => return self.back(v, &Denied::Away),
@@ -725,8 +726,11 @@ impl Site {
                 );
             }
         };
-        let came = self.decide(v, iam, purpose, &claims, &secrets.nonce, &refresh, asked);
-        match came.await {
+        let refresh = came.refresh.clone();
+        match self
+            .decide(v, iam, purpose, came, secrets.nonce, asked)
+            .await
+        {
             Ok(r) => r,
             Err(d) => {
                 iam.forget(refresh);
@@ -735,71 +739,81 @@ impl Site {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn decide(
         &self,
         v: &Visit,
         iam: &Arc<Iam>,
         purpose: Purpose,
-        claims: &Claims,
-        nonce: &str,
-        refresh: &str,
+        came: iam::Came,
+        nonce: String,
         good: Instant,
     ) -> Result<Reply, Denied> {
         let (w, m, door) = (&v.words, v.moment, Arc::clone(&self.door));
+        let iam::Came {
+            claims,
+            mark,
+            refresh,
+        } = came;
         let link = Link {
             issuer: iam.login.issuer.clone(),
             sub: claims.sub.clone(),
         };
-        let (theirs, issuer) = (claims.clone(), link.issuer.clone());
-        let stay = Iam::stay(link.clone(), nonce.to_owned(), refresh.to_owned(), good);
-        let (name, next) = match purpose {
-            Purpose::SignIn => match apart(move || door.arrive(&theirs, &issuer, &m)).await? {
-                Arrived::In(name) => (name, "/"),
-                Arrived::Code(_) => {
-                    let attempt = Attempt::Code {
-                        link,
-                        nonce: nonce.to_owned(),
-                        refresh: refresh.to_owned(),
-                        good,
-                        left: CODES,
-                    };
-                    let token = iam.remember(attempt, m.from)?;
-                    let html = forms::owner_code(w, self.server(), &iam.login.name, None);
-                    return Ok(with_attempt(page(StatusCode::OK, html), Some(&token)));
+        let (theirs, issuer, accepted) = (claims.clone(), link.issuer.clone(), mark.clone());
+        let stay = Iam::stay(
+            link.clone(),
+            mark.clone(),
+            nonce.clone(),
+            refresh.clone(),
+            good,
+        );
+        match purpose {
+            Purpose::SignIn => {
+                let arrived = apart(move || door.arrive(&theirs, &issuer, &accepted, &m)).await?;
+                if let Arrived::In(name) = arrived {
+                    let html = forms::onward(w, "/", w.t("Entrato", "Signed in"));
+                    return self.begin(v, name, stay, html).await;
                 }
-            },
-            Purpose::Connect(token) => {
-                let own = link.clone();
-                let done = apart(move || {
-                    let ended = door.connect(&token, &theirs, &issuer, &m)?;
-                    Ok(ended.then(|| door.name_of(&own)).flatten())
-                });
-                match done.await? {
-                    Some(name) => (name, "/me"),
-                    None => {
-                        iam.forget(refresh.to_owned());
-                        let title = w.t("Collegato", "Connected");
-                        let html = forms::onward(w, "/me", title);
-                        return Ok(with_attempt(page(StatusCode::OK, html), None));
-                    }
-                }
+                let attempt = Attempt::Code {
+                    link,
+                    mark,
+                    nonce,
+                    refresh,
+                    good,
+                    left: CODES,
+                };
+                let token = iam.remember(attempt, m.from)?;
+                let html = forms::owner_code(w, self.server(), &iam.login.name, None);
+                Ok(with_attempt(page(StatusCode::OK, html), Some(&token)))
             }
-        };
-        self.begin(v, name, stay, next).await
+            Purpose::Connect { token, asked } => {
+                if !claims.fresh(asked) {
+                    return Err(Denied::NotFresh);
+                }
+                let done = apart(move || {
+                    let ended = door.connect(&token, &theirs, &issuer, &accepted, &m)?;
+                    Ok(ended.then(|| door.name_of(&link)).flatten())
+                });
+                let name = done.await?;
+                let html = forms::connected(w, &iam.login.name, &claims.name);
+                if let Some(name) = name {
+                    return self.begin(v, name, stay, html).await;
+                }
+                iam.forget(refresh);
+                Ok(with_attempt(page(StatusCode::OK, html), None))
+            }
+        }
     }
 
-    /// Begins a session of the shared sign-in, and a page that goes on to `next`.
+    /// Begins a session of the shared sign-in, and shows `html`.
     async fn begin(
         &self,
         v: &Visit,
         name: String,
         stay: crate::auth::Stay,
-        next: &'static str,
+        html: Html,
     ) -> Result<Reply, Denied> {
-        let (w, m, door) = (&v.words, v.moment, Arc::clone(&self.door));
+        let (m, door) = (v.moment, Arc::clone(&self.door));
         let token = apart(move || door.begin_shared(&name, stay, &m)).await?;
-        let html = forms::onward(w, next, w.t("Entrato", "Signed in"));
         let r = with_attempt(page(StatusCode::OK, html), None);
         Ok(with_cookie(r, Some(&token)))
     }
@@ -812,6 +826,7 @@ impl Site {
         let attempt = v.attempt.as_deref().and_then(|t| iam.recall(t));
         let Some(Attempt::Code {
             link,
+            mark,
             nonce,
             refresh,
             good,
@@ -824,8 +839,10 @@ impl Site {
         let code = field(form, "code").to_owned();
         let d = match apart(move || door.owner_code(&of, &code, &m)).await {
             Ok(name) => {
-                let stay = Iam::stay(link, nonce, refresh.clone(), good);
-                match self.begin(v, name, stay, "/").await {
+                let stay = Iam::stay(link, mark, nonce, refresh.clone(), good);
+                let w = &v.words;
+                let html = forms::onward(w, "/", w.t("Entrato", "Signed in"));
+                match self.begin(v, name, stay, html).await {
                     Ok(r) => return r,
                     Err(d) => {
                         iam.forget(refresh);
@@ -838,6 +855,7 @@ impl Site {
         if left > 1 && matches!(d, Denied::Wrong) {
             let again = Attempt::Code {
                 link,
+                mark,
                 nonce,
                 refresh: refresh.clone(),
                 good,
@@ -899,7 +917,8 @@ impl Site {
         };
         let set_out = done.and_then(|()| {
             let token = v.token.clone().ok_or(Denied::NotValid)?;
-            Self::set_out(iam, Purpose::Connect(token), &v.moment)
+            let asked = v.moment.now;
+            Self::set_out(iam, Purpose::Connect { token, asked }, &v.moment)
         });
         match set_out {
             // Not a redirect: our forms may not lead to another place.
@@ -1012,8 +1031,7 @@ impl Site {
                     if !changed.map_err(Refusal::Disk)? {
                         return Err(Denied::NotValid);
                     }
-                    let issuer = on.then_some(iam.login.issuer.as_str());
-                    door.sharing(issuer, passwords);
+                    door.sharing(iam.connection().as_deref());
                     Ok(())
                 })
                 .await

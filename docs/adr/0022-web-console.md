@@ -69,13 +69,15 @@ The owner wants one place for the people of all products of the house, NeroID, a
 nothing changes. It is OpenID Connect with a code and PKCE, and needs a client with a secret, `ES256`, and renewal tokens.
 
 - **An owner turns it on, in the page.** The configuration only names the server. An owner who signed in with a password *here* sees the hash of its keys (RFC 7638), compares it with
-  what the server itself prints, and confirms with password and code. The keys are kept and never fetched again by themselves: a new one lets nobody in until an owner accepted it. The
+  what the server itself prints, and confirms with password and code. The keys are kept and never fetched again by themselves: a new one lets nobody in until an owner accepted it. An answer that was on its way when an owner turned it off or accepted other keys does not count. The
   server's label for a key (`kid`) proves nothing and is not enough.
 - **No group, no access.** Only `nero_nerofs_viewer` and `nero_nerofs_person` count, with the domain of the server. There is no default. The role is applied at each sign-in and each renewal.
 - **Nobody becomes an owner from there.** Who owns the page is decided here, and an owner who comes in that way types the code of the app too. Owners can always use their password here, and
   the settings of the shared sign-in can only be changed by an owner who did. So a shared sign-in that is broken, or taken over, neither locks the owner out nor decides about itself.
+  For the same reason only an owner with a password session makes or removes owners, and who becomes one signs in again. After 10 wrong codes this way is closed for that account until they sign in with the password.
 - **Accounts meet only while signed in to both.** Somebody new gets an account of their own. If the name exists here, they are refused and told to sign in as before and connect the two on
-  their own page, with password and code. Neither a name nor an e-mail address ever connects them. What is stored is the `sub`, which is never given to somebody else.
+  their own page, with password and code. There they prove again who they are (`prompt=login`, and an `auth_time` that is not older than the question), so that
+  nobody connects a session that somebody else left open, and the page says with whom they were connected. Neither a name nor an e-mail address ever connects them. What is stored is the `sub`, which is never given to somebody else.
 - **Whose space it is stays here.** The number of the user is not taken from outside; without one a person sees no space.
 - **A block there works here** after 15 minutes at the latest. Each session keeps its own renewal token, in memory, and asks after 10 minutes, at the next request. A clear no ends the session and
   leaves the account alone. No answer is forgiven until 15 minutes have passed since the last good one. Requests of one session wait for each other, and the question goes on if the

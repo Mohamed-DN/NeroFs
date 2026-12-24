@@ -199,6 +199,17 @@ pub struct Claims {
     pub name: String,
     /// The highest role that their groups give here, if any does.
     pub role: Option<Role>,
+    /// When they last proved there who they are.
+    pub proved: Option<Time>,
+}
+
+impl Claims {
+    /// Whether they proved who they are after `asked`, and not some time before.
+    #[must_use]
+    pub fn fresh(&self, asked: Time) -> bool {
+        self.proved
+            .is_some_and(|at| at >= asked.saturating_sub(TOLERANCE))
+    }
 }
 
 impl Connection {
@@ -230,6 +241,7 @@ impl Connection {
             iat: Time,
             nbf: Option<Time>,
             nonce: Option<String>,
+            auth_time: Option<Time>,
             preferred_username: Option<String>,
             #[serde(default)]
             groups: Vec<String>,
@@ -271,6 +283,7 @@ impl Connection {
             sub: b.sub,
             name: name.split('@').next().unwrap_or_default().to_owned(),
             role: role.map(|(_, r)| r),
+            proved: b.auth_time,
         })
     }
 }
@@ -301,11 +314,12 @@ impl Secrets {
         })
     }
 
-    /// Where the browser goes for this attempt.
+    /// Where the browser goes for this attempt. `again` asks them to prove who they are, also if they are signed
+    /// in there. That can be taken out on the way, so [`Claims::fresh`] is what counts.
     #[must_use]
-    pub fn address(&self, c: &Connection, back: &str) -> String {
+    pub fn address(&self, c: &Connection, back: &str, again: bool) -> String {
         let challenge = BASE64.encode(digest(&SHA256, self.verifier.as_bytes()));
-        let query = form(&[
+        let mut fields = vec![
             ("response_type", "code"),
             ("client_id", &c.client),
             ("redirect_uri", back),
@@ -314,7 +328,11 @@ impl Secrets {
             ("nonce", &self.nonce),
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
-        ]);
+        ];
+        if again {
+            fields.push(("prompt", "login"));
+        }
+        let query = form(&fields);
         let glue = if c.authorize.contains('?') { '&' } else { '?' };
         format!("{}{glue}{query}", c.authorize)
     }
@@ -368,7 +386,7 @@ pub(crate) mod tests {
 
     const ISSUER: &str = "https://iam.example.org/oauth2/openid/nerofs";
 
-    fn pair() -> EcdsaKeyPair {
+    pub(crate) fn pair() -> EcdsaKeyPair {
         EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap()
     }
 
@@ -391,7 +409,7 @@ pub(crate) mod tests {
                "jwks_uri": "https://iam.example.org/keys"})
     }
 
-    fn connection(pair: &EcdsaKeyPair) -> Connection {
+    pub(crate) fn connection(pair: &EcdsaKeyPair) -> Connection {
         let d = discovered(ISSUER, "nerofs", document().to_string().as_bytes()).unwrap();
         let list = json!({"keys": [{"kty": "RSA", "kid": "r"}, jwk("k1", pair)]});
         Connection {
@@ -566,6 +584,7 @@ pub(crate) mod tests {
         let url = s.address(
             &connection(&pair()),
             "https://nas.example.org:9443/oidc/callback",
+            false,
         );
         assert!(
             url.contains("&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&"),
