@@ -21,6 +21,10 @@ usage: nerofs-smb-bridge install --allow NETWORK [--allow NETWORK]... [--address
        nerofs-smb-bridge remove-user NAME
        nerofs-smb-bridge keep-deleted DAYS|off   how long deleted files can be taken back (at first 30 days)
        nerofs-smb-bridge empty-deleted NAME      removes now what NAME deleted, for good
+       nerofs-smb-bridge space-password NAME     a new password for a space of one person (nerofs space)
+       nerofs-smb-bridge replace-space-passwords --since TIME
+                                             new ones for all spaces whose password was made at TIME or later,
+                                             for example "2026-12-24 18:00"; ends their sessions
        nerofs-smb-bridge status
        nerofs-smb-bridge uninstall           keeps the files in NeroFS
 
@@ -140,6 +144,9 @@ restart_bridge() {
 
 is_ours() { [[ "$(getent passwd "$1" | cut -d: -f5)" == "$mark" ]]; }
 
+# The account of a space of one person: nerosmb-spaces makes and removes it.
+is_space() { [[ "$(getent passwd "$1" | cut -d: -f5)" == 'NeroFS space '* ]]; }
+
 cmd_install() {
     local allow=() address=''
     while (( $# > 0 )); do
@@ -202,6 +209,8 @@ PY
     getent passwd nerosmb >/dev/null || useradd --system --gid nerosmb --no-create-home \
         --home-dir "$base" --shell /usr/sbin/nologin --comment 'NeroFS SMB bridge' nerosmb
     getent group nerosmb-users >/dev/null || groupadd --system nerosmb-users
+    # The accounts of the spaces of single persons. It opens nothing: the shared folder is for nerosmb-users.
+    getent group nerosmb-spaces >/dev/null || groupadd --system nerosmb-spaces
     # Everything here belongs to root: Samba must not be able to swap a path that root uses later.
     install -d -o root -g nerosmb -m 0750 "$base"
     # The mount points stay read-only for everybody: without the mounts nothing can be stored here.
@@ -209,6 +218,8 @@ PY
     for dir in "$base/share" "$base/files"; do
         mountpoint -q "$dir" || install -d -o root -g root -m 0555 "$dir"
     done
+
+    install -d -o root -g root -m 0555 "$base/spaces"
 
     install -d -m 0755 "$conf"
     install -d -m 0700 "$conf/private"
@@ -228,7 +239,8 @@ PY
             || echo "note: it does not keep deleted files; copy the last lines of the new one, from \"veto files\"" >&2
     fi
     write_deleted_conf
-    install -m 0755 "$here/nerosmb-deleted" "$conf/nerosmb-deleted"
+    install -m 0755 "$here/nerosmb-deleted" "$here/nerosmb-spaces" "$conf/"
+    "$conf/nerosmb-spaces" settings
     local before
     before="$(sed -n 's/^interfaces = //p' "$conf/allow.conf" 2>/dev/null || true)"
     printf '# Written by nerofs-smb-bridge install.\nhosts allow = 127.0.0.1 %s\nhosts deny = ALL\n' \
@@ -244,7 +256,8 @@ PY
 
     install -m 0644 "$here/nerosmb.service" "$here/nerosmb-files.service" "$here/nerosmb-firewall.service" \
         "$here/nerosmb-firewall-again.service" "$here/nerosmb-deleted.service" "$here/nerosmb-deleted.timer" \
-        "$here/$mount_unit" "$units/"
+        "$here/nerosmb-space@.service" "$here/nerosmb-spaces.socket" "$here/nerosmb-spaces@.service" \
+        "$here/nerosmb-spaces-sync.service" "$here/nerosmb-spaces-sync.timer" "$here/$mount_unit" "$units/"
     install -d -m 0755 "$units/nerosmb.service.d"
     {
         echo '# Written by nerofs-smb-bridge install.'
@@ -296,6 +309,11 @@ all_squash = true
 anon_uid = $uid
 anon_gid = $gid
 
+To give single persons a space of their own (docs/SMB_BRIDGE.md, section 10), [spaces] needs, besides its other keys:
+
+shown_uid = $uid
+shown_gid = $gid
+
 Then: systemctl restart nerofs && nerofs-smb-bridge start && nerofs-smb-bridge add-user NAME
 TEXT
 }
@@ -316,12 +334,18 @@ cmd_start() {
     fi
     systemctl restart nerosmb.service || die "it did not start; see: journalctl -u nerosmb -u nerosmb-files -n 30"
     systemctl start nerosmb-deleted.timer
+    # Spaces of single persons (docs/SMB_BRIDGE.md, section 10). Without them in NeroFS this does nothing.
+    systemctl enable --now --quiet nerosmb-spaces-sync.timer
+    systemctl start nerosmb-spaces-sync.service \
+        || echo "note: the spaces of single persons are not served; see: journalctl -u nerosmb-spaces-sync -n 30" >&2
+    if getent group nerofs-spaces >/dev/null; then systemctl enable --now --quiet nerosmb-spaces.socket; fi
     echo "The bridge is running."
 }
 
 cmd_add_user() {
     check_name "$1"
     [[ -d "$conf/private" ]] || die "run install first"
+    ! is_space "$1" || die "$1 has a space of their own; for a new password: nerofs-smb-bridge space-password $1"
     if getent passwd "$1" >/dev/null && ! is_ours "$1"; then
         die "$1 is already a user of this machine; choose another name"
     fi
@@ -352,6 +376,7 @@ cmd_add_user() {
 
 cmd_remove_user() {
     check_name "$1"
+    ! is_space "$1" || die "$1 has a space of their own; to end the access: nerofs space close $1"
     accounts_readable
     getent passwd "$1" >/dev/null || has_account "$1" || die "there is no user $1"
     # Each step may find its work already done. What counts is checked at the end.
@@ -385,6 +410,7 @@ cmd_keep_deleted() {
         echo "Deleted files can be taken back for $1 days. Until then they use space."
     fi
     write_deleted_conf
+    "$conf/nerosmb-spaces" settings
     uncounted
     systemctl try-restart nerosmb.service
 }
@@ -392,46 +418,24 @@ cmd_keep_deleted() {
 cmd_empty_deleted() {
     check_name "$1"
     mountpoint -q "$base/share" || die "the bridge is not running"
+    local space=() number
+    if number="$("$conf/nerosmb-spaces" number "$1")"; then space=(--space "$number"); fi
     # cat -v: names in the share can hold control codes for the terminal.
-    as_bridge "$conf/nerosmb-deleted" empty "$1" 2>&1 | cat -v
+    as_bridge "$conf/nerosmb-deleted" "${space[@]}" empty "$1" 2>&1 | cat -v
 }
 
-# Who is connected. smbstatus insists on user id 0, but this Samba answers only nerosmb. So it runs in a user
-# namespace where nerosmb is called 0: outside, it has the rights of nerosmb, and it gets no capability. Root
-# prepares the namespace, because Ubuntu does not let other users make one.
-sessions() {
-    python3 - "$conf/smb.conf" <<'PY'
-import os, pwd, sys
-user = pwd.getpwnam("nerosmb")
-made_r, made_w = os.pipe()
-mapped_r, mapped_w = os.pipe()
-child = os.fork()
-if child == 0:
-    try:
-        os.close(mapped_w)
-        os.setsid()
-        os.chdir("/")
-        os.setgroups([])
-        os.unshare(os.CLONE_NEWUSER)
-        os.write(made_w, b"1")
-        if os.read(mapped_r, 1) != b"1":
-            os._exit(1)
-        os.setresgid(0, 0, 0)
-        os.setresuid(0, 0, 0)
-        os.execvp("setpriv", ["setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all",
-                              "smbstatus", "--configfile=" + sys.argv[1], "--processes"])
-    except Exception as error:
-        print(error, file=sys.stderr)
-    os._exit(1)
-os.close(made_w)
-if os.read(made_r, 1) == b"1":
-    for name, number in (("uid_map", user.pw_uid), ("gid_map", user.pw_gid)):
-        with open(f"/proc/{child}/{name}", "w") as f:
-            f.write(f"0 {number} 1")
-    os.write(mapped_w, b"1")
-os.close(mapped_w)
-sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) != 0)
-PY
+cmd_space_password() {
+    [[ -x "$conf/nerosmb-spaces" ]] || die "run install first"
+    "$conf/nerosmb-spaces" password "$1"
+}
+
+cmd_replace_space_passwords() {
+    [[ -x "$conf/nerosmb-spaces" ]] || die "run install first"
+    local since
+    since="$(date --date="$1" +%s)" || die "$1 is not a time; write it like 2026-12-24 18:00"
+    [[ -n "$1" && "$since" -ge 0 && "$since" -le "$(date +%s)" ]] || die "give a time that has passed"
+    echo "Every password of a space made since $(date --date="@$since" '+%Y-%m-%d %H:%M:%S %Z') is replaced."
+    "$conf/nerosmb-spaces" replace-passwords "$since"
 }
 
 # True if an update replaced a program or library that the running Samba still uses.
@@ -447,18 +451,24 @@ cmd_status() {
         echo; echo "AN UPDATE IS INSTALLED BUT NOT IN USE. Samba needs a restart: systemctl restart nerosmb"
     fi
     echo; echo "Users:"
-    passdb --list | cut -d: -f1 | sed 's/^/  /'
+    local user
+    for user in $(passdb --list | cut -d: -f1); do is_space "$user" || echo "  $user"; done
     echo; echo "Days that deleted files are kept: $(cat "$conf/keep-deleted" 2>/dev/null || echo off)"
     # Not for long: when NeroFS is down, the share does not answer.
     if timeout -s KILL 10 mountpoint -q "$base/share"; then
         as_bridge timeout -s KILL 30 "$conf/nerosmb-deleted" report 2>&1 | cat -v || echo "  the bins cannot be read"
     fi
+    "$conf/nerosmb-spaces" status 2>&1 | cat -v || true
     echo; echo "Open sessions:"
     # cat -v: a taken-over Samba could put control codes for the terminal into the list.
-    sessions 2>&1 | cat -v || echo "  cannot be listed; is nerosmb running?"
+    "$conf/nerosmb-spaces" sessions 2>&1 | cat -v || echo "  cannot be listed; is nerosmb running?"
 }
 
 cmd_uninstall() {
+    if [[ -x "$conf/nerosmb-spaces" ]]; then
+        systemctl disable --now --quiet nerosmb-spaces.socket nerosmb-spaces-sync.timer || true
+        "$conf/nerosmb-spaces" remove-all || die "a space is still served; nothing was removed"
+    fi
     systemctl disable --now --quiet nerosmb.service nerosmb-firewall-again.service nerosmb-deleted.timer || true
     systemctl stop nerosmb-deleted.service nerosmb-files.service "$mount_unit" || true
     ! mountpoint -q "$base/files" || die "$base/files is still mounted; nothing was removed"
@@ -472,12 +482,16 @@ cmd_uninstall() {
     rm -f -- "${units:?}/nerosmb.service.d/10-allow.conf" "${units:?}/nerosmb.service" "${units:?}/nerosmb-files.service" \
         "${units:?}/nerosmb-firewall.service" "${units:?}/nerosmb-firewall-again.service" "${units:?}/${mount_unit:?}" "${conf:?}/smb.conf" \
         "${units:?}/nerosmb-deleted.service" "${units:?}/nerosmb-deleted.timer" "${conf:?}/nerosmb-deleted" \
+        "${units:?}/nerosmb-space@.service" "${units:?}/nerosmb-spaces.socket" "${units:?}/nerosmb-spaces@.service" \
+        "${units:?}/nerosmb-spaces-sync.service" "${units:?}/nerosmb-spaces-sync.timer" \
+        "${conf:?}/nerosmb-spaces" "${conf:?}/spaces.conf" "${conf:?}/private/spaces.lock" \
         "${conf:?}/deleted.conf" "${conf:?}/keep-deleted" "${conf:?}/keep-deleted.new" "${conf:?}"/new-users/* \
         "${conf:?}/admin.conf" "${conf:?}/allow.conf" "${conf:?}/firewall.nft" \
         "${conf:?}/private/passdb.tdb" "${conf:?}/private/secrets.tdb"
     systemctl daemon-reload
     cat <<TEXT
-Removed. The files are still in NeroFS. $conf/share.conf and the user nerosmb, who owns the files, were kept.
+Removed. The files are still in NeroFS. $conf/share.conf and the user nerosmb, who owns the files, were kept,
+and $conf/private/spaces.json, which says which spaces had their first password.
 NeroFS still offers the export to this machine. To end that, delete the zone, listener and export
 called "bridge" from /etc/nerofs/nerofs.toml and restart nerofs.
 TEXT
@@ -494,6 +508,8 @@ case "$command" in
     remove-user) [[ $# == 1 ]] || usage; cmd_remove_user "$1" ;;
     keep-deleted) [[ $# == 1 ]] || usage; cmd_keep_deleted "$1" ;;
     empty-deleted) [[ $# == 1 ]] || usage; cmd_empty_deleted "$1" ;;
+    space-password) [[ $# == 1 ]] || usage; cmd_space_password "$1" ;;
+    replace-space-passwords) [[ $# == 2 && "$1" == --since ]] || usage; cmd_replace_space_passwords "$2" ;;
     status) [[ $# == 0 ]] || usage; cmd_status ;;
     uninstall) [[ $# == 0 ]] || usage; cmd_uninstall ;;
     *) usage ;;

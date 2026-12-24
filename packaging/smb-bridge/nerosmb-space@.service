@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# The space of one person, by its number. nerosmb-spaces starts and stops it. The options are those of
+# var-lib-nerosmb-share.mount. "nosharecache": all spaces are in one dataset, and the kernel would otherwise take
+# them for one file system. Samba could then not tell them apart when it looks for the tags of a file.
+
+[Unit]
+Description=Space %i of the NeroFS SMB bridge
+Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/SMB_BRIDGE.md
+Wants=nerofs.service
+Requires=nerosmb-firewall.service
+After=nerofs.service nerosmb-firewall.service network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/mount -t nfs -o vers=3,proto=tcp,nolock,hard,port=2049,mountport=2049,nosuid,nodev,noexec,nosymfollow,actimeo=1,nosharecache 127.0.0.1:/space-%i /var/lib/nerosmb/spaces/%i
+# Lazy: with a program still inside, the next start would otherwise mount a second time on top.
+ExecStop=/usr/bin/umount --lazy /var/lib/nerosmb/spaces/%i
+TimeoutSec=60

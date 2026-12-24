@@ -1,0 +1,660 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+"""Spaces for single persons in the SMB bridge (docs/SMB_BRIDGE.md, section 10).
+
+NeroFS knows which spaces exist ("nerofs space"). This program gives each open one a mount, a share and an account
+with its name, and takes them away from every other one. It runs as root and asks NeroFS itself: whoever calls it can
+only say when.
+
+  nerosmb-spaces sync               makes the bridge fit the list of NeroFS
+  nerosmb-spaces status             the same as a table, without changing anything
+  nerosmb-spaces answer             one request of a program, from nerosmb-spaces.socket (group nerofs-spaces)
+  nerosmb-spaces password NAME      a new password for a space
+  nerosmb-spaces replace-passwords SECONDS   new ones for all that were made at that time (since 1970) or later
+  nerosmb-spaces number NAME        the number of the space that the account NAME belongs to
+  nerosmb-spaces settings           writes the shares again
+  nerosmb-spaces remove-all         takes every space out of the bridge; the files stay
+  nerosmb-spaces sessions [OPTION]  who is connected, as told by smbstatus
+
+A request is one line of JSON: {"word": "sync"}, {"word": "status"}, or
+{"word": "first-password", "name": "anna", "id": 1900000000, "order": "any-id"}. A space gets a password this way only
+once, and only while it is empty. All the later ones are made by root, with the command above.
+"""
+import argparse
+import contextlib
+import datetime
+import fcntl
+import grp
+import http.client
+import json
+import os
+import pwd
+import re
+import secrets
+import select
+import socket
+import subprocess
+import sys
+import time
+import tomllib
+
+CONF = "/etc/nerosmb"
+PRIVATE = CONF + "/private"
+# What was given to which space, and when. It outlives the spaces: a number is never used again.
+STATE = PRIVATE + "/spaces.json"
+SHARES = CONF + "/spaces.conf"
+SPACES = "/var/lib/nerosmb/spaces"
+SERVER_CONF = "/etc/nerofs/nerofs.toml"
+BRIDGE = "nerosmb.service"
+GROUP = "nerosmb-spaces"
+# In the comment of the Unix user, with the number: so the account of one space is never taken for that of another.
+MARK = "NeroFS space "
+NAME = re.compile(r"[a-z][a-z0-9-]{0,18}[a-z0-9]")
+ORDER = re.compile(r"[A-Za-z0-9_-]{1,64}")
+IDS = range(100_000, 2_100_000_001)
+LETTERS = "abcdefghjkmnpqrstuvwxyz23456789"
+AS_BRIDGE = ["setpriv", "--reuid=nerosmb", "--regid=nerosmb", "--clear-groups", "--no-new-privs"]
+MOST_BYTES = 4 * 1024 * 1024
+
+
+class Refused(Exception):
+    """The request cannot be granted. The text is a code for programs."""
+
+
+def log(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def run(*command, given=None, may_fail=False, seconds=60):
+    done = subprocess.run(command, input=given, stdin=subprocess.DEVNULL if given is None else None,
+                          capture_output=True, text=True, errors="replace", timeout=seconds)
+    if done.returncode and not may_fail:
+        raise RuntimeError(f"{' '.join(command[:12])}: {(done.stderr or done.stdout).strip()[-300:]}")
+    return done
+
+
+def write_file(path, text, mode, group=0):
+    """Whole or not at all, and on the disk when this returns."""
+    new = path + ".new"
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(new)
+    handle = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with open(handle, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fchown(handle, 0, group)
+        os.fchmod(handle, mode)
+        os.fsync(handle)
+    os.rename(new, path)
+    folder = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+
+
+# --- what NeroFS says --------------------------------------------------------------------------
+
+def server_socket():
+    """The socket to ask, or None if NeroFS offers no spaces."""
+    with open(SERVER_CONF, "rb") as f:
+        config = tomllib.load(f)
+    if "spaces" not in config:
+        return None
+    shown = (config["spaces"].get("shown_uid"), config["spaces"].get("shown_gid"))
+    bridge = pwd.getpwnam("nerosmb")
+    if shown != (bridge.pw_uid, bridge.pw_gid):
+        # Samba would refuse every change.
+        raise RuntimeError(f"[spaces] in {SERVER_CONF} needs shown_uid = {bridge.pw_uid} and shown_gid = {bridge.pw_gid}")
+    path = config["spaces"].get("socket") or config.get("admin", {}).get("socket")
+    if not path:
+        raise RuntimeError(f"{SERVER_CONF} needs a socket in [admin] or [spaces]")
+    return path
+
+
+def open_spaces():
+    """{number: name} of the open spaces, or None without the table [spaces]. Fails if NeroFS does not answer."""
+    path = server_socket()
+    if path is None:
+        return None
+    connection = http.client.HTTPConnection("localhost")
+    connection.sock = socket.socket(socket.AF_UNIX)
+    connection.sock.settimeout(30)
+    try:
+        connection.sock.connect(path)
+        connection.request("GET", "/v1/spaces")
+        reply = connection.getresponse()
+        body = reply.read(MOST_BYTES + 1)
+    finally:
+        connection.close()
+    if reply.status != 200 or len(body) > MOST_BYTES:
+        raise RuntimeError(f"NeroFS does not tell its spaces: status {reply.status}")
+    found = {}
+    for space in json.loads(body)["spaces"]:
+        name, number = space["name"], space["id"]
+        if type(number) is not int or number not in IDS or not NAME.fullmatch(name):
+            raise RuntimeError("NeroFS tells a space with a name or number that cannot be")
+        if space["open"] is True:
+            if number in found or name in found.values():
+                raise RuntimeError(f"NeroFS tells two open spaces with the name {name} or its number")
+            found[number] = name
+    return found
+
+
+# --- what the bridge has -----------------------------------------------------------------------
+
+def read_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def write_state(state):
+    write_file(STATE, json.dumps(state, indent=1, sort_keys=True) + "\n", 0o600)
+
+
+def number_of(user):
+    """The number in the comment of a Unix user that this program made, or None."""
+    comment = user.pw_gecos.split(",")[0]
+    number = comment.removeprefix(MARK)
+    return int(number) if comment.startswith(MARK) and number.isdecimal() else None
+
+
+def our_users():
+    """{name: number}"""
+    return {user.pw_name: number for user in pwd.getpwall() if (number := number_of(user)) is not None}
+
+
+def is_taken(name):
+    """True if the machine or the bridge uses the name for something else."""
+    if name.endswith("-deleted"):    # the second share of another space or user
+        return True
+    with contextlib.suppress(KeyError):
+        if number_of(pwd.getpwnam(name)) is None:
+            return True
+    with contextlib.suppress(KeyError):
+        grp.getgrnam(name)
+        return True
+    for file in ("smb.conf", "allow.conf", "share.conf", "deleted.conf"):
+        with contextlib.suppress(FileNotFoundError), open(f"{CONF}/{file}", errors="replace") as f:
+            for line in f:
+                share = re.match(r"\s*\[\s*(.*?)\s*\]", line)
+                if share and share[1].lower() in (name, name + "-deleted"):
+                    return True
+    return False
+
+
+def mounted():
+    """The numbers whose space is mounted. From the list of mounts: looking at one can wait for a stopped server."""
+    with open("/proc/self/mountinfo") as f:
+        points = [line.split()[4] for line in f]
+    return {int(p.rpartition("/")[2]) for p in points if re.fullmatch(re.escape(SPACES) + "/[0-9]+", p)}
+
+
+def bridge_state():
+    deadline = time.monotonic() + 90
+    while True:
+        state = run("systemctl", "show", "-p", "ActiveState", "--value", BRIDGE).stdout.strip()
+        if state not in ("activating", "deactivating", "reloading") or time.monotonic() > deadline:
+            return state
+        time.sleep(0.5)
+
+
+def is_running():
+    # A state that does not end is taken for running: then the caller fails instead of leaving something out.
+    return bridge_state() not in ("inactive", "failed")
+
+
+# --- accounts ----------------------------------------------------------------------------------
+
+def lists_of_accounts():
+    """How to call pdbedit for the list that only root can change, and for the copy that Samba works on.
+
+    The copy belongs to the user of Samba, so it is changed as that user: root touches nothing that a taken-over
+    Samba can put there.
+    """
+    if not os.path.getsize(f"{PRIVATE}/passdb.tdb"):
+        raise RuntimeError("the list of accounts is empty")
+    lists = [["pdbedit", f"--configfile={CONF}/admin.conf"]]
+    if is_running():
+        lists.append([*AS_BRIDGE, "pdbedit", f"--configfile={CONF}/smb.conf"])
+    return lists
+
+
+def has_account(pdbedit, name):
+    return name in (line.split(":")[0] for line in run(*pdbedit, "--list").stdout.splitlines())
+
+
+def remove_account(name):
+    for pdbedit in lists_of_accounts():
+        if has_account(pdbedit, name):
+            run(*pdbedit, "--delete", f"--user={name}", may_fail=True)
+            if has_account(pdbedit, name):
+                raise RuntimeError(f"the account {name} cannot be removed")
+
+
+def give_password(name, number, state, order=None):
+    """Writes down that it was given, then gives it."""
+    now = int(time.time())
+    record = state.setdefault(str(number), {"name": name})
+    record["password"] = {"time": now, "order": order}
+    record.setdefault("first", record["password"])
+    write_state(state)
+    # As in nerofs-smb-bridge add-user: about 99 bits, in groups that are easy to type.
+    password = "-".join("".join(secrets.choice(LETTERS) for _ in range(4)) for _ in range(5))
+    for pdbedit in lists_of_accounts():
+        run(*pdbedit, "--password-from-stdin", "--create", f"--user={name}", given=f"{password}\n{password}\n")
+        if not has_account(pdbedit, name):
+            raise RuntimeError(f"the account {name} was not created")
+    log(f"space {name} ({number}) got a password" + (f", order {order}" if order else " from root"))
+    return password
+
+
+# --- sessions ----------------------------------------------------------------------------------
+
+def smbstatus(options):
+    """Runs smbstatus in place of this program.
+
+    It insists on user id 0, but this Samba answers only nerosmb. So it runs in a user namespace where nerosmb is
+    called 0: outside, it has the rights of nerosmb, and it gets no capability. Root prepares the namespace, because
+    Ubuntu does not let other users make one.
+    """
+    user = pwd.getpwnam("nerosmb")
+    made_r, made_w = os.pipe()
+    mapped_r, mapped_w = os.pipe()
+    child = os.fork()
+    if child == 0:
+        try:
+            os.close(mapped_w)
+            os.setsid()
+            os.chdir("/")
+            os.setgroups([])
+            os.unshare(os.CLONE_NEWUSER)
+            os.write(made_w, b"1")
+            if os.read(mapped_r, 1) != b"1":
+                os._exit(1)
+            os.setresgid(0, 0, 0)
+            os.setresuid(0, 0, 0)
+            os.execvp("setpriv", ["setpriv", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all",
+                                  "smbstatus", f"--configfile={CONF}/smb.conf", "--processes", *options])
+        except Exception as error:
+            print(error, file=sys.stderr)
+        os._exit(1)
+    os.close(made_w)
+    if os.read(made_r, 1) == b"1":
+        for name, number in (("uid_map", user.pw_uid), ("gid_map", user.pw_gid)):
+            with open(f"/proc/{child}/{name}", "w") as f:
+                f.write(f"0 {number} 1")
+        os.write(mapped_w, b"1")
+    os.close(mapped_w)
+    return os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+
+
+def processes_of(names):
+    """The processes of Samba in which one of these users is signed in."""
+    text = run(sys.executable, os.path.abspath(__file__), "sessions", "--json", seconds=20).stdout
+    sessions = json.loads(text)["sessions"].values()
+    return sorted({int(s["server_id"]["pid"]) for s in sessions if s["username"].lower() in names})
+
+
+def end_sessions(names):
+    """Call it when the old password is out of both lists. The other users keep working."""
+    if not names or not is_running():
+        return
+    try:
+        quiet = 0
+        for _ in range(20):
+            found = processes_of(names)
+            # Twice in a row: a sign-in that had passed the check of the password shows up a moment later.
+            quiet = 0 if found else quiet + 1
+            if quiet == 2:
+                return
+            if found:
+                # As the user of Samba: a false list can then hit nothing but Samba.
+                run(*AS_BRIDGE, "kill", "-TERM", *map(str, found), may_fail=True)
+            time.sleep(0.5)
+        raise RuntimeError("sessions do not end")
+    except (RuntimeError, ValueError, KeyError, AttributeError, subprocess.TimeoutExpired) as error:
+        log(f"the bridge restarts, to be sure that nobody stays in: {error}")
+        run("systemctl", "reset-failed", BRIDGE, may_fail=True)
+        run("systemctl", "restart", BRIDGE, seconds=180)
+
+
+# --- shares ------------------------------------------------------------------------------------
+
+def shares(spaces):
+    """The settings of Samba for {number: name}."""
+    with open(CONF + "/keep-deleted") as f:
+        keeps = not f.read().startswith("off")
+    text = ["# Written by nerosmb-spaces. One share for each space, and one that shows what was deleted in it."]
+    for number, name in sorted(spaces.items()):
+        place = f"{SPACES}/{number}"
+        # The reasons are in share.conf. NeroFS lets this machine work as the person of the space, and shows the files
+        # as those of nerosmb (shown_uid). Who may come in is said by "valid users".
+        # In the share of deleted files a client can still give a file a second name, by a request that no ordinary
+        # program sends: it stays there, and everything in it belongs to this person.
+        common = f"""\
+    valid users = {name}
+    force user = nerosmb
+    guest ok = no
+    browseable = no
+    follow symlinks = no
+    wide links = no
+    posix locking = no
+    kernel oplocks = no
+    kernel share modes = no
+    strict sync = yes
+    ea support = no
+    store dos attributes = no
+    map archive = no
+    nt acl support = no
+    acl allow execute always = yes
+    streams_depot:directory = {place}/streams
+    streams_depot:check_valid = no
+    fileid:algorithm = fsname
+"""
+        text.append(f"""
+[{name}]
+    path = {place}/files
+    read only = no
+    create mask = 0600
+    directory mask = 0700
+    veto files = /.nfs*/.nerosmb-deleted/
+    vfs objects = {"recycle " if keeps else ""}streams_depot fileid
+    recycle:repository = .nerosmb-deleted/%U
+    recycle:keeptree = yes
+    recycle:versions = yes
+    recycle:minsize = 1
+    recycle:exclude = .DS_Store ._*
+{common}
+[{name}-deleted]
+    path = {place}/files/.nerosmb-deleted/{name}
+    read only = yes
+    preexec = timeout 10 {CONF}/nerosmb-deleted --space {number} names {name}
+    veto files = /.nfs*/
+    vfs objects = streams_depot fileid
+{common}""")
+    return "\n".join(text)
+
+
+def write_shares(spaces):
+    """Without a restart: whoever is copying goes on."""
+    text = shares(spaces)
+    with contextlib.suppress(FileNotFoundError), open(SHARES) as f:
+        if f.read() == text:
+            return
+    write_file(SHARES, text, 0o640, pwd.getpwnam("nerosmb").pw_gid)
+    if is_running():
+        run("systemctl", "reload", BRIDGE)
+
+
+# --- the words ---------------------------------------------------------------------------------
+
+def leave(users, stays):
+    """Takes these accounts away, {name: number}, and every mount but those of the numbers that stay."""
+    for name in users:
+        remove_account(name)
+    write_shares({number: name for name, number in our_users().items() if name not in users})
+    end_sessions(set(users))
+    state = read_state()
+    for name, number in users.items():
+        # It keeps "first": opened again, the space gets its next password from root.
+        if state.get(str(number), {}).pop("password", None):
+            write_state(state)
+        run("userdel", name)
+        log(f"space {name} ({number}) is not served any more")
+    for number in mounted() - set(stays):
+        run("systemctl", "stop", f"nerosmb-space@{number}.service")
+        with contextlib.suppress(OSError):
+            os.rmdir(f"{SPACES}/{number}")
+
+
+def attach(number, name):
+    """The mount, and the folder for deleted files."""
+    place = f"{SPACES}/{number}"
+    if number not in mounted():
+        # Read-only for everybody: without the mount nothing can be stored here.
+        os.makedirs(place, mode=0o555, exist_ok=True)
+        unit = f"nerosmb-space@{number}.service"
+        run("systemctl", "reset-failed", unit, may_fail=True)
+        run("systemctl", "restart", unit, seconds=90)
+    run(*AS_BRIDGE, "test", "-d", f"{place}/files", "-a", "-d", f"{place}/streams", seconds=20)
+    made = run(*AS_BRIDGE, "mkdir", "-p", "-m", "0700", f"{place}/files/.nerosmb-deleted/{name}", may_fail=True)
+    if made.returncode:
+        log(f"space {name} ({number}) cannot keep deleted files: {made.stderr.strip()[-200:]}")
+
+
+def describe(spaces, problems, state):
+    users, there = our_users(), mounted()
+    answer = []
+    for number, name in sorted(spaces.items()):
+        reason = problems.get(number)
+        if reason is None and (users.get(name) != number or number not in there):
+            reason = "name_taken" if is_taken(name) else "not_ready"
+        given = state.get(str(number), {}).get("password")
+        answer.append({"name": name, "id": number, "ready": reason is None, "reason": reason,
+                       "password": "none" if not given else "first" if given["order"] else "later"})
+    return answer
+
+
+def sync():
+    """Makes the bridge fit the list of NeroFS. The same call again changes nothing."""
+    spaces = open_spaces()
+    if spaces is None:
+        raise Refused("no_spaces")
+    # Name and number: the account of an earlier space must not open a later one with the same name.
+    old = {name: number for name, number in our_users().items() if spaces.get(number) != name or is_taken(name)}
+    if old or mounted() - set(spaces):
+        leave(old, spaces)
+    problems, served = {}, {}
+    for number, name in spaces.items():
+        try:
+            if is_taken(name):
+                problems[number] = "name_taken"
+                log(f"space {name} ({number}) is not served: the name is used for something else on this machine")
+                continue
+            attach(number, name)
+            if name not in our_users():
+                # Something of an earlier user can be left in the list, for example after a restored backup.
+                remove_account(name)
+                run("useradd", "--system", "--no-create-home", "--home-dir", "/nonexistent", "--no-user-group",
+                    "--shell", "/usr/sbin/nologin", "--gid", GROUP, "--comment", f"{MARK}{number}", name)
+                log(f"space {name} ({number}) is served")
+            served[number] = name
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            # The others can still work.
+            problems[number] = "not_ready"
+            log(f"space {name} ({number}) is not served: {error}")
+    # Those with a problem now, but an account from before, keep their share.
+    write_shares(served | {number: name for name, number in our_users().items()})
+    return describe(spaces, problems, read_state())
+
+
+def status():
+    spaces = open_spaces()
+    if spaces is None:
+        raise Refused("no_spaces")
+    return describe(spaces, {}, read_state())
+
+
+def first_password(name, number, order):
+    """For a program that brings the orders of others. It must not be able to open what somebody already uses."""
+    found = [s for s in sync() if s["name"] == name and s["id"] == number]
+    if not found:
+        raise Refused("not_found")
+    if not found[0]["ready"]:
+        raise Refused(found[0]["reason"])
+    state = read_state()
+    if "first" in state.get(str(number), {}):
+        raise Refused("used")
+    place = f"{SPACES}/{number}"
+    keep = f"{place}/files/.nerosmb-deleted"
+    if run(*AS_BRIDGE, "find", f"{place}/files", f"{place}/streams", "-mindepth", "1", "!", "-path", keep,
+           "!", "-path", f"{keep}/{name}", "-print", "-quit").stdout:
+        raise Refused("not_empty")
+    return give_password(name, number, state, order)
+
+
+def answer(line):
+    request = json.loads(line)
+    word = request.get("word")
+    if word == "sync" and set(request) == {"word"}:
+        return {"ok": True, "spaces": sync()}
+    if word == "status" and set(request) == {"word"}:
+        return {"ok": True, "spaces": status()}
+    if word == "first-password" and set(request) == {"word", "name", "id", "order"}:
+        name, number, order = request["name"], request["id"], request["order"]
+        if (isinstance(name, str) and NAME.fullmatch(name) and type(number) is int and number in IDS
+                and isinstance(order, str) and ORDER.fullmatch(order)):
+            return {"ok": True, "password": first_password(name, number, order)}
+    raise Refused("bad_request")
+
+
+def read_request():
+    """One line from the socket. Whoever connects and says nothing does not keep the lock from others."""
+    data, deadline = b"", time.monotonic() + 10
+    while not data.endswith(b"\n"):
+        if len(data) > 1000 or not select.select([0], [], [], max(0, deadline - time.monotonic()))[0]:
+            raise Refused("bad_request")
+        piece = os.read(0, 1001)
+        if not piece:
+            raise Refused("bad_request")
+        data += piece
+    return data
+
+
+@contextlib.contextmanager
+def alone(seconds=100):
+    """One at a time. The lock goes with the program, however it ends."""
+    with open(PRIVATE + "/spaces.lock", "w") as f:
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise Refused("busy") from None
+                time.sleep(0.1)
+        yield
+
+
+def cmd_answer(args):
+    try:
+        line = read_request()
+        with alone():
+            reply = answer(line)
+    except Refused as refusal:
+        reply = {"ok": False, "reason": str(refusal)}
+    except (ValueError, AttributeError, RecursionError):
+        reply = {"ok": False, "reason": "bad_request"}
+    except Exception as error:
+        # What went wrong is for the log of this machine, not for the caller.
+        log(f"failed: {error}")
+        reply = {"ok": False, "reason": "failed"}
+    with contextlib.suppress(BrokenPipeError):
+        os.write(1, json.dumps(reply).encode() + b"\n")
+
+
+def cmd_sync(args):
+    with alone():
+        if server_socket() is None and not our_users():
+            return
+        sync()
+
+
+def cmd_status(args):
+    if server_socket() is None:
+        return
+    print("\nSpaces for single persons:")
+    state = read_state()
+    for space in status():
+        given = state.get(str(space["id"]), {}).get("password")
+        when = datetime.datetime.fromtimestamp(given["time"]).strftime("%Y-%m-%d %H:%M:%S") if given else None
+        password = f"password of {when}" + (", by an order" if given["order"] else "") if given else "no password yet"
+        why = {None: "", "name_taken": ", NOT SERVED: the name is used for something else on this machine",
+               "not_ready": ", NOT SERVED: see journalctl -u nerosmb-spaces-sync"}[space["reason"]]
+        print(f"  {space['name']} ({space['id']}): {password}{why}")
+
+
+def show_password(name, password):
+    print(f"User:     {name}\nPassword: {password}", flush=True)
+
+
+def cmd_password(args):
+    with alone():
+        space = next((s for s in sync() if s["name"] == args.name), None)
+        if space is None:
+            sys.exit(f"there is no open space {args.name}; see: nerofs space list")
+        if not space["ready"]:
+            sys.exit(f"the space {args.name} is not served; see: nerofs-smb-bridge status")
+        password = give_password(args.name, space["id"], read_state())
+        end_sessions({args.name})
+    show_password(args.name, password)
+    print("It is shown only now. The old one, if there was one, has ended.")
+
+
+def cmd_replace_passwords(args):
+    with alone():
+        state = read_state()
+        found = {name: number for name, number in our_users().items()
+                 if state.get(str(number), {}).get("password", {}).get("time", -1) >= args.since}
+        for name, number in sorted(found.items()):
+            show_password(name, give_password(name, number, state))
+        end_sessions(set(found))
+    print(f"{len(found)} passwords replaced. They are shown only now. The old ones and their sessions have ended.")
+
+
+def cmd_number(args):
+    number = our_users().get(args.name)
+    if number is None:
+        sys.exit(1)
+    print(number)
+
+
+def cmd_settings(args):
+    with alone():
+        write_shares({number: name for name, number in our_users().items()})
+
+
+def cmd_remove_all(args):
+    with alone():
+        leave(our_users(), ())
+
+
+def cmd_sessions(args):
+    sys.exit(smbstatus(["--json"] if args.json else []))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(required=True, metavar="COMMAND")
+    for name in ("sync", "status", "answer", "password", "replace-passwords", "number", "settings", "remove-all",
+                 "sessions"):
+        command = commands.add_parser(name)
+        command.set_defaults(run=globals()["cmd_" + name.replace("-", "_")])
+        if name in ("password", "number"):
+            command.add_argument("name")
+        if name == "replace-passwords":
+            command.add_argument("since", type=int)
+        if name == "sessions":
+            command.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        sys.exit("run it as root")
+    os.umask(0o022)
+    try:
+        args.run(args)
+    except Refused as refusal:
+        sys.exit({"no_spaces": f"{SERVER_CONF} has no table [spaces]", "busy": "another change is running; try again"}
+                 .get(str(refusal), str(refusal)))
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+        sys.exit(f"error: {error}")
+
+
+if __name__ == "__main__":
+    main()

@@ -588,8 +588,8 @@ disk answers again.
 
 ### 5.11 Spaces for single persons
 
-**Status: Experimental.** A space is a folder for one person with a limit. It is made with one command, without a restart. The program that shows spaces to phones and PCs over
-SMB is not ready: until then they can only be mounted with NFS on the server itself.
+**Status: Experimental.** A space is a folder for one person with a limit. It is made with one command, without a restart. Phones, PCs and Macs open it through
+the SMB bridge ([`SMB_BRIDGE.md`](SMB_BRIDGE.md#10-a-space-for-each-person)); without the bridge it can only be mounted with NFS on the server itself.
 
 1. Add a dataset that is used for nothing else, and the table. The numbers are the most that anybody can ever ask for:
 
@@ -612,6 +612,8 @@ SMB is not ready: until then they can only be mounted with NFS on the server its
    max_space_gib = 100
    max_total_gib = 1000
    ```
+
+   With the SMB bridge, add `shown_uid` and `shown_gid` as `nerofs-smb-bridge install` prints them.
 
    An NFS listener must have the zone `bridge` in its `zones`. All keys: [`CONFIGURATION.md`](CONFIGURATION.md).
 2. `sudo systemctl restart nerofs`, then `sudo nerofs space list`.

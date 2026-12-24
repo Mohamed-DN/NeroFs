@@ -38,7 +38,7 @@ use crate::export::{
     SharedExports,
 };
 use crate::nfs3::{
-    DIR_PREF, FHSIZE, MAX_XFER, PATH_WIRE_MAX, Sattr, VERF_LEN, Wcc, fsid_of, put_fattr,
+    DIR_PREF, FHSIZE, MAX_XFER, PATH_WIRE_MAX, Sattr, Shown, VERF_LEN, Wcc, fsid_of, put_fattr,
     put_post_op, put_post_op_fh, put_wcc, read_name, read_sattr, stat, status_of, write_verifier,
 };
 use crate::program::{CallCtx, ProcOutcome, Program, ProgramFuture};
@@ -152,7 +152,7 @@ struct Req<'a> {
     ds: Arc<dyn Dataset>,
     node: NodeRef,
     who: Principal,
-    fsid: u64,
+    shown: Shown,
 }
 
 fn done(w: XdrWriter) -> ProcOutcome {
@@ -360,7 +360,10 @@ impl NfsProgram {
                 generation: handle.generation,
             },
             who,
-            fsid: fsid_of(handle.dataset),
+            shown: Shown {
+                fsid: fsid_of(handle.dataset),
+                owner: export.shown_owner,
+            },
         };
         let out = self.execute(&req, procedure, r).await;
         if out == ProcOutcome::Busy {
@@ -422,7 +425,7 @@ impl NfsProgram {
             Ok(a) => {
                 let mut w = XdrWriter::new();
                 w.u32(stat::OK);
-                put_fattr(&mut w, &a, req.fsid);
+                put_fattr(&mut w, &a, req.shown);
                 done(w)
             }
             Err(e) => status_only(st(&e)),
@@ -464,7 +467,7 @@ impl NfsProgram {
         });
         let mut w = XdrWriter::new();
         w.u32(out.err().unwrap_or(stat::OK));
-        put_wcc(&mut w, &wcc, req.fsid);
+        put_wcc(&mut w, &wcc, req.shown);
         done(w)
     }
 
@@ -501,12 +504,12 @@ impl NfsProgram {
                     return ProcOutcome::SystemErr;
                 };
                 w.u32(stat::OK).opaque(&fh);
-                put_post_op(&mut w, Some(&child), req.fsid);
-                put_post_op(&mut w, dir.as_ref(), req.fsid);
+                put_post_op(&mut w, Some(&child), req.shown);
+                put_post_op(&mut w, dir.as_ref(), req.shown);
             }
             Err(code) => {
                 w.u32(code);
-                put_post_op(&mut w, dir.as_ref(), req.fsid);
+                put_post_op(&mut w, dir.as_ref(), req.shown);
             }
         }
         done(w)
@@ -532,12 +535,12 @@ impl NfsProgram {
         match out {
             Ok(granted) => {
                 w.u32(stat::OK);
-                put_post_op(&mut w, attr.as_ref(), req.fsid);
+                put_post_op(&mut w, attr.as_ref(), req.shown);
                 w.u32(granted.bits() & wanted);
             }
             Err(code) => {
                 w.u32(code);
-                put_post_op(&mut w, attr.as_ref(), req.fsid);
+                put_post_op(&mut w, attr.as_ref(), req.shown);
             }
         }
         done(w)
@@ -556,12 +559,12 @@ impl NfsProgram {
         match out {
             Ok(target) => {
                 w.u32(stat::OK);
-                put_post_op(&mut w, attr.as_ref(), req.fsid);
+                put_post_op(&mut w, attr.as_ref(), req.shown);
                 w.string(&target);
             }
             Err(code) => {
                 w.u32(code);
-                put_post_op(&mut w, attr.as_ref(), req.fsid);
+                put_post_op(&mut w, attr.as_ref(), req.shown);
             }
         }
         done(w)
@@ -593,13 +596,13 @@ impl NfsProgram {
                 let end = offset.saturating_add(data.len() as u64);
                 let eof = attr.as_ref().is_none_or(|a| end >= a.size);
                 w.u32(stat::OK);
-                put_post_op(&mut w, attr.as_ref(), req.fsid);
+                put_post_op(&mut w, attr.as_ref(), req.shown);
                 w.u32(u32::try_from(data.len()).unwrap_or(0)).bool(eof);
                 w.opaque(&data);
             }
             Err(code) => {
                 w.u32(code);
-                put_post_op(&mut w, attr.as_ref(), req.fsid);
+                put_post_op(&mut w, attr.as_ref(), req.shown);
             }
         }
         done(w)
@@ -649,13 +652,13 @@ impl NfsProgram {
                     2
                 };
                 w.u32(stat::OK);
-                put_wcc(&mut w, &wcc, req.fsid);
+                put_wcc(&mut w, &wcc, req.shown);
                 w.u32(reply.written).u32(committed);
                 w.fixed_opaque(&verifier.to_be_bytes());
             }
             Err(code) => {
                 w.u32(code);
-                put_wcc(&mut w, &wcc, req.fsid);
+                put_wcc(&mut w, &wcc, req.shown);
             }
         }
         done(w)
@@ -676,12 +679,12 @@ impl NfsProgram {
                 };
                 w.u32(stat::OK);
                 put_post_op_fh(&mut w, Some(&fh));
-                put_post_op(&mut w, Some(&attr), req.fsid);
-                put_wcc(&mut w, wcc, req.fsid);
+                put_post_op(&mut w, Some(&attr), req.shown);
+                put_wcc(&mut w, wcc, req.shown);
             }
             Err(code) => {
                 w.u32(code);
-                put_wcc(&mut w, wcc, req.fsid);
+                put_wcc(&mut w, wcc, req.shown);
             }
         }
         done(w)
@@ -798,7 +801,7 @@ impl NfsProgram {
         });
         let mut w = XdrWriter::new();
         w.u32(out.err().unwrap_or(code));
-        put_wcc(&mut w, &wcc, req.fsid);
+        put_wcc(&mut w, &wcc, req.shown);
         done(w)
     }
 
@@ -818,7 +821,7 @@ impl NfsProgram {
         });
         let mut w = XdrWriter::new();
         w.u32(out.err().unwrap_or(stat::OK));
-        put_wcc(&mut w, &wcc, req.fsid);
+        put_wcc(&mut w, &wcc, req.shown);
         done(w)
     }
 
@@ -876,8 +879,8 @@ impl NfsProgram {
         });
         let mut w = XdrWriter::new();
         w.u32(out.err().unwrap_or(stat::OK));
-        put_wcc(&mut w, &w1, req.fsid);
-        put_wcc(&mut w, &w2, req.fsid);
+        put_wcc(&mut w, &w1, req.shown);
+        put_wcc(&mut w, &w2, req.shown);
         done(w)
     }
 
@@ -903,8 +906,8 @@ impl NfsProgram {
         });
         let mut w = XdrWriter::new();
         w.u32(out.err().unwrap_or(stat::OK));
-        put_post_op(&mut w, file_attr.as_ref(), req.fsid);
-        put_wcc(&mut w, &wcc, req.fsid);
+        put_post_op(&mut w, file_attr.as_ref(), req.shown);
+        put_wcc(&mut w, &wcc, req.shown);
         done(w)
     }
 
@@ -944,12 +947,12 @@ impl NfsProgram {
         match out {
             Ok(page) => {
                 w.u32(stat::OK);
-                put_post_op(&mut w, Some(&page.dir), req.fsid);
+                put_post_op(&mut w, Some(&page.dir), req.shown);
                 w.fixed_opaque(&page.verifier.to_be_bytes());
                 for e in &page.entries {
                     w.bool(true).u64(e.ino).string(&e.name).u64(e.cookie);
                     if plus {
-                        put_post_op(&mut w, e.attr.as_ref(), req.fsid);
+                        put_post_op(&mut w, e.attr.as_ref(), req.shown);
                         let fh = e.attr.as_ref().and_then(|a| self.handle_of(req, a));
                         put_post_op_fh(&mut w, fh.as_ref().map(|f| f.as_slice()));
                     }
@@ -959,7 +962,7 @@ impl NfsProgram {
             Err(e) => {
                 let (code, dir) = *e;
                 w.u32(code);
-                put_post_op(&mut w, dir.as_ref(), req.fsid);
+                put_post_op(&mut w, dir.as_ref(), req.shown);
             }
         }
         done(w)
@@ -986,7 +989,7 @@ impl NfsProgram {
         match out {
             Ok(s) => {
                 w.u32(stat::OK);
-                put_post_op(&mut w, attr.as_ref(), req.fsid);
+                put_post_op(&mut w, attr.as_ref(), req.shown);
                 w.u64(s.total_bytes)
                     .u64(s.free_bytes)
                     .u64(s.avail_bytes)
@@ -997,7 +1000,7 @@ impl NfsProgram {
             }
             Err(code) => {
                 w.u32(code);
-                put_post_op(&mut w, attr.as_ref(), req.fsid);
+                put_post_op(&mut w, attr.as_ref(), req.shown);
             }
         }
         done(w)
@@ -1018,7 +1021,7 @@ impl NfsProgram {
                 // T-L6: 1 MiB per transfer, never above what the VFS accepts.
                 let max = MAX_XFER.min(l.max_io);
                 w.u32(stat::OK);
-                put_post_op(&mut w, attr.as_ref(), req.fsid);
+                put_post_op(&mut w, attr.as_ref(), req.shown);
                 w.u32(max)
                     .u32(max)
                     .u32(XFER_MULT)
@@ -1033,7 +1036,7 @@ impl NfsProgram {
             }
             Err(code) => {
                 w.u32(code);
-                put_post_op(&mut w, attr.as_ref(), req.fsid);
+                put_post_op(&mut w, attr.as_ref(), req.shown);
             }
         }
         done(w)
@@ -1052,7 +1055,7 @@ impl NfsProgram {
         match out {
             Ok(p) => {
                 w.u32(stat::OK);
-                put_post_op(&mut w, attr.as_ref(), req.fsid);
+                put_post_op(&mut w, attr.as_ref(), req.shown);
                 w.u32(p.link_max)
                     .u32(p.name_max)
                     .bool(p.no_trunc)
@@ -1062,7 +1065,7 @@ impl NfsProgram {
             }
             Err(code) => {
                 w.u32(code);
-                put_post_op(&mut w, attr.as_ref(), req.fsid);
+                put_post_op(&mut w, attr.as_ref(), req.shown);
             }
         }
         done(w)
@@ -1089,12 +1092,12 @@ impl NfsProgram {
         match out {
             Ok(verifier) => {
                 w.u32(stat::OK);
-                put_wcc(&mut w, &wcc, req.fsid);
+                put_wcc(&mut w, &wcc, req.shown);
                 w.fixed_opaque(&verifier.to_be_bytes());
             }
             Err(code) => {
                 w.u32(code);
-                put_wcc(&mut w, &wcc, req.fsid);
+                put_wcc(&mut w, &wcc, req.shown);
             }
         }
         done(w)

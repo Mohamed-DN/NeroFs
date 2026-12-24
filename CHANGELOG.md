@@ -625,5 +625,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-24 — Spaces for single persons (`nerofs-server`, `nerofs-nfs`, `nerofs-core`, `nerofs-api`; ADR-0023), Experimental: `nerofs space list, create, limit,
   close, open` makes a folder with a user id, a limit and an NFS export of its own while the server runs. `[spaces]` sets the ceilings, and its optional socket can do only that. An
   export with `all_squash` shows the limit of its user as the size of the disk.
+- 2026-12-24 — Spaces in the SMB bridge (`packaging/smb-bridge`), Experimental: each space is a share of its own, with an account that opens nothing else, made
+  without a restart. `nerofs-smb-bridge space-password` and `replace-space-passwords` give passwords; a program in the group `nerofs-spaces` gets the first one of a new, empty space
+  and no other. New keys `shown_uid` and `shown_gid` in `[spaces]`: whom the clients of a space are told as its owner.
 - 2026-12-24 — `nerofs alerts neronet` right after a start of the server waits for the setting to be read, 3 seconds at most, instead of
   reporting a problem (exit status 4) that was none.

@@ -38,6 +38,8 @@ RuntimeDirectory=nerosmb
 RuntimeDirectoryMode=0700
 # Not /var/lib/nerosmb/deleted: Samba lets a client make hard links in a share that is "read only".
 ReadWritePaths=/var/lib/nerosmb/share /var/lib/nerosmb/files
+# The spaces of single persons (nerosmb-spaces). One that is mounted later appears here too, without a restart.
+ReadWritePaths=-/var/lib/nerosmb/spaces
 InaccessiblePaths=-/etc/nerofs -/var/lib/nerofs -/etc/nerosmb/private
 # The firewall does not see local sockets. Samba needs none of these services.
 # rpcbind comes back into view if its socket restarts; the guide says to switch it off.
