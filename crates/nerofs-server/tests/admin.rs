@@ -1342,16 +1342,16 @@ fn bad_requests_are_refused_and_do_no_harm() {
     let mut silent: Vec<_> = (0..16)
         .map(|_| UnixStream::connect(&channel.socket).unwrap())
         .collect();
-    let mut answer = (0, Value::Null);
-    for _ in 0..20 {
-        std::thread::sleep(Duration::from_millis(200));
-        answer = channel.call("GET", "/v1/status", "");
+    // An earlier request gives its place back a moment after its answer. A silent connection that came
+    // before that moment was turned away and holds none, so one more takes the place that got free.
+    let mut answer = channel.call("GET", "/v1/status", "");
+    for _ in 0..8 {
         if answer.0 != 200 {
             break;
         }
-        // The server had not let go of an earlier connection when one of these came, so that one got no
-        // place, and a place is free now.
+        std::thread::sleep(Duration::from_millis(50));
         silent.push(UnixStream::connect(&channel.socket).unwrap());
+        answer = channel.call("GET", "/v1/status", "");
     }
     let (status, e) = answer;
     assert_eq!(
