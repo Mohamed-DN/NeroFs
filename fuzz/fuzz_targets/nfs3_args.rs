@@ -21,17 +21,15 @@ use nerofs_core::id::{DatasetId, Generation, InodeId};
 use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
-use nerofs_nfs::handle::{HandleKeys, HandleRegistry};
+use nerofs_nfs::NfsProgram;
 use nerofs_nfs::export::{
-    BlockingGate, ConnContext, Dataset, Export, ExportTable, NodeRef, Resolved,
+    BlockingGate, ConnContext, Dataset, Export, ExportTable, NodeRef, Resolved, SharedExports,
 };
+use nerofs_nfs::handle::{HandleKeys, HandleRegistry};
 use nerofs_nfs::program::{CallCtx, ProcOutcome, Program};
 use nerofs_nfs::rpc::{Credential, SquashPolicy};
 use nerofs_nfs::xdr::XdrWriter;
-use nerofs_nfs::NfsProgram;
-use nerofs_vfs::{
-    Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, WriteReply,
-};
+use nerofs_vfs::{Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, WriteReply};
 
 /// Every operation fails; the root directory and one file exist.
 struct Failing;
@@ -111,14 +109,7 @@ impl Dataset for Failing {
     fn link(&self, _: &Principal, _: InodeId, _: InodeId, _: &[u8]) -> Result<Attr> {
         no()
     }
-    fn read(
-        &self,
-        _: &Principal,
-        _: InodeId,
-        _: u64,
-        _: u32,
-        _: AccessFlags,
-    ) -> Result<Vec<u8>> {
+    fn read(&self, _: &Principal, _: InodeId, _: u64, _: u32, _: AccessFlags) -> Result<Vec<u8>> {
         Ok(vec![1, 2, 3])
     }
     fn write(
@@ -192,7 +183,10 @@ fn harness() -> Option<&'static Harness> {
     H.get_or_init(|| {
         let dataset: Arc<dyn Dataset> = Arc::new(Failing);
         let mut reg = HandleRegistry::new();
-        reg.insert(dataset.id(), Arc::new(HandleKeys::from_single(1, &[9u8; 32])));
+        reg.insert(
+            dataset.id(),
+            Arc::new(HandleKeys::from_single(1, &[9u8; 32])),
+        );
         let export = Export::new(
             "e".to_owned(),
             Arc::clone(&dataset),
@@ -205,7 +199,7 @@ fn harness() -> Option<&'static Harness> {
                 anon_gid: 65534,
             },
         );
-        let table = Arc::new(ExportTable::new(vec![export], Arc::new(reg)).ok()?);
+        let table = ExportTable::new(vec![export], Arc::new(reg)).ok()?;
         let node = NodeRef {
             ino: InodeId::ROOT,
             generation: Generation::new(0),
@@ -214,18 +208,11 @@ fn harness() -> Option<&'static Harness> {
             .encode_handle(table.visible("z").next()?, node)
             .ok()?
             .to_vec();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .ok()?;
+        let rt = tokio::runtime::Builder::new_current_thread().build().ok()?;
         let addr = SocketAddr::from(([127, 0, 0, 1], 1));
-        let conn = Arc::new(ConnContext::new(
-            addr,
-            addr,
-            "z".into(),
-            "l".into(),
-            || {},
-        ));
-        let program = NfsProgram::new(table, BlockingGate::default(), 1);
+        let conn = Arc::new(ConnContext::new(addr, addr, "z".into(), "l".into(), || {}));
+        let exports = Arc::new(SharedExports::new(table));
+        let program = NfsProgram::new(exports, BlockingGate::default(), 1);
         Some(Harness {
             rt,
             program,
@@ -261,8 +248,26 @@ fuzz_target!(|data: &[u8]| {
             assert!(r.len() >= 4 && r.len() % 4 == 0);
             let status = u32::from_be_bytes([r[0], r[1], r[2], r[3]]);
             assert!(
-                matches!(status, 0 | 1 | 2 | 5 | 13 | 17 | 18 | 20 | 21 | 22 | 27 | 28 | 30 | 31 | 63 | 66 | 70
-                    | 10001..=10007),
+                matches!(
+                    status,
+                    0 | 1
+                        | 2
+                        | 5
+                        | 13
+                        | 17
+                        | 18
+                        | 20
+                        | 21
+                        | 22
+                        | 27
+                        | 28
+                        | 30
+                        | 31
+                        | 63
+                        | 66
+                        | 70
+                        | 10001..=10007
+                ),
                 "status {status}"
             );
         }

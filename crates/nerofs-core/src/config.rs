@@ -86,6 +86,18 @@ pub const MAX_PERSON_GROUPS: usize = 15;
 pub const MAX_PERSON_ID_BYTES: usize = 128;
 /// Longest network interface name in bytes (Linux `IFNAMSIZ` less the terminator).
 const MAX_INTERFACE_BYTES: usize = 15;
+/// Largest accepted `max_spaces` of `[spaces]`: each open space is an export.
+pub const MAX_SPACES: u32 = 1024;
+/// What the names of the exports of the spaces begin with. No `[[export]]` may be called so.
+pub const SPACE_EXPORT_PREFIX: &str = "space-";
+/// Default `first_id` of `[spaces]`: a range that neither accounts nor containers get from Linux and systemd.
+pub const DEFAULT_FIRST_SPACE_ID: u32 = 1_900_000_000;
+/// Smallest accepted `first_id`: the ids below belong to accounts, and 65534 is `nobody`.
+pub const MIN_SPACE_ID: u32 = 100_000;
+/// Largest accepted `first_id`.
+const MAX_FIRST_SPACE_ID: u32 = 2_000_000_000;
+/// The highest id a space can have. Beyond it systemd and signed numbers begin.
+pub const MAX_SPACE_ID: u32 = 2_100_000_000;
 /// Default `anon_uid` and `anon_gid` of an export (`nobody`).
 pub const DEFAULT_ANON_ID: u32 = 65534;
 
@@ -152,6 +164,9 @@ pub struct Config {
     /// NeroNet as the source of who is calling (`[neronet]`), schema 2. Off when absent.
     #[serde(default)]
     pub neronet: Option<NeroNetConfig>,
+    /// Spaces that are made while the server runs (`[spaces]`), schema 2. Off when absent.
+    #[serde(default)]
+    pub spaces: Option<SpacesConfig>,
 }
 
 impl Default for Config {
@@ -167,6 +182,7 @@ impl Default for Config {
             key_holders: Vec::new(),
             s3: Vec::new(),
             neronet: None,
+            spaces: None,
         }
     }
 }
@@ -218,6 +234,35 @@ pub struct AdminConfig {
     /// page (ADR-0022). None by default.
     #[serde(default)]
     pub view_socket: Option<PathBuf>,
+}
+
+/// The `[spaces]` table: file spaces of one person each, made and closed while the server runs (ADR-0023). The
+/// limits here hold for every request, whoever sends it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct SpacesConfig {
+    /// The `[[dataset]]` that holds the spaces and nothing else.
+    pub dataset: String,
+    /// The zones that may mount a space: this machine only, because a mount asks for no password.
+    pub zones: Vec<String>,
+    /// Most spaces, closed ones included.
+    pub max_spaces: u32,
+    /// Largest limit of one space in GiB.
+    pub max_space_gib: u64,
+    /// Most GiB that the limits of all spaces may add up to, closed ones included.
+    pub max_total_gib: u64,
+    /// The user id of the first space; each new one gets a higher id, and none is used twice.
+    #[serde(default = "default_first_space_id")]
+    pub first_id: u32,
+    /// A Unix socket for the program that brings the orders. It can list, make and close spaces and set their
+    /// limits, and nothing else. None by default.
+    #[serde(default)]
+    pub socket: Option<PathBuf>,
+}
+
+const fn default_first_space_id() -> u32 {
+    DEFAULT_FIRST_SPACE_ID
 }
 
 /// A `[[zone]]` table: a named set of network prefixes (ADR-0008).
@@ -953,6 +998,7 @@ struct V2Tables {
     key_holder: Option<toml::Value>,
     s3: Option<toml::Value>,
     neronet: Option<toml::Value>,
+    spaces: Option<toml::Value>,
 }
 
 /// Only `config_version`, read leniently so a newer file gets the upgrade message.
@@ -1041,12 +1087,13 @@ impl Config {
                         || t.export.is_some()
                         || t.key_holder.is_some()
                         || t.s3.is_some()
-                        || t.neronet.is_some())
+                        || t.neronet.is_some()
+                        || t.spaces.is_some())
                 {
                     return Err(ConfigError::at(
                         text,
                         at,
-                        "[admin], [[zone]], [[listener]], [[dataset]], [[export]], [[key_holder]], [[s3]] and [neronet] need config_version = 2",
+                        "[admin], [[zone]], [[listener]], [[dataset]], [[export]], [[key_holder]], [[s3]], [neronet] and [spaces] need config_version = 2",
                     ));
                 }
                 Err(from_toml_error(text, &e))
@@ -1077,6 +1124,7 @@ impl Config {
         validate_storage_options(self)?;
         validate_scrub(self)?;
         validate_exports(&self.exports, &self.zones, &self.datasets)?;
+        validate_spaces(self)?;
         match &self.neronet {
             Some(n) => validate_neronet(n, &self.zones, &self.listeners),
             None => Ok(()),
@@ -1091,11 +1139,11 @@ fn validate_admin(admin: Option<&AdminConfig>) -> Result<(), ConfigError> {
     let Some(admin) = admin else {
         return Ok(());
     };
-    validate_socket("socket", &admin.socket)?;
+    validate_socket("[admin] socket", &admin.socket)?;
     let Some(view) = &admin.view_socket else {
         return Ok(());
     };
-    validate_socket("view_socket", view)?;
+    validate_socket("[admin] view_socket", view)?;
     // The directory of the view is open to a group, and that of the other socket must not be.
     if view.parent() == admin.socket.parent() {
         return Err(ConfigError::new(
@@ -1120,7 +1168,7 @@ fn validate_socket(key: &str, socket: &std::path::Path) -> Result<(), ConfigErro
     } else {
         return Ok(());
     };
-    Err(ConfigError::new(format!("[admin] {key} {problem}")))
+    Err(ConfigError::new(format!("{key} {problem}")))
 }
 
 fn check_size(len: usize) -> Result<(), ConfigError> {
@@ -1797,6 +1845,107 @@ fn validate_exports(
     Ok(())
 }
 
+fn validate_spaces(config: &Config) -> Result<(), ConfigError> {
+    let Some(spaces) = &config.spaces else {
+        return Ok(());
+    };
+    let refuse = |why: String| Err(ConfigError::new(format!("[spaces] {why}")));
+    let Some(dataset) = config.datasets.iter().find(|d| d.name == spaces.dataset) else {
+        return refuse(format!(
+            "names unknown dataset \"{}\" (define it with [[dataset]])",
+            spaces.dataset
+        ));
+    };
+    if dataset.root_uid != 0 || dataset.root_gid != 0 {
+        return refuse(format!(
+            "dataset \"{}\" must have root_uid = 0 and root_gid = 0: whoever owns the root could move a space",
+            dataset.name
+        ));
+    }
+    for e in &config.exports {
+        if e.dataset == spaces.dataset {
+            return refuse(format!(
+                "export \"{}\" offers dataset \"{}\", which must be used for spaces only",
+                e.name, e.dataset
+            ));
+        }
+        if e.name.starts_with(SPACE_EXPORT_PREFIX) {
+            return refuse(format!(
+                "export \"{}\" must have another name: those that begin with {SPACE_EXPORT_PREFIX} belong to the spaces",
+                e.name
+            ));
+        }
+    }
+    if spaces.zones.is_empty() || spaces.zones.len() > MAX_ZONES_PER_LISTENER {
+        return refuse(format!(
+            "zones must list 1 to {MAX_ZONES_PER_LISTENER} zones (it lists {})",
+            spaces.zones.len()
+        ));
+    }
+    for name in &spaces.zones {
+        let Some(zone) = config.zones.iter().find(|z| z.name == *name) else {
+            return refuse(format!(
+                "names unknown zone \"{name}\" (define it with [[zone]])"
+            ));
+        };
+        if !zone.trusted {
+            return refuse(format!(
+                "zone \"{name}\" is not marked trusted, which NFS needs"
+            ));
+        }
+        if let Some(cidr) = zone.cidrs.iter().find(|c| !only_this_machine(c)) {
+            return refuse(format!(
+                "zone \"{name}\" contains {cidr}: a space may be offered to this machine only (127.0.0.0/8 or ::1/128), \
+                 because whoever can mount it gets in without a password"
+            ));
+        }
+    }
+    if !(1..=MAX_SPACES).contains(&spaces.max_spaces) {
+        return refuse(format!("max_spaces must be 1 to {MAX_SPACES}"));
+    }
+    for (key, value) in [
+        ("max_space_gib", spaces.max_space_gib),
+        ("max_total_gib", spaces.max_total_gib),
+    ] {
+        if !(1..=MAX_LOCAL_CAPACITY_GIB).contains(&value) {
+            return refuse(format!("{key} must be 1 to {MAX_LOCAL_CAPACITY_GIB}"));
+        }
+    }
+    if spaces.max_space_gib > spaces.max_total_gib {
+        return refuse("max_space_gib must not be larger than max_total_gib".to_owned());
+    }
+    if !(MIN_SPACE_ID..=MAX_FIRST_SPACE_ID).contains(&spaces.first_id) {
+        return refuse(format!(
+            "first_id must be {MIN_SPACE_ID} to {MAX_FIRST_SPACE_ID}"
+        ));
+    }
+    let Some(socket) = &spaces.socket else {
+        return Ok(());
+    };
+    validate_socket("[spaces] socket", socket)?;
+    let admin = config.admin.as_ref().ok_or_else(|| {
+        ConfigError::new("[spaces] socket needs the [admin] table with a socket of its own")
+    })?;
+    // The directory of each socket decides who may connect.
+    for other in [Some(&admin.socket), admin.view_socket.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if other.parent() == socket.parent() {
+            return refuse("socket must be in another directory than those of [admin]".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Whether every address of `cidr` is a loopback address.
+fn only_this_machine(cidr: &Cidr) -> bool {
+    ["127.0.0.0/8", "::1/128"].into_iter().any(|text| {
+        Cidr::parse(text)
+            .is_ok_and(|own| own.contains(cidr.addr()) && cidr.prefix_len() >= own.prefix_len())
+    })
+}
+
 fn validate_neronet(
     n: &NeroNetConfig,
     zones: &[ZoneConfig],
@@ -1895,6 +2044,62 @@ mod tests {
     use crate::error::{Error, ErrorKind};
 
     const EXAMPLE: &str = include_str!("../../../config/nerofs.example.toml");
+
+    #[test]
+    fn spaces_rules() {
+        let base = "config_version = 2\n\
+            [admin]\nsocket = \"/run/a/admin.sock\"\nview_socket = \"/run/v/view.sock\"\n\
+            [[zone]]\nname = \"bridge\"\ntrusted = true\ncidrs = [\"127.0.0.1/32\", \"::1/128\"]\n\
+            [[dataset]]\nname = \"people\"\njournal_dir = \"/s/j\"\nmetadata_dir = \"/s/m\"\ndata_dir = \"/s/d\"\n\
+            [[dataset]]\nname = \"main\"\njournal_dir = \"/m/j\"\nmetadata_dir = \"/m/m\"\ndata_dir = \"/m/d\"\n\
+            [[export]]\nname = \"main\"\ndataset = \"main\"\nzones = [\"bridge\"]\n\
+            [spaces]\ndataset = \"people\"\nzones = [\"bridge\"]\nmax_spaces = 20\nmax_space_gib = 100\nmax_total_gib = 500\n\
+            socket = \"/run/s/spaces.sock\"\n";
+        let s = Config::from_toml_str(base).unwrap().spaces.unwrap();
+        assert_eq!((s.max_spaces, s.first_id), (20, 1_900_000_000));
+
+        let refused = |from: &str, to: &str, why: &str| {
+            assert!(base.contains(from), "{from}");
+            let e = Config::from_toml_str(&base.replacen(from, to, 1)).unwrap_err();
+            assert!(e.message().contains(why), "{to}: {e}");
+        };
+        refused(
+            "dataset = \"people\"",
+            "dataset = \"nobody\"",
+            "unknown dataset",
+        );
+        // Nobody else gets at the spaces, and no other export takes one of their names.
+        refused(
+            "dataset = \"main\"",
+            "dataset = \"people\"",
+            "for spaces only",
+        );
+        refused(
+            "[[export]]\nname = \"main\"",
+            "[[export]]\nname = \"space-7\"",
+            "another name",
+        );
+        refused(
+            "data_dir = \"/s/d\"",
+            "data_dir = \"/s/d\"\nroot_uid = 7",
+            "root_uid = 0",
+        );
+        // A mount asks for no password, so no other machine may have one.
+        for network in ["192.168.1.0/24", "127.0.0.0/7", "::/64", "100.64.0.0/10"] {
+            refused("127.0.0.1/32", network, "");
+        }
+        refused("127.0.0.1/32", "192.168.1.0/24", "this machine only");
+        refused("trusted = true", "trusted = false", "not marked trusted");
+        refused("max_spaces = 20", "max_spaces = 0", "max_spaces");
+        refused("max_spaces = 20", "max_spaces = 1025", "max_spaces");
+        refused("max_space_gib = 100", "max_space_gib = 501", "larger");
+        refused("max_total_gib = 500", "max_total_gib = 0", "max_total_gib");
+        refused("max_spaces", "first_id = 65534\nmax_spaces", "first_id");
+        refused("/run/s/", "/run/a/", "another directory");
+        refused("/run/s/", "/run/v/", "another directory");
+        refused("/run/s/", "run/s/", "absolute");
+        refused("[spaces]\n", "[spaces]\nsize = 1\n", "unknown field");
+    }
 
     #[test]
     fn neronet_rules() {

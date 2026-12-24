@@ -25,10 +25,17 @@ use nerofs_api::{Job, JobState, Status};
 use nerofs_core::config::Config;
 use nerofs_core::id::{DatasetId, InodeId};
 use nerofs_core::principal::Principal;
+use nerofs_core::time::Timestamp;
 use nerofs_core::{ErrorKind, Result};
+use nerofs_metadata::schema::SemanticProfile;
 use nerofs_metadata::schema::{QuotaLimits, QuotaSubject, QuotaUsage};
-use nerofs_server::{AdminChannel, AdminDataset, NfsStack, ScrubView};
-use nerofs_vfs::vfs::{QuotaMismatch, QuotaStatus};
+use nerofs_metadata::snapshot::HoldMode;
+use nerofs_server::{
+    AdminChannel, AdminDataset, NfsStack, ScheduleNow, ScrubView, SnapshotSample, SnapshotsNow,
+};
+use nerofs_vfs::vfs::{
+    QuotaMismatch, QuotaStatus, SnapshotOrigin, SnapshotRecord, SnapshotSchedule, SnapshotState,
+};
 use nerofs_vfs::{FailureCause, StatFs};
 use serde_json::{Value, json};
 
@@ -433,12 +440,12 @@ fn without_a_server_the_command_says_what_to_check() {
     let out = nerofs(&socket, "status --output json");
     let body: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["error"]["code"], "unreachable");
-    let out = nerofs(&socket, "snapshot create main");
+    let out = nerofs(&socket, "erase main");
     assert_eq!(out.status.code(), Some(1));
     assert!(
         String::from_utf8(out.stderr)
             .unwrap()
-            .contains("nerofs-backup")
+            .contains("no command yet")
     );
 }
 
@@ -822,6 +829,49 @@ impl AdminDataset for SlowDataset {
             }),
         }])
     }
+    fn snapshots(&self) -> Result<SnapshotsNow> {
+        // Quiet for two hours beside a long upload, which is no problem.
+        let sample = SnapshotSample {
+            quiet: Duration::from_secs(7200),
+            silent: Duration::from_secs(7200),
+            ..SnapshotSample::default()
+        };
+        let keeps = SnapshotSchedule {
+            hourly: 24,
+            daily: 0,
+            weekly: 0,
+            monthly: 0,
+        };
+        Ok(SnapshotsNow {
+            records: vec![SnapshotRecord {
+                snapshot_id: 9,
+                name: "x".to_owned(),
+                created: Timestamp::new(1_766_577_840, 0).unwrap(),
+                origin: SnapshotOrigin::Manual,
+                keep_until: None,
+                alloc_next: 1,
+                state: SnapshotState::Live,
+                hold_mode: HoldMode::None,
+                hold_until: None,
+                profile: SemanticProfile::Posix,
+                sealed: None,
+            }],
+            schedule: Some(ScheduleNow {
+                keeps,
+                next: None,
+                not_needed: Vec::new(),
+                sample,
+            }),
+            collects: true,
+        })
+    }
+    fn create_snapshot(&self, _: &str) -> Result<SnapshotRecord> {
+        // The channel must turn this into an answer.
+        panic!("a bug");
+    }
+    fn delete_snapshot(&self, _: u64) -> Result<()> {
+        panic!("a bug");
+    }
     fn scrub(&self) -> Result<ScrubView> {
         panic!("not asked here")
     }
@@ -959,6 +1009,8 @@ fn work_goes_on_without_its_caller_and_one_at_a_time() {
         ("PUT", "quota-accounting", ON),
         ("POST", "quota-check", ""),
         ("PATCH", "quotas/user-5", "{\"files_limit\": 1}"),
+        ("POST", "snapshots", "{\"name\":\"y\"}"),
+        ("DELETE", "snapshots/9", "{\"confirm\":\"slow@x\"}"),
     ] {
         let (status, e) = channel.call(method, &format!("/v1/datasets/slow/{path}"), body);
         assert_eq!(
@@ -1006,7 +1058,21 @@ fn work_goes_on_without_its_caller_and_one_at_a_time() {
             "{\"files_limit\": 1}",
         );
         assert_eq!((status, &e["error"]["code"]), (500, &json!("failed")));
+        // Nobody knows how far it came.
+        for (method, path, body) in [
+            ("POST", "", "{\"name\":\"y\"}"),
+            ("DELETE", "/9", "{\"confirm\":\"slow@x\"}"),
+        ] {
+            let path = format!("/v1/datasets/slow/snapshots{path}");
+            let (status, job) = channel.call(method, &path, body);
+            assert_eq!(status, 202, "{job}");
+            let ended = channel.finished("slow", job["id"].as_str().unwrap());
+            assert_eq!(ended.state, JobState::Failed);
+            assert_eq!(ended.error.unwrap().code, "outcome_unknown");
+        }
     }
+    let out = nerofs(&channel.socket, "snapshot list slow");
+    assert_eq!(out.status.code(), Some(0));
     assert!(channel.stop(Duration::from_secs(5)));
 }
 
@@ -1235,6 +1301,23 @@ fn bad_requests_are_refused_and_do_no_harm() {
             422,
         ),
         ("GET", quotas, "", 409),
+        ("PUT", "/v1/datasets/slow/snapshots", "{}", 405),
+        ("POST", "/v1/datasets/slow/snapshots", "{}", 400),
+        (
+            "POST",
+            "/v1/datasets/slow/snapshots",
+            "{\"name\":\"\"}",
+            422,
+        ),
+        ("GET", "/v1/datasets/slow/snapshots?x=1", "", 400),
+        ("GET", "/v1/datasets/slow/snapshots/1", "", 405),
+        ("DELETE", "/v1/datasets/slow/snapshots/01", "{}", 400),
+        (
+            "DELETE",
+            "/v1/datasets/slow/snapshots/1",
+            "{\"confirm\":\"slow@x\"}",
+            404,
+        ),
     ] {
         let (got, e) = channel.call(method, path, body);
         assert_eq!(got, status, "{method} {path} {body}: {e}");
@@ -1368,6 +1451,12 @@ fn the_view_shows_everything_and_changes_nothing() {
         ("POST", "/v1/datasets/main/quota-check", ""),
         ("POST", "/v1/datasets/main/quota-repair", ""),
         ("DELETE", "/v1/overview", ""),
+        ("POST", "/v1/datasets/main/snapshots", "{\"name\":\"x\"}"),
+        (
+            "DELETE",
+            "/v1/datasets/main/snapshots/1",
+            "{\"confirm\":\"main@x\"}",
+        ),
         ("PUT", "/v1/alerts/neronet", "{\"enabled\":false}"),
         ("HEAD", "/v1/status", ""),
     ] {
@@ -1378,6 +1467,18 @@ fn the_view_shows_everything_and_changes_nothing() {
         );
         assert_eq!(raw(&view, &request).0, 403, "{method} {path}");
     }
+    // Plain files have no snapshots, and it says what to do instead.
+    for (method, body) in [("GET", ""), ("POST", "{\"name\":\"x\"}")] {
+        let path = "/v1/datasets/main/snapshots";
+        let (status, e) = call(&server.socket, method, path, body);
+        assert_eq!(
+            (status, &e["error"]["code"]),
+            (409, &json!("needs_object_mode"))
+        );
+        let step = e["error"]["next_step"].as_str().unwrap();
+        assert!(step.contains("make backups"), "{step}");
+    }
+    assert_eq!(call(&view, "GET", "/v1/datasets/main/snapshots", "").0, 409);
     // Where the alerts go is not for the page.
     assert_eq!(call(&view, "GET", "/v1/alerts/neronet", "").0, 404);
     assert!(server.audit("admin_started").is_empty());
@@ -1390,4 +1491,178 @@ fn the_view_shows_everything_and_changes_nothing() {
     drop(taken);
     assert_eq!(server.stop(), 0);
     assert!(!view.exists());
+}
+
+fn config_with_spaces(root: &Path, socket: &Path) -> String {
+    let r = root.display();
+    config_text(root)
+        + &format!(
+            "[[zone]]\nname = \"bridge\"\ntrusted = true\ncidrs = [\"127.0.0.1/32\"]\n\
+             [[dataset]]\nname = \"people\"\njournal_dir = \"{r}/pj\"\nmetadata_dir = \"{r}/pm\"\ndata_dir = \"{r}/pd\"\n\
+             [spaces]\ndataset = \"people\"\nzones = [\"bridge\"]\nmax_spaces = 3\nmax_space_gib = 100\nmax_total_gib = 150\n\
+             socket = \"{}\"\n",
+            socket.display()
+        )
+}
+
+#[test]
+fn spaces_from_the_command_line_survive_a_kill() {
+    let dir = private_dir();
+    let door_dir = private_dir();
+    let text = config_with_spaces(dir.path(), &door_dir.path().join("spaces.sock"));
+    let mut server = Server::start_text(dir.path(), "unlimited", &text);
+
+    assert!(server.run("space list", 0).contains("no spaces yet"));
+    let made = server.run("space create anna --size 100GiB", 0);
+    assert!(
+        made.contains("anna is ready") && made.contains("100.0 GiB"),
+        "{made}"
+    );
+    assert!(made.contains("/space-1900000000"), "{made}");
+    assert!(
+        server
+            .run("space create anna --size 100GiB", 0)
+            .contains("there already")
+    );
+    assert!(
+        server
+            .run("space create root --size 1GiB", 1)
+            .contains("another name")
+    );
+    assert!(
+        server
+            .run("space create bruno --size 51GiB", 1)
+            .contains("150 GiB")
+    );
+    assert!(
+        server
+            .run("space limit anna --size 40GiB", 0)
+            .contains("40.0 GiB")
+    );
+    server.run("space create bruno --size 51GiB", 0);
+
+    // Two lines for each request, also for one that was refused, and one with the number.
+    for (needle, lines) in [
+        ("action=\"space_create\"", 10),
+        ("action=\"space_limit\"", 2),
+        ("event=\"space_made\"", 2),
+    ] {
+        let found = server.audit(needle);
+        assert_eq!(found.len(), lines, "{needle}: {found:?}");
+    }
+
+    // The limits of the spaces are not to be taken away by the side.
+    let off = server.run("quota off people", 1);
+    assert!(off.contains("holds spaces"), "{off}");
+    let none = server.run("quota set people --user 1900000000 --space none", 1);
+    assert!(none.contains("holds spaces"), "{none}");
+    assert!(server.run("quota list people", 0).contains("40.0 GiB"));
+
+    // Killed right after the answer.
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    let server = Server::start_text(dir.path(), "unlimited", &text);
+    let list = server.json("space list", 0);
+    assert_eq!(list["spaces"][0]["name"], "anna");
+    assert_eq!(list["spaces"][0]["space_limit"], (40_u64 << 30).to_string());
+    assert_eq!(list["spaces"][1]["id"], 1_900_000_001);
+
+    assert!(server.run("space close anna", 0).contains("is closed"));
+    assert!(server.run("space list", 0).contains("closed"));
+    assert!(
+        server
+            .run("space create anna --size 1GiB", 1)
+            .contains("closed space")
+    );
+    server.run("space create anna --size 1GiB --beside-closed", 0);
+    server.run("space close anna", 0);
+    assert!(server.run("space open anna", 1).contains("--id"));
+    server.run("space open anna --id 1900000000", 0);
+    assert_eq!(server.stop(), 0);
+}
+
+#[test]
+fn the_socket_for_spaces_does_nothing_else() {
+    let dir = private_dir();
+    let door_dir = private_dir();
+    let door = door_dir.path().join("spaces.sock");
+    let server = Server::start_text(
+        dir.path(),
+        "unlimited",
+        &config_with_spaces(dir.path(), &door),
+    );
+    let mode = std::fs::metadata(&door).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o660);
+
+    let wanted = "{\"name\":\"anna\",\"space_limit\":\"1073741824\"}";
+    let (status, made) = call(&door, "POST", "/v1/spaces", wanted);
+    assert_eq!((status, &made["changed"]), (200, &json!(true)), "{made}");
+    let id = made["space"]["id"].as_u64().unwrap();
+    assert_eq!(
+        call(&door, "POST", "/v1/spaces", wanted).1["changed"],
+        false
+    );
+    assert_eq!(
+        call(&door, "GET", "/v1/spaces", "").1["spaces"][0]["name"],
+        "anna"
+    );
+
+    // Everything outside, whatever the method.
+    for (method, path) in [
+        ("GET", "/v1/status"),
+        ("GET", "/v1/overview"),
+        ("GET", "/v1/datasets/people/quotas"),
+        ("PATCH", "/v1/datasets/people/quotas/user-1900000000"),
+        ("PUT", "/v1/datasets/people/quota-accounting"),
+        ("POST", "/v1/datasets/people/snapshots"),
+        ("PUT", "/v1/alerts/neronet"),
+        ("GET", "/v1/spacesx"),
+        ("GET", "//v1/spaces"),
+        ("GET", "/"),
+    ] {
+        assert_eq!(call(&door, method, path, "{}").0, 403, "{method} {path}");
+    }
+    // Nothing deletes, and no name is a path.
+    assert_eq!(call(&door, "DELETE", "/v1/spaces/anna", "{}").0, 405);
+    assert_eq!(call(&door, "DELETE", "/v1/spaces", "{}").0, 405);
+    assert_eq!(call(&door, "GET", "/v1/spaces/anna/files", "").0, 404);
+    for bad in ["../main", "a/b", "", "root"] {
+        let body = json!({"name": bad, "space_limit": "1073741824"}).to_string();
+        assert_eq!(call(&door, "POST", "/v1/spaces", &body).0, 422, "{bad}");
+    }
+
+    // A change must name the number, and it must be that of the name.
+    let close = "/v1/spaces/anna/close";
+    assert_eq!(call(&door, "POST", close, "{}").0, 400);
+    assert_eq!(call(&door, "POST", close, "{\"id\":7}").0, 404);
+    let limit = "{\"space_limit\":\"2147483648\"}";
+    assert_eq!(call(&door, "PATCH", "/v1/spaces/anna", limit).0, 400);
+    let right = json!({ "id": id }).to_string();
+    assert_eq!(call(&door, "POST", close, &right).0, 200);
+
+    // What only the file server may do.
+    let open = call(&door, "POST", "/v1/spaces/anna/open", &right);
+    assert_eq!(
+        (open.0, &open.1["error"]["code"]),
+        (403, &json!("file_server_only"))
+    );
+    let beside = "{\"name\":\"anna\",\"space_limit\":\"1073741824\",\"beside_closed\":true}";
+    assert_eq!(call(&door, "POST", "/v1/spaces", beside).0, 403);
+    let taken = call(&door, "POST", "/v1/spaces", wanted);
+    assert_eq!(
+        (taken.0, &taken.1["error"]["code"]),
+        (409, &json!("name_closed"))
+    );
+    server.run("space open anna", 0);
+    assert_eq!(server.stop(), 0);
+    assert!(!door.exists());
+}
+
+#[test]
+fn a_server_without_spaces_says_how_to_have_them() {
+    let dir = private_dir();
+    let server = Server::start(dir.path());
+    let text = server.run("space list", 1);
+    assert!(text.contains("[spaces]"), "{text}");
+    assert_eq!(server.stop(), 0);
 }

@@ -56,7 +56,7 @@ pub struct SnapshotSchedule {
 }
 
 /// How far the date of a snapshot may be ahead of the clock before nothing is removed any more.
-const CLOCK_SLACK: i64 = HOUR;
+pub const CLOCK_SLACK: i64 = HOUR;
 
 /// Whether [`Vfs::run_snapshot_schedule`] may remove old snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

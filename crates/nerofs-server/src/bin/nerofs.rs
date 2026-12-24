@@ -15,11 +15,13 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes as Body;
 use hyper::{Method, Request, header};
 use hyper_util::rt::TokioIo;
+use jiff::tz::TimeZone;
 use nerofs_api::{
     Alert, ApiError, Bytes, DEFAULT_SOCKET, DatasetState, DatasetStatus, ErrorReply, Job,
     JobAction, JobState, LimitsPatch, NeroNetAlerts, NeroNetSetting, Quota, QuotaAccounting,
-    QuotaChange, QuotaPage, Scrub, ScrubActivity, ScrubCheck, ScrubResult, ScrubStart, Status,
-    Subject, Usage,
+    QuotaChange, QuotaPage, Scrub, ScrubActivity, ScrubCheck, ScrubResult, ScrubStart, Snapshot,
+    SnapshotCreate, SnapshotDelete, SnapshotList, SnapshotOrigin, SnapshotPlan, SpaceChange,
+    SpaceCreate, SpaceLimit, SpaceList, SpaceWhich, Status, Subject, Usage,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -33,6 +35,9 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_UNREACHABLE: u8 = 3;
 /// The command worked and found something wrong.
 const EXIT_PROBLEM: u8 = 4;
+
+/// A dataset can have so many more snapshots when the first warning comes.
+const FEW_SNAPSHOTS_LEFT: usize = 16;
 
 /// Longest wait for one answer; the server closes a connection after 60 seconds.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(70);
@@ -54,9 +59,16 @@ Usage: nerofs status [DATASET]
        nerofs quota on | off | check | repair DATASET
        nerofs quota set DATASET (--total | --user UID | --group GID)
                         [--space SIZE|none] [--files NUMBER|none]
+       nerofs snapshot list DATASET
+       nerofs snapshot create DATASET NAME
+       nerofs snapshot delete DATASET NAME [--confirm NAME]
        nerofs scrub status [DATASET]
        nerofs scrub start DATASET [--s3-full]
        nerofs scrub stop DATASET
+       nerofs space list
+       nerofs space create NAME --size SIZE [--beside-closed]
+       nerofs space limit NAME --size SIZE [--id NUMBER]
+       nerofs space close | open NAME [--id NUMBER]
        nerofs alerts neronet [on [--node-socket PATH] | off]
        nerofs --version | --help
 
@@ -71,10 +83,19 @@ Commands:
   quota repair  Count again and correct the numbers. Writing waits, as for `on`
   quota set     Limit space, or the number of files, folders and links. What you leave
                 out stays as it is; `none` removes a limit
+  snapshot list    Every snapshot, who took it and when, and what the schedule does next
+  snapshot create  Keep the dataset as it is now. It is on the same disks, so it is no backup,
+                and no command can open it or bring files back from it yet
+  snapshot delete  Delete one for good, also one of the schedule. Asks for its name first
   scrub status  When the stored data was last checked, and whether damage was found
   scrub start   Check everything now, in the background and at the configured pace, or go
                 on with a check that was stopped
   scrub stop    Stop checking for a day, or until `scrub start`
+  space list    The file spaces of single persons, open and closed, and what they use
+  space create  Make a space with a limit, for the zones in [spaces] of the configuration
+  space limit   Change the limit. A space that holds more keeps its files and cannot grow
+  space close   End the access. The files stay, and nobody else gets the name by accident
+  space open    Let a closed space be used again
   alerts neronet
                 Whether what needs you also goes to the NeroNet node on this machine, which
                 can bring it to your phone. No names of files, folders or datasets go there
@@ -82,8 +103,12 @@ Commands:
 Options:
   --total | --user UID | --group GID   The whole dataset, or a user or group by number
   --space SIZE     A number and a unit: 500GB (1000s) or 500GiB (1024s)
+  --size SIZE      The limit of a space, written the same way
+  --id NUMBER      Which space, when several closed ones have one name
+  --beside-closed  Give the name of a closed space to a new one; both keep their own files
   --s3-full        Also read the whole copy in the S3 store, which may charge for it
   --yes            Do not ask before `quota on`, `quota repair` and `--s3-full`
+  --confirm NAME   The name of the snapshot once more, to delete it without a question
   --node-socket PATH   Where that node takes alerts (default /run/neronet/storage.sock)
   --output json    Print the server's answer as JSON
   --socket PATH    The admin socket (default /run/nerofs/admin.sock)
@@ -92,12 +117,7 @@ Exit status: 0 done, 1 refused or failed, 2 wrong usage, 3 no server answers or 
 not let you in, 4 the command worked and found a problem.";
 
 /// Commands that people will look for and that cannot work yet, with the reason.
-const NOT_YET: [(&str, &str); 3] = [
-    (
-        "snapshot",
-        "Snapshots have no command yet. A dataset in object mode can take them by schedule, but nothing can \
-         list, open or delete them so far. To be able to go back, make backups: nerofs-backup --help",
-    ),
+const NOT_YET: [(&str, &str); 2] = [
     (
         "erase",
         "Secure erase has no command yet. It needs an encrypted dataset in object mode.",
@@ -116,10 +136,19 @@ enum Action {
     QuotaShow(String, Subject),
     QuotaSet(String, Subject, LimitsPatch),
     QuotaJob(String, JobAction),
+    SnapshotList(String),
+    SnapshotCreate(String, String),
+    /// Dataset, name, and the name once more.
+    SnapshotDelete(String, String, Option<String>),
     ScrubStatus(Option<String>),
     ScrubStart(String, ScrubStart),
     ScrubStop(String),
     NeroNet(Option<NeroNetSetting>),
+    SpaceList,
+    SpaceCreate(SpaceCreate),
+    SpaceLimit(String, SpaceLimit),
+    /// Whether to open it, its name and its number.
+    SpaceAccess(bool, String, SpaceWhich),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,13 +176,29 @@ struct Options {
     patch: LimitsPatch,
     socket: Option<PathBuf>,
     node_socket: Option<String>,
+    confirm: Option<String>,
     json: bool,
     yes: bool,
     s3_full: bool,
+    size: Option<Bytes>,
+    space: Option<u32>,
+    beside_closed: bool,
 }
 
 fn parse(args: &[String]) -> Parsed {
     // First: these take no options yet, and "unknown option" would hide the reason.
+    if let [first, second, ..] = args
+        && first == "snapshot"
+        && matches!(
+            second.as_str(),
+            "restore" | "rollback" | "open" | "mount" | "show" | "copy"
+        )
+    {
+        return Parsed::NotYet(
+            "No command can open a snapshot or bring files back from it yet. To get files back, use a backup: \
+             nerofs-backup --help",
+        );
+    }
     if let Some(first) = args.first()
         && let Some((_, why)) = NOT_YET.iter().find(|(name, _)| name == first)
     {
@@ -203,12 +248,16 @@ fn option<'a>(
     rest: &mut impl Iterator<Item = &'a str>,
     options: &mut Options,
 ) -> Result<(), String> {
-    if matches!(name, "--total" | "--yes" | "--s3-full") {
+    if matches!(name, "--total" | "--yes" | "--s3-full" | "--beside-closed") {
         if inline.is_some() {
             return Err(format!("{name} takes no value"));
         }
         if name == "--s3-full" {
             options.s3_full = true;
+            return Ok(());
+        }
+        if name == "--beside-closed" {
+            options.beside_closed = true;
             return Ok(());
         }
         if name == "--yes" {
@@ -219,7 +268,16 @@ fn option<'a>(
     }
     if !matches!(
         name,
-        "--user" | "--group" | "--space" | "--files" | "--output" | "--socket" | "--node-socket"
+        "--user"
+            | "--group"
+            | "--space"
+            | "--files"
+            | "--output"
+            | "--socket"
+            | "--node-socket"
+            | "--confirm"
+            | "--size"
+            | "--id"
     ) {
         return Err(format!("unknown option: {}", clean(name)));
     }
@@ -234,7 +292,7 @@ fn option<'a>(
             let limit = if value == "none" {
                 None
             } else {
-                Some(size(value)?)
+                Some(size(name, value)?)
             };
             if options.patch.space_limit.replace(limit).is_some() {
                 return twice();
@@ -254,6 +312,21 @@ fn option<'a>(
             }
             Ok(())
         }
+        "--size" => {
+            if options.size.replace(size(name, value)?).is_some() {
+                return twice();
+            }
+            Ok(())
+        }
+        "--id" => {
+            let id = value
+                .parse()
+                .map_err(|_| "--id needs a number; `nerofs space list` shows it".to_owned())?;
+            if options.space.replace(id).is_some() {
+                return twice();
+            }
+            Ok(())
+        }
         "--output" => match value {
             "json" => {
                 options.json = true;
@@ -265,6 +338,12 @@ fn option<'a>(
             }
             _ => Err("--output is `text` or `json`".to_owned()),
         },
+        "--confirm" => {
+            if options.confirm.replace(value.to_owned()).is_some() {
+                return twice();
+            }
+            Ok(())
+        }
         "--node-socket" => {
             if options.node_socket.replace(value.to_owned()).is_some() {
                 return twice();
@@ -294,13 +373,18 @@ fn id(option: &str, value: &str) -> Result<u32, String> {
 }
 
 /// A size with a unit. A bare `G` is refused, because it means two different sizes.
-fn size(text: &str) -> Result<Bytes, String> {
+fn size(option: &str, text: &str) -> Result<Bytes, String> {
     let end = text
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(text.len());
     let (digits, unit) = text.split_at(end);
     let number: u128 = digits.parse().map_err(|_| {
-        "--space needs a whole number and a unit, for example 500GB, or `none`".to_owned()
+        let none = if option == "--space" {
+            ", or `none`"
+        } else {
+            ""
+        };
+        format!("{option} needs a whole number and a unit, for example 500GB{none}")
     })?;
     let upper = unit.to_ascii_uppercase();
     let factor: u128 = match upper.as_str() {
@@ -335,7 +419,7 @@ fn size(text: &str) -> Result<Bytes, String> {
     number
         .checked_mul(factor)
         .map(Bytes)
-        .ok_or_else(|| "--space is too large".to_owned())
+        .ok_or_else(|| format!("{option} is too large"))
 }
 
 fn command(words: &[&str], options: &Options) -> Result<Action, String> {
@@ -345,6 +429,11 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         options
             .subject
             .ok_or_else(|| "say whose: --total, --user UID or --group GID".to_owned())
+    };
+    let limit = || {
+        options
+            .size
+            .ok_or_else(|| "how large? For example --size 100GB".to_owned())
     };
     let action = match words {
         [] => return Err("no command given".to_owned()),
@@ -378,6 +467,25 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
                 clean(verb)
             ));
         }
+        ["snapshot", "list", dataset] => Action::SnapshotList(name(dataset)?),
+        ["snapshot", "create", dataset, new] => {
+            Action::SnapshotCreate(name(dataset)?, (*new).to_owned())
+        }
+        ["snapshot", "delete", dataset, old] => {
+            Action::SnapshotDelete(name(dataset)?, (*old).to_owned(), options.confirm.clone())
+        }
+        ["snapshot", "create" | "delete", _] => {
+            return Err("which snapshot? Give its name after that of the dataset".to_owned());
+        }
+        ["snapshot", verb @ ("list" | "create" | "delete")] => {
+            return Err(format!(
+                "snapshot {verb} needs the name of a dataset; `nerofs status` lists them"
+            ));
+        }
+        ["snapshot"] => return Err("snapshot needs list, create or delete".to_owned()),
+        ["snapshot", verb, ..] if !matches!(*verb, "list" | "create" | "delete") => {
+            return Err(format!("unknown command: snapshot {}", clean(verb)));
+        }
         ["scrub", "status"] => Action::ScrubStatus(None),
         ["scrub", "status", dataset] => Action::ScrubStatus(Some(name(dataset)?)),
         ["scrub", "start", dataset] => {
@@ -395,6 +503,38 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         ["scrub"] => return Err("scrub needs status, start or stop".to_owned()),
         ["scrub", verb] | ["scrub", verb, _] if !matches!(*verb, "status" | "start" | "stop") => {
             return Err(format!("unknown command: scrub {}", clean(verb)));
+        }
+        ["space", "list"] => Action::SpaceList,
+        ["space", "create", new] => Action::SpaceCreate(SpaceCreate {
+            name: space_name(new)?,
+            space_limit: limit()?,
+            beside_closed: options.beside_closed,
+        }),
+        ["space", "limit", which] => Action::SpaceLimit(
+            space_name(which)?,
+            SpaceLimit {
+                id: options.space,
+                space_limit: limit()?,
+            },
+        ),
+        ["space", verb @ ("open" | "close"), which] => Action::SpaceAccess(
+            *verb == "open",
+            space_name(which)?,
+            SpaceWhich { id: options.space },
+        ),
+        ["space", verb @ ("create" | "limit" | "open" | "close")] => {
+            return Err(format!("space {verb} needs the name of a space"));
+        }
+        ["space", "delete" | "remove", ..] => {
+            return Err(
+                "no command deletes a space; `space close` ends the access. docs/OPERATIONS.md, section 5.11, says how to \
+                 delete the files of a closed one"
+                    .to_owned(),
+            );
+        }
+        ["space"] => return Err("space needs list, create, limit, close or open".to_owned()),
+        ["space", verb, ..] if !matches!(*verb, "list" | "create" | "limit" | "open" | "close") => {
+            return Err(format!("unknown command: space {}", clean(verb)));
         }
         ["alerts", "neronet"] => Action::NeroNet(None),
         ["alerts", "neronet", verb @ ("on" | "off")] => Action::NeroNet(Some(NeroNetSetting {
@@ -416,7 +556,12 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         ["alerts", other] => {
             return Err(format!("unknown command: alerts {}", clean(other)));
         }
-        ["status" | "quota" | "scrub" | "alerts", ..] => return Err("too many words".to_owned()),
+        [
+            "status" | "quota" | "snapshot" | "scrub" | "alerts" | "space",
+            ..,
+        ] => {
+            return Err("too many words".to_owned());
+        }
         [other, ..] => return Err(format!("unknown command: {}", clean(other))),
     };
     // An option without effect is a misunderstanding, so it is an error.
@@ -425,6 +570,24 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         Action::QuotaJob(_, JobAction::QuotaOn | JobAction::QuotaRepair)
             | Action::ScrubStart(_, ScrubStart { s3_full: true })
     );
+    if options.yes && matches!(action, Action::SnapshotDelete(..)) {
+        return Err("--yes does not delete anything; use --confirm NAME".to_owned());
+    }
+    if options.size.is_some() && !matches!(action, Action::SpaceCreate(_) | Action::SpaceLimit(..))
+    {
+        return Err("--size belongs to `space create` and `space limit`".to_owned());
+    }
+    if options.space.is_some()
+        && !matches!(action, Action::SpaceLimit(..) | Action::SpaceAccess(..))
+    {
+        return Err("--id belongs to `space limit`, `space close` and `space open`".to_owned());
+    }
+    if options.beside_closed && !matches!(action, Action::SpaceCreate(_)) {
+        return Err("--beside-closed belongs to `space create`".to_owned());
+    }
+    if options.confirm.is_some() && !matches!(action, Action::SnapshotDelete(..)) {
+        return Err("--confirm belongs to `snapshot delete`".to_owned());
+    }
     if options.yes && !asks {
         return Err("--yes belongs to `quota on`, `quota repair` and `--s3-full`".to_owned());
     }
@@ -459,6 +622,14 @@ fn name(text: &str) -> Result<String, String> {
             clean(text)
         ))
     }
+}
+
+/// The same for a space. The server knows the rest of the rules.
+fn space_name(text: &str) -> Result<String, String> {
+    name(text).map_err(|_| {
+        "the name of a space has small letters without accents, digits and -, for example anna"
+            .to_owned()
+    })
 }
 
 /// How a command ends when it does not work.
@@ -695,7 +866,9 @@ fn unreachable(socket: &Path, e: &io::Error) -> Failure {
 fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() && c != '\n' {
+        // Also those that show nothing or turn the direction of the text around it.
+        let unseen = matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+        if (c.is_control() && c != '\n') || unseen {
             out.extend(c.escape_unicode());
         } else {
             out.push(c);
@@ -866,6 +1039,8 @@ const fn doing(action: JobAction) -> &'static str {
         JobAction::QuotaRepair => "correcting the quota numbers (writing waits meanwhile)",
         JobAction::QuotaCheck => "checking the quota numbers",
         JobAction::QuotaOff => "turning quotas off",
+        JobAction::SnapshotCreate => "taking a snapshot",
+        JobAction::SnapshotDelete => "deleting a snapshot",
         JobAction::Unknown => "something this command does not know",
     }
 }
@@ -931,6 +1106,82 @@ fn change_text(dataset: &str, change: &QuotaChange, patch: &LimitsPatch) -> Stri
     out
 }
 
+fn space_table(list: &SpaceList) -> String {
+    let mut out = String::new();
+    if list.spaces.is_empty() {
+        out.push_str(
+            "There are no spaces yet. To make one: sudo nerofs space create NAME --size SIZE\n",
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{:<20} {:>10} {:<6} {:>11} {:>11} {:>11} {:>11}",
+            "", "number", "", "space used", "limit", "files used", "limit"
+        );
+    }
+    for s in &list.spaces {
+        let _ = writeln!(
+            out,
+            "{:<20} {:>10} {:<6} {:>11} {:>11} {:>11} {:>11}",
+            clean(&s.name),
+            s.id,
+            if s.open { "open" } else { "closed" },
+            human(s.space_used),
+            human(s.space_limit),
+            s.files_used,
+            s.files_limit,
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{} of {} spaces, with limits of {} together; {} are allowed, and {} for one.",
+        list.spaces.len(),
+        list.max_spaces,
+        human(list.promised),
+        human(list.max_total),
+        human(list.max_space),
+    );
+    out
+}
+
+fn space_output(action: &Action, done: Reply<SpaceChange>) -> Output {
+    Output::new(done.all, space_text(action, &done.known), false)
+}
+
+fn space_text(action: &Action, change: &SpaceChange) -> String {
+    let space = &change.space;
+    let (name, id) = (clean(&space.name), space.id);
+    let limit = human(space.space_limit);
+    match action {
+        Action::SpaceCreate(_) => {
+            let head = if change.changed {
+                format!("Space {name} is ready, with a limit of {limit}.")
+            } else {
+                format!("Space {name} was there already, with this limit.")
+            };
+            let export = space.export.as_deref().unwrap_or_default();
+            format!(
+                "{head}\nIts number is {id}, and its NFS export is /{}. To end the access: sudo nerofs space close \
+                 {name}\n",
+                clean(export)
+            )
+        }
+        Action::SpaceLimit(..) => {
+            let more = if space.space_used > space.space_limit {
+                "More than that is in use already. Nothing is deleted; only growing is refused.\n"
+            } else {
+                ""
+            };
+            format!("The limit of space {name} ({id}) is {limit}.\n{more}")
+        }
+        Action::SpaceAccess(true, ..) => format!("Space {name} ({id}) is open.\n"),
+        _ => format!(
+            "Space {name} ({id}) is closed and keeps its files. To open it again: sudo nerofs space open {name} --id \
+             {id}\n"
+        ),
+    }
+}
+
 fn job_text(dataset: &str, job: &Job) -> String {
     let result = job.result.clone().unwrap_or_default();
     match job.action {
@@ -944,7 +1195,10 @@ fn job_text(dataset: &str, job: &Job) -> String {
         }
         JobAction::QuotaOff => format!("Quotas are already off for dataset {dataset}.\n"),
         JobAction::QuotaRepair => format!("Counted again. The numbers of {dataset} are correct.\n"),
-        JobAction::Unknown => "Done.\n".to_owned(),
+        // These have their own text.
+        JobAction::SnapshotCreate | JobAction::SnapshotDelete | JobAction::Unknown => {
+            "Done.\n".to_owned()
+        }
         JobAction::QuotaCheck if result.differences_total == 0 => {
             format!("The numbers of dataset {dataset} are correct.\n")
         }
@@ -971,6 +1225,125 @@ fn job_text(dataset: &str, job: &Job) -> String {
             let _ = writeln!(out, "To correct them: sudo nerofs quota repair {dataset}");
             out
         }
+    }
+}
+
+/// `2026-12-24 15:04`, in `zone`.
+fn local(secs: i64, zone: &TimeZone) -> String {
+    jiff::Timestamp::from_second(secs).map_or_else(
+        |_| "at an unknown time".to_owned(),
+        |t| {
+            t.to_zoned_datetime(zone.clone())
+                .strftime("%Y-%m-%d %H:%M")
+                .to_string()
+        },
+    )
+}
+
+/// Unused data is not collected.
+const NOTHING_COMES_BACK: &str = "Deleting snapshots or files frees no room for files now, because gc_interval_secs = 0. After restoring a \
+    backup that is right until you have checked your files.\n";
+
+const fn by(origin: SnapshotOrigin) -> &'static str {
+    match origin {
+        SnapshotOrigin::Manual => "by hand",
+        SnapshotOrigin::Schedule => "by schedule",
+        SnapshotOrigin::Alarm => "by an alarm",
+        SnapshotOrigin::Backup => "by a backup",
+        SnapshotOrigin::BeforeRestore => "before a restore",
+        SnapshotOrigin::Unknown => "otherwise",
+    }
+}
+
+fn snapshots_text(dataset: &str, list: &SnapshotList, zone: &TimeZone) -> String {
+    let mut out = format!(
+        "Dataset {dataset} has {} of at most {} snapshots.\n",
+        list.snapshots.len(),
+        list.most
+    );
+    if !list.collects {
+        out.push_str(NOTHING_COMES_BACK);
+    }
+    match &list.schedule {
+        None => out.push_str("None is taken by schedule.\n"),
+        Some(plan) => plan_text(&mut out, plan, zone),
+    }
+    // With a full list the problem says it already.
+    let told = list.schedule.as_ref().is_some_and(|s| s.problem.is_some());
+    if !told || u64::try_from(list.snapshots.len()).is_ok_and(|n| n < list.most) {
+        out.push_str(&nearly_full(dataset, list));
+    }
+    if list.snapshots.is_empty() {
+        return out;
+    }
+    let width = list
+        .snapshots
+        .iter()
+        .map(|s| s.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    // Writing to a String cannot fail.
+    out.push_str(
+        "\nTimes are those of this machine; the ones in names that begin with auto- are UTC.\n",
+    );
+    let _ = writeln!(out, "{:<18}{:<18}Name", "Taken", "How");
+    for s in &list.snapshots {
+        let note = match s.held_until {
+            Some(until) => format!("  has a hold until {}", local(until, zone)),
+            None if s.goes => "  is not needed any more and goes by itself".to_owned(),
+            None => String::new(),
+        };
+        let line = format!(
+            "{:<18}{:<18}{:<width$}{note}",
+            local(s.taken_at, zone),
+            by(s.taken_by),
+            s.name
+        );
+        let _ = writeln!(out, "{}", line.trim_end());
+    }
+    out
+}
+
+fn plan_text(out: &mut String, plan: &SnapshotPlan, zone: &TimeZone) {
+    let kept: Vec<String> = [
+        (plan.hourly, "hours"),
+        (plan.daily, "days"),
+        (plan.weekly, "weeks"),
+        (plan.monthly, "months"),
+    ]
+    .iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    // Writing to a String cannot fail.
+    let _ = writeln!(
+        out,
+        "By schedule: the last snapshot of each of {}.",
+        kept.join(", ")
+    );
+    if !plan.expires {
+        out.push_str("Old ones stay, because of expire = false or gc_interval_secs = 0.\n");
+    }
+    if let Some(next) = plan.next_not_before {
+        let _ = writeln!(
+            out,
+            "The next one: not before {}, and only if something has changed.",
+            local(next, zone)
+        );
+    }
+    let _ = match plan.last_success {
+        Some(at) => writeln!(out, "The schedule was last in order {}.", local(at, zone)),
+        None => writeln!(
+            out,
+            "The schedule has not done all its work since the server started."
+        ),
+    };
+    if let Some(p) = &plan.problem {
+        let _ = writeln!(
+            out,
+            "Problem: {}.\n  What to do: {}",
+            p.message, p.next_step
+        );
     }
 }
 
@@ -1177,6 +1550,39 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
                 .as_ref()
                 .is_some_and(|p| state.known.enabled || p.code == UNREAD);
             Ok(Output::new(state.all, text, problem))
+        }
+        Action::SpaceList => {
+            let list: Reply<SpaceList> = client.get("/v1/spaces").await?;
+            Ok(Output::new(list.all, space_table(&list.known), false))
+        }
+        action @ Action::SpaceCreate(wanted) => {
+            let done = client
+                .call(Method::POST, "/v1/spaces", Some(wanted))
+                .await?;
+            Ok(space_output(action, done))
+        }
+        action @ Action::SpaceLimit(name, wanted) => {
+            let path = format!("/v1/spaces/{name}");
+            let done = client.call(Method::PATCH, &path, Some(wanted)).await?;
+            Ok(space_output(action, done))
+        }
+        action @ Action::SpaceAccess(open, name, which) => {
+            let verb = if *open { "open" } else { "close" };
+            let path = format!("/v1/spaces/{name}/{verb}");
+            let done = client.call(Method::POST, &path, Some(which)).await?;
+            Ok(space_output(action, done))
+        }
+        Action::SnapshotList(dataset) => {
+            let list = snapshots(&client, dataset).await?;
+            let text = snapshots_text(dataset, &list.known, &TimeZone::system());
+            let problem = list.known.schedule.is_some_and(|s| s.problem.is_some());
+            Ok(Output::new(list.all, text, problem))
+        }
+        Action::SnapshotCreate(dataset, name) => {
+            create_snapshot(&client, dataset, name, invocation).await
+        }
+        Action::SnapshotDelete(dataset, name, confirm) => {
+            delete_snapshot(&client, dataset, name, confirm.as_deref(), invocation).await
         }
         Action::QuotaJob(dataset, action) => quota_job(&client, dataset, *action, invocation).await,
         Action::ScrubStatus(only) => scrub_status(&client, only.as_deref()).await,
@@ -1420,7 +1826,7 @@ async fn quota_job(
     let base = format!("/v1/datasets/{dataset}");
     let on = matches!(action, JobAction::QuotaOn);
     let job: Reply<Job> = match action {
-        JobAction::Unknown => {
+        JobAction::SnapshotCreate | JobAction::SnapshotDelete | JobAction::Unknown => {
             return Err(Failure::new(
                 EXIT_FAILURE,
                 "internal",
@@ -1442,15 +1848,176 @@ async fn quota_job(
             client.call(Method::POST, &path, None::<&()>).await?
         }
     };
-    let Reply { known: job, all } = client.wait(dataset, job, invocation.json).await?;
-    if let Some(error) = job.error.clone() {
-        return Err(Failure {
-            exit: EXIT_FAILURE,
-            error,
-        });
-    }
+    let Reply { known: job, all } = finished(client, dataset, job, invocation).await?;
     let wrong = job.result.as_ref().is_some_and(|r| r.differences_total > 0);
     Ok(Output::new(all, job_text(dataset, &job), wrong))
+}
+
+/// Waits for a job. One that failed is an error.
+async fn finished(
+    client: &Client,
+    dataset: &str,
+    job: Reply<Job>,
+    invocation: &Invocation,
+) -> Result<Reply<Job>, Failure> {
+    let mut job = client.wait(dataset, job, invocation.json).await?;
+    match job.known.error.take() {
+        None => Ok(job),
+        Some(error) => Err(Failure {
+            exit: EXIT_FAILURE,
+            error,
+        }),
+    }
+}
+
+async fn snapshots(client: &Client, dataset: &str) -> Result<Reply<SnapshotList>, Failure> {
+    client
+        .get(&format!("/v1/datasets/{dataset}/snapshots"))
+        .await
+}
+
+async fn create_snapshot(
+    client: &Client,
+    dataset: &str,
+    name: &str,
+    invocation: &Invocation,
+) -> Result<Output, Failure> {
+    let path = format!("/v1/datasets/{dataset}/snapshots");
+    let body = SnapshotCreate {
+        name: name.to_owned(),
+    };
+    let job = client.call(Method::POST, &path, Some(&body)).await?;
+    let job = finished(client, dataset, job, invocation).await?;
+    let mut text = format!(
+        "Snapshot {name} of dataset {dataset} is taken. It stays until you delete it:\n  \
+         sudo nerofs snapshot delete {dataset} {name}\n\
+         Until then the files that you delete or change keep taking up space. It is on the same disks, so it is no \
+         backup, and no command can open it or bring files back from it yet.\n"
+    );
+    // The snapshot is there, so a list that does not come is no failure.
+    if !invocation.json
+        && let Ok(list) = snapshots(client, dataset).await
+    {
+        text.push_str(&nearly_full(dataset, &list.known));
+    }
+    Ok(Output::new(job.all, text, false))
+}
+
+/// A warning, or nothing.
+fn nearly_full(dataset: &str, list: &SnapshotList) -> String {
+    let (n, most) = (
+        list.snapshots.len(),
+        usize::try_from(list.most).unwrap_or(usize::MAX),
+    );
+    if n.saturating_add(FEW_SNAPSHOTS_LEFT) < most {
+        return String::new();
+    }
+    format!(
+        "Warning: dataset {dataset} has {n} snapshots and can have {most}. With no place left none can be taken, also \
+         not by schedule.\n  What to do: delete those that nobody needs.\n"
+    )
+}
+
+async fn delete_snapshot(
+    client: &Client,
+    dataset: &str,
+    name: &str,
+    confirm: Option<&str>,
+    invocation: &Invocation,
+) -> Result<Output, Failure> {
+    let list = snapshots(client, dataset).await?.known;
+    let Some(found) = list.snapshots.iter().find(|s| s.name == name) else {
+        return Err(Failure::new(
+            EXIT_FAILURE,
+            "no_such_snapshot",
+            format!("dataset {dataset} has no snapshot with that name"),
+            format!("Look for the exact name: sudo nerofs snapshot list {dataset}"),
+        ));
+    };
+    let zone = TimeZone::system();
+    // The server would refuse it, but only after the question.
+    if let Some(until) = found.held_until {
+        return Err(Failure::new(
+            EXIT_FAILURE,
+            "held",
+            format!(
+                "this snapshot has a hold and cannot be deleted before {}",
+                local(until, &zone)
+            ),
+            "This command cannot end a hold.",
+        ));
+    }
+    let typed = match confirm {
+        Some(typed) => typed.to_owned(),
+        None => {
+            let mut scheduled = list.snapshots.iter().rev();
+            let newest = scheduled.find(|s| s.taken_by == SnapshotOrigin::Schedule);
+            let again = list.schedule.is_some() && newest.is_some_and(|s| s.id == found.id);
+            ask_for_name(dataset, found, again, list.collects, &zone)?
+        }
+    };
+    if typed != name {
+        return Err(Failure::new(
+            EXIT_FAILURE,
+            "not_confirmed",
+            "that is not the name of the snapshot; nothing was deleted",
+            "Run the command again if you want to delete it.",
+        ));
+    }
+    let path = format!("/v1/datasets/{dataset}/snapshots/{}", found.id);
+    let body = SnapshotDelete {
+        confirm: format!("{dataset}@{typed}"),
+    };
+    let job = client.call(Method::DELETE, &path, Some(&body)).await?;
+    let job = finished(client, dataset, job, invocation).await?;
+    let mut text = format!("Snapshot {name} of dataset {dataset} is deleted.\n");
+    text.push_str(if list.collects {
+        "The room that only it held comes back by itself: for files usually in an hour or two. Wait for that before \
+         you delete more. On the disk of metadata_dir NeroFS uses it again within minutes, but df shows it only after a restart of the \
+         server.\n"
+    } else {
+        NOTHING_COMES_BACK
+    });
+    Ok(Output::new(job.all, text, false))
+}
+
+/// Says what is lost and has the name typed. `again`: the schedule may take another one at once. `Err` if
+/// nobody can be asked.
+fn ask_for_name(
+    dataset: &str,
+    s: &Snapshot,
+    again: bool,
+    collects: bool,
+    zone: &TimeZone,
+) -> Result<String, Failure> {
+    if !io::stdin().is_terminal() {
+        return Err(Failure::new(
+            EXIT_USAGE,
+            "not_confirmed",
+            "a deleted snapshot cannot be brought back",
+            "If you are sure, give its name once more: --confirm NAME",
+        ));
+    }
+    let mut text = format!(
+        "Snapshot {} of dataset {dataset}, taken {} {}.\n\
+         The files of today stay as they are. What was deleted or changed since, and is in no other snapshot, is lost \
+         for good.\n",
+        s.name,
+        local(s.taken_at, zone),
+        by(s.taken_by)
+    );
+    if again {
+        text.push_str("It is the newest one of the schedule, which will soon take another.\n");
+    }
+    if !collects {
+        text.push_str(NOTHING_COMES_BACK);
+    }
+    eprint!("{}Type its name to delete it: ", clean(&text));
+    let _ = io::stderr().flush();
+    let mut answer = String::new();
+    // An error leaves the answer empty, which is no name.
+    let _ = io::stdin().read_line(&mut answer);
+    Ok(answer.trim().to_owned())
 }
 
 /// Prints to standard output. A reader that has seen enough is fine; an answer that is lost is not.
@@ -1534,8 +2101,9 @@ fn main() -> ExitCode {
 mod tests {
     use super::{
         Action, Bytes, DatasetState, JobAction, LimitsPatch, NeroNetSetting, Parsed, Scrub,
-        ScrubActivity, ScrubStart, Status, Subject, clean, human, json, needs_somebody, parse,
-        scrub_text, size, status_text,
+        ScrubActivity, ScrubStart, SnapshotList, SpaceCreate, SpaceWhich, Status, Subject,
+        TimeZone, clean, human, json, local, needs_somebody, parse, scrub_text, size,
+        snapshots_text, status_text,
     };
 
     fn args(line: &str) -> Parsed {
@@ -1578,6 +2146,18 @@ mod tests {
         assert_eq!(
             action("quota check main"),
             Action::QuotaJob("main".into(), JobAction::QuotaCheck)
+        );
+        assert_eq!(
+            action("snapshot list main"),
+            Action::SnapshotList("main".into())
+        );
+        assert_eq!(
+            action("snapshot create main before"),
+            Action::SnapshotCreate("main".into(), "before".into())
+        );
+        assert_eq!(
+            action("snapshot delete main old --confirm old"),
+            Action::SnapshotDelete("main".into(), "old".into(), Some("old".into()))
         );
         assert_eq!(action("alerts neronet"), Action::NeroNet(None));
         let setting = |enabled, socket: Option<&str>| {
@@ -1622,6 +2202,15 @@ mod tests {
             ("status --yes=1", "takes no value"),
             ("status --frob", "unknown option: --frob"),
             ("status --output xml", "text"),
+            ("snapshot", "list, create or delete"),
+            ("snapshot frob main", "unknown command: snapshot frob"),
+            ("snapshot list", "name of a dataset"),
+            ("snapshot list main x", "too many words"),
+            ("snapshot create main", "which snapshot"),
+            ("snapshot delete main", "which snapshot"),
+            ("snapshot delete main x --yes", "--confirm NAME"),
+            ("snapshot create main x --confirm x", "belongs to"),
+            ("quota off main --confirm main", "belongs to"),
             ("alerts", "nerofs status"),
             ("alerts mail", "unknown command: alerts mail"),
             ("alerts neronet maybe", "on or off"),
@@ -1655,6 +2244,45 @@ mod tests {
             ("scrub start main --yes", "--yes belongs to"),
             ("scrub stop main --s3-full", "--s3-full belongs to"),
             ("scrub start main --s3-full=1", "takes no value"),
+        ] {
+            match args(line) {
+                Parsed::Invalid(m) => assert!(m.contains(why), "{line}: {m}"),
+                other => panic_with(line, &other),
+            }
+        }
+    }
+
+    #[test]
+    fn spaces_take_a_size_and_a_number() {
+        let create = |beside_closed| {
+            Action::SpaceCreate(SpaceCreate {
+                name: "anna".into(),
+                space_limit: Bytes(1 << 30),
+                beside_closed,
+            })
+        };
+        assert_eq!(action("space create anna --size 1GiB"), create(false));
+        assert_eq!(
+            action("space create --beside-closed anna --size=1GiB"),
+            create(true)
+        );
+        assert_eq!(
+            action("space open anna --id 7"),
+            Action::SpaceAccess(true, "anna".into(), SpaceWhich { id: Some(7) })
+        );
+        for (line, why) in [
+            ("space", "list, create, limit, close or open"),
+            ("space create", "name of a space"),
+            ("space create anna", "--size 100GB"),
+            ("space create anna --size none", "whole number"),
+            ("space create Anna --size 1GiB", "small letters"),
+            ("space create ../x --size 1GiB", "small letters"),
+            ("space create anna --size 1GiB --id 3", "--id belongs to"),
+            ("space close anna --size 1GiB", "--size belongs to"),
+            ("space open anna --beside-closed", "--beside-closed belongs"),
+            ("space delete anna", "no command deletes a space"),
+            ("space rename anna", "unknown command: space rename"),
+            ("space close anna bruno", "too many words"),
         ] {
             match args(line) {
                 Parsed::Invalid(m) => assert!(m.contains(why), "{line}: {m}"),
@@ -1714,23 +2342,28 @@ mod tests {
 
     #[test]
     fn what_cannot_work_yet_says_why() {
-        for line in ["snapshot create main --name x", "erase main", "gc main"] {
+        for line in [
+            "snapshot restore main x --yes",
+            "snapshot open main x",
+            "erase main",
+            "gc main",
+        ] {
             assert!(matches!(args(line), Parsed::NotYet(_)), "{line}");
         }
     }
 
     #[test]
     fn sizes_need_an_exact_unit() {
-        assert_eq!(size("0B"), Ok(Bytes(0)));
-        assert_eq!(size("500GB"), Ok(Bytes(500_000_000_000)));
-        assert_eq!(size("500GiB"), Ok(Bytes(536_870_912_000)));
-        assert_eq!(size("2tib"), Ok(Bytes(2_199_023_255_552)));
-        let e = size("500G").unwrap_err();
+        assert_eq!(size("--space", "0B"), Ok(Bytes(0)));
+        assert_eq!(size("--space", "500GB"), Ok(Bytes(500_000_000_000)));
+        assert_eq!(size("--space", "500GiB"), Ok(Bytes(536_870_912_000)));
+        assert_eq!(size("--space", "2tib"), Ok(Bytes(2_199_023_255_552)));
+        let e = size("--space", "500G").unwrap_err();
         assert!(e.contains("500GB") && e.contains("500GiB"), "{e}");
         for bad in ["", "GB", "500", "-5GB", "1.5GB", "5 GB", "5XB"] {
-            assert!(size(bad).is_err(), "{bad:?}");
+            assert!(size("--space", bad).is_err(), "{bad:?}");
         }
-        assert!(size(&format!("{}PB", u128::MAX)).is_err());
+        assert!(size("--space", &format!("{}PB", u128::MAX)).is_err());
     }
 
     #[test]
@@ -1774,6 +2407,67 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_are_listed_in_words() {
+        let taken = |name: &str, by: &str, more: serde_json::Value| {
+            let mut s = json!({"id": "7", "name": name, "taken_at": 1_766_577_840, "taken_by": by});
+            for (key, value) in more.as_object().unwrap() {
+                s[key] = value.clone();
+            }
+            s
+        };
+        let mut list: SnapshotList = serde_json::from_value(json!({
+            "most": 256, "collects": true,
+            "schedule": {
+                "hourly": 24, "daily": 30, "weekly": 0, "monthly": 0, "expires": false,
+                "next_not_before": 1_766_581_200, "last_success": null,
+                "problem": {"code": "x", "message": "a wrong date", "next_step": "look"},
+            },
+            "snapshots": [
+                taken("auto-2025-12-24-1204Z", "schedule", json!({"goes": true})),
+                taken("mine", "manual", json!({})),
+                taken("kept", "robot", json!({"held_until": 1_766_581_200})),
+            ],
+        }))
+        .unwrap();
+        let zone = TimeZone::fixed(jiff::tz::offset(1));
+        let text = snapshots_text("main", &list, &zone);
+        for line in [
+            "Dataset main has 3 of at most 256 snapshots.",
+            "By schedule: the last snapshot of each of 24 hours, 30 days.",
+            "Old ones stay, because of expire = false or gc_interval_secs = 0.",
+            "The next one: not before 2025-12-24 14:00, and only if something has changed.",
+            "The schedule has not done all its work since the server started.",
+            "Problem: a wrong date.",
+            "  What to do: look",
+            "2025-12-24 13:04  by schedule       auto-2025-12-24-1204Z  is not needed any more and goes by itself",
+            "2025-12-24 13:04  by hand           mine",
+            "2025-12-24 13:04  otherwise         kept                   has a hold until 2025-12-24 14:00",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+        assert!(!text.contains("frees no room"), "{text}");
+        list.collects = false;
+        // The problem is not that of a full list.
+        list.most = 19;
+        let text = snapshots_text("main", &list, &zone);
+        assert!(
+            text.contains("Warning: dataset main has 3")
+                && text.contains("frees no room for files"),
+            "{text}"
+        );
+        (list.most, list.collects) = (256, true);
+        list.schedule = None;
+        assert!(!snapshots_text("main", &list, &zone).contains("Warning"));
+        list.most = 19;
+        let text = snapshots_text("main", &list, &zone);
+        assert!(
+            text.contains("None is taken by schedule.\nWarning: dataset main has 3"),
+            "{text}"
+        );
+        assert_eq!(local(i64::MAX, &zone), "at an unknown time");
+    }
+
+    #[test]
     fn an_answer_without_alerts_is_understood() {
         let old = json!({"version": "1", "uptime_seconds": 9000, "datasets": []});
         let status: Status = serde_json::from_value(old).unwrap();
@@ -1801,5 +2495,6 @@ mod tests {
             clean("a\u{1b}[31m\r\u{9b}b\nc"),
             "a\\u{1b}[31m\\u{d}\\u{9b}b\nc"
         );
+        assert_eq!(clean("a\u{202e}b\u{200b}è"), "a\\u{202e}b\\u{200b}è");
     }
 }

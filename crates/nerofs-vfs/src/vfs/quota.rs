@@ -658,8 +658,8 @@ where
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::InvalidArgument`] when turning it off while limits are set; `ReadOnly`; I/O
-    /// errors.
+    /// [`ErrorKind::InvalidArgument`] when turning it off while limits are set; `NoSpace` if a file system is
+    /// full to the last bytes; `ReadOnly`; I/O errors.
     pub fn set_quota_accounting(&self, on: bool) -> Result<()> {
         let lock = self.begin_long()?;
         if !on && !self.quota_accounting() {
@@ -667,6 +667,7 @@ where
         }
         // The recount runs inside the applier's write transaction: everything logged before must
         // be applied, and the format record is the applied one (as in `switch_profile`).
+        self.require_checkpoint_room()?;
         self.make_durable()?;
         self.run_checkpoint(true)?;
         let (format, limited) = self.with_view(|v| Ok((stored_format(v)?, has_limits(v)?)))?;
@@ -683,8 +684,7 @@ where
         }
         let format = format.with_quota(on);
         self.log(&lock, Record::SetQuotaAccounting { on, format })?;
-        self.make_durable()?;
-        self.run_checkpoint(true)?;
+        self.settle_logged()?;
         self.inner.quota.store(on, Ordering::SeqCst);
         Ok(())
     }
@@ -789,8 +789,7 @@ where
             // Read-only: nothing changes, and what could not be applied is only in the overlay.
             return self.with_view(|v| mismatches(v, crypto));
         };
-        self.make_durable()?;
-        self.run_checkpoint(true)?;
+        self.settle_logged()?;
         let snapshot = self.inner.engine.read()?;
         drop(lock);
         mismatches(&snapshot, crypto)

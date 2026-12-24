@@ -34,7 +34,7 @@ pub use conn::{CloseReason, ConnOptions, PreAuthBudget, serve_connection};
 pub use drc::Drc;
 pub use export::{
     BlockingGate, ConnContext, Dataset, Export, ExportTable, MountTable, NfsEndpoint, NodeRef,
-    PortTable, Resolved,
+    PortTable, Resolved, SharedExports,
 };
 pub use handle::{
     FileHandle, HandleError, HandleKeys, HandleRegistry, load_keys, load_or_create_keys,

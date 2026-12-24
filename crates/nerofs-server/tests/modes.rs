@@ -461,6 +461,21 @@ impl Lab {
         (out.status.code(), text)
     }
 
+    /// Runs `nerofs` against the admin socket `admin.sock`, with nobody to ask.
+    fn nerofs(&self, line: &str) -> (Option<i32>, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_nerofs"))
+            .args(line.split_whitespace())
+            .arg("--socket")
+            .arg(self.path("admin.sock"))
+            .env("TZ", "UTC")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        self.check_output(&text);
+        (out.status.code(), text)
+    }
+
     fn check_output(&self, text: &str) {
         let lower = text.to_ascii_lowercase();
         for s in lock(&self.secrets).iter() {
@@ -1099,6 +1114,7 @@ const OBJECT: &str = "mode = \"object\"\nlocal_capacity_gib = 1\n";
 const PLAIN: &str = "encryption = false\n";
 const SEALED: &str = "key_holder = \"disk\"\n";
 const NO_GC: &str = "gc_interval_secs = 0\n";
+const ADMIN: &str = "[admin]\nsocket = \"@/admin.sock\"\n";
 const DISK: &str = "[[key_holder]]\nname = \"disk\"\nkind = \"local-file\"\ndir = \"@/holder\"\nkek_file = \"@/kek\"\n";
 
 /// Data written before SIGTERM and data written right before SIGKILL are both there afterwards.
@@ -2228,19 +2244,11 @@ fn an_offline_command_starts_nothing() {
 fn the_nerofs_command_manages_an_encrypted_dataset() {
     let lab = Lab::new();
     lab.keygen("kek");
-    let admin = [DISK, "[admin]\nsocket = \"@/admin.sock\"\n"].concat();
+    let admin = [DISK, ADMIN].concat();
     let config = lab.config("", &[OBJECT, SEALED, NO_GC].concat(), &admin);
     let nerofs = |line: &str, needle: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_nerofs"))
-            .args(line.split_whitespace())
-            .arg("--socket")
-            .arg(lab.path("admin.sock"))
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
-        lab.check_output(&text);
-        assert!(out.status.success() && text.contains(needle), "{text}");
+        let (code, text) = lab.nerofs(line);
+        assert!(code == Some(0) && text.contains(needle), "{text}");
     };
     let mut tree = Tree::new();
     let s = lab.start(&config);
@@ -2256,6 +2264,330 @@ fn the_nerofs_command_manages_an_encrypted_dataset() {
     nerofs("quota check tank", "are correct");
     verify(&mut s.client(), &tree);
     s.term();
+}
+
+/// One request to the admin socket, without the help of `nerofs`: status code and body.
+fn ask_admin(lab: &Lab, method: &str, path: &str, body: &str) -> (u16, String) {
+    ask_socket(&lab.path("admin.sock"), method, path, body)
+}
+
+fn ask_socket(socket: &Path, method: &str, path: &str, body: &str) -> (u16, String) {
+    let mut s = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    let length = body.len();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+         content-length: {length}\r\n\r\n{body}"
+    )
+    .unwrap();
+    let mut text = String::new();
+    s.read_to_string(&mut text).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, body.to_owned())
+}
+
+#[test]
+fn snapshots_are_listed_taken_and_deleted_by_command() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let schedule = "[dataset.snapshots]\nhourly = 24\ndaily = 30\nweekly = 0\nmonthly = 0\n";
+    let config = lab.config(
+        "",
+        &[OBJECT, SEALED, schedule].concat(),
+        &[DISK, ADMIN, "view_socket = \"@/view/view.sock\"\n"].concat(),
+    );
+    std::fs::create_dir(lab.path("view")).unwrap();
+    std::fs::set_permissions(lab.path("view"), PermissionsExt::from_mode(0o700)).unwrap();
+    let run = |line: &str, code: i32, needle: &str| {
+        let (got, text) = lab.nerofs(line);
+        assert!(
+            got == Some(code) && text.contains(needle),
+            "{line}: {got:?} {text}"
+        );
+        text
+    };
+    let mut tree = Tree::new();
+    let s = lab.start(&config);
+    small_work(&mut s.client(), &mut tree);
+    // The line may come before the server is ready or after.
+    let auto = || {
+        let log = s.output();
+        let line = log.lines().find(|l| l.contains("snapshot taken"))?;
+        line.split("name=").nth(1).map(str::to_owned)
+    };
+    wait_until("the first snapshot", || auto().is_some());
+    let auto = auto().unwrap();
+
+    let text = run("snapshot list tank", 0, "1 of at most 256");
+    assert!(
+        text.contains("each of 24 hours, 30 days") && text.contains(&auto),
+        "{text}"
+    );
+    run(
+        "snapshot create tank before-update",
+        0,
+        "stays until you delete it",
+    );
+    run("snapshot create tank before-update", 1, "exists already");
+    run("snapshot create tank auto-mine", 1, "belong to");
+    run("snapshot create tank a/b", 1, "letters without accents");
+    let text = run("snapshot list tank", 0, "2 of at most 256");
+    assert!(
+        text.contains("by hand           before-update")
+            && text.contains("by schedule       auto-"),
+        "{text}"
+    );
+
+    // Only the exact name deletes, and nobody is asked who cannot answer.
+    run("snapshot delete tank before", 1, "no snapshot with that");
+    run("snapshot delete tank before-update", 2, "--confirm NAME");
+    run(
+        "snapshot delete tank before-update --confirm before",
+        1,
+        "nothing was deleted",
+    );
+    // The server insists on it too, whoever asks.
+    let (status, list) = ask_admin(&lab, "GET", "/v1/datasets/tank/snapshots", "");
+    assert_eq!(status, 200);
+    let id = |name: &str| {
+        let before = list.split(&format!("\",\"name\":\"{name}\"")).next();
+        before.unwrap().rsplit('"').next().unwrap().to_owned()
+    };
+    let path = format!("/v1/datasets/tank/snapshots/{}", id("before-update"));
+    for (path, body, want, code) in [
+        (path.as_str(), "", 400, "bad_request"),
+        (path.as_str(), "{}", 400, "bad_request"),
+        (
+            path.as_str(),
+            r#"{"confirm":"tank@before-update","force":true}"#,
+            400,
+            "bad_request",
+        ),
+        (
+            path.as_str(),
+            r#"{"confirm":"before-update"}"#,
+            409,
+            "not_confirmed",
+        ),
+        (
+            path.as_str(),
+            &format!(r#"{{"confirm":"tank@{auto}"}}"#),
+            409,
+            "not_confirmed",
+        ),
+        (
+            "/v1/datasets/tank/snapshots/1",
+            r#"{"confirm":"tank@before-update"}"#,
+            404,
+            "no_such_snapshot",
+        ),
+        (
+            "/v1/datasets/tank/snapshots/0x1",
+            r#"{"confirm":"tank@before-update"}"#,
+            400,
+            "bad_request",
+        ),
+    ] {
+        let (status, text) = ask_admin(&lab, "DELETE", path, body);
+        assert!(
+            status == want && text.contains(code),
+            "{path} {body}: {status} {text}"
+        );
+    }
+    run("snapshot list tank", 0, "2 of at most 256");
+
+    run(
+        "snapshot delete tank before-update --confirm before-update",
+        0,
+        "is deleted",
+    );
+    run(
+        &format!("snapshot create tank {}", "x".repeat(64)),
+        0,
+        "is taken",
+    );
+    // One of the schedule goes in the same way.
+    run(
+        &format!("snapshot delete tank {auto} --confirm {auto}"),
+        0,
+        "is deleted",
+    );
+    let out = s.output();
+    for event in ["admin_started", "admin_done"] {
+        let noted = |l: &str| {
+            l.contains(event) && l.contains("snapshot_delete") && l.contains("before-update")
+        };
+        assert!(out.lines().any(noted), "{event}: {out}");
+    }
+    // The page may look, and nothing else.
+    let list = "/v1/datasets/tank/snapshots";
+    let (status, text) = ask_socket(&lab.path("view/view.sock"), "GET", list, "");
+    assert!(status == 200 && text.contains(&"x".repeat(64)), "{text}");
+    let new = r#"{"name":"y"}"#;
+    assert_eq!(
+        ask_socket(&lab.path("view/view.sock"), "POST", list, new).0,
+        403
+    );
+    s.kill();
+
+    // Without the schedule, which would take another one at once.
+    let config = lab.config("", &[OBJECT, SEALED].concat(), &[DISK, ADMIN].concat());
+    let s = lab.start(&config);
+    let text = run("snapshot list tank", 0, &"x".repeat(64));
+    assert!(
+        text.contains("1 of at most 256") && text.contains("None is taken by schedule"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("before-update") && !text.contains(&format!("{auto}\n")),
+        "{text}"
+    );
+    verify(&mut s.client(), &tree);
+    s.term();
+}
+
+/// Unmounts it at the end, also after a failed test.
+struct SmallDisk(PathBuf);
+
+impl SmallDisk {
+    fn mount(at: PathBuf, size: &str) -> Self {
+        std::fs::create_dir(&at).unwrap();
+        let done = Command::new("mount")
+            .args(["-t", "tmpfs", "-o", &format!("size={size},mode=0700")])
+            .arg("nerofs-test")
+            .arg(&at)
+            .status();
+        assert!(done.unwrap().success());
+        Self(at)
+    }
+}
+
+impl Drop for SmallDisk {
+    fn drop(&mut self) {
+        let _ = Command::new("umount").arg(&self.0).status();
+    }
+}
+
+/// The disk of the metadata is full and snapshots hold what is on it, so that even deleting a file may be
+/// refused. Deleting snapshots works then, and makes room.
+#[test]
+#[ignore = "needs root, to mount a small file system"]
+fn on_a_full_metadata_disk_a_snapshot_can_be_deleted() {
+    const NFS3ERR_NOSPC: u32 = 28;
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let disk = SmallDisk::mount(lab.path("small"), "48m");
+    let config = lab.config(
+        "",
+        &[OBJECT, SEALED, "gc_interval_secs = 1\ngc_grace_secs = 0\n"].concat(),
+        &[DISK, ADMIN].concat(),
+    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    let dir = |d: &Path| format!("metadata_dir = \"{}/m\"", d.display());
+    let small = text.replace(&dir(lab.dir.path()), &dir(&disk.0));
+    assert_ne!(small, text);
+    std::fs::write(&config, small).unwrap();
+
+    let s = lab.start(&config);
+    let mut c = s.client();
+    let (mut files, mut taken) = (Vec::new(), Vec::new());
+    let refused = |c: &mut Client, files: &mut Vec<String>, many: usize| {
+        for _ in 0..many {
+            let name = format!("{:0200}", files.len());
+            match c.make(&name, false).0 {
+                OK => files.push(name),
+                NFS3ERR_NOSPC => return true,
+                other => panic!("status {other}"),
+            }
+        }
+        false
+    };
+    // Each snapshot keeps the files that are deleted after it.
+    let mut full = false;
+    while !full {
+        assert!(taken.len() < 100, "the disk is never full");
+        full = refused(&mut c, &mut files, 2000);
+        let name = format!("s{}", taken.len());
+        let (code, text) = lab.nerofs(&format!("snapshot create tank {name}"));
+        if code == Some(0) {
+            taken.push(name);
+        } else {
+            assert!(
+                full && text.contains("no room for a new snapshot"),
+                "{text}"
+            );
+        }
+        for name in files.drain(..) {
+            let dir = c.parent(&name).0;
+            let mut w = XdrWriter::new();
+            w.opaque(&dir).string(name.as_bytes());
+            match c.call(NFS, 12, &finish(&mut w)).0 {
+                OK => {}
+                NFS3ERR_NOSPC => {
+                    full = true;
+                    break;
+                }
+                other => panic!("status {other}"),
+            }
+        }
+    }
+    eprintln!("full with {} snapshots", taken.len());
+    assert!(taken.len() > 1);
+    wait_until("the alert names the command", || {
+        lab.nerofs("status")
+            .1
+            .contains("sudo nerofs snapshot list tank")
+    });
+    // Also after a crash in this state.
+    drop(c);
+    s.kill();
+    let s = lab.start(&config);
+    let mut c = s.client();
+    let (code, text) = lab.nerofs("snapshot list tank");
+    assert!(code == Some(0) && text.contains("s0"), "{text}");
+    // Another program takes the reserve too. Then nothing is deleted, and the dataset is not stopped.
+    let mut other = std::fs::File::create(disk.0.join("other")).unwrap();
+    while other.write_all(&[1; 4096]).is_ok() {}
+    drop(other);
+    for name in &taken {
+        let (code, text) = lab.nerofs(&format!("snapshot delete tank {name} --confirm {name}"));
+        assert!(
+            code == Some(1) && text.contains("nothing was changed"),
+            "{text}"
+        );
+    }
+    let (_, text) = lab.nerofs("status");
+    assert!(
+        text.contains("works") && !text.contains("READ-ONLY"),
+        "{text}"
+    );
+    std::fs::remove_file(disk.0.join("other")).unwrap();
+    for (n, name) in taken.iter().enumerate() {
+        let (code, text) = lab.nerofs(&format!("snapshot delete tank {name} --confirm {name}"));
+        assert!(code == Some(0), "{name}: {text}");
+        let mut round = 0;
+        let mut room = || {
+            round += 1;
+            (0..200).all(|i| match c.make(&format!("n{n}-{round}-{i}"), false).0 {
+                OK => true,
+                NFS3ERR_NOSPC => false,
+                other => panic!("status {other}"),
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if room() {
+                eprintln!("room after deleting {} snapshots", n + 1);
+                assert!(!s.output().contains("read-only"), "the dataset failed");
+                drop(c);
+                s.term();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    panic!("no room after all snapshots were deleted");
 }
 
 /// Off without its table. With it, the first run takes one, and a restart in the same hour none.

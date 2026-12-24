@@ -1684,11 +1684,13 @@ where
         self.sync()?;
         self.run_checkpoint(true)?;
         if !self.inner.journal.rotate()? && self.last_lsn() < last {
-            // The damaged segment is the active one and holds no record yet. A record that repeats
-            // the current id limit gives it one, so that it can be sealed.
-            let lock = self.begin()?;
-            let limit = lock.limit;
-            self.log(&lock, crate::record::Record::Alloc { limit })?;
+            // The damaged segment is the active one and holds no record yet. A record gives it one, so
+            // that it can be sealed.
+            let mut lock = self.begin()?;
+            let block = lock.limit;
+            self.reserve_ids(&mut lock)?;
+            // An open looks for files that nothing knows about in the newest block only.
+            lock.next = block;
             drop(lock);
             self.sync()?;
             self.run_checkpoint(true)?;

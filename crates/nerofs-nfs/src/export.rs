@@ -229,6 +229,16 @@ pub trait Dataset: Send + Sync + 'static {
     /// `Io` if the host cannot answer.
     fn statfs(&self) -> Result<StatFs>;
 
+    /// The room of the user `uid`: as [`Dataset::statfs`], but no more than the limits of that user leave.
+    ///
+    /// # Errors
+    ///
+    /// As [`Dataset::statfs`], and engine errors.
+    fn statfs_of(&self, uid: u32) -> Result<StatFs> {
+        let _ = uid;
+        self.statfs()
+    }
+
     /// `Vfs::pathconf`.
     fn pathconf(&self) -> PathConf;
 
@@ -335,7 +345,7 @@ pub enum HandleRejection {
 }
 
 /// An export whose dataset did not open.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ClosedExport {
     name: String,
     id: u32,
@@ -345,13 +355,15 @@ struct ClosedExport {
 /// Every export of the server and the handle keys of their datasets.
 #[derive(Debug)]
 pub struct ExportTable {
-    exports: Vec<Export>,
+    exports: Vec<Arc<Export>>,
     /// Exports of the datasets that did not open.
     not_open: Vec<ClosedExport>,
     /// Whether a configured dataset did not open (it may have no export).
     dataset_missing: bool,
+    /// Datasets whose exports are not known now, because the list of them could not be read.
+    unlisted: Vec<DatasetId>,
     handles: Arc<HandleRegistry>,
-    stale_log: LogLimiter,
+    stale_log: Arc<LogLimiter>,
 }
 
 impl ExportTable {
@@ -365,12 +377,67 @@ impl ExportTable {
         exports.sort_by(|a, b| a.name.cmp(&b.name));
         refuse_equal_ids(exports.iter().map(|e| e.name.as_str()))?;
         Ok(Self {
-            exports,
+            exports: exports.into_iter().map(Arc::new).collect(),
             not_open: Vec::new(),
             dataset_missing: false,
+            unlisted: Vec::new(),
             handles,
-            stale_log: LogLimiter::new(),
+            stale_log: Arc::new(LogLimiter::new()),
         })
+    }
+
+    /// The same table with `dataset` among the unlisted or not, for [`SharedExports::set_unlisted`].
+    fn with_unlisted(&self, dataset: DatasetId, unlisted: bool) -> Self {
+        let mut table = self.copy();
+        table.unlisted.retain(|d| *d != dataset);
+        if unlisted {
+            table.unlisted.push(dataset);
+        }
+        table
+    }
+
+    /// The same table with `more` exports, for [`SharedExports::add`].
+    ///
+    /// # Errors
+    ///
+    /// `InvalidConfig` when one has the name or the id of another export; `Unsupported` when the server has
+    /// no handle keys for its dataset.
+    fn with(&self, more: Vec<Export>) -> Result<Self> {
+        let mut exports = self.exports.clone();
+        for e in more {
+            if !self.handles.contains(e.dataset.id()) {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!("export \"{}\": no handle keys for its dataset", e.name),
+                ));
+            }
+            exports.push(Arc::new(e));
+        }
+        exports.sort_by(|a, b| a.name.cmp(&b.name));
+        let closed = self.not_open.iter().map(|e| e.name.as_str());
+        refuse_equal_ids(exports.iter().map(|e| e.name.as_str()).chain(closed))?;
+        Ok(Self {
+            exports,
+            ..self.copy()
+        })
+    }
+
+    /// The same table without the export `name`.
+    fn without(&self, name: &str) -> Self {
+        let mut table = self.copy();
+        table.exports.retain(|e| e.name != name);
+        table
+    }
+
+    fn copy(&self) -> Self {
+        Self {
+            exports: self.exports.clone(),
+            not_open: self.not_open.clone(),
+            dataset_missing: self.dataset_missing,
+            unlisted: self.unlisted.clone(),
+            handles: Arc::clone(&self.handles),
+            stale_log: Arc::clone(&self.stale_log),
+        }
     }
 
     /// Builds the table from the configuration; `datasets` maps dataset names to their
@@ -436,6 +503,7 @@ impl ExportTable {
     pub fn visible<'a>(&'a self, zone: &'a str) -> impl Iterator<Item = &'a Export> + 'a {
         self.exports
             .iter()
+            .map(Arc::as_ref)
             .filter(move |e| e.zones.iter().any(|z| z == zone))
     }
 
@@ -547,6 +615,10 @@ impl ExportTable {
         }
         let stale = |reason| refuse(reason, HandleRejection::Stale(reason));
         let Some(export) = self.exports.iter().find(|e| e.id == handle.export) else {
+            if self.unlisted.contains(&handle.dataset) {
+                let answer = HandleRejection::NotOpen { genuine: true };
+                return Err(refuse("exports_not_known", answer));
+            }
             return Err(stale("export_unknown"));
         };
         if !export.zones.iter().any(|z| **z == *ctx.zone) {
@@ -559,6 +631,63 @@ impl ExportTable {
             return Err(refuse("unprivileged_source_port", HandleRejection::Port));
         }
         Ok((handle, export))
+    }
+}
+
+/// The [`ExportTable`] in use. Each call takes the table once and keeps it until its reply, so an export that
+/// is added or removed meanwhile never changes a call halfway.
+#[derive(Debug)]
+pub struct SharedExports(RwLock<Arc<ExportTable>>);
+
+impl SharedExports {
+    /// Starts with `table`.
+    #[must_use]
+    pub fn new(table: ExportTable) -> Self {
+        Self(RwLock::new(Arc::new(table)))
+    }
+
+    /// The table now.
+    #[must_use]
+    pub fn load(&self) -> Arc<ExportTable> {
+        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Offers `more` exports from the next call on: all of them or, with an error, none.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidConfig` when one has the name or the id of another export; `Unsupported` when the server has
+    /// no handle keys for its dataset.
+    pub fn add(&self, more: Vec<Export>) -> Result<()> {
+        let mut now = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        *now = Arc::new(now.with(more)?);
+        Ok(())
+    }
+
+    /// Whether an export is called `name`.
+    #[must_use]
+    pub fn offers(&self, name: &str) -> bool {
+        self.load().exports.iter().any(|e| e.name == name)
+    }
+
+    /// Whether handles of an export carry the id `id`, also of one whose dataset did not open.
+    #[must_use]
+    pub fn uses_id(&self, id: u32) -> bool {
+        let table = self.load();
+        table.exports.iter().any(|e| e.id == id) || table.not_open.iter().any(|e| e.id == id)
+    }
+
+    /// With `true`, whoever holds a handle of `dataset` under an export that is not in the table is told to try
+    /// again later instead of that the files are gone: the list of its exports is not known now.
+    pub fn set_unlisted(&self, dataset: DatasetId, unlisted: bool) {
+        let mut now = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        *now = Arc::new(now.with_unlisted(dataset, unlisted));
+    }
+
+    /// Offers the export `name` no more. From the next call on every handle of it is stale.
+    pub fn remove(&self, name: &str) {
+        let mut now = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        *now = Arc::new(now.without(name));
     }
 }
 

@@ -85,6 +85,10 @@ pub struct DatasetSample {
     pub retired_segments: u64,
     /// Bytes recovery cut from the end of the journal when the dataset was opened.
     pub recovery_truncated_bytes: u64,
+    /// Usable snapshots, whoever took them.
+    pub live_snapshots: usize,
+    /// Whether unused file data is collected; `None` for plain files, which need no collection.
+    pub collects: Option<bool>,
     /// The check of the stored data; `None` if nothing checks it.
     pub scrub: Option<ScrubSample>,
     /// The snapshot schedule; `None` without one.
