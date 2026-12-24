@@ -130,8 +130,6 @@ struct Level {
     to: InodeId,
     /// What has the same path today.
     today: Option<InodeId>,
-    /// Nothing has, or it is another folder than the one it was in: only the owner may enter the copy.
-    closed: bool,
     cookie: u64,
 }
 
@@ -147,8 +145,6 @@ struct Rights {
 /// The rights of one copy.
 struct Given {
     rights: Rights,
-    /// The folder around the original does not say who may open this copy.
-    closed: bool,
     /// Others lose what the original gave them.
     narrowed: bool,
 }
@@ -312,8 +308,7 @@ where
     ///
     /// A file or folder that is still where it was gives its owner, group, mode and ACL of today to its copy.
     /// In every other case only the owner can open the copy: if the original was moved, deleted or replaced,
-    /// or if the copy goes to another folder, nobody can say who else may. Below such a folder, what was
-    /// deleted keeps the rights in the snapshot. Files lose set-uid and set-gid. Times and extended
+    /// or if the copy goes to another folder, nobody can say who else may. Files lose set-uid and set-gid. Times and extended
     /// attributes come from the snapshot. The space counts for the owner.
     ///
     /// `stop` is asked often; once it says yes, the recovery ends with an error and leaves its work folder
@@ -655,7 +650,6 @@ where
             from,
             to,
             today: self.live_at(self.path)?,
-            closed: false,
             cookie: 0,
         })
     }
@@ -693,27 +687,24 @@ where
             Err(e) => return Err(e),
         };
         let folder = self.path.split_last().map_or(self.path, |(_, f)| f);
-        let (rights, as_is, closed) = if let Some(row) = live {
+        let (rights, in_place) = if let Some(row) = live {
             let in_place =
                 at.today == Some(at.from) && (target.is_none() || self.live_at(folder)? == target);
-            // If it was moved, what protects it now is not here.
-            (Rights::of(row), in_place, !in_place)
+            (Rights::of(row), in_place)
         } else {
-            let then = self.view.inode_and_acl(at.from)?;
-            (Rights::of(then), at.closed && at.today.is_none(), true)
+            (Rights::of(self.view.inode_and_acl(at.from)?), false)
         };
-        if as_is {
+        if in_place {
             return Ok(Given {
                 rights,
-                closed,
                 narrowed: false,
             });
         }
+        // What protects it now, or would, is not here.
         let only_owner = rights.clone().closed();
         Ok(Given {
             narrowed: only_owner != rights,
             rights: only_owner,
-            closed,
         })
     }
 
@@ -723,7 +714,6 @@ where
             from,
             to,
             today: self.today(level, name)?,
-            closed: level.closed,
             cookie: 0,
         })
     }
@@ -745,7 +735,7 @@ where
                 let made =
                     self.copy_entry(entry.ino, entry.file_type, level.to, &entry.name, owner)?;
                 if let (Some(made), FileType::Directory) = (made, entry.file_type) {
-                    (next.to, next.closed) = (made, given.closed);
+                    next.to = made;
                     inner = Some(next);
                     break;
                 }
@@ -762,9 +752,9 @@ where
     }
 
     /// Gives the copy and everything in it the rights that are right now.
-    fn give_rights(&self, mut top: Level, target: InodeId, is_folder: bool) -> Result<Pass> {
+    fn give_rights(&self, top: Level, target: InodeId, is_folder: bool) -> Result<Pass> {
         let mut pass = Pass::default();
-        top.closed = self.give(&top, Some(target), &mut pass)?;
+        self.give(&top, Some(target), &mut pass)?;
         let mut levels = Vec::from_iter(is_folder.then_some(top));
         while let Some(level) = levels.last_mut() {
             let page = self
@@ -779,8 +769,8 @@ where
                     Err(e) if e.kind() == ErrorKind::NotFound => continue,
                     to => to?.ino,
                 };
-                let mut next = self.below(level, entry.ino, &entry.name, to)?;
-                next.closed = self.give(&next, None, &mut pass)?;
+                let next = self.below(level, entry.ino, &entry.name, to)?;
+                self.give(&next, None, &mut pass)?;
                 if entry.file_type == FileType::Directory {
                     inner = Some(next);
                     break;
@@ -796,11 +786,10 @@ where
     }
 
     /// Gives the copy `at.to` its rights, if it does not have them. Where the names of a file disagree, only
-    /// the owner may open it. Returns [`Given::closed`].
-    fn give(&self, at: &Level, target: Option<InodeId>, pass: &mut Pass) -> Result<bool> {
+    /// the owner may open it.
+    fn give(&self, at: &Level, target: Option<InodeId>, pass: &mut Pass) -> Result<()> {
         let Given {
             mut rights,
-            closed,
             narrowed,
         } = self.rights(at, target)?;
         let (now, acl) = self.vfs.inode_and_acl(at.to)?;
@@ -825,7 +814,7 @@ where
             acl,
         };
         if has == rights {
-            return Ok(closed);
+            return Ok(());
         }
         pass.changed = true;
         let mut set = SetAttr {
@@ -835,7 +824,7 @@ where
         };
         if is_link {
             self.vfs.setattr(&self.root, at.to, set)?;
-            return Ok(closed);
+            return Ok(());
         }
         if has.acl.is_some() {
             self.vfs.deleteacl(&self.root, at.to)?;
@@ -846,7 +835,7 @@ where
         if let Some(acl) = &rights.acl {
             self.vfs.setacl(&self.root, at.to, acl)?;
         }
-        Ok(closed)
+        Ok(())
     }
 
     /// The copy of one entry, which only root and its owner could open; a folder is empty. `None` for what

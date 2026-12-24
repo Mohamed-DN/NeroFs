@@ -552,6 +552,37 @@ fn a_copy_is_never_more_open_than_the_original() {
     assert_eq!(kind(seen), ErrorKind::PermissionDenied);
 }
 
+/// The folder has another owner than when it protected what was in it.
+#[test]
+fn what_was_deleted_is_for_its_owner_only() {
+    let t = Setup::new(0x3EC_000D);
+    let v = t.open();
+    let bob = Principal::new(2000, 2000, &[]).unwrap();
+    let dir = mkdir(&v, ROOT, b"proj");
+    v.setattr(&root(), dir, owned(1000, 1000, 0o700)).unwrap();
+    let pay = put_file(&v, dir, b"pay", b"alice only");
+    v.setattr(&root(), pay, owned(1000, 1000, 0o644)).unwrap();
+    let id = snap(&v, "before");
+    v.unlink(&root(), dir, b"pay").unwrap();
+    v.setattr(&root(), dir, owned(2000, 2000, 0o700)).unwrap();
+    mkdir(&v, ROOT, b"other");
+    for to in [None, Some("other")] {
+        let done = recover(&v, id, "proj", to).unwrap();
+        assert_eq!(done.owner_only, 1);
+        let copy = format!(
+            "{}/{}/pay",
+            to.unwrap_or(""),
+            String::from_utf8(done.name).unwrap()
+        );
+        let copy = v.getattr(find(&v, &copy)).unwrap();
+        assert_eq!((copy.uid, copy.mode), (1000, 0o600));
+        assert_eq!(
+            kind(v.read(&bob, copy.ino, 0, 9)),
+            ErrorKind::PermissionDenied
+        );
+    }
+}
+
 /// Whoever may write to a folder can put a file of theirs where the original was.
 #[test]
 fn another_file_with_the_name_changes_nothing() {

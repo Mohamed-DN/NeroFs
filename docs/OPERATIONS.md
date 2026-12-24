@@ -374,7 +374,7 @@ sudo nerofs scrub status            # was the stored data checked, and is it int
     beside it, as `plan (2026-12-24 10.05).txt`. `--to /FOLDER` puts it into another folder, which must exist. Then compare, and delete or rename yourself.
   - Paths begin at the top of the dataset, not at that of a share: for a share with `path = "/photos"`, the file `a.jpg` in it is `/photos/a.jpg`. Put names with spaces in quotes.
   - Who may open the old version: whoever may open the original today, if that is still where it was. If it was moved, deleted or replaced by another file (some
-    programs do that when they save), or with `--to` another folder, only its owner may, and the command says how many. Look at the copy, then open it for others with `chmod`.
+    programs do that when they save), or with `--to` another folder, only its owner may, and the command says how many. Look at the copy, then open it for others with `chmod` (`chmod -R` for a whole folder).
     If you take rights away from a file while its folder is being recovered, look at those of the copy too.
     The space counts for the owner. If there is not enough, or a limit is reached, nothing of it stays.
   - A name with control characters, or that is not UTF-8, cannot be typed. Recover the folder around it.
