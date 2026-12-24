@@ -136,3 +136,13 @@ socket = "/run/nerofs/admin.sock"
 # weekly = 0
 # monthly = 0
 # expire = true                         # default; false = take new ones, remove none
+#
+# --- Spaces for single persons (docs/OPERATIONS.md section 5.11) -------------------------------
+# [spaces]
+# dataset = "people"                    # required: a [[dataset]] that is used for nothing else
+# zones = ["bridge"]                    # required: this machine only (127.0.0.0/8, ::1/128)
+# max_spaces = 20                       # required: closed ones count too
+# max_space_gib = 100                   # required: the largest limit of one space
+# max_total_gib = 1000                  # required: what all limits may add up to
+# first_id = 1900000000                 # default: the user id of the first space
+# socket = "/run/nerofs-spaces/spaces.sock" # optional: for a program that brings the orders

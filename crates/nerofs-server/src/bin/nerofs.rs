@@ -20,8 +20,8 @@ use nerofs_api::{
     Alert, ApiError, Bytes, DEFAULT_SOCKET, DatasetState, DatasetStatus, ErrorReply, Job,
     JobAction, JobState, LimitsPatch, NeroNetAlerts, NeroNetSetting, Quota, QuotaAccounting,
     QuotaChange, QuotaPage, Scrub, ScrubActivity, ScrubCheck, ScrubResult, ScrubStart, Snapshot,
-    SnapshotCreate, SnapshotDelete, SnapshotList, SnapshotOrigin, SnapshotPlan, Status, Subject,
-    Usage,
+    SnapshotCreate, SnapshotDelete, SnapshotList, SnapshotOrigin, SnapshotPlan, SpaceChange,
+    SpaceCreate, SpaceLimit, SpaceList, SpaceWhich, Status, Subject, Usage,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -65,6 +65,10 @@ Usage: nerofs status [DATASET]
        nerofs scrub status [DATASET]
        nerofs scrub start DATASET [--s3-full]
        nerofs scrub stop DATASET
+       nerofs space list
+       nerofs space create NAME --size SIZE [--beside-closed]
+       nerofs space limit NAME --size SIZE [--id NUMBER]
+       nerofs space close | open NAME [--id NUMBER]
        nerofs alerts neronet [on [--node-socket PATH] | off]
        nerofs --version | --help
 
@@ -87,6 +91,11 @@ Commands:
   scrub start   Check everything now, in the background and at the configured pace, or go
                 on with a check that was stopped
   scrub stop    Stop checking for a day, or until `scrub start`
+  space list    The file spaces of single persons, open and closed, and what they use
+  space create  Make a space with a limit, for the zones in [spaces] of the configuration
+  space limit   Change the limit. A space that holds more keeps its files and cannot grow
+  space close   End the access. The files stay, and nobody else gets the name by accident
+  space open    Let a closed space be used again
   alerts neronet
                 Whether what needs you also goes to the NeroNet node on this machine, which
                 can bring it to your phone. No names of files, folders or datasets go there
@@ -94,6 +103,9 @@ Commands:
 Options:
   --total | --user UID | --group GID   The whole dataset, or a user or group by number
   --space SIZE     A number and a unit: 500GB (1000s) or 500GiB (1024s)
+  --size SIZE      The limit of a space, written the same way
+  --id NUMBER      Which space, when several closed ones have one name
+  --beside-closed  Give the name of a closed space to a new one; both keep their own files
   --s3-full        Also read the whole copy in the S3 store, which may charge for it
   --yes            Do not ask before `quota on`, `quota repair` and `--s3-full`
   --confirm NAME   The name of the snapshot once more, to delete it without a question
@@ -132,6 +144,11 @@ enum Action {
     ScrubStart(String, ScrubStart),
     ScrubStop(String),
     NeroNet(Option<NeroNetSetting>),
+    SpaceList,
+    SpaceCreate(SpaceCreate),
+    SpaceLimit(String, SpaceLimit),
+    /// Whether to open it, its name and its number.
+    SpaceAccess(bool, String, SpaceWhich),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +180,9 @@ struct Options {
     json: bool,
     yes: bool,
     s3_full: bool,
+    size: Option<Bytes>,
+    space: Option<u32>,
+    beside_closed: bool,
 }
 
 fn parse(args: &[String]) -> Parsed {
@@ -228,12 +248,16 @@ fn option<'a>(
     rest: &mut impl Iterator<Item = &'a str>,
     options: &mut Options,
 ) -> Result<(), String> {
-    if matches!(name, "--total" | "--yes" | "--s3-full") {
+    if matches!(name, "--total" | "--yes" | "--s3-full" | "--beside-closed") {
         if inline.is_some() {
             return Err(format!("{name} takes no value"));
         }
         if name == "--s3-full" {
             options.s3_full = true;
+            return Ok(());
+        }
+        if name == "--beside-closed" {
+            options.beside_closed = true;
             return Ok(());
         }
         if name == "--yes" {
@@ -252,6 +276,8 @@ fn option<'a>(
             | "--socket"
             | "--node-socket"
             | "--confirm"
+            | "--size"
+            | "--id"
     ) {
         return Err(format!("unknown option: {}", clean(name)));
     }
@@ -266,7 +292,7 @@ fn option<'a>(
             let limit = if value == "none" {
                 None
             } else {
-                Some(size(value)?)
+                Some(size(name, value)?)
             };
             if options.patch.space_limit.replace(limit).is_some() {
                 return twice();
@@ -282,6 +308,21 @@ fn option<'a>(
                 })?)
             };
             if options.patch.files_limit.replace(limit).is_some() {
+                return twice();
+            }
+            Ok(())
+        }
+        "--size" => {
+            if options.size.replace(size(name, value)?).is_some() {
+                return twice();
+            }
+            Ok(())
+        }
+        "--id" => {
+            let id = value
+                .parse()
+                .map_err(|_| "--id needs a number; `nerofs space list` shows it".to_owned())?;
+            if options.space.replace(id).is_some() {
                 return twice();
             }
             Ok(())
@@ -332,13 +373,18 @@ fn id(option: &str, value: &str) -> Result<u32, String> {
 }
 
 /// A size with a unit. A bare `G` is refused, because it means two different sizes.
-fn size(text: &str) -> Result<Bytes, String> {
+fn size(option: &str, text: &str) -> Result<Bytes, String> {
     let end = text
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(text.len());
     let (digits, unit) = text.split_at(end);
     let number: u128 = digits.parse().map_err(|_| {
-        "--space needs a whole number and a unit, for example 500GB, or `none`".to_owned()
+        let none = if option == "--space" {
+            ", or `none`"
+        } else {
+            ""
+        };
+        format!("{option} needs a whole number and a unit, for example 500GB{none}")
     })?;
     let upper = unit.to_ascii_uppercase();
     let factor: u128 = match upper.as_str() {
@@ -373,7 +419,7 @@ fn size(text: &str) -> Result<Bytes, String> {
     number
         .checked_mul(factor)
         .map(Bytes)
-        .ok_or_else(|| "--space is too large".to_owned())
+        .ok_or_else(|| format!("{option} is too large"))
 }
 
 fn command(words: &[&str], options: &Options) -> Result<Action, String> {
@@ -383,6 +429,11 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         options
             .subject
             .ok_or_else(|| "say whose: --total, --user UID or --group GID".to_owned())
+    };
+    let limit = || {
+        options
+            .size
+            .ok_or_else(|| "how large? For example --size 100GB".to_owned())
     };
     let action = match words {
         [] => return Err("no command given".to_owned()),
@@ -453,6 +504,38 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         ["scrub", verb] | ["scrub", verb, _] if !matches!(*verb, "status" | "start" | "stop") => {
             return Err(format!("unknown command: scrub {}", clean(verb)));
         }
+        ["space", "list"] => Action::SpaceList,
+        ["space", "create", new] => Action::SpaceCreate(SpaceCreate {
+            name: space_name(new)?,
+            space_limit: limit()?,
+            beside_closed: options.beside_closed,
+        }),
+        ["space", "limit", which] => Action::SpaceLimit(
+            space_name(which)?,
+            SpaceLimit {
+                id: options.space,
+                space_limit: limit()?,
+            },
+        ),
+        ["space", verb @ ("open" | "close"), which] => Action::SpaceAccess(
+            *verb == "open",
+            space_name(which)?,
+            SpaceWhich { id: options.space },
+        ),
+        ["space", verb @ ("create" | "limit" | "open" | "close")] => {
+            return Err(format!("space {verb} needs the name of a space"));
+        }
+        ["space", "delete" | "remove", ..] => {
+            return Err(
+                "no command deletes a space; `space close` ends the access. docs/OPERATIONS.md, section 5.11, says how to \
+                 delete the files of a closed one"
+                    .to_owned(),
+            );
+        }
+        ["space"] => return Err("space needs list, create, limit, close or open".to_owned()),
+        ["space", verb, ..] if !matches!(*verb, "list" | "create" | "limit" | "open" | "close") => {
+            return Err(format!("unknown command: space {}", clean(verb)));
+        }
         ["alerts", "neronet"] => Action::NeroNet(None),
         ["alerts", "neronet", verb @ ("on" | "off")] => Action::NeroNet(Some(NeroNetSetting {
             enabled: *verb == "on",
@@ -473,7 +556,10 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         ["alerts", other] => {
             return Err(format!("unknown command: alerts {}", clean(other)));
         }
-        ["status" | "quota" | "snapshot" | "scrub" | "alerts", ..] => {
+        [
+            "status" | "quota" | "snapshot" | "scrub" | "alerts" | "space",
+            ..,
+        ] => {
             return Err("too many words".to_owned());
         }
         [other, ..] => return Err(format!("unknown command: {}", clean(other))),
@@ -486,6 +572,18 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
     );
     if options.yes && matches!(action, Action::SnapshotDelete(..)) {
         return Err("--yes does not delete anything; use --confirm NAME".to_owned());
+    }
+    if options.size.is_some() && !matches!(action, Action::SpaceCreate(_) | Action::SpaceLimit(..))
+    {
+        return Err("--size belongs to `space create` and `space limit`".to_owned());
+    }
+    if options.space.is_some()
+        && !matches!(action, Action::SpaceLimit(..) | Action::SpaceAccess(..))
+    {
+        return Err("--id belongs to `space limit`, `space close` and `space open`".to_owned());
+    }
+    if options.beside_closed && !matches!(action, Action::SpaceCreate(_)) {
+        return Err("--beside-closed belongs to `space create`".to_owned());
     }
     if options.confirm.is_some() && !matches!(action, Action::SnapshotDelete(..)) {
         return Err("--confirm belongs to `snapshot delete`".to_owned());
@@ -524,6 +622,14 @@ fn name(text: &str) -> Result<String, String> {
             clean(text)
         ))
     }
+}
+
+/// The same for a space. The server knows the rest of the rules.
+fn space_name(text: &str) -> Result<String, String> {
+    name(text).map_err(|_| {
+        "the name of a space has small letters without accents, digits and -, for example anna"
+            .to_owned()
+    })
 }
 
 /// How a command ends when it does not work.
@@ -1000,6 +1106,82 @@ fn change_text(dataset: &str, change: &QuotaChange, patch: &LimitsPatch) -> Stri
     out
 }
 
+fn space_table(list: &SpaceList) -> String {
+    let mut out = String::new();
+    if list.spaces.is_empty() {
+        out.push_str(
+            "There are no spaces yet. To make one: sudo nerofs space create NAME --size SIZE\n",
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{:<20} {:>10} {:<6} {:>11} {:>11} {:>11} {:>11}",
+            "", "number", "", "space used", "limit", "files used", "limit"
+        );
+    }
+    for s in &list.spaces {
+        let _ = writeln!(
+            out,
+            "{:<20} {:>10} {:<6} {:>11} {:>11} {:>11} {:>11}",
+            clean(&s.name),
+            s.id,
+            if s.open { "open" } else { "closed" },
+            human(s.space_used),
+            human(s.space_limit),
+            s.files_used,
+            s.files_limit,
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{} of {} spaces, with limits of {} together; {} are allowed, and {} for one.",
+        list.spaces.len(),
+        list.max_spaces,
+        human(list.promised),
+        human(list.max_total),
+        human(list.max_space),
+    );
+    out
+}
+
+fn space_output(action: &Action, done: Reply<SpaceChange>) -> Output {
+    Output::new(done.all, space_text(action, &done.known), false)
+}
+
+fn space_text(action: &Action, change: &SpaceChange) -> String {
+    let space = &change.space;
+    let (name, id) = (clean(&space.name), space.id);
+    let limit = human(space.space_limit);
+    match action {
+        Action::SpaceCreate(_) => {
+            let head = if change.changed {
+                format!("Space {name} is ready, with a limit of {limit}.")
+            } else {
+                format!("Space {name} was there already, with this limit.")
+            };
+            let export = space.export.as_deref().unwrap_or_default();
+            format!(
+                "{head}\nIts number is {id}, and its NFS export is /{}. To end the access: sudo nerofs space close \
+                 {name}\n",
+                clean(export)
+            )
+        }
+        Action::SpaceLimit(..) => {
+            let more = if space.space_used > space.space_limit {
+                "More than that is in use already. Nothing is deleted; only growing is refused.\n"
+            } else {
+                ""
+            };
+            format!("The limit of space {name} ({id}) is {limit}.\n{more}")
+        }
+        Action::SpaceAccess(true, ..) => format!("Space {name} ({id}) is open.\n"),
+        _ => format!(
+            "Space {name} ({id}) is closed and keeps its files. To open it again: sudo nerofs space open {name} --id \
+             {id}\n"
+        ),
+    }
+}
+
 fn job_text(dataset: &str, job: &Job) -> String {
     let result = job.result.clone().unwrap_or_default();
     match job.action {
@@ -1368,6 +1550,27 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
                 .as_ref()
                 .is_some_and(|p| state.known.enabled || p.code == UNREAD);
             Ok(Output::new(state.all, text, problem))
+        }
+        Action::SpaceList => {
+            let list: Reply<SpaceList> = client.get("/v1/spaces").await?;
+            Ok(Output::new(list.all, space_table(&list.known), false))
+        }
+        action @ Action::SpaceCreate(wanted) => {
+            let done = client
+                .call(Method::POST, "/v1/spaces", Some(wanted))
+                .await?;
+            Ok(space_output(action, done))
+        }
+        action @ Action::SpaceLimit(name, wanted) => {
+            let path = format!("/v1/spaces/{name}");
+            let done = client.call(Method::PATCH, &path, Some(wanted)).await?;
+            Ok(space_output(action, done))
+        }
+        action @ Action::SpaceAccess(open, name, which) => {
+            let verb = if *open { "open" } else { "close" };
+            let path = format!("/v1/spaces/{name}/{verb}");
+            let done = client.call(Method::POST, &path, Some(which)).await?;
+            Ok(space_output(action, done))
         }
         Action::SnapshotList(dataset) => {
             let list = snapshots(&client, dataset).await?;
@@ -1898,8 +2101,9 @@ fn main() -> ExitCode {
 mod tests {
     use super::{
         Action, Bytes, DatasetState, JobAction, LimitsPatch, NeroNetSetting, Parsed, Scrub,
-        ScrubActivity, ScrubStart, SnapshotList, Status, Subject, TimeZone, clean, human, json,
-        local, needs_somebody, parse, scrub_text, size, snapshots_text, status_text,
+        ScrubActivity, ScrubStart, SnapshotList, SpaceCreate, SpaceWhich, Status, Subject,
+        TimeZone, clean, human, json, local, needs_somebody, parse, scrub_text, size,
+        snapshots_text, status_text,
     };
 
     fn args(line: &str) -> Parsed {
@@ -2049,6 +2253,45 @@ mod tests {
     }
 
     #[test]
+    fn spaces_take_a_size_and_a_number() {
+        let create = |beside_closed| {
+            Action::SpaceCreate(SpaceCreate {
+                name: "anna".into(),
+                space_limit: Bytes(1 << 30),
+                beside_closed,
+            })
+        };
+        assert_eq!(action("space create anna --size 1GiB"), create(false));
+        assert_eq!(
+            action("space create --beside-closed anna --size=1GiB"),
+            create(true)
+        );
+        assert_eq!(
+            action("space open anna --id 7"),
+            Action::SpaceAccess(true, "anna".into(), SpaceWhich { id: Some(7) })
+        );
+        for (line, why) in [
+            ("space", "list, create, limit, close or open"),
+            ("space create", "name of a space"),
+            ("space create anna", "--size 100GB"),
+            ("space create anna --size none", "whole number"),
+            ("space create Anna --size 1GiB", "small letters"),
+            ("space create ../x --size 1GiB", "small letters"),
+            ("space create anna --size 1GiB --id 3", "--id belongs to"),
+            ("space close anna --size 1GiB", "--size belongs to"),
+            ("space open anna --beside-closed", "--beside-closed belongs"),
+            ("space delete anna", "no command deletes a space"),
+            ("space rename anna", "unknown command: space rename"),
+            ("space close anna bruno", "too many words"),
+        ] {
+            match args(line) {
+                Parsed::Invalid(m) => assert!(m.contains(why), "{line}: {m}"),
+                other => panic_with(line, &other),
+            }
+        }
+    }
+
+    #[test]
     fn a_check_says_what_was_found_and_what_cannot_be_known() {
         let mut s: Scrub = serde_json::from_value(json!({
             "activity": "running", "resumes_in_seconds": null, "enabled": true, "interval_days": 30,
@@ -2111,16 +2354,16 @@ mod tests {
 
     #[test]
     fn sizes_need_an_exact_unit() {
-        assert_eq!(size("0B"), Ok(Bytes(0)));
-        assert_eq!(size("500GB"), Ok(Bytes(500_000_000_000)));
-        assert_eq!(size("500GiB"), Ok(Bytes(536_870_912_000)));
-        assert_eq!(size("2tib"), Ok(Bytes(2_199_023_255_552)));
-        let e = size("500G").unwrap_err();
+        assert_eq!(size("--space", "0B"), Ok(Bytes(0)));
+        assert_eq!(size("--space", "500GB"), Ok(Bytes(500_000_000_000)));
+        assert_eq!(size("--space", "500GiB"), Ok(Bytes(536_870_912_000)));
+        assert_eq!(size("--space", "2tib"), Ok(Bytes(2_199_023_255_552)));
+        let e = size("--space", "500G").unwrap_err();
         assert!(e.contains("500GB") && e.contains("500GiB"), "{e}");
         for bad in ["", "GB", "500", "-5GB", "1.5GB", "5 GB", "5XB"] {
-            assert!(size(bad).is_err(), "{bad:?}");
+            assert!(size("--space", bad).is_err(), "{bad:?}");
         }
-        assert!(size(&format!("{}PB", u128::MAX)).is_err());
+        assert!(size("--space", &format!("{}PB", u128::MAX)).is_err());
     }
 
     #[test]

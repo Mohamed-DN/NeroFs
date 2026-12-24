@@ -218,6 +218,12 @@ async fn serve_async(config: Config) -> Result<(), String> {
                 if let Some(view) = &a.view_socket {
                     channel.open_view(view, shares(&config))?;
                 }
+                if let Some(s) = &config.spaces {
+                    channel.publish_spaces(&s.dataset, stack.spaces());
+                    if let Some(socket) = &s.socket {
+                        channel.open_spaces(socket)?;
+                    }
+                }
                 Ok::<_, nerofs_core::Error>(channel)
             })
             .transpose()?;

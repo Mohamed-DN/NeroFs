@@ -35,6 +35,7 @@ use crate::audit::LogLimiter;
 use crate::drc::{Begin, Drc, Key};
 use crate::export::{
     BlockingGate, CREATE_VERIFIER_LEN, Dataset, Export, ExportTable, HandleRejection, NodeRef,
+    SharedExports,
 };
 use crate::nfs3::{
     DIR_PREF, FHSIZE, MAX_XFER, PATH_WIRE_MAX, Sattr, VERF_LEN, Wcc, fsid_of, put_fattr,
@@ -129,7 +130,7 @@ macro_rules! blocking {
 
 /// The NFS v3 program.
 pub struct NfsProgram {
-    exports: Arc<ExportTable>,
+    exports: Arc<SharedExports>,
     gate: BlockingGate,
     drc: Arc<Drc>,
     boot: u64,
@@ -145,6 +146,8 @@ impl std::fmt::Debug for NfsProgram {
 /// What every procedure after the handle check knows.
 struct Req<'a> {
     ctx: &'a CallCtx,
+    /// The table of this call. Everything the call does goes by it.
+    exports: &'a ExportTable,
     export: &'a Export,
     ds: Arc<dyn Dataset>,
     node: NodeRef,
@@ -261,7 +264,7 @@ impl NfsProgram {
     /// The program: `exports` decode and authorise handles, `gate` runs VFS calls, `boot_nonce`
     /// is random per process start and goes into the write verifier.
     #[must_use]
-    pub fn new(exports: Arc<ExportTable>, gate: BlockingGate, boot_nonce: u64) -> Self {
+    pub fn new(exports: Arc<SharedExports>, gate: BlockingGate, boot_nonce: u64) -> Self {
         Self {
             exports,
             gate,
@@ -306,7 +309,8 @@ impl NfsProgram {
         }
         let mut r = XdrReader::new(args);
         let fh = args!(r.opaque(FHSIZE));
-        let (handle, export) = match self.exports.decode_handle(&ctx.conn, fh) {
+        let exports = self.exports.load();
+        let (handle, export) = match exports.decode_handle(&ctx.conn, fh) {
             Ok(v) => v,
             Err(HandleRejection::Bad(why)) => {
                 self.audit_bad_handle(ctx, &why);
@@ -348,6 +352,7 @@ impl NfsProgram {
         };
         let req = Req {
             ctx,
+            exports: &exports,
             export,
             ds: Arc::clone(&export.dataset),
             node: NodeRef {
@@ -398,7 +403,7 @@ impl NfsProgram {
 
     /// The handle of `attr` under `req`'s export, `None` when the dataset has no keys.
     fn handle_of(&self, req: &Req<'_>, attr: &Attr) -> Option<[u8; crate::handle::HANDLE_LEN]> {
-        self.exports
+        req.exports
             .encode_handle(
                 req.export,
                 NodeRef {
@@ -819,7 +824,7 @@ impl NfsProgram {
 
     /// Decodes a second handle of the same call; it must name the same export (R-MB2-31).
     fn second_handle(&self, req: &Req<'_>, fh: &[u8]) -> std::result::Result<NodeRef, u32> {
-        let (handle, export) = match self.exports.decode_handle(&req.ctx.conn, fh) {
+        let (handle, export) = match req.exports.decode_handle(&req.ctx.conn, fh) {
             Ok(v) => v,
             Err(HandleRejection::Bad(why)) => {
                 self.audit_bad_handle(req.ctx, &why);
@@ -963,11 +968,17 @@ impl NfsProgram {
     async fn fsstat(&self, req: &Req<'_>, r: XdrReader<'_>) -> ProcOutcome {
         args!(r.finish());
         let (ds, node) = (Arc::clone(&req.ds), req.node);
+        // Where every caller is one user, the limit of that user is the size of what they see. Elsewhere the
+        // callers differ, and a client keeps one answer for all of them.
+        let only = req.export.policy.all_squash.then(|| req.who.uid());
         let (attr, out) = blocking!(self, req, move || {
             match node_attr(&*ds, node) {
                 // The space of the data store: a full journal or metadata file system is not
                 // visible here (R-MB2-32, PROTOCOL_COMPATIBILITY known gap).
-                Ok(a) => (Some(a), ds.statfs().map_err(|e| st(&e))),
+                Ok(a) => {
+                    let space = only.map_or_else(|| ds.statfs(), |uid| ds.statfs_of(uid));
+                    (Some(a), space.map_err(|e| st(&e)))
+                }
                 Err(e) => (None, Err(st(&e))),
             }
         });
@@ -1340,7 +1351,7 @@ pub(crate) mod tests {
         BlockingGate, CallCtx, Export, ExportTable, NfsProgram, NodeRef, ProcOutcome, fail_body,
         procs,
     };
-    use crate::export::{CREATE_VERIFIER_LEN, ConnContext, Dataset, Resolved};
+    use crate::export::{CREATE_VERIFIER_LEN, ConnContext, Dataset, Resolved, SharedExports};
     use crate::handle::{FileHandle, HandleKeys, HandleRegistry, export_id};
     use crate::nfs3::stat;
     use crate::rpc::SquashPolicy;
@@ -1599,7 +1610,11 @@ pub(crate) mod tests {
             return;
         };
         let boot = 0x0a0b_0c0d_0e0f_0000u64;
-        let prog = NfsProgram::new(Arc::new(exports), BlockingGate::new(4), boot);
+        let prog = NfsProgram::new(
+            Arc::new(SharedExports::new(exports)),
+            BlockingGate::new(4),
+            boot,
+        );
         let conn = Arc::new(ConnContext::new(
             "192.0.2.10:1234"
                 .parse()

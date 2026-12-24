@@ -1843,7 +1843,7 @@ async fn journal_sync_failure_returns_rofs_and_keeps_reads_serving() {
     use nerofs_metadata::mem::MemEngine;
     use nerofs_nfs::export::{
         BlockingGate, CREATE_VERIFIER_LEN, ConnContext, Dataset, Export, ExportTable, NodeRef,
-        Resolved,
+        Resolved, SharedExports,
     };
     use nerofs_nfs::handle::{FileHandle, HandleKeys, HandleRegistry, export_id};
     use nerofs_nfs::rpc::SquashPolicy;
@@ -2054,7 +2054,9 @@ async fn journal_sync_failure_returns_rofs_and_keeps_reads_serving() {
             anon_gid: 65534,
         },
     );
-    let exports = Arc::new(ExportTable::new(vec![export], Arc::new(handles)).unwrap());
+    let exports = Arc::new(SharedExports::new(
+        ExportTable::new(vec![export], Arc::new(handles)).unwrap(),
+    ));
     let root_attr = vfs.getattr(InodeId::ROOT).unwrap();
     let root_fh = keys
         .encode(&FileHandle {
@@ -2495,4 +2497,159 @@ async fn a_stranger_gains_nothing_by_link_or_exclusive_create() {
     assert_eq!(other.create(&private, "new", 0o600).await.0, ACCES);
     drop((owner, other));
     running.stop().await;
+}
+
+/// One space each for two people, as the SMB bridge would mount them: whoever asks is the person of that space,
+/// sees its limit as the size of the disk, and never gets out of it (`plan/phase-3/WP-3-SPACES.md`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_is_a_disk_of_its_own() {
+    use std::sync::Arc;
+
+    use nerofs_core::config::SpacesConfig;
+    use nerofs_nfs::conn::{ConnOptions, serve_connection};
+    use nerofs_nfs::export::{BlockingGate, ConnContext, ExportTable, MountTable, SharedExports};
+    use nerofs_nfs::handle::HandleRegistry;
+    use nerofs_nfs::{MountProgram, NfsProgram, RpcService};
+    use nerofs_server::Spaces;
+
+    const MIB: u128 = 1 << 20;
+
+    /// A caller at `peer`, without having to be root for a port below 1024.
+    async fn client(service: &Arc<RpcService>, zone: &str, peer: &str) -> Client {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (theirs, _) = listener.accept().await.unwrap();
+        let ctx = ConnContext::new(
+            peer.parse().unwrap(),
+            "127.0.0.1:2049".parse().unwrap(),
+            zone.into(),
+            "nfs".into(),
+            || {},
+        );
+        let service = Arc::clone(service);
+        tokio::spawn(async move {
+            let end = std::future::pending::<()>();
+            serve_connection(theirs, Arc::new(ctx), service, ConnOptions::default(), end).await
+        });
+        Client {
+            stream,
+            xid: 1,
+            cred: encode_auth_sys(1, b"client", 0, 0, &[]),
+        }
+    }
+    async fn refused_mount(c: &mut Client, export: &str) -> u32 {
+        let mut w = XdrWriter::new();
+        w.string(format!("/{export}").as_bytes());
+        c.call(MOUNT, 1, &finish(w)).await.0
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path().display();
+    let config = Config::from_toml_str(&format!(
+        "config_version = 2\n\
+         [[zone]]\nname = \"bridge\"\ntrusted = true\ncidrs = [\"127.0.0.1/32\"]\n\
+         [[dataset]]\nname = \"people\"\njournal_dir = \"{r}/j\"\nmetadata_dir = \"{r}/m\"\ndata_dir = \"{r}/d\"\n\
+         [spaces]\ndataset = \"people\"\nzones = [\"bridge\"]\nmax_spaces = 3\nmax_space_gib = 1\nmax_total_gib = 2\n"
+    ))
+    .unwrap();
+    let mut without = config.clone();
+    let settings: SpacesConfig = without.spaces.take().unwrap();
+    let stack = NfsStack::open(&without).unwrap();
+    let people = stack.dataset("people").unwrap();
+    let mut keys = HandleRegistry::new();
+    keys.insert(people.id(), people.keys());
+    let table = ExportTable::new(Vec::new(), Arc::new(keys)).unwrap();
+    let exports = Arc::new(SharedExports::new(table));
+    let dataset = people.dataset();
+    let spaces = Spaces::new(&settings, &dataset, people.admin(), &exports);
+    let gate = BlockingGate::for_datasets(1);
+    let mounts = Arc::new(MountTable::new());
+    let mount = MountProgram::new(Arc::clone(&exports), mounts, gate.clone());
+    let nfs = NfsProgram::new(Arc::clone(&exports), gate, 1);
+    let service = Arc::new(RpcService::new(vec![Arc::new(mount), Arc::new(nfs)]));
+
+    let anna = spaces.create("anna", 2 * MIB, false).unwrap().space;
+    let bruno = spaces.create("bruno", MIB, false).unwrap().space;
+    let (at_anna, at_bruno) = (anna.export.unwrap(), bruno.export.unwrap());
+    assert_ne!(at_anna, at_bruno);
+
+    let mut c = client(&service, "bridge", "127.0.0.1:700").await;
+    let root = c.mount(&at_anna).await;
+    // The caller says root and is the person all the same.
+    let files = c.lookup(&root, "files").await.1.unwrap();
+    let (st, f) = c.create(&files, "letter", 0o600).await;
+    let f = f.unwrap();
+    assert_eq!(st, OK);
+    assert_eq!(c.write(&f, 0, FILE_SYNC, b"for anna").await.0, OK);
+    let attr = c.getattr(&f).await.1.unwrap();
+    assert_eq!((attr.uid, attr.gid), (anna.id, anna.id));
+
+    // The limit is the size of the disk, and it holds.
+    let (st, rest) = c.nfs(FSSTAT, &finish(w_fh(&root))).await;
+    let mut reader = XdrReader::new(&rest);
+    assert!(post_op(&mut reader).is_some());
+    let words: Vec<u64> = (0..6).map(|_| reader.u64().unwrap()).collect();
+    assert_eq!((st, words[0]), (OK, 2 << 20));
+    assert_eq!((words[1], words[2]), ((2 << 20) - 8, (2 << 20) - 8));
+    assert_eq!((words[3], words[4]), (100_000, 100_000 - 3));
+    assert_eq!(c.write(&f, 2 << 20, UNSTABLE, b"x").await.0, DQUOT);
+
+    // What root made stays as it is, and there is no way up.
+    assert_eq!(c.create(&root, "beside", 0o600).await.0, ACCES);
+    assert_eq!(c.rename((&root, "files"), (&root, "mine")).await, ACCES);
+    assert_eq!(c.rmdir(&root, "streams").await, ACCES);
+    assert_ne!(c.setattr(&root, Some(0o777), None, None).await.0, OK);
+    assert_eq!(c.getattr(&root).await.1.unwrap().fileid, {
+        let up = c.lookup(&root, "..").await.1.unwrap();
+        c.getattr(&up).await.1.unwrap().fileid
+    });
+
+    // Another space: neither its name nor files, nor by a handle of the first.
+    let mut b = client(&service, "bridge", "127.0.0.1:701").await;
+    let other = b.mount(&at_bruno).await;
+    let theirs = b.lookup(&other, "files").await.1.unwrap();
+    assert_eq!(list(&mut b, &theirs, false, 4096, 4096).await.len(), 2);
+    assert_eq!(
+        b.rename((&files, "letter"), (&theirs, "letter")).await,
+        XDEV
+    );
+    assert_eq!(b.link(&f, &theirs, "letter").await, XDEV);
+
+    // Only the system of a machine in the zone: not an ordinary program, and not another zone.
+    let mut user = client(&service, "bridge", "127.0.0.1:5000").await;
+    assert_eq!(refused_mount(&mut user, &at_anna).await, ACCES);
+    assert_eq!(user.getattr(&root).await.0, PERM);
+    let mut lan = client(&service, "lan", "192.0.2.7:700").await;
+    assert_ne!(refused_mount(&mut lan, &at_anna).await, OK);
+    assert_eq!(lan.getattr(&f).await.0, STALE);
+
+    // Closed: what was open ends at once. The name in new hands leads to other files.
+    spaces.close("anna", Some(anna.id), true).unwrap();
+    assert_eq!(c.getattr(&f).await.0, STALE);
+    assert_eq!(c.write(&f, 0, FILE_SYNC, b"late").await.0, STALE);
+    assert_ne!(refused_mount(&mut c, &at_anna).await, OK);
+    let second = spaces.create("anna", MIB, true).unwrap().space;
+    assert_ne!(second.id, anna.id);
+    assert_eq!(c.getattr(&f).await.0, STALE);
+    let new = c.mount(&second.export.unwrap()).await;
+    assert_eq!(c.lookup(&new, "files").await.0, OK);
+    let empty = c.lookup(&new, "files").await.1.unwrap();
+    assert_eq!(c.lookup(&empty, "letter").await.0, NOENT);
+
+    // Opened again under its old handles.
+    spaces.close("anna", Some(second.id), true).unwrap();
+    spaces.open("anna", Some(anna.id)).unwrap();
+    assert_eq!(c.read(&f, 0, 100).await.1, b"for anna");
+
+    // A list that cannot be read now is no reason to tell clients that the files are gone.
+    exports.remove(&at_anna);
+    exports.set_unlisted(people.id(), true);
+    assert_eq!(c.getattr(&f).await.0, JUKEBOX);
+
+    drop((c, b, user, lan, service, exports, spaces, dataset));
+    // The connections end when their clients are gone.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    stack.close().unwrap();
 }
