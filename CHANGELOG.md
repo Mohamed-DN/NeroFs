@@ -614,3 +614,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   one, could make the dataset read-only until a restart; so could any large checkpoint, such as before a collection of unused data. Now it is refused, or
   waits, and the journal keeps the changes for a while until there is room.
 - 2026-12-24 — Fix (`nerofs-vfs`): a power cut right after the repair of a damaged journal had begun could leave a dataset that refused to open.
+- 2026-12-24 — `nerofs alerts neronet` right after a start of the server waits for the setting to be read, 3 seconds at most, instead of
+  reporting a problem (exit status 4) that was none.

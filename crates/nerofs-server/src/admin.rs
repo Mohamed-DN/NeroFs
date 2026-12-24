@@ -73,6 +73,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long `status` waits for the disks to say how much room they have.
 const SPACE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a question about the alerts to NeroNet waits for the setting, which is read after the start.
+const SETTING_WAIT: Duration = Duration::from_secs(3);
 /// How long a change of the alerts to NeroNet waits for what comes of it. Telling the old node takes 2 s at
 /// most, and the first list for the new one 5 s.
 const FIRST_ATTEMPT: Duration = Duration::from_secs(8);
@@ -649,7 +651,7 @@ impl State {
             // Not for the page: it has no use for the socket and the ids.
             ["v1", "alerts", "neronet"] if door == Door::Admin => {
                 if *method == Method::GET {
-                    let state = self.neronet(caller)?.state();
+                    let state = self.neronet(caller)?.known(SETTING_WAIT).await;
                     return Ok(json(StatusCode::OK, &neronet_answer(state)));
                 }
                 only(Method::PUT)?;

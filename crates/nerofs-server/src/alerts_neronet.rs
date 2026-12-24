@@ -245,6 +245,8 @@ struct Shared {
     /// One change of the setting at a time.
     changing: Mutex<()>,
     progress: watch::Sender<Progress>,
+    /// Whether the first try to read the setting is over, however it ended.
+    looked: watch::Sender<bool>,
 }
 
 impl Shared {
@@ -399,6 +401,7 @@ impl NeroNetAlerts {
             setting: Mutex::new(Held::Unread(None)),
             changing: Mutex::new(()),
             progress: watch::channel(Progress::default()).0,
+            looked: watch::channel(false).0,
         });
         let (stop, stopped) = oneshot::channel();
         let task = NeroNetTask {
@@ -547,6 +550,14 @@ impl NeroNetAlerts {
             problem: unread.or(progress.problem),
             leaving: setting.and_then(|s| s.leaving),
         }
+    }
+
+    /// As [`Self::state`], but right after the start of the server it waits, for `most` at the longest, until
+    /// the setting was read. Before that nobody could say more than "not known", which is no problem yet.
+    pub async fn known(&self, most: Duration) -> NeroNetState {
+        let mut looked = self.0.looked.subscribe();
+        let _ = tokio::time::timeout(most, looked.wait_for(|done| *done)).await;
+        self.state()
     }
 
     /// As [`Self::state`], after the first attempt with the present setting or after `most`.
@@ -779,6 +790,9 @@ impl Delivery {
                 }
                 read = Some(Instant::now());
             }
+            shared
+                .looked
+                .send_if_modified(|done| !std::mem::replace(done, true));
             // A new setting is tried at once.
             let _ = tokio::time::timeout(timing.look, changed.changed()).await;
             let round = changed.borrow_and_update().round;
@@ -1319,6 +1333,34 @@ mod tests {
             alerts.turn_on(Some(&rig.socket())).unwrap();
             assert!(alerts.state().on);
         }
+    }
+
+    /// Whoever asks right after the start gets the setting, not that it is still being read. A disk that hangs
+    /// does not keep them for ever.
+    #[tokio::test]
+    async fn a_question_right_after_the_start_waits_for_the_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (alerts, _task) = start(dir.path(), &OpenAlerts::default(), FAST);
+        // As long as this is held, the file is not read: a slow disk.
+        let (hold, held) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel());
+        let shared = Arc::clone(&alerts.0);
+        let disk = std::thread::spawn(move || {
+            let _one = shared.one_change();
+            held.0.send(()).unwrap();
+            let _ = hold.1.recv();
+        });
+        held.1.recv().unwrap();
+        let state = alerts.known(Duration::from_millis(50)).await;
+        assert!(matches!(state.problem, Some(NotTaken::Unread(why)) if why.contains("being read")));
+
+        let asked = alerts.clone();
+        let answer = tokio::spawn(async move { asked.known(LONG).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!answer.is_finished());
+        drop(hold.0);
+        let state = answer.await.unwrap();
+        assert_eq!((state.on, state.problem), (false, None));
+        disk.join().unwrap();
     }
 
     /// The limits that the node checks: what breaks them would be refused as a whole.
