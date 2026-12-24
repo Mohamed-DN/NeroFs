@@ -16,6 +16,7 @@ What suite deletes stays in the bins of the two users: "nerofs-smb-bridge empty-
 import argparse
 import contextlib
 import hashlib
+import ipaddress
 import os
 import random
 import sys
@@ -30,6 +31,7 @@ from smbclient import shutil as smbshutil
 from smbprotocol.connection import Connection, Dialects
 from smbprotocol.exceptions import SMBException, SMBOSError, SMBResponseException
 from smbprotocol.file_info import FileLinkInformation, InfoType
+from smbprotocol.ioctl import CtlCode, IOCTLFlags, SMB2IOCTLRequest, SMB2IOCTLResponse
 from smbprotocol.open import (
     CreateDisposition,
     FilePipePrinterAccessMask,
@@ -163,6 +165,35 @@ def test_no_guest_no_wrong_password(args, a, b, d):
             with contextlib.suppress(Exception):
                 c.disconnect(close=False)
         raise AssertionError(f"login as {user} succeeded")
+
+
+def told_addresses(a):
+    """The addresses of itself that the server tells its clients, for more connections (SMB multichannel)."""
+    s = smbclient.register_session(a.args.server, **a.kw)
+    t = TreeConnect(s, a.root)
+    t.connect()
+    ask = SMB2IOCTLRequest()
+    ask["ctl_code"] = CtlCode.FSCTL_QUERY_NETWORK_INTERFACE_INFO
+    ask["file_id"] = b"\xff" * 16
+    ask["max_output_response"] = 65536
+    ask["flags"] = IOCTLFlags.SMB2_0_IOCTL_IS_FSCTL
+    answer = SMB2IOCTLResponse()
+    answer.unpack(s.connection.receive(s.connection.send(ask, sid=s.session_id, tid=t.tree_connect_id))["data"].get_value())
+    t.disconnect()
+    entries, told = answer["buffer"].get_value(), set()
+    # MS-SMB2 2.2.32.5: offset of the next entry; at 24 a socket address, IPv4 (2) or IPv6 (0x17).
+    while entries:
+        family = int.from_bytes(entries[24:26], "little")
+        told.add(str(ipaddress.ip_address(entries[28:32] if family == 2 else entries[32:48])))
+        following = int.from_bytes(entries[:4], "little")
+        entries = entries[following:] if following else b""
+    return told
+
+
+def test_only_the_chosen_address_is_told(args, a, b, d):
+    told = told_addresses(a)
+    print(f"    the server tells: {', '.join(sorted(told)) or 'nothing'}", end="", flush=True)
+    assert not args.address or told == {args.address}, f"expected only {args.address}"
 
 
 def test_no_remote_administration(args, a, b, d):
@@ -580,6 +611,7 @@ def main():
     p.add_argument("--share", default="NeroFS")
     p.add_argument("--user", action="append", required=True, metavar="NAME:PASSWORD")
     p.add_argument("--large-mib", type=int, default=256)
+    p.add_argument("--address", help="the one that was given to install, if any")
     p.add_argument("--only", default="", help="run the tests whose name contains this")
     p.add_argument("command", choices=["suite", "load", "verify"])
     p.add_argument("rest", nargs="*")

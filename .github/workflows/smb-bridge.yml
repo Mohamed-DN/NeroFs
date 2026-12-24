@@ -61,12 +61,16 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pip" install --quiet smbprotocol==1.17.0
       - name: install the bridge
         run: |
-          sudo packaging/smb-bridge/test/server.sh bin/nerofs-server \
+          # This machine has several addresses, Docker's too.
+          address="$(ip -o -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
+          echo "ADDRESS=$address" >> "$GITHUB_ENV"
+          sudo ADDRESS="$address" packaging/smb-bridge/test/server.sh bin/nerofs-server \
             packaging/systemd/nerofs.service /root/users 10.0.0.0/8
       - name: behaviour tests
         run: |
           sudo "$RUNNER_TEMP/venv/bin/python" packaging/smb-bridge/test/bridge_test.py --server 127.0.0.1 \
-            --user "$(sudo sed -n 1p /root/users)" --user "$(sudo sed -n 2p /root/users)" --large-mib 1024 suite
+            --user "$(sudo sed -n 1p /root/users)" --user "$(sudo sed -n 2p /root/users)" --large-mib 1024 \
+            --address "$ADDRESS" suite
       - name: confinement tests
         run: sudo packaging/smb-bridge/test/confinement-test.sh "$RUNNER_TEMP/venv/bin/python" /root/users
       - name: kill tests
