@@ -61,12 +61,16 @@ jobs:
           "$RUNNER_TEMP/venv/bin/pip" install --quiet smbprotocol==1.17.0
       - name: install the bridge
         run: |
-          sudo packaging/smb-bridge/test/server.sh bin/nerofs-server \
+          # This machine has several addresses, Docker's too.
+          address="$(ip -o -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
+          echo "ADDRESS=$address" >> "$GITHUB_ENV"
+          sudo ADDRESS="$address" packaging/smb-bridge/test/server.sh bin/nerofs-server \
             packaging/systemd/nerofs.service /root/users 10.0.0.0/8
       - name: behaviour tests
         run: |
           sudo "$RUNNER_TEMP/venv/bin/python" packaging/smb-bridge/test/bridge_test.py --server 127.0.0.1 \
-            --user "$(sudo sed -n 1p /root/users)" --user "$(sudo sed -n 2p /root/users)" --large-mib 1024 suite
+            --user "$(sudo sed -n 1p /root/users)" --user "$(sudo sed -n 2p /root/users)" --large-mib 1024 \
+            --address "$ADDRESS" suite
       - name: confinement tests
         run: sudo packaging/smb-bridge/test/confinement-test.sh "$RUNNER_TEMP/venv/bin/python" /root/users
       - name: kill tests
@@ -125,7 +129,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends debootstrap
       - run: |
           ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/key"
-          sudo SUITE=trixie packaging/smb-bridge/test/make-image.sh \
+          sudo MIRROR=http://azure.archive.ubuntu.com/ubuntu packaging/smb-bridge/test/make-image.sh \
             bin/nerofs-server packaging/systemd/nerofs.service "$RUNNER_TEMP/key.pub" "$RUNNER_TEMP/image"
           # The key opens only this throwaway machine, on the loopback address of the next job.
           sudo cp "$RUNNER_TEMP/key" "$RUNNER_TEMP/image/key"
@@ -152,22 +156,6 @@ jobs:
         run: |
           mkdir vm && tar -C vm -xzf image.tar.gz && chmod 600 vm/key
           packaging/smb-bridge/test/run-vm.sh vm tcg,thread=multi
-      - name: TRIAL save photos on Debian 13
-        timeout-minutes: 16
-        run: |
-          brew install --quiet --force-bottle ffmpeg || true
-          mkdir media; f=$(ls /System/Library/Desktop\ Pictures/*.heic | head -1)
-          sips -s format jpeg -s formatOptions best "$f" --out media/IMG_1.JPG > /dev/null
-          ffmpeg -loglevel error -f lavfi -i testsrc2=s=1920x1080:d=8 -c:v libx264 -b:v 20M -tag:v avc1 media/IMG_6.MOV; ls -la media
-          vm/ssh "smbd -V; testparm -sv /etc/nerosmb/smb.conf 2>/dev/null | grep -iE 'lease|multi ch'; sed -i 's/log level = 1 auth_audit:3/log level = 1 auth_audit:3 smb2:10/' /etc/nerosmb/smb.conf"
-          off="sed -i 's/multi channel support = yes/multi channel support = no/' /etc/nerosmb/smb.conf; systemctl reset-failed; systemctl restart nerosmb"
-          on="sed -i 's/multi channel support = no/multi channel support = yes/' /etc/nerosmb/smb.conf; systemctl reset-failed; systemctl restart nerosmb"
-          vm/ssh "$on"; packaging/smb-bridge/test/macos-restart.sh 4450 vm/users multichannel-on vm/ssh || true
-          vm/ssh "$off"; packaging/smb-bridge/test/macos-restart.sh 4450 vm/users multichannel-off vm/ssh || true
-          vm/ssh "$on"; packaging/smb-bridge/test/macos-save.sh 4450 vm/users media on || true
-          packaging/smb-bridge/test/macos-save.sh 4450 vm/users media on-then-off vm/ssh "$off" || true
-          vm/ssh "grep multi /etc/nerosmb/smb.conf"
-          packaging/smb-bridge/test/macos-save.sh 4450 vm/users media off || true
       - name: client checks
         run: packaging/smb-bridge/test/macos-client.sh 127.0.0.1:4450 vm/users "vm/ssh systemctl restart nerosmb"
       - name: logs
