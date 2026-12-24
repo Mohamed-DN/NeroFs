@@ -180,6 +180,9 @@ pub struct Places {
     /// How many snapshots hold what is changed or deleted since; `None` from a server that does not say.
     #[serde(default)]
     pub snapshots: Option<u64>,
+    /// Whether room of deleted files comes back (`gc_interval_secs` is not 0); `None` if the server does not say.
+    #[serde(default)]
+    pub collects: Option<bool>,
 }
 
 /// The backup of a dataset, as the last check of the backups found it.

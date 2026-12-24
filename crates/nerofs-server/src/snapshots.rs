@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use nerofs_core::config::{MAX_SCHEDULED_SNAPSHOTS, SnapshotsConfig};
-use nerofs_core::time::{Clock, MonoInstant};
+use nerofs_core::time::{Clock, MonoInstant, Timestamp};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_vfs::vfs::{
-    Expired, Expiry, MAX_LIVE_SNAPSHOTS, ScheduleReport, SnapshotOrigin, SnapshotRecord,
-    SnapshotSchedule, SnapshotState, Taken,
+    CLOCK_SLACK, Expired, Expiry, MAX_LIVE_SNAPSHOTS, ScheduleReport, SnapshotOrigin,
+    SnapshotRecord, SnapshotSchedule, SnapshotState, Taken,
 };
 
 use crate::datasets::ObjectVfs;
@@ -77,22 +77,26 @@ struct Results {
 }
 
 impl SnapshotSample {
-    /// The same beside the snapshots that are there now: what was in the way at the last run may be deleted since.
-    pub(crate) fn beside(mut self, live: &[SnapshotRecord]) -> Self {
+    /// The same at `now` beside the snapshots that are there: what was in the way at the last run may be deleted
+    /// since, and then the next one like it is.
+    fn beside(mut self, live: &[SnapshotRecord], now: Timestamp) -> Self {
         use SnapshotTrouble as Why;
         let full = live.len() >= MAX_LIVE_SNAPSHOTS;
-        let dated = |s: &Self| {
-            let name = s.dated.as_deref();
-            name.is_none_or(|name| live.iter().any(|l| l.name == name))
-        };
+        let latest = now.secs().saturating_add(CLOCK_SLACK);
+        let ahead = live
+            .iter()
+            .filter(|s| s.origin == SnapshotOrigin::Schedule && s.created.secs() > latest)
+            .max_by_key(|s| s.created);
+        // None is removed then, whatever else the last run found.
+        self.dated = ahead.map(|s| s.name.as_str().into());
         self.trouble = match self.trouble {
             Some(Why::FullPaused | Why::FullForNow | Why::Full) if !full => None,
-            Some(Why::FullWrongDate | Why::WrongDate) if !dated(&self) => None,
+            Some(Why::FullWrongDate | Why::WrongDate) if ahead.is_none() => None,
             Some(Why::FullWrongDate) if !full => Some(Why::WrongDate),
             other => other,
         };
-        if self.trouble.is_none() {
-            self.dated = None;
+        if self.trouble.is_none() && ahead.is_some() && self.expires {
+            self.trouble = Some(Why::WrongDate);
         }
         self
     }
@@ -112,6 +116,11 @@ impl Results {
 }
 
 impl Shown {
+    /// See [`SnapshotSample::beside`].
+    pub(crate) fn beside(&self, live: &[SnapshotRecord]) -> SnapshotSample {
+        self.get().beside(live, self.clock.now())
+    }
+
     pub(crate) fn get(&self) -> SnapshotSample {
         let Results {
             success,
@@ -326,9 +335,10 @@ fn judge(taken: Taken, expired: Expired, spare: bool) -> Verdict {
         (Taken::ListFull, Expired::WrongClock) => Verdict::Obstacle(Why::FullWrongDate),
         (Taken::ListFull, _) if spare => Verdict::Obstacle(Why::FullForNow),
         (Taken::ListFull, _) => Verdict::Obstacle(Why::Full),
-        (Taken::TooSoon, _) => Verdict::Obstacle(Why::TooSoon),
         (Taken::Erasing, _) => Verdict::Obstacle(Why::Erasing),
+        // Two in one hour follow from a wrong clock, and that ends by itself.
         (_, Expired::WrongClock) => Verdict::Obstacle(Why::WrongDate),
+        (Taken::TooSoon, _) => Verdict::Obstacle(Why::TooSoon),
         (Taken::New(_) | Taken::NotDue | Taken::Unchanged, Expired::Done | Expired::Paused) => {
             Verdict::Good
         }
@@ -543,7 +553,7 @@ mod tests {
     use nerofs_core::ErrorKind;
     use nerofs_core::id::{DatasetId, InodeId};
     use nerofs_core::principal::Principal;
-    use nerofs_core::time::{ManualClock, Timestamp};
+    use nerofs_core::time::ManualClock;
 
     use super::*;
 
@@ -757,28 +767,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::new(20_000 * 86_400 * 1_000_000_000));
         let vfs = dataset(dir.path(), &clock);
-        let mine = vfs.create_snapshot("mine").unwrap();
-        let after = |trouble, dated: &str, live: &[SnapshotRecord]| {
+        let now = clock.now();
+        let of = |name: &str, hours: i64| SnapshotRecord {
+            name: name.to_owned(),
+            origin: SnapshotOrigin::Schedule,
+            created: Timestamp::new(now.secs() + hours * 3600, 0).unwrap(),
+            ..vfs.list_snapshots().unwrap()[0].clone()
+        };
+        vfs.create_snapshot("mine").unwrap();
+        let after = |trouble, live: &[SnapshotRecord]| {
             let sample = SnapshotSample {
-                trouble: Some(trouble),
-                dated: Some(dated.into()),
+                trouble,
+                dated: Some("gone".into()),
+                expires: true,
                 ..SnapshotSample::default()
             };
-            sample.beside(live).trouble
+            let sample = sample.beside(live, now);
+            (sample.trouble, sample.dated.map(|d| d.to_string()))
         };
-        let few = [mine.clone()];
-        let full = vec![mine; MAX_LIVE_SNAPSHOTS];
+        let few = [of("old", -5), of("new", 1)];
+        let full = vec![of("old", -5); MAX_LIVE_SNAPSHOTS];
         for why in [Why::Full, Why::FullPaused, Why::FullForNow] {
-            assert_eq!(after(why, "x", &few), None);
-            assert_eq!(after(why, "x", &full), Some(why));
+            assert_eq!(after(Some(why), &few), (None, None));
+            assert_eq!(after(Some(why), &full), (Some(why), None));
         }
-        assert_eq!(after(Why::WrongDate, "gone", &few), None);
-        assert_eq!(after(Why::WrongDate, "mine", &few), Some(Why::WrongDate));
-        assert_eq!(
-            after(Why::FullWrongDate, "mine", &few),
-            Some(Why::WrongDate)
-        );
-        assert_eq!(after(Why::FullWrongDate, "gone", &full), None);
-        assert_eq!(after(Why::NoRoom, "gone", &few), Some(Why::NoRoom));
+        for why in [Why::WrongDate, Why::FullWrongDate] {
+            assert_eq!(after(Some(why), &few), (None, None));
+            assert_eq!(after(Some(why), &full), (None, None));
+        }
+        assert_eq!(after(Some(Why::NoRoom), &few), (Some(Why::NoRoom), None));
+        // One of several is gone: the next one is as much in the way.
+        let ahead = [of("old", -5), of("far", 900), of("near", 2)];
+        for why in [None, Some(Why::WrongDate), Some(Why::FullWrongDate)] {
+            let far = Some("far".to_owned());
+            assert_eq!(after(why, &ahead), (Some(Why::WrongDate), far));
+        }
     }
 }

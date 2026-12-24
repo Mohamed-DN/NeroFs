@@ -387,6 +387,15 @@ fn held(w: &Words, d: &Dataset) -> String {
     if d.snapshots == 0 || (!low.is_empty() && low.iter().all(|l| l.1 == journal(w))) {
         return String::new();
     }
+    if !d.collects {
+        return format!(
+            " {}",
+            w.t(
+                "Finché nella configurazione del server c'è gc_interval_secs = 0, cancellare file o snapshot non libera spazio per i file. Se l'hai messo dopo aver ripristinato un backup, controlla prima che i tuoi file ci siano tutti.",
+                "As long as gc_interval_secs = 0 in the server's configuration, deleting files or snapshots frees no room for files. If you set that after restoring a backup, first check that your files are all there."
+            )
+        );
+    }
     format!(
         " {} {}. {} sudo nerofs snapshot list {}",
         w.t(

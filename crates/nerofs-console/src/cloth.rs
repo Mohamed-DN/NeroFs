@@ -597,6 +597,7 @@ mod tests {
             state: DatasetState::Writable,
             alerts: vec![],
             snapshots: 0,
+            collects: true,
             journal: None,
             metadata: None,
             data: Some(Room { total: 1000, free }),

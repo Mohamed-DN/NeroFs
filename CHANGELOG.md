@@ -611,4 +611,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   there is, who took it and what the schedule does next; deleting asks for the name, and the server compares it with the id. It works when
   the metadata disk is so full that not even files can be deleted, and the disk alerts name it. No command opens a snapshot or brings files back from it yet.
 - 2026-12-24 — Fix (`nerofs-vfs`): on a disk that something else had filled to the last bytes, taking or deleting a snapshot, or cleaning up after
-  one, could make the dataset read-only until a restart. Now it is refused, or waits, before anything is changed.
+  one, could make the dataset read-only until a restart; so could any large checkpoint, such as before a collection of unused data. Now it is refused, or
+  waits, and the journal keeps the changes until there is room.

@@ -1427,7 +1427,7 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
                     keeps: shown.schedule,
                     next: vfs.next_scheduled_snapshot(&shown.schedule)?,
                     not_needed: vfs.expired_snapshots(&shown.schedule)?,
-                    sample: shown.get().beside(&records),
+                    sample: shown.beside(&records),
                 })
             });
             Ok(SnapshotsNow {

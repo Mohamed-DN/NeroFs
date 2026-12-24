@@ -527,9 +527,19 @@ where
             name,
         };
         self.log(&lock, Record::SnapshotCreate(record.clone()))?;
-        self.make_durable()?;
-        self.run_checkpoint(true)?;
+        self.settle_logged()?;
         Ok(record)
+    }
+
+    /// Makes a snapshot record that was just logged durable, and applies it. `NoSpace` promises callers that
+    /// nothing was changed, which is no longer true here.
+    fn settle_logged(&self) -> Result<()> {
+        self.make_durable()
+            .and_then(|_| self.run_checkpoint(true))
+            .map_err(|e| match e.kind() {
+                ErrorKind::NoSpace => Error::new(ErrorKind::Io, e.message().to_owned()),
+                _ => e,
+            })
     }
 
     /// Every snapshot in ascending id order, which is their order in time. Those in state
@@ -598,8 +608,7 @@ where
                 ..stored
             }),
         )?;
-        self.make_durable()?;
-        self.run_checkpoint(true)?;
+        self.settle_logged()?;
         Ok(true)
     }
 
@@ -642,8 +651,7 @@ where
                 domains: computed.domains.into_iter().collect(),
             }),
         )?;
-        self.make_durable()?;
-        self.run_checkpoint(true)?;
+        self.settle_logged()?;
         Ok(rec)
     }
 
@@ -853,6 +861,7 @@ where
                 continue;
             }
             if st.cleanup_unprotected {
+                self.require_checkpoint_room()?;
                 let commit = || {
                     let mut w = self.inner.engine.write()?;
                     w.set_applied_lsn(st.applied)?;

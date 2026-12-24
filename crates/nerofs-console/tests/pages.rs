@@ -47,6 +47,7 @@ fn good(name: &str) -> Dataset {
         state: DatasetState::Writable,
         alerts: vec![],
         snapshots: 0,
+        collects: true,
         journal: None,
         metadata: None,
         data: Some(Room {
@@ -253,4 +254,10 @@ fn the_disk_that_is_nearly_full_is_named() {
             "{page}"
         );
     }
+    d.collects = false;
+    let page = today(vec![d]);
+    assert!(
+        page.contains("gc_interval_secs = 0") && !page.contains("Deleting the oldest"),
+        "{page}"
+    );
 }

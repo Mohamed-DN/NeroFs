@@ -310,7 +310,7 @@ impl Caller {
                 "no_space",
                 "a disk of this dataset has no room left, not even for that; nothing was changed",
                 "df shows which one: that of journal_dir, metadata_dir or data_dir. First remove something there that does \
-                 not belong to NeroFS, or enlarge it: 100 MB are enough. Then try again. Never delete anything inside \
+                 not belong to NeroFS, or enlarge it: 100 MB are enough. If it has room, its files may be too many: df -i shows that. Then try again. Never delete anything inside \
                  these directories by hand.",
             ),
             ErrorKind::ReadOnly | ErrorKind::Unavailable => self.engine_error(dataset, e),
@@ -919,6 +919,7 @@ impl State {
                     proven_at: b.proven,
                 }),
                 snapshots: f.live_snapshots.and_then(|n| u64::try_from(n).ok()),
+                collects: f.collects,
             }
         });
         Overview {
@@ -1678,14 +1679,15 @@ fn told(code: AlertCode, since: i64, dataset: &str, about: Option<&Facts>) -> ne
             next_step.push_str(if about.and_then(|f| f.collects) == Some(false) {
                 "And as long as gc_interval_secs = 0 in the server's configuration, no room for files comes back at all, \
                  also not when you delete snapshots. If you set that after restoring a backup, first check that your files \
-                 are all there."
+                 are all there. If metadata_dir is full, deleting snapshots does help NeroFS go on, but this alert stays. The \
+                 earlier versions that only they hold are then lost for good. To see them: sudo nerofs snapshot list "
             } else {
-                "Deleting the oldest makes room, for files only an hour or two later. The earlier versions that only they \
-                 hold are then lost for good. To see them: sudo nerofs snapshot list "
+                "Deleting the oldest makes room, for files only an hour or two later. On the disk of metadata_dir only NeroFS can \
+                 use it: files can be made and deleted again, but df and this alert do not change until the server is \
+                 restarted. The earlier versions that only the deleted ones hold are lost for good. To see them: sudo nerofs \
+                 snapshot list "
             });
-            if next_step.ends_with(' ') {
-                next_step.push_str(dataset);
-            }
+            next_step.push_str(dataset);
         }
         _ => {}
     }
@@ -1901,7 +1903,9 @@ mod tests {
             // Then nobody is told to delete what brings nothing back.
             let paused = step(7, Some(false));
             assert!(
-                paused.contains("gc_interval_secs = 0") && !paused.contains("Deleting the oldest"),
+                paused.contains("gc_interval_secs = 0")
+                    && !paused.contains("Deleting the oldest")
+                    && paused.ends_with("snapshot list main"),
                 "{paused}"
             );
         }

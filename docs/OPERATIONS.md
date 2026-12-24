@@ -371,10 +371,11 @@ sudo nerofs snapshot delete main before-update    # asks for the name before it 
   - `delete` removes any of them for good, also one of the schedule, and asks you to type its name; in a script, add `--confirm NAME`. `--yes` does not
     help here. Today's files stay as they are. If the newest one of the schedule goes, it soon takes another, two in an hour at most.
   - **The disk is nearly full:** `delete` works when even deleting a file is refused. Begin with the oldest, **then wait before you delete more**: with the
-    usual settings the room for files comes back after one to two hours, that on the metadata disk within minutes. With `gc_interval_secs = 0` no room for files
-    comes back at all.
+    usual settings the room for files comes back after one to two hours. On the metadata disk NeroFS uses it again within minutes: files can be made and deleted,
+    but `df` and the alert do not change until the server is restarted. With `gc_interval_secs = 0` no room for files comes back at all.
   - **The disk is full to the last byte,** because something else filled it: then `delete` is refused as well, because the server might have to stop
     changing the dataset. First remove something there that does not belong to NeroFS; 100 MB are enough.
+    Until then the server goes on and keeps new changes in the journal; unused data is not collected.
   - A dataset can have 256 snapshots; from 240 on the command warns. A new one or a deletion waits while the server collects unused data or counts for quotas.
 - Every change is in the log, with the number of the user who asked: `journalctl -u nerofs --grep admin_`.
 

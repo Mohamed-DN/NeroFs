@@ -1507,8 +1507,9 @@ async fn delete_snapshot(
     let job = finished(client, dataset, job, invocation).await?;
     let mut text = format!("Snapshot {name} of dataset {dataset} is deleted.\n");
     text.push_str(if list.collects {
-        "The room that only it held comes back by itself: for files usually in an hour or two, on the disk of metadata_dir in \
-         some minutes. Wait for that before you delete more.\n"
+        "The room that only it held comes back by itself: for files usually in an hour or two. Wait for that before \
+         you delete more. On the disk of metadata_dir NeroFS uses it again within minutes, but df shows it only after a restart of the \
+         server.\n"
     } else {
         NOTHING_COMES_BACK
     });

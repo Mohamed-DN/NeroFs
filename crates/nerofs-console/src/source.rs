@@ -231,6 +231,7 @@ impl Source {
                 metadata: places.and_then(|p| p.metadata).map(room),
                 data,
                 snapshots: places.and_then(|p| p.snapshots).unwrap_or(0),
+                collects: places.and_then(|p| p.collects).unwrap_or(true),
                 backup: Backup {
                     proven,
                     max_age: backup.and_then(|b| i64::try_from(b.max_age_seconds).ok()),
