@@ -224,11 +224,35 @@ all_replaced() { # the way back after a takeover of the program that brings the 
     [[ "$(grep -c ^User: <<< "$new")" == 1 ]] && client "dora:$(password <<< "$new")" list dora || return 1
     ! "$bridge" replace-space-passwords --since tomorrow && ! "$bridge" replace-space-passwords --since ''
 }
+replaced_all_the_same() { # one account cannot be changed: the others are, and nobody stays in
+    local start erik frida new status=0
+    sleep 1.1
+    start="$(date '+%Y-%m-%d %H:%M:%S')"
+    nerofs space create erik --size 10MiB && nerofs space create frida --size 10MiB || return 1
+    erik="erik:$(first erik | value "a['password']")" frida="frida:$(first frida | value "a['password']")"
+    hold "$erik" 'erik\held' /tmp/held.erik && hold "$frida" 'frida\held' /tmp/held.frida || return 1
+    mkdir -p /tmp/fake-pdbedit
+    # shellcheck disable=SC2016  # for the script
+    printf '%s\n' '#!/bin/sh' 'case "$*" in *--create*--user=erik*) echo no >&2; exit 1 ;; esac' \
+        "exec $(command -v pdbedit) \"\$@\"" > /tmp/fake-pdbedit/pdbedit
+    chmod 755 /tmp/fake-pdbedit/pdbedit
+    new="$(PATH="/tmp/fake-pdbedit:$PATH" "$bridge" replace-space-passwords --since "$start")" || status=$?
+    [[ "$status" != 0 && "$(grep ^User: <<< "$new")" == *frida ]] || return 1
+    ! grows /tmp/held.erik && ! grows /tmp/held.frida && ! client "$erik" list erik && ! client "$frida" list frida || return 1
+    client "frida:$(password <<< "$new")" list frida && client "erik:$("$bridge" space-password erik | password)" list erik
+}
+damaged_record() {
+    local record=/etc/nerosmb/private/spaces.json
+    cp -p "$record" /tmp/spaces.json && echo '{"1900' > "$record"
+    ask '{"word": "status"}' | grep -F '"reason": "failed"' || return 1
+    cp -p /tmp/spaces.json "$record" && rm /tmp/spaces.json && ask '{"word": "status"}' | grep -F '"ok": true'
+}
 restarts() {
     systemctl restart nerofs && client "$ben" read 'ben\hello' || return 1
     "$bridge" start && [[ "$(client "$ben" read 'ben\hello')" == 'from ben' ]] || return 1
     "$bridge" keep-deleted 7 && [[ "$(client "$ben" read 'ben\hello')" == 'from ben' ]] || return 1
-    # As after a start of the machine: nothing is mounted.
+    # As after a start of the machine: nothing is mounted. The start above began the timer again, which would mount them.
+    systemctl stop nerosmb-spaces-sync.timer
     systemctl stop 'nerosmb-space@*' && ! client "$ben" list ben || return 1
     systemctl start nerosmb-spaces-sync.service && [[ "$(client "$ben" read 'ben\hello')" == 'from ben' ]] || return 1
     # NeroFS is down: nothing is taken away from anybody.
@@ -257,6 +281,8 @@ check 'opened again, the space needs a password from root' opened_again
 check 'the account of a closed space does not open the next one of that name' same_name_again
 check 'names that something else uses are refused' names_in_use
 check 'all passwords made since a time are replaced' all_replaced
+check 'one account that cannot be changed does not stop the others' replaced_all_the_same
+check 'a damaged record is a fault, not a bad request' damaged_record
 check 'everything comes back after restarts' restarts
 check 'status tells the spaces' status_shows
 check 'uninstall takes everything away but the files' uninstalled

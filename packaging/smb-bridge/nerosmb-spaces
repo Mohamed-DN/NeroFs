@@ -148,9 +148,12 @@ def open_spaces():
 def read_state():
     try:
         with open(STATE) as f:
-            return json.load(f)
+            return {number: dict(record) for number, record in json.load(f).items()}
     except FileNotFoundError:
         return {}
+    except (ValueError, TypeError, AttributeError) as error:
+        # Without it nobody knows which spaces had their first password.
+        raise RuntimeError(f"{STATE} is damaged: {error}") from None
 
 
 def write_state(state):
@@ -212,17 +215,19 @@ def is_running():
 # --- accounts ----------------------------------------------------------------------------------
 
 def lists_of_accounts():
-    """How to call pdbedit for the list that only root can change, and for the copy that Samba works on.
+    """How to call pdbedit for the list that only root can change, and then for the copy that Samba works on.
+
+    Change the first before you take the second: only then this looks whether Samba runs. One that starts in between
+    has made its copy from the changed list, or is found running here.
 
     The copy belongs to the user of Samba, so it is changed as that user: root touches nothing that a taken-over
     Samba can put there.
     """
     if not os.path.getsize(f"{PRIVATE}/passdb.tdb"):
         raise RuntimeError("the list of accounts is empty")
-    lists = [["pdbedit", f"--configfile={CONF}/admin.conf"]]
+    yield ["pdbedit", f"--configfile={CONF}/admin.conf"]
     if is_running():
-        lists.append([*AS_BRIDGE, "pdbedit", f"--configfile={CONF}/smb.conf"])
-    return lists
+        yield [*AS_BRIDGE, "pdbedit", f"--configfile={CONF}/smb.conf"]
 
 
 def has_account(pdbedit, name):
@@ -499,8 +504,7 @@ def first_password(name, number, order):
     return give_password(name, number, state, order)
 
 
-def answer(line):
-    request = json.loads(line)
+def answer(request):
     word = request.get("word")
     if word == "sync" and set(request) == {"word"}:
         return {"ok": True, "spaces": sync()}
@@ -515,7 +519,7 @@ def answer(line):
 
 
 def read_request():
-    """One line from the socket. Whoever connects and says nothing does not keep the lock from others."""
+    """One line from the socket, a JSON object. Whoever connects and says nothing does not keep the lock from others."""
     data, deadline = b"", time.monotonic() + 10
     while not data.endswith(b"\n"):
         if len(data) > 1000 or not select.select([0], [], [], max(0, deadline - time.monotonic()))[0]:
@@ -524,7 +528,13 @@ def read_request():
         if not piece:
             raise Refused("bad_request")
         data += piece
-    return data
+    try:
+        request = json.loads(data)
+    except (ValueError, RecursionError):
+        request = None
+    if not isinstance(request, dict):
+        raise Refused("bad_request")
+    return request
 
 
 @contextlib.contextmanager
@@ -545,13 +555,11 @@ def alone(seconds=100):
 
 def cmd_answer(args):
     try:
-        line = read_request()
+        request = read_request()
         with alone():
-            reply = answer(line)
+            reply = answer(request)
     except Refused as refusal:
         reply = {"ok": False, "reason": str(refusal)}
-    except (ValueError, AttributeError, RecursionError):
-        reply = {"ok": False, "reason": "bad_request"}
     except Exception as error:
         # What went wrong is for the log of this machine, not for the caller.
         log(f"failed: {error}")
@@ -599,14 +607,31 @@ def cmd_password(args):
 
 
 def cmd_replace_passwords(args):
+    """The way back after a takeover: one account that cannot be changed must not leave the others as they were."""
+    failed, stuck = [], []
     with alone():
         state = read_state()
         found = {name: number for name, number in our_users().items()
                  if state.get(str(number), {}).get("password", {}).get("time", -1) >= args.since}
         for name, number in sorted(found.items()):
-            show_password(name, give_password(name, number, state))
+            try:
+                show_password(name, give_password(name, number, state))
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                log(f"{name}: {error}")
+                failed.append(name)
+        for name in failed:
+            try:
+                remove_account(name)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+                log(f"{name}: {error}")
+                stuck.append(name)
         end_sessions(set(found))
-    print(f"{len(found)} passwords replaced. They are shown only now. The old ones and their sessions have ended.")
+    print(f"{len(found) - len(failed)} passwords replaced. They are shown only now. The old ones and their sessions "
+          "have ended.")
+    if stuck:
+        sys.exit(f"THE OLD PASSWORD STILL WORKS FOR {', '.join(stuck)}; stop the bridge: systemctl stop nerosmb")
+    if failed:
+        sys.exit(f"no new password for {', '.join(failed)}: they cannot come in until space-password gives them one")
 
 
 def cmd_number(args):

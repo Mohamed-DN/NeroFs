@@ -342,9 +342,16 @@ cmd_start() {
     echo "The bridge is running."
 }
 
+# Not at the same moment as nerosmb-spaces, which makes users too. Held until this program ends.
+alone() {
+    exec 9> "$conf/private/spaces.lock"
+    flock --timeout 100 9 || die "another change is running; try again"
+}
+
 cmd_add_user() {
     check_name "$1"
     [[ -d "$conf/private" ]] || die "run install first"
+    alone
     ! is_space "$1" || die "$1 has a space of their own; for a new password: nerofs-smb-bridge space-password $1"
     if getent passwd "$1" >/dev/null && ! is_ours "$1"; then
         die "$1 is already a user of this machine; choose another name"
@@ -376,6 +383,8 @@ cmd_add_user() {
 
 cmd_remove_user() {
     check_name "$1"
+    [[ -d "$conf/private" ]] || die "run install first"
+    alone
     ! is_space "$1" || die "$1 has a space of their own; to end the access: nerofs space close $1"
     accounts_readable
     getent passwd "$1" >/dev/null || has_account "$1" || die "there is no user $1"

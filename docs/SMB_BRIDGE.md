@@ -327,6 +327,10 @@ free. `empty-deleted anna` removes them now, and `keep-deleted` holds for all sp
 A space is not served when its name already belongs to a user or group of the machine, a user of the bridge, or a share in `share.conf`; `status` says so. Close it and make one
 with another name.
 
+**When `[spaces]` gets another dataset, or an older copy of it comes back,** numbers can begin again. Before you make a space, run
+`sudo systemctl start nerosmb-spaces-sync`: it ends every account whose space is not there any more. Otherwise the next space with the same name and number would open with the old
+password.
+
 **For a program that brings the orders of others.** `/run/nerosmb-spaces.sock`, for the group `nerofs-spaces`, takes one line of JSON for each connection and answers with one:
 
 | Request | Answer |
@@ -335,7 +339,9 @@ with another name.
 | `{"word": "sync"}` | The same, after the bridge was made to fit the list of NeroFS |
 | `{"word": "first-password", "name": "anna", "id": 1900000000, "order": "any-id"}` | `{"ok": true, "password": "..."}`, or `{"ok": false, "reason": "used"}` |
 
-`password` is `none`, `first` (from an order) or `later` (from root). Reasons are `bad_request`, `busy`, `no_spaces`, `not_found`, `not_ready`, `name_taken`, `used`, `not_empty` and `failed`; the log
+A password is always five groups of four characters out of `abcdefghjkmnpqrstuvwxyz23456789`, with `-` between them. Refuse anything else.
+
+`password` in the list is `none`, `first` (from an order) or `later` (from root). Reasons are `bad_request`, `busy`, `no_spaces`, `not_found`, `not_ready`, `name_taken`, `used`, `not_empty` and `failed`; the log
 says more about the last one: `journalctl -u 'nerosmb-spaces*'`.
 
 What that program can and cannot do:
