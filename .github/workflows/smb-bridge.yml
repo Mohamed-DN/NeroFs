@@ -162,6 +162,8 @@ jobs:
           vm/ssh "smbd -V; testparm -sv /etc/nerosmb/smb.conf 2>/dev/null | grep -iE 'lease|multi ch'; sed -i 's/log level = 1 auth_audit:3/log level = 1 auth_audit:3 smb2:10/' /etc/nerosmb/smb.conf"
           off="sed -i 's/multi channel support = yes/multi channel support = no/' /etc/nerosmb/smb.conf; systemctl reset-failed; systemctl restart nerosmb"
           on="sed -i 's/multi channel support = no/multi channel support = yes/' /etc/nerosmb/smb.conf; systemctl reset-failed; systemctl restart nerosmb"
+          vm/ssh "$on"; packaging/smb-bridge/test/macos-restart.sh 4450 vm/users multichannel-on vm/ssh || true
+          vm/ssh "$off"; packaging/smb-bridge/test/macos-restart.sh 4450 vm/users multichannel-off vm/ssh || true
           vm/ssh "$on"; packaging/smb-bridge/test/macos-save.sh 4450 vm/users media on || true
           packaging/smb-bridge/test/macos-save.sh 4450 vm/users media on-then-off vm/ssh "$off" || true
           vm/ssh "grep multi /etc/nerosmb/smb.conf"
