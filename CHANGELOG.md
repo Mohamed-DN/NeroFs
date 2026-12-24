@@ -622,7 +622,17 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   one, could make the dataset read-only until a restart; so could any large checkpoint, such as before a collection of unused data. Now it is refused, or
   waits, and the journal keeps the changes for a while until there is room.
 - 2026-12-24 — Fix (`nerofs-vfs`): a power cut right after the repair of a damaged journal had begun could leave a dataset that refused to open.
+- 2026-12-24 — Spaces for single persons (`nerofs-server`, `nerofs-nfs`, `nerofs-core`, `nerofs-api`; ADR-0023), Experimental: `nerofs space list, create, limit,
+  close, open` makes a folder with a user id, a limit and an NFS export of its own while the server runs. `[spaces]` sets the ceilings, and its optional socket can do only that. An
+  export with `all_squash` shows the limit of its user as the size of the disk.
 - 2026-12-24 — `nerofs alerts neronet` right after a start of the server waits for the setting to be read, 3 seconds at most, instead of
   reporting a problem (exit status 4) that was none.
+- 2026-12-24 — **Fixed** (SMB bridge): after a crash or restart NeroFS could stay down until the machine was restarted. The clean-up
+  of deleted files, every five minutes, made systemd itself look at the mount of NeroFS and wait for the server that it had to start.
+  And when NeroFS died while clients saved more than fits in memory, what they had saved used up the kernel's limit for unwritten
+  data, so that the new NeroFS could hardly write. The mount now has a limit of its own. Run `nerofs-smb-bridge install` and `start` again.
+- 2026-12-24 — Web console with a shared sign-in (`nerofs-console`, `[login]` in `console.toml`): people can come in through NeroID, or another
+  server for OpenID Connect with the same rules. Off unless asked for and accepted by an owner. Without a group there nobody comes in, nobody
+  becomes an owner from there, and an owner's password here always works.
 - 2026-12-24 — Fix (`nerofs-metadata`): a server that was stopped hard twice, the second time in the short moment in which it repaired the
   metadata file after the first, could refuse a sound dataset as damaged. Nothing was lost, but no restart helped. Now it opens.

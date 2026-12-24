@@ -103,7 +103,7 @@ thead th { border: 0; color: var(--soft); font-size: .875rem; padding-bottom: 8p
 
 /* Forms. */
 .button, button { display: inline-flex; justify-content: center; align-items: center; min-height: 46px; padding: 0 20px; border-radius: 3px; border: 1.5px solid var(--ink); background: none; color: var(--ink); font: 700 1.0625rem/1 Familjen, system-ui, sans-serif; text-decoration: none; cursor: pointer; }
-.button, .go { background: var(--ink); color: var(--ground); } :is(.button, button):hover { opacity: .85; }
+.button, .go { background: var(--ink); color: var(--ground); } .quiet { background: none; color: var(--ink); } :is(.button, button):hover { opacity: .85; }
 form { display: grid; gap: 18px; justify-items: start; max-width: 520px; }
 label { display: grid; gap: 6px; width: 100%; font-weight: 700; }
 input:not([type="radio"], [type="checkbox"], [type="hidden"]) { width: 100%; font: 400 1.0625rem Familjen, system-ui, sans-serif; color: inherit; background: var(--field); border: 1.5px solid var(--soft); border-radius: 3px; min-height: 48px; padding: 0 12px; }

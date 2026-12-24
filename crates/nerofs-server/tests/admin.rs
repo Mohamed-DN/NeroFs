@@ -1510,3 +1510,177 @@ fn the_view_shows_everything_and_changes_nothing() {
     assert_eq!(server.stop(), 0);
     assert!(!view.exists());
 }
+
+fn config_with_spaces(root: &Path, socket: &Path) -> String {
+    let r = root.display();
+    config_text(root)
+        + &format!(
+            "[[zone]]\nname = \"bridge\"\ntrusted = true\ncidrs = [\"127.0.0.1/32\"]\n\
+             [[dataset]]\nname = \"people\"\njournal_dir = \"{r}/pj\"\nmetadata_dir = \"{r}/pm\"\ndata_dir = \"{r}/pd\"\n\
+             [spaces]\ndataset = \"people\"\nzones = [\"bridge\"]\nmax_spaces = 3\nmax_space_gib = 100\nmax_total_gib = 150\n\
+             socket = \"{}\"\n",
+            socket.display()
+        )
+}
+
+#[test]
+fn spaces_from_the_command_line_survive_a_kill() {
+    let dir = private_dir();
+    let door_dir = private_dir();
+    let text = config_with_spaces(dir.path(), &door_dir.path().join("spaces.sock"));
+    let mut server = Server::start_text(dir.path(), "unlimited", &text);
+
+    assert!(server.run("space list", 0).contains("no spaces yet"));
+    let made = server.run("space create anna --size 100GiB", 0);
+    assert!(
+        made.contains("anna is ready") && made.contains("100.0 GiB"),
+        "{made}"
+    );
+    assert!(made.contains("/space-1900000000"), "{made}");
+    assert!(
+        server
+            .run("space create anna --size 100GiB", 0)
+            .contains("there already")
+    );
+    assert!(
+        server
+            .run("space create root --size 1GiB", 1)
+            .contains("another name")
+    );
+    assert!(
+        server
+            .run("space create bruno --size 51GiB", 1)
+            .contains("150 GiB")
+    );
+    assert!(
+        server
+            .run("space limit anna --size 40GiB", 0)
+            .contains("40.0 GiB")
+    );
+    server.run("space create bruno --size 51GiB", 0);
+
+    // Two lines for each request, also for one that was refused, and one with the number.
+    for (needle, lines) in [
+        ("action=\"space_create\"", 10),
+        ("action=\"space_limit\"", 2),
+        ("event=\"space_made\"", 2),
+    ] {
+        let found = server.audit(needle);
+        assert_eq!(found.len(), lines, "{needle}: {found:?}");
+    }
+
+    // The limits of the spaces are not to be taken away by the side.
+    let off = server.run("quota off people", 1);
+    assert!(off.contains("holds spaces"), "{off}");
+    let none = server.run("quota set people --user 1900000000 --space none", 1);
+    assert!(none.contains("holds spaces"), "{none}");
+    assert!(server.run("quota list people", 0).contains("40.0 GiB"));
+
+    // Killed right after the answer.
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    let server = Server::start_text(dir.path(), "unlimited", &text);
+    let list = server.json("space list", 0);
+    assert_eq!(list["spaces"][0]["name"], "anna");
+    assert_eq!(list["spaces"][0]["space_limit"], (40_u64 << 30).to_string());
+    assert_eq!(list["spaces"][1]["id"], 1_900_000_001);
+
+    assert!(server.run("space close anna", 0).contains("is closed"));
+    assert!(server.run("space list", 0).contains("closed"));
+    assert!(
+        server
+            .run("space create anna --size 1GiB", 1)
+            .contains("closed space")
+    );
+    server.run("space create anna --size 1GiB --beside-closed", 0);
+    server.run("space close anna", 0);
+    assert!(server.run("space open anna", 1).contains("--id"));
+    server.run("space open anna --id 1900000000", 0);
+    assert_eq!(server.stop(), 0);
+}
+
+#[test]
+fn the_socket_for_spaces_does_nothing_else() {
+    let dir = private_dir();
+    let door_dir = private_dir();
+    let door = door_dir.path().join("spaces.sock");
+    let server = Server::start_text(
+        dir.path(),
+        "unlimited",
+        &config_with_spaces(dir.path(), &door),
+    );
+    let mode = std::fs::metadata(&door).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o660);
+
+    let wanted = "{\"name\":\"anna\",\"space_limit\":\"1073741824\"}";
+    let (status, made) = call(&door, "POST", "/v1/spaces", wanted);
+    assert_eq!((status, &made["changed"]), (200, &json!(true)), "{made}");
+    let id = made["space"]["id"].as_u64().unwrap();
+    assert_eq!(
+        call(&door, "POST", "/v1/spaces", wanted).1["changed"],
+        false
+    );
+    assert_eq!(
+        call(&door, "GET", "/v1/spaces", "").1["spaces"][0]["name"],
+        "anna"
+    );
+
+    // Everything outside, whatever the method.
+    for (method, path) in [
+        ("GET", "/v1/status"),
+        ("GET", "/v1/overview"),
+        ("GET", "/v1/datasets/people/quotas"),
+        ("PATCH", "/v1/datasets/people/quotas/user-1900000000"),
+        ("PUT", "/v1/datasets/people/quota-accounting"),
+        ("POST", "/v1/datasets/people/snapshots"),
+        ("PUT", "/v1/alerts/neronet"),
+        ("GET", "/v1/spacesx"),
+        ("GET", "//v1/spaces"),
+        ("GET", "/"),
+    ] {
+        assert_eq!(call(&door, method, path, "{}").0, 403, "{method} {path}");
+    }
+    // Nothing deletes, and no name is a path.
+    assert_eq!(call(&door, "DELETE", "/v1/spaces/anna", "{}").0, 405);
+    assert_eq!(call(&door, "DELETE", "/v1/spaces", "{}").0, 405);
+    assert_eq!(call(&door, "GET", "/v1/spaces/anna/files", "").0, 404);
+    for bad in ["../main", "a/b", "", "root"] {
+        let body = json!({"name": bad, "space_limit": "1073741824"}).to_string();
+        assert_eq!(call(&door, "POST", "/v1/spaces", &body).0, 422, "{bad}");
+    }
+
+    // A change must name the number, and it must be that of the name.
+    let close = "/v1/spaces/anna/close";
+    assert_eq!(call(&door, "POST", close, "{}").0, 400);
+    assert_eq!(call(&door, "POST", close, "{\"id\":7}").0, 404);
+    let limit = "{\"space_limit\":\"2147483648\"}";
+    assert_eq!(call(&door, "PATCH", "/v1/spaces/anna", limit).0, 400);
+    let right = json!({ "id": id }).to_string();
+    assert_eq!(call(&door, "POST", close, &right).0, 200);
+
+    // What only the file server may do.
+    let open = call(&door, "POST", "/v1/spaces/anna/open", &right);
+    assert_eq!(
+        (open.0, &open.1["error"]["code"]),
+        (403, &json!("file_server_only"))
+    );
+    let beside = "{\"name\":\"anna\",\"space_limit\":\"1073741824\",\"beside_closed\":true}";
+    assert_eq!(call(&door, "POST", "/v1/spaces", beside).0, 403);
+    let taken = call(&door, "POST", "/v1/spaces", wanted);
+    assert_eq!(
+        (taken.0, &taken.1["error"]["code"]),
+        (409, &json!("name_closed"))
+    );
+    server.run("space open anna", 0);
+    assert_eq!(server.stop(), 0);
+    assert!(!door.exists());
+}
+
+#[test]
+fn a_server_without_spaces_says_how_to_have_them() {
+    let dir = private_dir();
+    let server = Server::start(dir.path());
+    let text = server.run("space list", 1);
+    assert!(text.contains("[spaces]"), "{text}");
+    assert_eq!(server.stop(), 0);
+}

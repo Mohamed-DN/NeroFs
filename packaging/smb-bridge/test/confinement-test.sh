@@ -238,6 +238,14 @@ deleted_files_expire() {
     [[ -z "$(client "$user" list "$name-deleted")" && "$(find "$streams" -type f | wc -l)" == "$before" ]] || return 1
     systemctl start nerosmb-deleted.service && systemctl --quiet is-active nerosmb-deleted.timer
 }
+cleanup_needs_the_mount() {
+    local result
+    systemctl stop nerosmb nerosmb-files var-lib-nerosmb-share.mount
+    systemctl start nerosmb-deleted.service
+    result="$? $(systemctl show -p Result --value nerosmb-deleted.service)"
+    echo "$result"
+    systemctl start nerosmb && [[ "$result" == "0 exec-condition" ]]
+}
 old_samba_is_noticed() { # as after an update of the distribution
     local status
     status="$("$bridge" status)"
@@ -354,6 +362,7 @@ check 'deleted files go when they are old, and the oldest first when the disk is
 check 'keeping deleted files can be changed and switched off' deleted_files_setting
 check 'nobody inherits the deleted files of a removed user' deleted_files_of_a_removed_user
 check 'damaged folders of deleted files stop neither the bridge nor the expiry' damaged_bin
+check 'the clean-up of deleted files does nothing without the mount' cleanup_needs_the_mount
 check 'status tells that an updated Samba is not in use yet' old_samba_is_noticed
 check 'one address cannot take every session' crowd
 sleep 2

@@ -12,6 +12,7 @@ use std::str::FromStr;
 use jiff::tz::TimeZone;
 use serde::Deserialize;
 
+use crate::oidc;
 use crate::text::Lang;
 
 /// Largest file that is read.
@@ -28,6 +29,8 @@ pub struct Config {
     pub networks: Vec<Network>,
     /// A second door for a name on the internet; `None` unless somebody asked for it.
     pub public: Option<Public>,
+    /// A shared sign-in beside the one of this page; `None` unless somebody asked for it.
+    pub login: Option<Login>,
     /// The view socket of the server.
     pub server: PathBuf,
     /// Where the page keeps accounts, history and its log.
@@ -54,6 +57,91 @@ pub struct Public {
     pub socket: PathBuf,
 }
 
+/// The shared sign-in of the products of the house (NeroID, or another server for OpenID Connect that follows
+/// the same rules). This only names it: it counts once an owner has turned it on in the page.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Login {
+    /// How it is called on the page.
+    #[serde(default = "login_name")]
+    pub name: String,
+    /// Who signs there.
+    pub issuer: String,
+    /// Our name there.
+    #[serde(default = "login_client")]
+    pub client_id: String,
+    /// The file with the secret that it gave us.
+    #[serde(default = "login_secret")]
+    pub secret_file: PathBuf,
+    /// The authorities whose certificates count there.
+    #[serde(default = "login_authorities")]
+    pub ca_file: PathBuf,
+    /// Its address, for a machine that may ask no name server. The certificate must still be for the name.
+    pub server: Option<SocketAddr>,
+    /// The address of this page at which the browser comes back: `https://`, one of `hosts`, and the port.
+    pub page: String,
+}
+
+impl Login {
+    /// Where the browser comes back. The shared sign-in has to know it letter by letter.
+    #[must_use]
+    pub fn back(&self) -> String {
+        format!("{}/oidc/callback", self.page)
+    }
+
+    fn check(&self, hosts: &[String]) -> Result<(), String> {
+        let shown = !self.name.trim().is_empty()
+            && self.name.chars().count() <= 32
+            && !self.name.chars().any(char::is_control);
+        if !shown {
+            return Err("login: name must have 1 to 32 letters".to_owned());
+        }
+        let plain =
+            self.issuer.bytes().all(|b| b.is_ascii_graphic()) && !self.issuer.contains(['?', '#']);
+        if !plain || self.issuer.ends_with('/') || oidc::origin(&self.issuer).is_none() {
+            return Err(format!(
+                "login: issuer \"{}\" is not an address such as https://iam.example.org/oauth2/openid/nerofs",
+                self.issuer
+            ));
+        }
+        if self.client_id.is_empty() || !self.client_id.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("login: client_id is not a name".to_owned());
+        }
+        let host = oidc::origin(&self.page)
+            .filter(|o| *o == self.page)
+            .and_then(|o| o.strip_prefix("https://"))
+            .map(|h| h.split(':').next().unwrap_or_default());
+        if !host.is_some_and(|h| hosts.iter().any(|known| known == h)) {
+            return Err(format!(
+                "login: page \"{}\" must be https://, one of `hosts` in small letters, and the port, with nothing after it",
+                self.page
+            ));
+        }
+        for path in [&self.secret_file, &self.ca_file] {
+            if !path.is_absolute() {
+                return Err("login: secret_file and ca_file must be absolute paths".to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn login_name() -> String {
+    "NeroID".to_owned()
+}
+
+fn login_client() -> String {
+    "nerofs".to_owned()
+}
+
+fn login_secret() -> PathBuf {
+    "/etc/nerofs/console-login.secret".into()
+}
+
+fn login_authorities() -> PathBuf {
+    "/etc/ssl/certs/ca-certificates.crt".into()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
@@ -61,6 +149,7 @@ struct File {
     hosts: Vec<String>,
     networks: Vec<String>,
     public: Option<Public>,
+    login: Option<Login>,
     #[serde(default = "server")]
     server: PathBuf,
     #[serde(default = "state_dir")]
@@ -230,6 +319,10 @@ impl Config {
                 return Err("public: socket must be an absolute path".to_owned());
             }
         }
+        let hosts: Vec<String> = f.hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
+        if let Some(login) = &f.login {
+            login.check(&hosts)?;
+        }
         for (key, path) in [("server", &f.server), ("state_dir", &f.state_dir)] {
             if !path.is_absolute() {
                 return Err(format!("{key} must be an absolute path"));
@@ -265,6 +358,7 @@ impl Config {
             hosts: f.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
             networks,
             public,
+            login: f.login,
             server: f.server,
             state_dir: f.state_dir,
             tls,
@@ -334,6 +428,37 @@ mod tests {
             "host = \"a.example.org\"\nport = 1",
         ] {
             assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_shared_sign_in_is_asked_for_and_leads_back_to_this_page() {
+        assert!(Config::parse(GOOD).unwrap().login.is_none());
+        let with = |table: &str| Config::parse(&format!("{GOOD}[login]\n{table}\n"));
+        let issuer = "issuer = \"https://iam.example.org/oauth2/openid/nerofs\"";
+        let page = "page = \"https://nero.local:9443\"";
+        let l = with(&format!("{issuer}\n{page}")).unwrap().login.unwrap();
+        assert_eq!(l.back(), "https://nero.local:9443/oidc/callback");
+        assert_eq!(
+            (l.name.as_str(), l.client_id.as_str()),
+            ("NeroID", "nerofs")
+        );
+        for bad in [
+            issuer.to_owned(),
+            page.to_owned(),
+            format!("{issuer}\npage = \"https://nero.local:9443/\""),
+            format!("{issuer}\npage = \"http://nero.local:9443\""),
+            format!("{issuer}\npage = \"https://other.example.org:9443\""),
+            format!("issuer = \"http://iam.example.org/x\"\n{page}"),
+            format!("issuer = \"https://iam.example.org/x/\"\n{page}"),
+            format!("issuer = \"https://a@iam.example.org/x\"\n{page}"),
+            format!("{issuer}\n{page}\nname = \"\""),
+            format!("{issuer}\n{page}\nclient_id = \"a b\""),
+            format!("{issuer}\n{page}\nsecret_file = \"x\""),
+            format!("{issuer}\n{page}\nserver = \"iam.example.org\""),
+            format!("{issuer}\n{page}\nsecret = \"x\""),
+        ] {
+            assert!(with(&bad).is_err(), "{bad}");
         }
     }
 

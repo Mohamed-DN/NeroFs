@@ -45,6 +45,8 @@ RuntimeDirectory=nerofs
 RuntimeDirectoryMode=0700
 # The socket for the web console, if `view_socket` asks for it (tmpfiles.d/nerofs.conf makes the directory).
 ReadWritePaths=-/run/nerofs-view
+# The same for the socket of `[spaces]`.
+ReadWritePaths=-/run/nerofs-spaces
 
 # Ports 2049 and above need no capability. The optional rpcbind listener on port 111 does; see
 # docs/OPERATIONS.md for the drop-in.

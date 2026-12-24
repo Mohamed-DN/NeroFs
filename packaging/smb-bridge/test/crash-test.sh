@@ -4,7 +4,7 @@
 # Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 #
 # For a throwaway test machine only (after server.sh): kills NeroFS, then Samba, while a client copies
-# files, and checks that every file whose close was acknowledged is complete.
+# files, and checks that every file whose close was acknowledged is complete. Then kills NeroFS at two bad moments.
 # Usage (root): crash-test.sh PYTHON USERS_FILE
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -34,4 +34,50 @@ for unit in nerofs nerosmb; do
     wait "$load" 2>/dev/null || true
     "${client[@]}" verify "crash-$unit" "$ledger" || failed=1
 done
+
+# True once NeroFS answers again. timeout: a systemd that waits for the mount answers nobody.
+comes_back() { # seconds
+    local end=$((SECONDS + $1))
+    while ((SECONDS < end)); do
+        if timeout 5 systemctl --quiet is-active nerofs && timeout 5 stat /var/lib/nerosmb/share/files > /dev/null; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+echo "the clean-up of deleted files starts while NeroFS is down"
+systemctl kill --kill-whom=main --signal=KILL nerofs
+# Longer than the mount remembers what it was told (actimeo=1), shorter than RestartSec.
+sleep 3
+timeout 60 systemctl start nerosmb-deleted.service || failed=1
+if ! comes_back 60; then
+    echo "FAIL: NeroFS did not come back; systemd: $(grep State /proc/1/status) in $(cat /proc/1/wchan)"
+    exit 1
+fi
+
+# With a small limit for unwritten data, a short copy does what a long one does on a machine with much memory.
+echo "NeroFS is killed while a client saves more than the kernel holds back"
+ratio="$(cat /proc/sys/vm/dirty_ratio)" background="$(cat /proc/sys/vm/dirty_background_ratio)"
+echo $((48 << 20)) > /proc/sys/vm/dirty_background_bytes
+echo $((96 << 20)) > /proc/sys/vm/dirty_bytes
+large=/var/lib/nerosmb/share/files/crash-large
+setpriv --reuid=nerosmb --regid=nerosmb --clear-groups dd if=/dev/zero of="$large" bs=64k count=4096 status=none &
+copy=$!
+sleep 1
+systemctl kill --kill-whom=main --signal=KILL nerofs
+for _ in $(seq 90); do
+    sleep 1
+    kill -0 "$copy" 2>/dev/null || break
+done
+if kill -0 "$copy" 2>/dev/null; then
+    echo "FAIL: 256 MiB are not written 90 s after the kill; $(grep -E '^(Dirty|Writeback):' /proc/meminfo | tr -s ' \n' ' ')"
+    failed=1
+fi
+echo "$ratio" > /proc/sys/vm/dirty_ratio
+echo "$background" > /proc/sys/vm/dirty_background_ratio
+wait "$copy" || failed=1
+[[ "$(timeout 60 stat -c %s "$large")" == $((256 << 20)) ]] || { echo "FAIL: the copy is not complete"; failed=1; }
+rm -f "$large"
 exit "$failed"

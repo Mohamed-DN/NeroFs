@@ -586,6 +586,116 @@ If the switch back is refused because of names that differ only by case, somebod
 *"the disk of data_dir answers no read"* is about the disk or its cable, not about single files, so no file is reported as damaged. The check goes on when the
 disk answers again.
 
+### 5.11 Spaces for single persons
+
+**Status: Experimental.** A space is a folder for one person with a limit. It is made with one command, without a restart. The program that shows spaces to phones and PCs over
+SMB is not ready: until then they can only be mounted with NFS on the server itself.
+
+1. Add a dataset that is used for nothing else, and the table. The numbers are the most that anybody can ever ask for:
+
+   ```toml
+   [[zone]]
+   name = "bridge"
+   trusted = true
+   cidrs = ["127.0.0.1/32"]
+
+   [[dataset]]
+   name = "people"
+   journal_dir = "/var/lib/nerofs/people/journal"
+   metadata_dir = "/var/lib/nerofs/people/metadata"
+   data_dir = "/var/lib/nerofs/people/data"
+
+   [spaces]
+   dataset = "people"
+   zones = ["bridge"]
+   max_spaces = 20
+   max_space_gib = 100
+   max_total_gib = 1000
+   ```
+
+   An NFS listener must have the zone `bridge` in its `zones`. All keys: [`CONFIGURATION.md`](CONFIGURATION.md).
+2. `sudo systemctl restart nerofs`, then `sudo nerofs space list`.
+
+| Command | What it does |
+|---|---|
+| `sudo nerofs space list` | Every space, open or closed, with its number and what it uses |
+| `sudo nerofs space create anna --size 100GB` | Makes it. The same command again changes nothing |
+| `sudo nerofs space limit anna --size 200GB` | Changes the limit |
+| `sudo nerofs space close anna` | Ends the access at once. The files stay |
+| `sudo nerofs space open anna` | Lets it be used again |
+
+- The name of a closed space stays taken, so that nobody gets the space of somebody else by mistake. To give it to another person all the same: `space create anna --size 100GB
+  --beside-closed`. The new space is empty and has another number; the old one keeps its files. When several have one name, `--id` says which you mean.
+- A closed space still counts for `max_spaces` and `max_total_gib`. A smaller limit frees some of it: `space limit anna --id NUMBER --size 1MiB` deletes nothing.
+- Names have 2 to 20 small letters, digits and `-`. Names that mean something to Linux or Samba are refused.
+- Every request and its result is in the log: `journalctl -u nerofs --grep audit`.
+- **Back up this dataset before other people put files in it.** Going back to an old copy takes everybody in it back.
+
+**Deleting a closed space** has no command yet. This deletes the files of that person for good, and stops the server for a moment twice:
+
+1. Put a `#` before every line of `[spaces]`, add this, and restart the service:
+
+   ```toml
+   [[export]]
+   name = "closed-spaces"
+   dataset = "people"
+   path = "/closed"
+   zones = ["bridge"]
+   root_squash = false
+   ```
+2. `sudo mount -t nfs -o vers=3,tcp,port=PORT,mountport=PORT,nolock 127.0.0.1:/closed-spaces /mnt`, with the port of the listener. `sudo ls /mnt` shows folders such as `anna-1900000000`: the
+   name and the number.
+3. Delete exactly that folder: `sudo rm -r --one-file-system /mnt/anna-1900000000`. Then `sudo umount /mnt`.
+4. Take the export out, bring `[spaces]` back and restart. Its number is never given again.
+
+*"the dataset for spaces is not as NeroFS leaves it"*: something in it was made or changed by other means, and the message names it. Put it back as it was, over an export like the one above.
+Nothing is lost, and the next `nerofs space` command looks again.
+
+**The socket for spaces.** With `socket = "/run/nerofs-spaces/spaces.sock"` in `[spaces]`, whoever is in the group `nerofs-spaces` can list, make and close spaces and set their
+limits. It cannot read or delete a file, open a closed space, or give its name away, and it cannot set a limit below what is in use. Closings and lowered limits together
+are at most 5 in an hour. It is for a program that brings orders from elsewhere. Leave it out if you have none.
+
+### 5.12 The web console with a shared sign-in
+Off without `[login]`. It lets people come in with the sign-in that they use for other programs too, such as NeroID. Any server for OpenID Connect works if it signs with `ES256`, gives
+renewal tokens for `offline_access`, and names the groups of a person as `nero_nerofs_viewer@HOST` or `nero_nerofs_person@HOST`, where `HOST` is the one of the issuer.
+
+Before you begin, the page needs a name that browsers reach at home and a certificate that they trust (`certificate`, `key`), or everybody gets a warning in the middle of the sign-in. Keep
+one owner with a password here: that is the way in when the shared sign-in is down.
+
+1. On the server of NeroID, with the address of this page and `/oidc/callback` behind it:
+
+   ```sh
+   sudo neroid-product add nerofs https://NAME:9443/oidc/callback
+   ```
+2. The secret is now in `/etc/neroid/nerofs.secret` there; delete it there at the end. On this server, put it into a file that only root and the page can read. Nothing shows it on the screen or keeps it in the history of the shell:
+
+   ```sh
+   sudo install -m 0640 -o root -g nerofs-console /dev/null /etc/nerofs/console-login.secret
+   sudo sh -c 'printf "Secret: "; stty -echo; IFS= read -r s; stty echo; echo; printf %s "$s" > /etc/nerofs/console-login.secret'
+   ```
+3. Add this to `/etc/nerofs/console.toml` and restart the page with `sudo systemctl restart nerofs-console`:
+
+   ```toml
+   [login]
+   issuer = "https://iam.example.org/oauth2/openid/nerofs"
+   page = "https://NAME:9443"
+   # server = "192.0.2.55:443"   # if this machine may ask no name server
+   ```
+
+   If a firewall on this machine keeps the user `nerofs-console` from making connections, allow it this one address and port and no other.
+4. Sign in with your password here. Under *People*, *NeroID*, choose *Prepare the connection*. Compare the key with `sudo neroid-product show nerofs` on the other server, and turn it on.
+5. People who have an account here already connect it on their own page (their name, top right). Everybody else just signs in; they get the role of their group. For *own space only* an
+   owner then enters the number of their user under *People*.
+
+- **Block somebody**: at the shared sign-in. They are out here after 15 minutes at the latest, or at once with *Sign them out everywhere* on their page under *People*. An owner has a password here as well, so
+  remove an owner here too.
+- **"It signs with a key that nobody accepted"**: if somebody renewed the key there, compare and accept the new one under *People*, *NeroID*. If nobody did, do not.
+- **"It refuses this page"**: the secret is wrong or was changed. Repeat step 2 and restart the page.
+- **"Too many wrong codes"**: an owner typed 10 wrong codes of the app after the shared sign-in, or somebody who uses theirs did. Their password here still works and opens this way again.
+- **Turn it off** in the page, or remove `[login]`. Whoever came in from there is signed out, and connected people can use their password here again, also those who are blocked there.
+- **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of
+  `/var/lib/nerofs-console` that you made before.
+
 ## 6. Backup
 
 A dataset is its journal, metadata and data **together**. File names, folders and permissions exist

@@ -228,7 +228,7 @@ PY
             || echo "note: it does not keep deleted files; copy the last lines of the new one, from \"veto files\"" >&2
     fi
     write_deleted_conf
-    install -m 0755 "$here/nerosmb-deleted" "$conf/nerosmb-deleted"
+    install -m 0755 "$here/nerosmb-deleted" "$here/nerosmb-share" "$conf/"
     local before
     before="$(sed -n 's/^interfaces = //p' "$conf/allow.conf" 2>/dev/null || true)"
     printf '# Written by nerofs-smb-bridge install.\nhosts allow = 127.0.0.1 %s\nhosts deny = ALL\n' \
@@ -471,7 +471,7 @@ cmd_uninstall() {
     # Only files that install wrote, by full name. The mount point and the share are not touched.
     rm -f -- "${units:?}/nerosmb.service.d/10-allow.conf" "${units:?}/nerosmb.service" "${units:?}/nerosmb-files.service" \
         "${units:?}/nerosmb-firewall.service" "${units:?}/nerosmb-firewall-again.service" "${units:?}/${mount_unit:?}" "${conf:?}/smb.conf" \
-        "${units:?}/nerosmb-deleted.service" "${units:?}/nerosmb-deleted.timer" "${conf:?}/nerosmb-deleted" \
+        "${units:?}/nerosmb-deleted.service" "${units:?}/nerosmb-deleted.timer" "${conf:?}/nerosmb-deleted" "${conf:?}/nerosmb-share" \
         "${conf:?}/deleted.conf" "${conf:?}/keep-deleted" "${conf:?}/keep-deleted.new" "${conf:?}"/new-users/* \
         "${conf:?}/admin.conf" "${conf:?}/allow.conf" "${conf:?}/firewall.nft" \
         "${conf:?}/private/passdb.tdb" "${conf:?}/private/secrets.tdb"
