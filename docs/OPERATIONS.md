@@ -681,6 +681,47 @@ and tells the result. NeroNet never connects to this server.
   `--another`, which gets none of them. Add `--another` also when a new, empty NeroNet has the old address.
 - While an order waits because `nerofs` does not answer, do not make a space of the same name by hand: the order would take yours as its own work.
 
+### 5.12 The web console with a shared sign-in
+Off without `[login]`. It lets people come in with the sign-in that they use for other programs too, such as NeroID. Any server for OpenID Connect works if it signs with `ES256`, gives
+renewal tokens for `offline_access`, and names the groups of a person as `nero_nerofs_viewer@HOST` or `nero_nerofs_person@HOST`, where `HOST` is the one of the issuer.
+
+Before you begin, the page needs a name that browsers reach at home and a certificate that they trust (`certificate`, `key`), or everybody gets a warning in the middle of the sign-in. Keep
+one owner with a password here: that is the way in when the shared sign-in is down.
+
+1. On the server of NeroID, with the address of this page and `/oidc/callback` behind it:
+
+   ```sh
+   sudo neroid-product add nerofs https://NAME:9443/oidc/callback
+   ```
+2. The secret is now in `/etc/neroid/nerofs.secret` there; delete it there at the end. On this server, put it into a file that only root and the page can read. Nothing shows it on the screen or keeps it in the history of the shell:
+
+   ```sh
+   sudo install -m 0640 -o root -g nerofs-console /dev/null /etc/nerofs/console-login.secret
+   sudo sh -c 'printf "Secret: "; stty -echo; IFS= read -r s; stty echo; echo; printf %s "$s" > /etc/nerofs/console-login.secret'
+   ```
+3. Add this to `/etc/nerofs/console.toml` and restart the page with `sudo systemctl restart nerofs-console`:
+
+   ```toml
+   [login]
+   issuer = "https://iam.example.org/oauth2/openid/nerofs"
+   page = "https://NAME:9443"
+   # server = "192.0.2.55:443"   # if this machine may ask no name server
+   ```
+
+   If a firewall on this machine keeps the user `nerofs-console` from making connections, allow it this one address and port and no other.
+4. Sign in with your password here. Under *People*, *NeroID*, choose *Prepare the connection*. Compare the key with `sudo neroid-product show nerofs` on the other server, and turn it on.
+5. People who have an account here already connect it on their own page (their name, top right). Everybody else just signs in; they get the role of their group. For *own space only* an
+   owner then enters the number of their user under *People*.
+
+- **Block somebody**: at the shared sign-in. They are out here after 15 minutes at the latest, or at once with *Sign them out everywhere* on their page under *People*. An owner has a password here as well, so
+  remove an owner here too.
+- **"It signs with a key that nobody accepted"**: if somebody renewed the key there, compare and accept the new one under *People*, *NeroID*. If nobody did, do not.
+- **"It refuses this page"**: the secret is wrong or was changed. Repeat step 2 and restart the page.
+- **"Too many wrong codes"**: an owner typed 10 wrong codes of the app after the shared sign-in, or somebody who uses theirs did. Their password here still works and opens this way again.
+- **Turn it off** in the page, or remove `[login]`. Whoever came in from there is signed out, and connected people can use their password here again, also those who are blocked there.
+- **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of
+  `/var/lib/nerofs-console` that you made before.
+
 ## 6. Backup
 
 A dataset is its journal, metadata and data **together**. File names, folders and permissions exist

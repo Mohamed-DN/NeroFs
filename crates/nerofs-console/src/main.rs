@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use nerofs_console::auth::{self, Door};
 use nerofs_console::config::Config;
+use nerofs_console::iam::{Iam, Pace};
 use nerofs_console::model::Role;
 use nerofs_console::source::Source;
 use nerofs_console::web::{Site, open_public, serve, serve_public};
@@ -144,7 +145,18 @@ async fn start(config: Config) -> Result<(), String> {
         Some(p) => Some((open_public(&p.socket).map_err(text)?, p.host.clone())),
         None => None,
     };
-    let site = Arc::new(Site::new(config, door, source));
+    let iam = match config.login.clone() {
+        Some(login) => {
+            let open = Iam::open(login, &config.state_dir, Pace::USUAL);
+            Some(open.map_err(|e| format!("login: {e}"))?)
+        }
+        None => None,
+    };
+    let mut site = Site::new(config, door, source);
+    if let Some(iam) = iam {
+        site = site.with_login(iam);
+    }
+    let site = Arc::new(site);
     if let Some((socket, host)) = public {
         tracing::info!("open to the internet as https://{host}, for the tunnel");
         tokio::spawn(serve_public(Arc::clone(&site), socket));

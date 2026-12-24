@@ -636,3 +636,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   of deleted files, every five minutes, made systemd itself look at the mount of NeroFS and wait for the server that it had to start.
   And when NeroFS died while clients saved more than fits in memory, what they had saved used up the kernel's limit for unwritten
   data, so that the new NeroFS could hardly write. The mount now has a limit of its own, and the mounts of all spaces have one together. Run `nerofs-smb-bridge install` and `start` again.
+- 2026-12-24 — Web console with a shared sign-in (`nerofs-console`, `[login]` in `console.toml`): people can come in through NeroID, or another
+  server for OpenID Connect with the same rules. Off unless asked for and accepted by an owner. Without a group there nobody comes in, nobody
+  becomes an owner from there, and an owner's password here always works.
