@@ -217,7 +217,7 @@ impl Caller {
             ErrorKind::NoSpace => (
                 StatusCode::INSUFFICIENT_STORAGE,
                 "no_space",
-                "Make room on the disks of the journal and the metadata, then try again."
+                "Make room on the disks of journal_dir, metadata_dir and data_dir, then try again."
                     .to_owned(),
             ),
             ErrorKind::InvalidArgument => (
