@@ -677,6 +677,9 @@ and tells the result. NeroNet never connects to this server.
   `sudo nerofs-spaces disconnect`, then `sudo nerofs-smb-bridge replace-space-passwords --since "2026-12-24 18:00"`. They could not read a file or get a later password.
 - `/var/lib/nerofs-orders/orders.json` says which orders were done and which spaces are NeroNet's. An order that comes a second time, as from a restored NeroNet, gets its old answer.
   Without this file the spaces go on, but NeroNet can no longer change them.
+- **Another NeroNet.** With spaces already here, `connect` to another address stops and asks which it is: `--moved` for the same NeroNet at a new address, which keeps its spaces, or
+  `--another`, which gets none of them. Add `--another` also when a new, empty NeroNet has the old address.
+- While an order waits because `nerofs` does not answer, do not make a space of the same name by hand: the order would take yours as its own work.
 
 ## 6. Backup
 

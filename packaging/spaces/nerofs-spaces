@@ -9,6 +9,8 @@ rights of its own, in the group nerofs-spaces: it can make a space, change its l
 password of an empty one. It cannot read a file, delete anything, or open a closed space.
 
   nerofs-spaces connect ADDRESS   root: asks for the token that NeroNet showed, and starts the service
+     --moved                      it is the NeroNet from before at a new address, and keeps its spaces
+     --another                    it is another NeroNet, which gets nothing of the spaces from before
   nerofs-spaces disconnect        root: stops it and forgets the token; the spaces stay
   nerofs-spaces run               the service
 """
@@ -31,6 +33,7 @@ ADDRESS = SETTINGS + "/address"
 TOKEN = SETTINGS + "/token"
 SERVER_CONF = "/etc/nerofs/nerofs.toml"
 SERVICE = "nerofs-spaces.service"
+STATE = "/var/lib/nerofs-orders/orders.json"
 # Where the packaged directory for it is; [spaces] socket must say the same.
 SERVER_SOCKET = os.environ.get("NEROFS_SPACES_SOCKET", "/run/nerofs-spaces/spaces.sock")
 BRIDGE_SOCKET = os.environ.get("NEROFS_BRIDGE_SOCKET", "/run/nerosmb-spaces.sock")
@@ -158,8 +161,8 @@ class Record:
     A restored NeroNet can give an old order again: it gets its old answer, and nothing happens twice.
     """
 
-    def __init__(self, path):
-        self.path = path
+    def __init__(self, path, address=""):
+        self.path, self.address = path, address
         self.orders, self.spaces = {}, {}
         if os.path.exists(path):
             with open(path) as f:
@@ -171,7 +174,7 @@ class Record:
         self.orders = {key: o for key, o in self.orders.items() if o["time"] > oldest}
         new = self.path + ".new"
         with open(new, "w") as f:
-            json.dump({"orders": self.orders, "spaces": self.spaces}, f)
+            json.dump({"address": self.address, "orders": self.orders, "spaces": self.spaces}, f)
             f.flush()
             os.fsync(f.fileno())
         os.rename(new, self.path)
@@ -323,8 +326,9 @@ def turn(record, neronet, state):
 def cmd_run():
     credentials = os.environ["CREDENTIALS_DIRECTORY"]
     with open(credentials + "/address") as f, open(credentials + "/token") as g:
-        neronet = NeroNet(f.read().strip(), g.read().strip())
-    record = Record(os.environ["STATE_DIRECTORY"] + "/orders.json")
+        address = f.read().strip()
+        neronet = NeroNet(address, g.read().strip())
+    record = Record(os.environ["STATE_DIRECTORY"] + "/orders.json", address)
     log(f"asking {neronet.host} for orders")
     state, trouble, wait = {}, None, WAIT
     while True:
@@ -342,15 +346,37 @@ def cmd_run():
 
 # --- root --------------------------------------------------------------------------------------
 
-def cmd_connect(address):
+def check_owner(path, address, choice):
+    """Stops if the spaces made so far may be another NeroNet's: whoever is connected may close them."""
+    if choice or not os.path.exists(path):
+        return
+    with open(path) as f:
+        saved = json.load(f)
+    before = saved.get("address", "")
+    if saved["spaces"] and parse_address(before) != parse_address(address):
+        raise ValueError(f"{len(saved['spaces'])} spaces here were ordered by {before}. If this is the same NeroNet at a "
+                         "new address, add --moved. If it is another one, add --another: it cannot change them then.")
+
+
+def forget_owner(path):
+    """The spaces stay, and are only this machine's owner's to change. The old record is kept beside it."""
+    if os.path.exists(path):
+        os.rename(path, f"{path}.{int(time.time())}")
+
+
+def cmd_connect(address, choice=None):
     with open(SERVER_CONF, "rb") as f:
         found = tomllib.load(f).get("spaces", {}).get("socket")
     if found != SERVER_SOCKET:
         sys.exit(f'first put socket = "{SERVER_SOCKET}" into [spaces] of {SERVER_CONF}, and restart nerofs')
     if not os.path.exists(BRIDGE_SOCKET):
         sys.exit("the SMB bridge does not run with spaces; see docs/SMB_BRIDGE.md, section 10")
+    check_owner(STATE, address, choice)
     token = (getpass.getpass("Token from NeroNet: ") if sys.stdin.isatty() else sys.stdin.readline()).strip()
     NeroNet(address, token).request("GET", "/orders")
+    subprocess.run(["systemctl", "stop", SERVICE], check=True)
+    if choice == "--another":
+        forget_owner(STATE)
     os.makedirs(SETTINGS, mode=0o700, exist_ok=True)
     for path, text in ((ADDRESS, address), (TOKEN, token)):
         with open(os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
@@ -374,15 +400,16 @@ def main():
     try:
         if args == ["run"]:
             cmd_run()
-        elif (len(args) == 2 and args[0] == "connect") or args == ["disconnect"]:
+        elif args == ["disconnect"] or (args[:1] == ["connect"] and (
+                len(args) == 2 or len(args) == 3 and args[2] in ("--moved", "--another"))):
             if os.geteuid() != 0:
                 sys.exit("run it as root")
             if args[0] == "connect":
-                cmd_connect(args[1])
+                cmd_connect(*args[1:])
             else:
                 cmd_disconnect()
         else:
-            sys.exit("usage: nerofs-spaces connect https://ADDRESS-OF-NERONET\n       nerofs-spaces disconnect")
+            sys.exit("usage: nerofs-spaces connect https://ADDRESS-OF-NERONET [--moved | --another]\n       nerofs-spaces disconnect")
     except (OSError, ValueError, http.client.HTTPException, subprocess.CalledProcessError) as error:
         sys.exit(f"error: {error}")
 

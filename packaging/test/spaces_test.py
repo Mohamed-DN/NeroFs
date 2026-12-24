@@ -251,6 +251,21 @@ class Orders(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "302"):
             self.world.client.request("GET", "/orders")
 
+    def test_another_neronet_gets_no_spaces(self):
+        w, here, there = self.world, "https://one.example.org", "https://two.example.org"
+        program.check_owner(w.path, there, None)
+        w.record = program.Record(w.path, here)
+        number = w.turn(order("make", "anna", size=1))["number"]
+        program.check_owner(w.path, here + "/", None)
+        with self.assertRaisesRegex(ValueError, "--moved.*--another"):
+            program.check_owner(w.path, there, None)
+        program.check_owner(w.path, there, "--moved")
+        self.assertTrue(program.Record(w.path, there).owns("anna", number))
+        program.forget_owner(w.path)
+        w.record = program.Record(w.path, there)
+        self.assertEqual(w.turn(order("close", "anna", number)), {"done": False, "refusal": "not_ours"})
+        self.assertTrue(w.spaces[0]["open"])
+
     def test_a_wrong_token_is_said(self):
         self.world.client.token = "nfs_" + "b" * 43
         with self.assertRaisesRegex(PermissionError, "token"):
