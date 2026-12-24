@@ -46,6 +46,8 @@ fn good(name: &str) -> Dataset {
         name: name.into(),
         state: DatasetState::Writable,
         alerts: vec![],
+        snapshots: 0,
+        collects: true,
         journal: None,
         metadata: None,
         data: Some(Room {
@@ -240,6 +242,22 @@ fn the_disk_that_is_nearly_full_is_named() {
         total: 1000 * GB,
         free: 3 * GB,
     });
-    let page = today(vec![d]);
+    let page = today(vec![d.clone()]);
     assert!(page.contains("Left for files: 3\u{a0}GB") && page.contains("Remove files"));
+    assert!(!page.contains("snapshot"));
+    d.snapshots = 54;
+    for code in ["disk-low", "disk-full"] {
+        d.alerts = vec![alert(code, Severity::Warning)];
+        let page = today(vec![d.clone()]);
+        assert!(
+            page.contains("Snapshots now: 54. ") && page.contains("nerofs snapshot list a"),
+            "{page}"
+        );
+    }
+    d.collects = false;
+    let page = today(vec![d]);
+    assert!(
+        page.contains("gc_interval_secs = 0") && !page.contains("Deleting the oldest"),
+        "{page}"
+    );
 }

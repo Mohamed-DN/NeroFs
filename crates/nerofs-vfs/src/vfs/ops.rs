@@ -758,27 +758,34 @@ where
         }
     }
 
+    /// Reserves the block of inode ids after those that are reserved (§3.4). Recovery takes an ALLOC for exactly
+    /// that, so one must never repeat an old limit.
+    pub(super) fn reserve_ids(&self, lock: &mut Change<'_>) -> Result<()> {
+        let limit = lock
+            .limit
+            .checked_add(ID_BLOCK)
+            .ok_or_else(|| Error::new(ErrorKind::NoSpace, "inode ids are exhausted"))?;
+        // Each is in another directory, so on a cold disk all of them take a while.
+        let looked = || self.inner.changing.progress();
+        let unused = check_ids_unused(&*self.inner.data, lock.limit, limit, looked);
+        // A file that could not be looked at says nothing about the others: only this call fails.
+        let refused = matches!(&unused, Err(e) if e.kind() == ErrorKind::Corrupt);
+        if refused || unused.is_ok() {
+            self.inner.ids_refused.store(refused, Ordering::Relaxed);
+        }
+        unused.inspect_err(|e| tracing::error!(error = %e, "no new file can be created"))?;
+        self.log(lock, Record::Alloc { limit })?;
+        // Durable before any id of the block is used: a new inode is visible to readers
+        // before its record is durable, so a lost ALLOC must not let an id be reissued.
+        self.make_durable()?;
+        lock.limit = limit;
+        Ok(())
+    }
+
     /// The next inode id; appends and syncs an ALLOC first when the block is used up (§3.4).
     pub(super) fn alloc_id(&self, lock: &mut Change<'_>) -> Result<InodeId> {
         if lock.next >= lock.limit {
-            let limit = lock
-                .limit
-                .checked_add(ID_BLOCK)
-                .ok_or_else(|| Error::new(ErrorKind::NoSpace, "inode ids are exhausted"))?;
-            // Each is in another directory, so on a cold disk all of them take a while.
-            let looked = || self.inner.changing.progress();
-            let unused = check_ids_unused(&*self.inner.data, lock.limit, limit, looked);
-            // A file that could not be looked at says nothing about the others: only this call fails.
-            let refused = matches!(&unused, Err(e) if e.kind() == ErrorKind::Corrupt);
-            if refused || unused.is_ok() {
-                self.inner.ids_refused.store(refused, Ordering::Relaxed);
-            }
-            unused.inspect_err(|e| tracing::error!(error = %e, "no new file can be created"))?;
-            self.log(lock, Record::Alloc { limit })?;
-            // Durable before any id of the block is used: a new inode is visible to readers
-            // before its record is durable, so a lost ALLOC must not let an id be reissued.
-            self.make_durable()?;
-            lock.limit = limit;
+            self.reserve_ids(lock)?;
         }
         let id = InodeId::new(lock.next).ok_or_else(|| corrupt("inode id 0 reserved"))?;
         lock.next = lock

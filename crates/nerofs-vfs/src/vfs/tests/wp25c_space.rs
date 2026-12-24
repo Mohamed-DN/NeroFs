@@ -11,7 +11,7 @@
 //! them with `--test-threads 1`.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -24,9 +24,11 @@ use nerofs_core::{ErrorKind, Result};
 use nerofs_journal::sim::SimDir;
 use nerofs_metadata::batch::BatchEngine;
 use nerofs_metadata::engine::MetadataEngine;
+use nerofs_metadata::profile::SemanticProfile;
 use nerofs_metadata::redb_engine::{self, RedbBackend};
 use nerofs_metadata::scrub_rows::MAX_FINDINGS;
 use nerofs_storage::object::cdc::ChunkPolicy;
+use nerofs_storage::object::gc::GcPolicy;
 use nerofs_storage::object::tier::{LocalTier, SimObject};
 
 use super::sim_keys::SimKeys;
@@ -46,6 +48,8 @@ struct Disk {
     journal: SimDir,
     packs: SimObject,
     keys: Option<SimKeys>,
+    /// Between two checkpoints.
+    interval: Duration,
 }
 
 impl Disk {
@@ -55,6 +59,7 @@ impl Disk {
             journal: SimDir::new(),
             packs: SimObject::new(),
             keys: None,
+            interval: VfsOptions::default().checkpoint_interval,
         }
     }
 
@@ -72,6 +77,7 @@ impl Disk {
             VfsOptions {
                 crypto,
                 key_store: self.keys.as_ref().map(SimKeys::handle),
+                checkpoint_interval: self.interval,
                 ..VfsOptions::default()
             },
         )
@@ -101,6 +107,16 @@ impl Disk {
         let left = room.reserve_bytes() / 16 * 7;
         let other = vec![1; usize::try_from(room.avail_bytes - left).unwrap()];
         std::fs::write(self.tmp.path().join("other"), other).unwrap();
+    }
+
+    /// Something else takes all that is left, also of the reserve. Returns its file.
+    fn fill_to_the_last_byte(&self, v: &SmallVfs) -> PathBuf {
+        let other = self.tmp.path().join("other");
+        let mut file = std::fs::File::create(&other).unwrap();
+        while std::io::Write::write_all(&mut file, &[1; 4096]).is_ok() {}
+        let left = v.inner.engine.host_room().unwrap().unwrap().avail_bytes;
+        assert_eq!(left, 0, "the disk is not full");
+        other
     }
 }
 
@@ -293,6 +309,155 @@ fn a_deleted_snapshot_hands_its_copies_on_without_room() {
     v.finish_snapshot_cleanup().unwrap();
     assert_eq!(Change::Chmod(0o600).until_refused(&v, 0..files), None);
     healthy(&v, "both deleted");
+}
+
+/// Others have filled the file system to the last byte. Nothing about snapshots may then stop the dataset:
+/// taking and deleting are refused before anything is noted, and a cleanup that had begun waits.
+#[test]
+fn without_a_free_byte_snapshots_wait_and_the_dataset_goes_on() {
+    let Some(base) = small_dir() else { return };
+    let disk = Disk::new(&base);
+    let (v, files) = disk.filled(50);
+    let ids: Vec<_> = (0..4)
+        .map(|n| {
+            let id = v.create_snapshot(&format!("s{n}")).unwrap().snapshot_id;
+            for i in 0..files / 20 {
+                Change::Chmod(0o640 + n).make(&v, i).unwrap();
+            }
+            id
+        })
+        .collect();
+    // One is deleted, and its cleanup has not ended.
+    let reader = v.inner.engine.read().unwrap();
+    v.delete_snapshot(ids[0]).unwrap();
+    let other = disk.fill_to_the_last_byte(&v);
+    drop(reader);
+    for _ in 0..3 {
+        for id in &ids[1..] {
+            let refused = v.delete_snapshot(*id).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::NoSpace, "{refused}");
+        }
+        let refused = v.create_snapshot("more").unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::NoSpace, "{refused}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(v.failures().is_empty(), "{:?}", v.failures());
+    }
+    let live = |v: &SmallVfs| v.live_snapshot_count();
+    assert_eq!(live(&v), 3);
+
+    std::fs::remove_file(other).unwrap();
+    for id in &ids[1..] {
+        v.delete_snapshot(*id).unwrap();
+    }
+    v.finish_snapshot_cleanup().unwrap();
+    assert!(v.list_snapshots().unwrap().is_empty());
+    healthy(&v, "after room was made");
+}
+
+/// The same with changes that no checkpoint has stored yet: the collection of unused data asks for one, and so
+/// does the time. Both wait, and the journal keeps the changes.
+#[test]
+fn without_a_free_byte_checkpoints_wait_and_the_dataset_goes_on() {
+    let Some(base) = small_dir() else { return };
+    let mut disk = Disk::new(&base);
+    disk.interval = Duration::from_secs(5);
+    let (v, files) = disk.filled(50);
+    for n in 0..3 {
+        v.create_snapshot(&format!("s{n}")).unwrap();
+        for i in 0..files / 20 {
+            Change::Chmod(0o600 + n).make(&v, i).unwrap();
+        }
+    }
+    // This one makes the last checkpoint, so that the next is due only after the disk is full.
+    v.create_snapshot("last").unwrap();
+    for i in 0..200 {
+        Change::Chmod(0o610).make(&v, i).unwrap();
+    }
+    let other = disk.fill_to_the_last_byte(&v);
+    for _ in 0..3 {
+        let refused = v.run_gc(&GcPolicy::default()).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::NoSpace, "{refused}");
+        assert_eq!(v.checkpoint().unwrap_err().kind(), ErrorKind::NoSpace);
+        assert!(v.failures().is_empty(), "{:?}", v.failures());
+    }
+    let before = v.stats().checkpoints;
+    std::thread::sleep(disk.interval + Duration::from_millis(500));
+    assert!(v.failures().is_empty(), "{:?}", v.failures());
+    assert_eq!(v.stats().checkpoints, before);
+    let id = v.lookup(&root(), ROOT, &name(0)).unwrap().ino;
+    assert_eq!(v.getattr(id).unwrap().mode & 0o7777, 0o610);
+
+    std::fs::remove_file(other).unwrap();
+    v.checkpoint().unwrap();
+    v.run_gc(&GcPolicy::default()).unwrap();
+    healthy(&v, "after room was made");
+}
+
+/// It is closed, or the power fails, while checkpoints wait.
+#[test]
+fn changes_that_wait_for_room_survive_a_restart() {
+    let Some(base) = small_dir() else { return };
+    for close in [false, true] {
+        let disk = Disk::new(&base);
+        let (v, files) = disk.filled(50);
+        v.create_snapshot("s").unwrap();
+        for i in 0..files / 20 {
+            Change::Chmod(0o604).make(&v, i).unwrap();
+        }
+        v.sync().unwrap();
+        let other = disk.fill_to_the_last_byte(&v);
+        assert_eq!(v.checkpoint().unwrap_err().kind(), ErrorKind::NoSpace);
+        if close {
+            // It may or may not find room inside the file.
+            let _ = v.close();
+        } else {
+            drop(v);
+        }
+        std::fs::remove_file(other).unwrap();
+        let v = disk.open();
+        for i in 0..files / 20 {
+            let id = v.lookup(&root(), ROOT, &name(i)).unwrap().ino;
+            assert_eq!(v.getattr(id).unwrap().mode & 0o7777, 0o604);
+        }
+        healthy(&v, "opened again");
+    }
+}
+
+/// Switches that a dataset keeps in memory as well. The disk fills up before the switch, or right after its
+/// record was logged; in both cases memory and store must agree afterwards.
+#[test]
+fn a_switch_without_a_free_byte_is_refused_or_done() {
+    let Some(base) = small_dir() else { return };
+    let disk = Disk::new(&base);
+    let (v, _) = disk.filled(50);
+    v.checkpoint().unwrap();
+    for on in [true, false] {
+        // Nothing waits, so the first checkpoint of the switch has nothing to do.
+        let other = disk.fill_to_the_last_byte(&v);
+        let refused = v.set_quota_accounting(on).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::NoSpace, "{refused}");
+        let refused = v.switch_profile(SemanticProfile::Windows).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::NoSpace, "{refused}");
+        assert_eq!(v.quota_accounting(), !on);
+        assert_eq!(v.profile(), SemanticProfile::Posix);
+        Change::Unlink.make(&v, usize::from(on)).unwrap();
+        std::fs::remove_file(other).unwrap();
+        v.set_quota_accounting(on).unwrap();
+        assert_eq!(v.quota_accounting(), on);
+        if on {
+            Change::Unlink.make(&v, 2).unwrap();
+            assert!(v.verify_quotas().unwrap().is_empty());
+        }
+        healthy(&v, "after the switch");
+    }
+    // What was logged counts, although the checkpoint after it is put off.
+    v.reserve_ids(&mut v.begin().unwrap()).unwrap();
+    let other = disk.fill_to_the_last_byte(&v);
+    v.settle_logged().unwrap();
+    assert_eq!(v.checkpoint().unwrap_err().kind(), ErrorKind::NoSpace);
+    std::fs::remove_file(other).unwrap();
+    drop(v);
+    healthy(&disk.open(), "opened again");
 }
 
 /// While something reads, the pages that a cleanup frees cannot be used again. On a nearly full file

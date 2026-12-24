@@ -325,19 +325,20 @@ monthly = 0
 expire = true      # optional; false: take new ones, remove none
 ```
 
-- **For now this only prepares.** Nothing can list, open or delete a snapshot yet; those commands come next. Leave it off unless you test it.
+- **For now this only prepares.** `sudo nerofs snapshot list` shows the snapshots and `delete` removes one (`OPERATIONS.md` 5.7), but nothing can open
+  one or bring files back from it yet. Leave it off unless you test it.
 - The numbers say how many hours, days, weeks and months keep their last snapshot. They count periods *that have a snapshot*: a dataset
   that changes on two days a week keeps its 30 daily ones for months. All four are required and make at most 200 together.
   With `hourly = 0` one is taken each day at most. Days, weeks and months are in UTC.
 - **Only snapshots that the schedule took are ever removed**, the oldest first, at most two in an hour and none in the first hour after a
   start. The log says at the start how many the numbers do not need, so there is time to correct a wrong one.
 - None is removed while `expire = false` or `gc_interval_secs = 0`, or while one is dated more than an hour in the future.
-  That happens when the clock was wrong while one was taken, or when it is wrong now. The log names that snapshot. Until it can be deleted by a command, removal then waits until
-  that date has come, and new ones are taken until there are 256.
+  That happens when the clock was wrong while one was taken, or when it is wrong now. The log and `sudo nerofs status` name that snapshot. If the
+  clock is right now, delete it with `sudo nerofs snapshot delete`. Otherwise removal waits until that date has come, and new ones are taken until there are 256.
 - **A snapshot is not a backup.** It is on the same disk. A deleted file takes up space, and can be read again by an administrator, until the last
   snapshot that has it is gone.
-- With snapshots and a nearly full metadata disk, even deleting a file can be refused with "no space". Lower
-  numbers make room, but slowly: they need a restart, an hour after it the first two go, and only if removal is allowed.
+- With snapshots and a nearly full metadata disk, even deleting a file can be refused with "no space". **Deleting
+  a snapshot still works then**, unless something else has filled that disk to the last byte: the oldest makes room most reliably. Lower numbers make room as well, but slowly: they need a restart, an hour after it the first two go, and only if removal is allowed.
 - A snapshot can be late: it waits for a collection, and up to about half an hour for an upload to the S3 store before it interrupts it. If the
   store hangs, or another dataset collects in the same store, it waits longer.
 - If it has not worked for a day, or there is no place for another snapshot, the alert `snapshots-stopped` says so ("Health and metrics" above).

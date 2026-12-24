@@ -1254,6 +1254,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jiff",
  "nerofs-api",
  "nerofs-core",
  "nerofs-journal",

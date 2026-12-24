@@ -199,20 +199,23 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 w.t("Un disco si sta riempiendo", "A disk is filling up")
                     .to_owned(),
                 format!("{left}{when}{then}"),
-                next.to_owned(),
+                format!("{next}{}", held(w, d)),
             )
         }
-        "disk-full" => texts(
-            ("Un disco è pieno", "A disk is full"),
-            (
-                "I file nuovi vengono rifiutati, o lo saranno tra poco.",
-                "New files are refused, or will be soon.",
-            ),
-            (
-                "Togli dalle cartelle condivise quello che non serve, oppure ingrandisci il disco. Mai a mano dentro le cartelle di NeroFS.",
-                "Delete what nobody needs through the shares, or enlarge the disk. Never by hand inside the directories of NeroFS.",
-            ),
-        ),
+        "disk-full" => {
+            let (title, message, next) = texts(
+                ("Un disco è pieno", "A disk is full"),
+                (
+                    "I file nuovi vengono rifiutati, o lo saranno tra poco.",
+                    "New files are refused, or will be soon.",
+                ),
+                (
+                    "Togli dalle cartelle condivise quello che non serve, oppure ingrandisci il disco. Mai a mano dentro le cartelle di NeroFS.",
+                    "Delete what nobody needs through the shares, or enlarge the disk. Never by hand inside the directories of NeroFS.",
+                ),
+            );
+            (title, message, format!("{next}{}", held(w, d)))
+        }
         "backup-late" => {
             let (title, _, next) = texts(
                 ("La copia è in ritardo", "The backup is late"),
@@ -373,15 +376,46 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
     }
 }
 
+fn journal(w: &Words) -> &str {
+    w.t("il diario delle modifiche", "the journal of changes")
+}
+
+/// Why room does not come back when files are deleted, if snapshots hold them.
+fn held(w: &Words, d: &Dataset) -> String {
+    // They hold files and names, nothing of the journal.
+    let low = low(w, d);
+    if d.snapshots == 0 || (!low.is_empty() && low.iter().all(|l| l.1 == journal(w))) {
+        return String::new();
+    }
+    if !d.collects {
+        return format!(
+            " {}",
+            w.t(
+                "Finché nella configurazione del server c'è gc_interval_secs = 0, cancellare file o snapshot non libera spazio per i file. Se l'hai messo dopo aver ripristinato un backup, controlla prima che i tuoi file ci siano tutti.",
+                "As long as gc_interval_secs = 0 in the server's configuration, deleting files or snapshots frees no room for files. If you set that after restoring a backup, first check that your files are all there."
+            )
+        );
+    }
+    format!(
+        " {} {}. {} sudo nerofs snapshot list {}",
+        w.t(
+            "Quello che togli libera spazio solo quando nessuno snapshot lo tiene più. Snapshot presenti:",
+            "What you delete frees its room only when no snapshot holds it any more. Snapshots now:"
+        ),
+        d.snapshots,
+        w.t(
+            "Cancellando i più vecchi lo spazio torna, di solito in un'ora o due, ma le versioni di prima che solo loro tengono sono perse per sempre. Per vederli:",
+            "Deleting the oldest makes room, usually in an hour or two, but the earlier versions that only they hold are lost for good. To see them:"
+        ),
+        d.name
+    )
+}
+
 /// The disks of a dataset that are nearly full: whether it is that of the files, what is on it, its room.
 fn low<'w>(w: &'w Words, d: &Dataset) -> Vec<(bool, &'w str, Room)> {
     [
         (true, w.t("i file", "files"), d.data),
-        (
-            false,
-            w.t("il diario delle modifiche", "the journal of changes"),
-            d.journal,
-        ),
+        (false, journal(w), d.journal),
         (
             false,
             w.t("il catalogo dei nomi", "the catalogue of names"),
@@ -725,7 +759,7 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset, colours: &[u32]) -> Html {
             }
             p.rooms {
                 (w.t("NeroFS usa altri due posti:", "NeroFS uses two more places:")) " "
-                (w.t("il diario delle modifiche", "the journal of changes")) " (" (room(w, d.journal)) ") "
+                (journal(w)) " (" (room(w, d.journal)) ") "
                 (w.t("e il catalogo dei nomi", "and the catalogue of names")) " (" (room(w, d.metadata)) ")."
             }
         }

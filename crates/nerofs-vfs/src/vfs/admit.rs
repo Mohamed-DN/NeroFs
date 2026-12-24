@@ -14,7 +14,8 @@
 //!
 //! While a snapshot is live, the first change of a row also copies the old one, for good. A change that
 //! copies something can therefore be refused, whatever it is, so that the reserve lasts until snapshots
-//! are deleted. Deleting one is never refused; what it has to hand to an older one waits for room.
+//! are deleted. Deleting one may use the reserve; what it has to hand to an older one waits for room. Only
+//! when others have used up the reserve as well is it refused ([`Vfs::require_checkpoint_room`]).
 //!
 //! Journal, metadata and data may be on one file system or on several; each has a reserve for the
 //! changes that are never refused. Other datasets and programs on the same file systems are seen
@@ -166,6 +167,11 @@ impl Side {
             0
         }
     }
+}
+
+/// Whether so little is left that a checkpoint might fail.
+pub(super) fn exhausted(room: HostRoom) -> bool {
+    Side::new(Some(room)).exhausted
 }
 
 /// Room left for admission.
@@ -674,6 +680,30 @@ where
         }
         budget.unsettled = budget.unsettled.and(need);
         budget.copied.extend(copies.manifests);
+        Ok(())
+    }
+
+    /// Refuses what needs a checkpoint while one might run out of space, which would stop the dataset. The caller
+    /// holds the mutation lock and has logged nothing yet.
+    ///
+    /// # Errors
+    ///
+    /// `NoSpace`.
+    pub(super) fn require_checkpoint_room(&self) -> Result<()> {
+        if !self.inner.options.space_admission {
+            return Ok(());
+        }
+        let rooms = [
+            self.inner.data.host_room()?,
+            self.inner.journal.with_journal(|j| j.host_room())?,
+            self.inner.engine.host_room()?,
+        ];
+        if rooms.into_iter().flatten().any(exhausted) {
+            return Err(Error::new(
+                ErrorKind::NoSpace,
+                "a file system of the dataset is full to the last bytes",
+            ));
+        }
         Ok(())
     }
 
