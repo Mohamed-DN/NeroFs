@@ -172,6 +172,13 @@ pub trait DomainKeyStore: Send {
     /// Errors while saving.
     fn save_copy(&mut self) -> Result<()>;
 
+    /// As [`Self::save_copy`], also if there is one: what was saved is looked at again.
+    ///
+    /// # Errors
+    ///
+    /// Errors while saving. Then [`Self::copy_saved`] is false.
+    fn renew_copy(&mut self) -> Result<()>;
+
     /// Whether this value has saved a copy with the current wrapping epoch and every domain.
     fn copy_saved(&self) -> bool;
 

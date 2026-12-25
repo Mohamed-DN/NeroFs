@@ -26,6 +26,7 @@ use nerofs_vfs::FailureCause;
 use serde::{Deserialize, Serialize};
 
 use crate::datasets::DATASET_ID_FILE;
+use crate::key_copies::{KeyCopySample, KeyCopyState};
 use crate::maintenance::SNAPSHOT_PATIENCE;
 use crate::metrics::{DatasetSample, HealthSource};
 use crate::nfs_stack::NfsStack;
@@ -136,6 +137,8 @@ pub enum AlertCode {
     BackupUnknown,
     /// Snapshots are no longer taken by schedule, or old ones no longer removed.
     SnapshotsStopped,
+    /// There is no copy of the keys that is sure to open.
+    KeyCopyFailed,
 }
 
 impl AlertCode {
@@ -155,6 +158,7 @@ impl AlertCode {
             Self::BackupIncomplete => "backup-incomplete",
             Self::BackupUnknown => "backup-unknown",
             Self::SnapshotsStopped => "snapshots-stopped",
+            Self::KeyCopyFailed => "key-copy-failed",
         }
     }
 
@@ -162,9 +166,11 @@ impl AlertCode {
     #[must_use]
     pub const fn severity(self) -> Severity {
         match self {
-            Self::DiskLow | Self::BackupLate | Self::BackupIncomplete | Self::SnapshotsStopped => {
-                Severity::Warning
-            }
+            Self::DiskLow
+            | Self::BackupLate
+            | Self::BackupIncomplete
+            | Self::SnapshotsStopped
+            | Self::KeyCopyFailed => Severity::Warning,
             Self::BackupUnknown => Severity::Notice,
             _ => Severity::Urgent,
         }
@@ -224,19 +230,27 @@ impl AlertCode {
             Self::BackupIncomplete => (
                 "the newest backup could not save it",
                 "Keep the older backups, which hold it. This says why it was left out: \
-                 journalctl -u nerofs-backup. It cannot save a dataset that is encrypted, in object mode or \
-                 copied to S3: docs/USER_GUIDE.md, section 13.4",
+                 journalctl -u nerofs-backup. An encrypted dataset needs a place for the copy of its keys: \
+                 docs/OPERATIONS.md, section 6.2",
             ),
             Self::BackupUnknown => (
                 "the server knows of no backup of it",
-                "Turn on the backup of every night: docs/OPERATIONS.md, section 6. It cannot save a dataset that is \
-                 encrypted, in object mode or copied to S3: section 13.4 of docs/USER_GUIDE.md. If you save this dataset in \
+                "Turn on the backup of every night: docs/OPERATIONS.md, section 6. An encrypted dataset needs a \
+                 place for the copy of its keys too: section 6.2. If you save this dataset in \
                  another way, there is nothing to do.",
             ),
             // The cause is known only after a run: `SnapshotTrouble::explain`.
             Self::SnapshotsStopped => (
                 "its snapshots by schedule do not work: none is taken, or no old one removed",
                 "The server's log may say why: journalctl -u nerofs",
+            ),
+            // The reason is in `KeyCopySample`.
+            Self::KeyCopyFailed => (
+                "there is no good copy of its keys",
+                "Without it no new backup of this dataset is made, and what you erase stays readable to whoever has the \
+                 old copy and the root key. If the disk of copy_dir is away or full, see to that first. The server tries \
+                 again by itself, within a day at the latest, or at once after: sudo systemctl restart nerofs. More: \
+                 docs/OPERATIONS.md, section 6.2",
             ),
         }
     }
@@ -443,7 +457,7 @@ struct NoteFile {
 }
 
 /// The rules: what `seen` says about every code.
-fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 12] {
+fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 13] {
     let is = |yes: bool| if yes { Sign::On } else { Sign::Off };
     // The worst disk decides. One that cannot say keeps the alert it has.
     let worst = |of: fn(Space) -> Sign| {
@@ -490,7 +504,23 @@ fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 12] {
         incomplete,
         unknown,
         (AlertCode::SnapshotsStopped, seen.snapshots),
+        (AlertCode::KeyCopyFailed, judge_key_copy(seen.health)),
     ]
+}
+
+/// What the last look at the copy of the keys says.
+fn judge_key_copy(health: Option<&DatasetSample>) -> Sign {
+    let Some(health) = health.filter(|h| h.failures.is_empty()) else {
+        // Nobody looks, and another alert says so.
+        return Sign::Between;
+    };
+    match health.key_copy.as_ref().map(|k| &k.state) {
+        Some(KeyCopyState::Failing(_)) => Sign::On,
+        Some(KeyCopyState::Waiting) => Sign::Between,
+        None | Some(KeyCopyState::NoPlace | KeyCopyState::GivenUp | KeyCopyState::Good) => {
+            Sign::Off
+        }
+    }
 }
 
 /// Since when the snapshot schedule has not worked.
@@ -873,7 +903,7 @@ impl Watched {
         up: Duration,
         wall: i64,
         backup: [(AlertCode, Sign); 3],
-    ) -> [(AlertCode, Sign); 12] {
+    ) -> [(AlertCode, Sign); 13] {
         let health = self.health.as_ref().and_then(|h| h.sample());
         let pieces = health.as_ref().map_or([None; 4], |h| {
             let [applying, changing, appending] = h.disk_work;
@@ -945,6 +975,8 @@ pub(crate) struct Facts {
     pub(crate) collects: Option<bool>,
     /// Its snapshot schedule, if it is open and has one.
     pub(crate) snapshots: Option<SnapshotSample>,
+    /// The copy of its keys, if it is open and has keys that can be copied.
+    pub(crate) key_copy: Option<KeyCopySample>,
 }
 
 /// What the note of the backup tool says about a dataset, in seconds.
@@ -1222,7 +1254,8 @@ impl Watcher {
                 },
                 live_snapshots: sample.as_ref().map(|s| s.live_snapshots),
                 collects: sample.as_ref().and_then(|s| s.collects),
-                snapshots: sample.and_then(|s| s.snapshots),
+                snapshots: sample.as_ref().and_then(|s| s.snapshots.clone()),
+                key_copy: sample.and_then(|s| s.key_copy),
             }
         });
         self.open
@@ -1437,7 +1470,7 @@ mod tests {
         }
     }
 
-    fn on(signs: [(AlertCode, Sign); 12]) -> Vec<AlertCode> {
+    fn on(signs: [(AlertCode, Sign); 13]) -> Vec<AlertCode> {
         let on = signs.into_iter().filter(|(_, s)| *s == Sign::On);
         on.map(|(c, _)| c).collect()
     }
@@ -1460,6 +1493,28 @@ mod tests {
 
     fn codes(open: &OpenAlerts) -> Vec<AlertCode> {
         open.get().iter().map(|a| a.code).collect()
+    }
+
+    #[test]
+    fn a_key_copy_that_fails_is_an_alert_and_having_none_is_not() {
+        let at = |state| {
+            let mut health = healthy();
+            health.key_copy = Some(KeyCopySample {
+                state,
+                root_key_checked: None,
+            });
+            on(judge(&seen(&health, &[])))
+        };
+        let failing = KeyCopyState::Failing("the disk is away".into());
+        assert_eq!(at(failing), [AlertCode::KeyCopyFailed]);
+        for quiet in [
+            KeyCopyState::NoPlace,
+            KeyCopyState::GivenUp,
+            KeyCopyState::Waiting,
+            KeyCopyState::Good,
+        ] {
+            assert_eq!(at(quiet), []);
+        }
     }
 
     #[test]

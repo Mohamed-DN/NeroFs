@@ -1065,6 +1065,14 @@ fn dataset_text(out: &mut String, d: &DatasetStatus, now: i64) {
             a.message, a.next_step
         );
     }
+    // If it fails, the alert says why and what to do.
+    let told = d.alerts.iter().any(|a| a.code == "key-copy-failed");
+    if let Some(k) = d.key_copy.as_ref().filter(|_| !told) {
+        let _ = writeln!(out, "  Keys    {}", k.message);
+        if !k.next_step.is_empty() {
+            let _ = writeln!(out, "  What to do: {}", k.next_step);
+        }
+    }
     if let Some(job) = &d.last_job {
         last_job_text(out, &d.name, job);
     }

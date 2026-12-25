@@ -68,9 +68,7 @@ wait_ready() {
     done
     die "the service did not become ready"
 }
-# The test starts the service more often than its start limit allows a person to.
 start_service() {
-    systemctl reset-failed nerofs
     systemctl start nerofs
 }
 mount_share() {
@@ -461,7 +459,6 @@ ok "one dataset is restored while the other stays in service"
 
 step "web console"
 sed -i 's,^socket = "/run/nerofs/admin.sock"$,&\nview_socket = "/run/nerofs-view/view.sock",' /etc/nerofs/nerofs.toml
-systemctl reset-failed nerofs
 systemctl restart nerofs
 wait_ready
 [[ "$(stat -c '%U:%G %a' /run/nerofs-view/view.sock)" == "nerofs:nerofs-view 660" ]] || die "wrong rights on the view socket: $(stat -c '%U:%G %a' /run/nerofs-view/view.sock)"
@@ -554,7 +551,6 @@ old_pid="$(systemctl show --property=MainPID --value nerofs)"
 apt-get install -y "$newer"
 [[ "$(systemctl show --property=MainPID --value nerofs)" == "$old_pid" ]] || die "the upgrade restarted the server"
 grep -q '^name = "share"$' /etc/nerofs/nerofs.toml || die "the upgrade lost the configuration"
-systemctl reset-failed nerofs
 systemctl restart nerofs
 wait_ready
 same_tree first

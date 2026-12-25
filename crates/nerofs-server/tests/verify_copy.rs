@@ -267,3 +267,56 @@ fn an_object_dataset_is_read_whole() {
     assert_eq!(reports[0].damaged, 1, "{:?}", reports[0].listed);
     assert!(reports[0].listed[0].contains("/large"));
 }
+
+/// A file that only a snapshot has is part of a backup too.
+#[test]
+fn old_versions_are_read_too() {
+    let t = tempfile::tempdir().unwrap();
+    let text =
+        config_text(t.path()) + "mode = \"object\"\nencryption = false\nlocal_capacity_gib = 1\n";
+    let config = Config::from_toml_bytes(text.as_bytes()).unwrap();
+    let backend: Arc<dyn IoBackend> =
+        Arc::new(BlockingPool::new(BlockingPoolConfig::default()).unwrap());
+    let services = StorageServices::open(&config).unwrap();
+    let d = OpenDataset::open(&config.datasets[0], &backend, &services, 64).unwrap();
+    let vfs = d.object_vfs().unwrap();
+    let p = Principal::root();
+    let f = vfs.create(&p, InodeId::ROOT, b"plan", 0o644).unwrap().ino;
+    let write = |seed: u32| {
+        let body: Vec<u8> = (0..1_u32 << 20)
+            .map(|i| (i.wrapping_mul(2_654_435_761 + seed) >> 24) as u8)
+            .collect();
+        vfs.write(&p, f, 0, &body, Durability::LocalDurable)
+            .unwrap();
+        // One pack for each version.
+        vfs.checkpoint().unwrap();
+    };
+    write(0);
+    let old_pack = all_files(&t.path().join("d"))
+        .into_iter()
+        .max_by_key(|p| std::fs::metadata(p).unwrap().len())
+        .unwrap();
+    vfs.create_snapshot("first").unwrap();
+    vfs.create_snapshot("second").unwrap();
+    write(2);
+    vfs.create_snapshot("third").unwrap();
+    d.close().unwrap();
+    let reports = verify_copies(&config).unwrap();
+    let r = &reports[0];
+    assert_eq!((r.files, r.snapshots, r.damaged), (1, 3, 0));
+
+    let mut bytes = std::fs::read(&old_pack).unwrap();
+    let at = bytes.len() / 3;
+    bytes[at] ^= 1;
+    std::fs::write(&old_pack, bytes).unwrap();
+    let reports = verify_copies(&config).unwrap();
+    let r = &reports[0];
+    // Read once, although two snapshots have it.
+    assert_eq!(
+        (r.files, r.snapshots, r.damaged),
+        (1, 3, 1),
+        "{:?}",
+        r.listed
+    );
+    assert!(r.listed[0].contains("snapshot second"), "{:?}", r.listed);
+}

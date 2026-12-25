@@ -8,7 +8,7 @@ It asks NeroNet for what waits, does it, and tells the result: NeroNet never con
 rights of its own, in the group nerofs-spaces: it can make a space, change its limit, close it, and pass on the first
 password of an empty one. It cannot read a file, delete anything, or open a closed space.
 
-It can also bring the alerts of NeroFS to NeroNet, when no NeroNet node runs here (section 5.14).
+It can also bring the alerts of NeroFS to NeroNet, when no NeroNet node runs here (section 5.16).
 
   nerofs-spaces connect ADDRESS   root: asks for the token that NeroNet showed, and starts the service
      --moved                      it is the NeroNet from before at a new address, and keeps its spaces

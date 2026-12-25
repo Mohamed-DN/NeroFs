@@ -27,6 +27,7 @@ mod alerts_neronet;
 mod conn;
 mod datasets;
 mod hardening;
+mod key_copies;
 mod listen;
 mod logging;
 mod maintenance;
@@ -51,6 +52,10 @@ pub use datasets::{
     RealVfs, ScheduleNow, SnapshotsNow, check_datasets, semantic_profile,
 };
 pub use hardening::harden_process;
+pub use key_copies::{
+    KeyCopyReport, KeyCopySample, KeyCopyState, KeysPrint, RootKeySource, check_root_key,
+    give_up_key_copies, prepare_key_copies, restore_keys, save_key_copy,
+};
 pub use logging::{AUDIT_TARGET, level_filter, log_filter};
 pub use metrics::{DatasetSample, HealthSource, MetricsHandler};
 pub use nfs_stack::{NfsHandler, NfsStack};

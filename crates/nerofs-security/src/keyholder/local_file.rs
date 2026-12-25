@@ -9,6 +9,8 @@
 //! and [`LocalSealedKeyHolder::destroy_wek`] returns `DestroyReceipt { confirmed: false, .. }`.
 //! Erase receipts using this holder are therefore capped at `KeysDeleted`.
 
+mod key_copy;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
@@ -24,6 +26,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     DestroyReceipt, KeyHolder, KeyHolderCaps, WRAP_SALT_LEN, unwrap_with_wek, wrap_with_wek,
+};
+
+pub use key_copy::{
+    Fit, KeyCopies, KeyCopy, KeyCopyNote, KeyCopyPlace, KeyCopyPlan, KeyStoreFingerprint, NoCopies,
+    PendingKeyCopy,
 };
 
 const FILE_MAGIC: [u8; 4] = *b"NFKH";
@@ -383,8 +390,12 @@ pub(crate) fn check_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn read_regular_private(path: &Path) -> Result<Vec<u8>> {
+    read_private_up_to(path, MAX_KEY_FILE_BYTES)
+}
+
+#[cfg(target_os = "linux")]
+fn read_private_up_to(path: &Path, most: u64) -> Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     let fd = rustix::fs::open(
@@ -413,15 +424,15 @@ pub(crate) fn read_regular_private(path: &Path) -> Result<Vec<u8>> {
             format!("key file {} must be private to uid {euid}", path.display()),
         ));
     }
-    if meta.len() > MAX_KEY_FILE_BYTES {
+    if meta.len() > most {
         return Err(Error::new(
             ErrorKind::Corrupt,
             "key file exceeds maximum allowed size",
         ));
     }
     let mut out = Vec::new();
-    file.take(MAX_KEY_FILE_BYTES + 1).read_to_end(&mut out)?;
-    if out.len() as u64 > MAX_KEY_FILE_BYTES {
+    file.take(most + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > most {
         return Err(Error::new(
             ErrorKind::Corrupt,
             "key file grew past maximum allowed size",
@@ -431,7 +442,7 @@ pub(crate) fn read_regular_private(path: &Path) -> Result<Vec<u8>> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn read_regular_private(path: &Path) -> Result<Vec<u8>> {
+fn read_private_up_to(path: &Path, _: u64) -> Result<Vec<u8>> {
     fs::read(path).map_err(Error::from)
 }
 
@@ -489,6 +500,16 @@ pub(crate) fn atomic_write_private(
     let final_path = dir.join(file_name);
     let _ = fs::remove_file(&tmp_path);
 
+    let mut file = create_private(&tmp_path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp_path, &final_path)?;
+    sync_dir(dir)
+}
+
+/// A new file that only its owner can read.
+fn create_private(path: &Path) -> Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -496,12 +517,7 @@ pub(crate) fn atomic_write_private(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(&tmp_path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp_path, &final_path)?;
-    sync_dir(dir)
+    Ok(opts.open(path)?)
 }
 
 /// Makes the names in `dir` durable. On systems other than Unix a directory cannot be synced this way,

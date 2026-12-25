@@ -586,6 +586,10 @@ pub struct KeyHolderConfig {
     /// `local-file`: file with the root key, 64 hex digits (absolute, outside every dataset).
     #[serde(default)]
     pub kek_file: Option<PathBuf>,
+    /// `local-file`: directory for the copies of the keys, on another file system than everything else
+    /// (absolute). Without it a backup of these datasets cannot be made.
+    #[serde(default)]
+    pub copy_dir: Option<PathBuf>,
     /// `openbao`: server URL.
     #[serde(default)]
     pub url: Option<String>,
@@ -624,6 +628,8 @@ pub enum KeyHolderBackend<'a> {
         dir: &'a Path,
         /// Root key file.
         kek_file: &'a Path,
+        /// Directory for the copies of the keys.
+        copy_dir: Option<&'a Path>,
     },
     /// [`KeyHolderKind::Openbao`].
     OpenBao {
@@ -678,12 +684,14 @@ impl KeyHolderConfig {
                         .kek_file
                         .as_deref()
                         .ok_or_else(|| missing("kek_file"))?,
+                    copy_dir: self.copy_dir.as_deref(),
                 })
             }
             KeyHolderKind::Openbao => {
                 for (key, set) in [
                     ("dir", self.dir.is_some()),
                     ("kek_file", self.kek_file.is_some()),
+                    ("copy_dir", self.copy_dir.is_some()),
                 ] {
                     if set {
                         return Err(foreign(key));
@@ -1541,6 +1549,7 @@ fn validate_key_holders(
     check_count("key_holder", holders.len(), MAX_KEY_HOLDERS)?;
     let mut names = BTreeSet::new();
     let mut dirs: Vec<(&str, &Path)> = Vec::new();
+    let mut places: Vec<(&str, &Path)> = Vec::new();
     for h in holders {
         check_name("key_holder", &h.name)?;
         if !names.insert(h.name.as_str()) {
@@ -1551,7 +1560,11 @@ fn validate_key_holders(
         }
         let owner = format!("key_holder \"{}\"", h.name);
         match h.backend()? {
-            KeyHolderBackend::LocalFile { dir, kek_file } => {
+            KeyHolderBackend::LocalFile {
+                dir,
+                kek_file,
+                copy_dir,
+            } => {
                 check_secret_path(&owner, "dir", dir, datasets)?;
                 check_secret_path(&owner, "kek_file", kek_file, datasets)?;
                 if kek_file.starts_with(dir) {
@@ -1565,6 +1578,20 @@ fn validate_key_holders(
                     )));
                 }
                 dirs.push((&h.name, dir));
+                if let Some(copies) = copy_dir {
+                    check_secret_path(&owner, "copy_dir", copies, datasets)?;
+                    if overlaps(copies, dir) || overlaps(copies, kek_file) {
+                        return Err(ConfigError::new(format!(
+                            "{owner}: copy_dir must be away from dir and kek_file"
+                        )));
+                    }
+                    if let Some((other, _)) = places.iter().find(|(_, d)| overlaps(d, copies)) {
+                        return Err(ConfigError::new(format!(
+                            "{owner}: copy_dir is already used by key_holder \"{other}\""
+                        )));
+                    }
+                    places.push((&h.name, copies));
+                }
             }
             KeyHolderBackend::OpenBao {
                 url,
@@ -3168,6 +3195,27 @@ cidrs = [\"{cidr}\"]
             assert!(e.message().contains(want), "{to:?}: {e}");
             assert!(!e.message().contains("hunter2"), "{e}");
         }
+        // A place for key copies is away from all that it could be lost or copied with.
+        for (place, want) in [
+            ("/mnt/keys", ""),
+            ("keys", "absolute"),
+            ("/d/m/copies", "outside the directories"),
+            ("/k/h/copies", "away from dir and kek_file"),
+            ("/k", "away from dir and kek_file"),
+        ] {
+            let line = format!("dir = \"/k/h\"\ncopy_dir = \"{place}\"\n");
+            let text = base.replacen("dir = \"/k/h\"\n", &line, 1);
+            match Config::from_toml_str(&text) {
+                Ok(_) => assert_eq!(want, "", "{place}"),
+                Err(e) => assert!(
+                    !want.is_empty() && e.message().contains(want),
+                    "{place}: {e}"
+                ),
+            }
+        }
+        let wrong = base.replacen("token_file", "copy_dir = \"/mnt/keys\"\ntoken_file", 1);
+        let e = Config::from_toml_str(&wrong).unwrap_err();
+        assert!(e.message().contains("does not apply"), "{e}");
         // There is no key that takes a secret itself.
         for inline in ["secret_access_key", "access_key_id"] {
             let text = base.replacen("bucket =", &format!("{inline} = \"x\"\nbucket ="), 1);

@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 # Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 #
-# Where NeroFS brings its alerts for NeroNet when no NeroNet node runs here (docs/OPERATIONS.md, section 5.14).
+# Where NeroFS brings its alerts for NeroNet when no NeroNet node runs here (docs/OPERATIONS.md, section 5.16).
 # "nerofs-spaces alerts on" starts it. systemd makes the socket, so that nerofs-spaces needs no right for it.
 
 [Unit]

@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 # Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 #
-# Brings the orders for spaces from NeroNet, and the alerts of NeroFS there (docs/OPERATIONS.md, sections 5.12 and 5.14).
+# Brings the orders for spaces from NeroNet, and the alerts of NeroFS there (docs/OPERATIONS.md, sections 5.12 and 5.16).
 # "nerofs-spaces connect" starts it.
 
 [Unit]

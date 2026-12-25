@@ -39,6 +39,7 @@ listener. The one thing it turns on is the local socket of [`[admin]`](#admin-op
 | `nerofs-server check --config <path>` | Validates the file (all rules below), the dataset directories that exist and the secret files that a dataset uses, and prints `configuration is valid`. Creates nothing and uses no network. It does not open a dataset, so a changed `mode`, `encryption`, `profile` or `s3` target is found only by `serve`. Run it as the server's user | 0 valid · 1 invalid or unreadable · 2 usage error |
 | `nerofs-server serve --config <path>` | Validates the file, starts logging, binds the configured listeners and serves until SIGTERM or SIGINT; then stops accepting, drains (up to 30 s, then aborts what is left) and exits 0 | 0 clean stop · 1 invalid config or the server could not start (a bind failed, no dataset opened, or no handler exists for a listener's protocol) · 2 usage error |
 | `nerofs-server keygen --out <path>` | Creates the root key file of a `local-file` key holder: 64 random hex digits, mode 0600. Never overwrites. The directory must exist | 0 created · 1 the file exists or cannot be written · 2 usage error |
+| `nerofs-server key-copy prepare\|save\|check\|give-up\|restore --config <path> ...` | Copies of the keys of encrypted datasets in `copy_dir` ([how to use them](OPERATIONS.md#62-the-keys-of-encrypted-datasets)). The server must be stopped, except for `check`. `save` and `restore` are used by `nerofs-backup` and print one line of JSON, which holds no key | 0 done · 1 refused or failed · 2 usage error |
 | `nerofs-server switch-profile --config <path> --dataset <name> --to <profile>` | Changes the file name rules of a dataset to `posix`, `windows` or `mixed` ("Changing the profile" below). The server must be stopped | 0 switched · 1 refused, nothing changed · 2 usage error |
 | `nerofs-server verify-copy --config <path>` | For restored copies only, refused for a configuration with a `[[listener]]`: opens every dataset (replaying its journal, creating none), reads the last byte of every regular file (in object mode the whole file, from `data_dir` alone: the S3 store and its credentials are not used, and data that only the store has counts as damaged), lists the first 20 files per dataset whose data is missing or short, and closes them | 0 nothing missing · 1 damage found, invalid config, or a dataset that is missing, in use or does not open · 2 usage error |
 
@@ -228,6 +229,7 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 | `backup-incomplete` | The newest backup had to leave it out |
 | `backup-unknown` | A notice: the check of the backups was never set up ([how](OPERATIONS.md)), so the server knows of none |
 | `snapshots-stopped` | The snapshot schedule has not done its work for a day, or the dataset has 256 snapshots and none of them may go, which is told at once. Also when new ones are taken and only the removal of old ones is stuck. `sudo nerofs status` names the reason: full list, wrong date, no room, an unfinished erase, or the log. It ends when the schedule has done all it had to |
+| `key-copy-failed` | An encrypted dataset has no copy of its keys in `copy_dir` that is sure to open: the disk is away, full or another one, the place was not prepared, or the dataset was restored. `sudo nerofs status` has the reason. The server tries again after a minute, then after longer and longer pauses up to a day. Old wrapping keys are kept meanwhile. Not raised without a `copy_dir` |
 
 The backup codes need the note that the backup units of the package write to `/var/lib/nerofs-backup/status.json`. The unit of the server names that
 file in the environment variable `NEROFS_BACKUP_NOTE`. Without the variable these codes do not exist.
@@ -408,6 +410,7 @@ that no dataset names is not opened.
 |---|---|---|---|
 | `dir` | absolute path | required | Directory of the sealed key file `weks.sealed`. Created with mode 0700; must belong to the server's user with no group or other permissions, and not be a symlink. One holder per directory, one server at a time |
 | `kek_file` | absolute path | required | The root key (KEK), made with `keygen`. Not inside `dir`: a copy of `dir` would carry the key that opens it. It cannot be replaced by another key: there is no key rotation yet |
+| `copy_dir` | absolute path | none | Where the server keeps a sealed copy of the keys of each dataset, without which `nerofs-backup` does not save an encrypted dataset. An existing directory of the server's user with mode 0700, on another file system than `/`, every dataset, `dir` and `kek_file`, not on a network disk or behind FUSE, and made ready once with `key-copy prepare`. When it is not there, the server runs and raises `key-copy-failed`; it never makes the directory. Taking the line away does not end the copies: `key-copy give-up` does ([OPERATIONS.md](OPERATIONS.md#62-the-keys-of-encrypted-datasets)) |
 
 `kind = "openbao"`:
 
@@ -432,7 +435,7 @@ without the right to do so the unused key stays. If the key of a dataset is dele
 lost. The server does not set `deletion_allowed`, so OpenBao refuses a deletion until an administrator
 allows it.
 
-`dir`, `kek_file`, `token_file` and the `ca_file` of OpenBao must be outside every dataset directory
+`dir`, `kek_file`, `copy_dir`, `token_file` and the `ca_file` of OpenBao must be outside every dataset directory
 and contain no `..`. With `local-file`, someone who takes the whole machine has both the data and the
 key; it protects a disk or a backup that does not hold `kek_file`.
 

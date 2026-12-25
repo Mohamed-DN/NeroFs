@@ -594,7 +594,7 @@ resumed restore; `restore_epoch` missing from `change`; overlay consulted by the
 | The metadata device fills up | Changes that copy a row and restores that may not fit return `NoSpace`, see §4. Near full, a client can therefore fail to delete a file while a snapshot exists; the user guide must say so when a protocol or the server offers snapshots. Other programs filling the same device can still stop the dataset, as in WP-2.5a |
 | Looking for copies costs one engine read per changed row while a snapshot is live | Not measured; add it to WP-2.6 |
 | A damaged chunk that only a snapshot holds keeps remote durability on hold | Intended: `W` promises everything up to its LSN. Repairing the chunk or deleting the snapshot releases it |
-| `nerofs-server verify-copy` reads the live files only | It does not check snapshots in a restored backup; `verify_snapshot` in deep mode does. Follow-up when snapshots get a CLI |
+| `nerofs-server verify-copy` reads the live files only | Done with `Vfs::verify_snapshots`: it checks each snapshot and reads each preserved version of a file once |
 | Interrupted restore plus a damaged engine | Preflight before any change; the safety snapshot remains |
 | WP-2.4c adds prefixes or effects | Classify each new prefix as protected or not in §2.2; the codec test enumerates all prefixes |
 
