@@ -41,7 +41,7 @@ use crate::nfs3::{
     DIR_PREF, FHSIZE, MAX_XFER, PATH_WIRE_MAX, Sattr, VERF_LEN, Wcc, fsid_of, put_fattr,
     put_post_op, put_post_op_fh, put_wcc, read_name, read_sattr, stat, status_of, write_verifier,
 };
-use crate::program::{CallCtx, ProcOutcome, Program, ProgramFuture};
+use crate::program::{CallCtx, ProcOutcome, Program, ProgramFuture, SMALL_RESULTS};
 use crate::rpc;
 use crate::xdr::{XdrReader, XdrWriter, pad_len};
 
@@ -98,6 +98,8 @@ const DEFAULT_FILE_MODE: u32 = 0o644;
 const DEFAULT_DIR_MODE: u32 = 0o755;
 /// Most entries asked of the VFS for one READDIR page.
 const MAX_PAGE: u32 = 1024;
+/// More than one entry of a READDIRPLUS reply takes: a name of 255 bytes, attributes and a handle.
+const MAX_DIR_ENTRY: u32 = 512;
 /// Fixed part of a READDIR/READDIRPLUS reply: status, `post_op_attr`, verifier, end of list, eof.
 const DIR_REPLY_FIXED: usize = 4 + 4 + 84 + VERF_LEN + 4 + 4;
 /// `FSF3_LINK | FSF3_SYMLINK | FSF3_HOMOGENEOUS | FSF3_CANSETTIME`.
@@ -1101,6 +1103,30 @@ impl NfsProgram {
     }
 }
 
+/// The most bytes that the results of a call can have, whatever numbers the client writes.
+fn largest_results(procedure: u32, args: &[u8]) -> usize {
+    let mut r = XdrReader::new(args);
+    // Every one of these begins with a handle; what does not decode is answered with a few bytes.
+    let count = r.opaque(FHSIZE).and_then(|_| match procedure {
+        procs::READ => r.u64().and_then(|_| r.u32()).map(|n| n.min(MAX_XFER)),
+        procs::READDIR | procs::READDIRPLUS => r
+            .u64()
+            .and_then(|_| r.fixed_opaque(VERF_LEN))
+            // READDIRPLUS has `dircount` before `maxcount`.
+            .and_then(|_| r.u32())
+            .and_then(|n| {
+                if procedure == procs::READDIRPLUS {
+                    r.u32()
+                } else {
+                    Ok(n)
+                }
+            })
+            .map(|n| n.min(MAX_PAGE * MAX_DIR_ENTRY)),
+        _ => Ok(0),
+    });
+    SMALL_RESULTS.saturating_add(count.unwrap_or(0) as usize)
+}
+
 impl Program for NfsProgram {
     fn number(&self) -> u32 {
         NFS_PROGRAM
@@ -1108,6 +1134,10 @@ impl Program for NfsProgram {
 
     fn versions(&self) -> (u32, u32) {
         (NFS_VERSION, NFS_VERSION)
+    }
+
+    fn largest_results(&self, procedure: u32, args: &[u8]) -> usize {
+        largest_results(procedure, args)
     }
 
     fn call<'a>(&'a self, ctx: &'a CallCtx, procedure: u32, args: &'a [u8]) -> ProgramFuture<'a> {
@@ -1827,6 +1857,40 @@ pub(crate) mod tests {
         exp.extend_from_slice(&zero); // no more entries
         exp.extend_from_slice(&one); // eof = true
         assert_eq!(got, exp, "READDIR golden");
+    }
+
+    /// What a call may cost is known before it runs, whatever numbers the client writes.
+    #[test]
+    fn the_largest_results_follow_the_arguments_and_have_an_end() {
+        use super::{MAX_XFER, SMALL_RESULTS, largest_results};
+        let small = SMALL_RESULTS;
+        let args = |words: &[u32]| {
+            let mut w = XdrWriter::new();
+            w.opaque(&[1; 40]);
+            for n in words {
+                w.u32(*n);
+            }
+            w.finish().unwrap()
+        };
+        for (procedure, words, want) in [
+            (procs::READ, &[0, 0, 4096][..], small + 4096),
+            (procs::READ, &[0, 0, u32::MAX], small + MAX_XFER as usize),
+            (procs::READ, &[0, 0], small),
+            (procs::READDIR, &[0, 0, 0, 0, 9000], small + 9000),
+            (procs::READDIRPLUS, &[0, 0, 0, 0, 1, 9000], small + 9000),
+            (
+                procs::READDIRPLUS,
+                &[0, 0, 0, 0, 1, u32::MAX],
+                small + 512 * 1024,
+            ),
+            (procs::GETATTR, &[], small),
+        ] {
+            assert_eq!(
+                largest_results(procedure, &args(words)),
+                want,
+                "{procedure} {words:?}"
+            );
+        }
     }
 
     #[test]

@@ -19,6 +19,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use crate::budget::{Charge, ClientBudget, RequestBudget};
 use crate::export::{BUSY_WAIT, ConnContext};
 use crate::program::{Handling, RpcService};
 use crate::record::{RecordDecoder, RecordError};
@@ -31,7 +32,8 @@ pub const RECORD_TIMEOUT: Duration = Duration::from_secs(30);
 pub const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// An authenticated connection that sends nothing for this long is closed (R-MB2-9).
 pub const POST_AUTH_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
-/// A request that runs longer than this gives its in-flight slot back and takes one again for its
+/// A request that runs longer than this gives its in-flight slot (and its bytes in the budget of all
+/// requests) back and takes one again for its
 /// reply, so that calls to a disk that hangs do not keep the calls to other datasets from being read.
 /// Longer than [`BUSY_WAIT`], so what runs this long has started and holds permits of its dataset:
 /// their number is bounded by the connection's share.
@@ -164,6 +166,8 @@ pub struct ConnOptions {
     pub post_auth_idle: Duration,
     /// Bytes of unauthenticated records all connections sharing this budget may hold (R-MB2-27).
     pub pre_auth_budget: Arc<PreAuthBudget>,
+    /// Bytes of requests and replies all connections sharing this budget may hold (TM-MP-02).
+    pub request_budget: Arc<RequestBudget>,
 }
 
 impl Default for ConnOptions {
@@ -175,6 +179,7 @@ impl Default for ConnOptions {
             write_timeout: REPLY_WRITE_TIMEOUT,
             post_auth_idle: POST_AUTH_IDLE_TIMEOUT,
             pre_auth_budget: Arc::new(PreAuthBudget::default()),
+            request_budget: Arc::new(RequestBudget::default()),
         }
     }
 }
@@ -214,9 +219,26 @@ enum WriteEnd {
     Error,
 }
 
-/// A reply and the in-flight permit of its request: the permit is free again only when the reply
-/// is written, so a peer that does not read holds at most `max_inflight` replies.
-type QueuedReply = (Vec<u8>, OwnedSemaphorePermit);
+/// The place of a request among those of its connection, and its bytes in the budget of all.
+struct Slot {
+    _permit: OwnedSemaphorePermit,
+    charge: Charge,
+}
+
+impl Slot {
+    /// Waits for both. `None` if one of them is closed, which nothing does.
+    async fn take(permits: Arc<Semaphore>, budget: &ClientBudget, bytes: usize) -> Option<Self> {
+        let permit = permits.acquire_owned().await.ok()?;
+        Some(Self {
+            _permit: permit,
+            charge: budget.take(bytes).await?,
+        })
+    }
+}
+
+/// A reply and the slot of its request: the slot is free again only when the reply is written, so a
+/// peer that does not read holds at most `max_inflight` replies.
+type QueuedReply = (Vec<u8>, Slot);
 
 async fn write_loop<W>(
     mut out: W,
@@ -226,7 +248,7 @@ async fn write_loop<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    while let Some((reply, _permit)) = replies.recv().await {
+    while let Some((reply, _slot)) = replies.recv().await {
         // The whole reply, not "progress": a peer that reads a byte a second is closed too.
         let sent = tokio::time::timeout(deadline, async {
             out.write_all(&reply).await?;
@@ -288,6 +310,7 @@ where
     let mut chunk = vec![0u8; READ_CHUNK];
     let mut partial_since: Option<Instant> = None;
     let mut seen_records = 0u64;
+    let budget = opts.request_budget.client(ctx.peer_ip());
     let hold = Arc::new(Hold::new(Arc::clone(&opts.pre_auth_budget)));
     tokio::pin!(shutdown);
 
@@ -304,13 +327,13 @@ where
             }
         }
 
-        // Every complete record waits for a permit before it runs: while all permits are taken
-        // nothing more is read, so the client feels TCP back-pressure and nothing is dropped.
+        // Every complete record waits for a slot before it runs: while all are taken, or the memory of
+        // all requests is, nothing more is read, so the client feels TCP back-pressure and nothing is dropped.
         while let Some((record, used)) = decoder.next_record_with_wire_len() {
-            let permit = tokio::select! {
-                p = Arc::clone(&permits).acquire_owned() => match p {
-                    Ok(p) => p,
-                    Err(_) => break 'conn CloseReason::TaskFailed,
+            let slot = tokio::select! {
+                s = Slot::take(Arc::clone(&permits), &budget, service.weight(&record)) => match s {
+                    Some(s) => s,
+                    None => break 'conn CloseReason::TaskFailed,
                 },
                 () = &mut shutdown => break 'conn CloseReason::Shutdown,
                 () = ctx.withdrawn() => break 'conn CloseReason::Withdrawn,
@@ -322,15 +345,16 @@ where
                 }
             };
             let (permits, slot_timeout) = (Arc::clone(&permits), opts.slot_timeout);
-            let (tx, service, ctx, closing, hold) = (
+            let (tx, service, ctx, closing, hold, budget) = (
                 tx.clone(),
                 Arc::clone(&service),
                 Arc::clone(&ctx),
                 Arc::clone(&closing),
                 Arc::clone(&hold),
+                budget.clone(),
             );
             tasks.spawn(async move {
-                let mut slot = Some(permit);
+                let mut slot = Some(slot);
                 let handling = {
                     let mut call = std::pin::pin!(service.handle_record(&ctx, &record));
                     if let Ok(h) = tokio::time::timeout(slot_timeout, &mut call).await {
@@ -348,10 +372,13 @@ where
                 match handling {
                     Handling::Reply(bytes) => {
                         let slot = match slot {
-                            Some(s) => s,
-                            None => match permits.acquire_owned().await {
-                                Ok(s) => s,
-                                Err(_) => return,
+                            Some(mut s) => {
+                                s.charge.shrink_to(bytes.len());
+                                s
+                            }
+                            None => match Slot::take(permits, &budget, bytes.len()).await {
+                                Some(s) => s,
+                                None => return,
                             },
                         };
                         // A closed queue means the writer is gone; the connection is ending.

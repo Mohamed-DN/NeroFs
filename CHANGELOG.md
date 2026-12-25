@@ -636,3 +636,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   becomes an owner from there, and an owner's password here always works.
 - 2026-12-24 — Fix (`nerofs-metadata`): a server that was stopped hard twice, the second time in the short moment in which it repaired the
   metadata file after the first, could refuse a sound dataset as damaged. Nothing was lost, but no restart helped. Now it opens.
+- 2026-12-25 — One bound for the memory of NFS requests and replies (`nerofs-nfs`): all connections together hold at most 256 MiB, and one client address at most
+  64 MiB. Before, only each connection had a bound, so clients that ask for a lot and do not read could fill the memory of the server. What does not fit waits.

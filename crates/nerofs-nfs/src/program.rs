@@ -50,6 +50,10 @@ pub struct CallCtx {
 /// The future a program returns.
 pub type ProgramFuture<'a> = Pin<Box<dyn Future<Output = ProcOutcome> + Send + 'a>>;
 
+/// More than the results of any procedure that returns no data of a file and no list: the longest is the
+/// 4 KiB path of READLINK.
+pub const SMALL_RESULTS: usize = 8 * 1024;
+
 /// One RPC program (MOUNT, NFS, rpcbind).
 pub trait Program: Send + Sync {
     /// The program number.
@@ -57,6 +61,12 @@ pub trait Program: Send + Sync {
 
     /// The lowest and highest version served.
     fn versions(&self) -> (u32, u32);
+
+    /// The most bytes that the results of `procedure` with these `args` can have, for the budget of all
+    /// requests ([`crate::budget`]). Asked before the call runs, with arguments that nobody has checked.
+    fn largest_results(&self, _procedure: u32, _args: &[u8]) -> usize {
+        SMALL_RESULTS
+    }
 
     /// Executes procedure `procedure` with the XDR-encoded `args`.
     fn call<'a>(&'a self, ctx: &'a CallCtx, procedure: u32, args: &'a [u8]) -> ProgramFuture<'a>;
@@ -111,6 +121,17 @@ impl RpcService {
                 "RPC protocol error"
             );
         }
+    }
+
+    /// The memory to count for `record`: itself and the largest reply that it can have.
+    pub(crate) fn weight(&self, record: &[u8]) -> usize {
+        let results = parse_call(record).ok().and_then(|call| {
+            let program = self.programs.iter().find(|p| p.number() == call.program)?;
+            Some(program.largest_results(call.procedure, call.args))
+        });
+        record
+            .len()
+            .saturating_add(results.unwrap_or(SMALL_RESULTS))
     }
 
     /// Handles one complete record (R-MB2-7): header, credential, program, version, procedure.

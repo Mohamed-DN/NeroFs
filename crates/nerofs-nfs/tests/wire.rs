@@ -22,6 +22,7 @@ use nerofs_core::id::{DatasetId, Generation, InodeId};
 use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_nfs::budget::RequestBudget;
 use nerofs_nfs::conn::{CloseReason, ConnOptions, PreAuthBudget, serve_connection};
 use nerofs_nfs::export::{
     BlockingGate, ConnContext, Dataset, Export, ExportTable, MountTable, NfsEndpoint, NodeRef,
@@ -31,7 +32,7 @@ use nerofs_nfs::handle::{FileHandle, HandleKeys, HandleRegistry, export_id};
 use nerofs_nfs::program::{CallCtx, ProcOutcome, Program, ProgramFuture, RpcService};
 use nerofs_nfs::record::{MAX_RECORD_BYTES, RecordError, frame};
 use nerofs_nfs::rpc::{SquashPolicy, encode_auth_sys, encode_call};
-use nerofs_nfs::xdr::XdrWriter;
+use nerofs_nfs::xdr::{XdrReader, XdrWriter};
 use nerofs_nfs::{MountProgram, NfsProgram, RpcbindProgram};
 use nerofs_vfs::{Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, WriteReply};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -341,9 +342,19 @@ struct Conn {
 }
 
 fn connect(service: &Arc<RpcService>, zone: &str, opts: ConnOptions, pipe: usize) -> Conn {
+    connect_from(5, service, zone, opts, pipe)
+}
+
+fn connect_from(
+    last_octet: u8,
+    service: &Arc<RpcService>,
+    zone: &str,
+    opts: ConnOptions,
+    pipe: usize,
+) -> Conn {
     let (client, server) = tokio::io::duplex(pipe);
     let auth_calls = Arc::new(AtomicUsize::new(0));
-    let ctx = context(zone, 5, Arc::clone(&auth_calls));
+    let ctx = context(zone, last_octet, Arc::clone(&auth_calls));
     let (tx, rx) = oneshot::channel::<()>();
     let service = Arc::clone(service);
     let done = tokio::spawn(async move {
@@ -976,6 +987,70 @@ async fn many_records_in_one_write_and_fragmented_records_are_all_answered() {
     let mut want: Vec<u32> = (1..=40).collect();
     want.push(100);
     assert_eq!(xids, want);
+}
+
+/// Answers at once with as many bytes as the argument says.
+struct Large;
+
+impl Program for Large {
+    fn number(&self) -> u32 {
+        400_002
+    }
+
+    fn versions(&self) -> (u32, u32) {
+        (1, 1)
+    }
+
+    fn largest_results(&self, _proc: u32, args: &[u8]) -> usize {
+        XdrReader::new(args).u32().unwrap_or(0) as usize
+    }
+
+    fn call<'a>(&'a self, _ctx: &'a CallCtx, _proc: u32, args: &'a [u8]) -> ProgramFuture<'a> {
+        Box::pin(async move { ProcOutcome::Results(vec![7; self.largest_results(0, args)]) })
+    }
+}
+
+/// Peers that ask for a lot and do not read hold the memory of one client, not that of the server.
+#[tokio::test]
+async fn replies_that_nobody_reads_stay_inside_the_budget_and_do_not_stop_others() {
+    const REPLY: usize = 100_000;
+    let service = Arc::new(RpcService::new(vec![Arc::new(Large)]));
+    let budget = Arc::new(RequestBudget::new(20 * REPLY, 5 * REPLY));
+    let options = || ConnOptions {
+        request_budget: Arc::clone(&budget),
+        write_timeout: Duration::from_millis(500),
+        ..ConnOptions::default()
+    };
+    let ask_for = |xid: u32, n: usize| {
+        let mut w = XdrWriter::new();
+        w.u32(u32::try_from(n).unwrap());
+        call(xid, 400_002, 1, 0, &w.finish().unwrap())
+    };
+    let mut greedy = Vec::new();
+    for _ in 0..4 {
+        let mut c = connect(&service, "lan", options(), 64 * 1024);
+        for xid in 1..=10 {
+            c.client.write_all(&ask_for(xid, REPLY)).await.unwrap();
+        }
+        greedy.push(c);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let free = budget.available();
+    assert!(
+        (15 * REPLY..17 * REPLY).contains(&free),
+        "40 replies wait for one client, {free} bytes are free"
+    );
+    // Somebody else does not notice.
+    let mut other = connect_from(99, &service, "lan", options(), 64 * 1024);
+    let request = ask_for(1, REPLY);
+    let reply = tokio::time::timeout(Duration::from_millis(200), ask(&mut other, &request));
+    assert_eq!(success_results(&reply.await.unwrap(), 1).len(), REPLY);
+    for c in greedy {
+        assert_eq!(c.done.await.unwrap(), CloseReason::WriteTimeout);
+    }
+    drop(other.client);
+    other.done.await.unwrap();
+    assert_eq!(budget.available(), 20 * REPLY, "everything comes back");
 }
 
 /// A program that blocks until released, to observe the in-flight bound.

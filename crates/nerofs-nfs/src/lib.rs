@@ -16,6 +16,7 @@
 //! [`export::Dataset`] over the VFS and hands each connection to [`conn::serve_connection`].
 
 pub mod audit;
+pub mod budget;
 pub mod conn;
 pub mod drc;
 pub mod export;

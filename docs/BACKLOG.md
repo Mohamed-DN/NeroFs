@@ -312,7 +312,6 @@ Source: `research/raw/T20-round3-ideas.md` (ideas), `research/raw/T21-round3-pri
 
 | Item | Why |
 |---|---|
-| One memory budget for replies across all connections | The bound today is per connection |
 | Reserve of free space, checked before a write is accepted | A full disk fails the dataset until a restart |
 | Checksums for the native data plane | Damage by the disk is not detected |
 | Audit trail of file operations, hash-chained | Only connections, mounts and refused handles are recorded |
