@@ -10,17 +10,20 @@ use std::sync::Arc;
 
 use crate::audit::LogLimiter;
 use crate::export::ConnContext;
+use crate::replies::Held;
 use crate::rpc::{
     AcceptError, CallError, Credential, parse_call, reply_accept_error, reply_auth_error,
     reply_rpc_mismatch, reply_success,
 };
 
 /// What a procedure produced.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProcOutcome {
     /// `SUCCESS` with these XDR-encoded results.
     Results(Vec<u8>),
+    /// The same for a call that returns data, which counts until its reply is written.
+    Data(Vec<u8>, Held),
     /// The procedure does not exist in this program version.
     ProcUnavail,
     /// The arguments do not decode (including trailing bytes).
@@ -70,6 +73,8 @@ pub trait Program: Send + Sync {
 pub enum Handling {
     /// Send this complete record (record mark included).
     Reply(Vec<u8>),
+    /// The same for a call that returned data, which counts until the record is written.
+    Data(Vec<u8>, Held),
     /// Nothing to send; keep the connection.
     Drop,
     /// The call was not started: ask again once there is room for its reply.
@@ -165,6 +170,9 @@ impl RpcService {
         };
         match program.call(&ctx, call.procedure, call.args).await {
             ProcOutcome::Results(results) => Handling::Reply(reply_success(call.xid, &results)),
+            ProcOutcome::Data(results, held) => {
+                Handling::Data(reply_success(call.xid, &results), held)
+            }
             ProcOutcome::ProcUnavail => {
                 Handling::Reply(reply_accept_error(call.xid, AcceptError::ProcUnavail))
             }

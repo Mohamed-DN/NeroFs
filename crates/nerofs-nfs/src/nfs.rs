@@ -42,6 +42,7 @@ use crate::nfs3::{
     put_post_op, put_post_op_fh, put_wcc, read_name, read_sattr, stat, status_of, write_verifier,
 };
 use crate::program::{CallCtx, ProcOutcome, Program, ProgramFuture};
+use crate::replies::Held;
 use crate::rpc;
 use crate::xdr::{XdrReader, XdrWriter, pad_len};
 
@@ -131,8 +132,7 @@ macro_rules! blocking {
 }
 
 /// The same for a call that returns data, whose size `$size` tells. It does not run while too many
-/// replies wait, and its own counts from here, so that nothing is missed between the permit and the
-/// writer. The second value holds it until the reply is there.
+/// replies wait. The second value counts it from here on, and goes with the reply to the writer.
 macro_rules! blocking_data {
     ($self:expr, $req:expr, $f:expr, $size:expr) => {{
         let replies = $req.ctx.conn.replies().cloned();
@@ -141,11 +141,14 @@ macro_rules! blocking_data {
         }
         let run = move || {
             // Again: many may have waited for the dataset together.
-            if replies.as_ref().is_some_and(|r| !r.have_room()) {
-                return None;
-            }
+            let mut held = match replies {
+                Some(r) => Some(r.start()?),
+                None => None,
+            };
             let out = $f();
-            let held = replies.map(|r| r.hold($size(&out)));
+            if let Some(held) = &mut held {
+                held.count($size(&out));
+            }
             Some((out, held))
         };
         match blocking!($self, $req, run) {
@@ -185,6 +188,14 @@ struct Req<'a> {
 fn done(w: XdrWriter) -> ProcOutcome {
     w.finish()
         .map_or(ProcOutcome::SystemErr, ProcOutcome::Results)
+}
+
+/// As [`done`], for a call that returned data.
+fn done_with_data(w: XdrWriter, held: Option<Held>) -> ProcOutcome {
+    match (done(w), held) {
+        (ProcOutcome::Results(results), Some(held)) => ProcOutcome::Data(results, held),
+        (out, _) => out,
+    }
 }
 
 fn status_only(code: u32) -> ProcOutcome {
@@ -615,7 +626,7 @@ impl NfsProgram {
             }
         };
         let size = |(_, data): &(_, Result<Vec<u8>, u32>)| data.as_ref().map_or(0, Vec::len);
-        let ((attr, out), _held) = blocking_data!(self, req, read, size);
+        let ((attr, out), held) = blocking_data!(self, req, read, size);
         let mut w = XdrWriter::new();
         match out {
             Ok(data) => {
@@ -631,7 +642,7 @@ impl NfsProgram {
                 put_post_op(&mut w, attr.as_ref(), req.fsid);
             }
         }
-        done(w)
+        done_with_data(w, held)
     }
 
     async fn write(&self, req: &Req<'_>, mut r: XdrReader<'_>) -> ProcOutcome {
@@ -970,7 +981,7 @@ impl NfsProgram {
             )
         };
         let size = move |_: &_| maxcount.min(MAX_DIR_REPLY);
-        let (out, _held) = blocking_data!(self, req, read, size);
+        let (out, held) = blocking_data!(self, req, read, size);
         let mut w = XdrWriter::new();
         match out {
             Ok(page) => {
@@ -993,7 +1004,7 @@ impl NfsProgram {
                 put_post_op(&mut w, dir.as_ref(), req.fsid);
             }
         }
-        done(w)
+        done_with_data(w, held)
     }
 
     async fn fsstat(&self, req: &Req<'_>, r: XdrReader<'_>) -> ProcOutcome {

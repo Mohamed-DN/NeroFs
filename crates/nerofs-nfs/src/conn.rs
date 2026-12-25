@@ -219,9 +219,9 @@ enum WriteEnd {
 }
 
 /// A reply and the in-flight permit of its request: the permit is free again only when the reply
-/// is written, so a peer that does not read holds at most `max_inflight` replies. Until then its bytes
-/// count among those of all connections.
-type QueuedReply = (Vec<u8>, OwnedSemaphorePermit, Held);
+/// is written, so a peer that does not read holds at most `max_inflight` replies, and those of calls
+/// that gave their permit back. Until then its bytes count among those of all connections.
+type QueuedReply = (Vec<u8>, Option<OwnedSemaphorePermit>, Held);
 
 async fn write_loop<W>(
     mut out: W,
@@ -327,7 +327,7 @@ where
                     break 'conn write_reason(end);
                 }
             };
-            let (permits, slot_timeout) = (Arc::clone(&permits), opts.slot_timeout);
+            let slot_timeout = opts.slot_timeout;
             let (tx, service, ctx, closing, hold, waiting) = (
                 tx.clone(),
                 Arc::clone(&service),
@@ -351,8 +351,8 @@ where
                     if handling != Handling::Later {
                         break handling;
                     }
-                    // With its slot, and outside the time of the slot: what waits here is bounded by the
-                    // slots.
+                    // Outside the time of the slot. It keeps the slot, unless the call was that slow
+                    // before it found no room.
                     tokio::select! {
                         () = waiting.room() => {}
                         // Nobody is left to send the reply to.
@@ -363,22 +363,17 @@ where
                 // every fragment header) so multi-fragment records cannot leak budget (M-1).
                 drop(record);
                 hold.give(used);
-                match handling {
-                    Handling::Reply(bytes) => {
-                        let held = waiting.hold(bytes.len());
-                        let slot = match slot {
-                            Some(s) => s,
-                            None => match permits.acquire_owned().await {
-                                Ok(s) => s,
-                                Err(_) => return,
-                            },
-                        };
-                        // A closed queue means the writer is gone; the connection is ending.
-                        let _ = tx.send((bytes, slot, held)).await;
-                    }
-                    Handling::Drop | Handling::Later => {}
-                    Handling::Close => closing.notify_one(),
-                }
+                let (bytes, mut held) = match handling {
+                    Handling::Reply(bytes) => (bytes, waiting.small()),
+                    Handling::Data(bytes, held) => (bytes, held),
+                    Handling::Drop | Handling::Later => return,
+                    Handling::Close => return closing.notify_one(),
+                };
+                held.count(bytes.len());
+                // Without a slot if it was given back. A new one could be taken by a call that waits for
+                // room, and so for this reply.
+                // A closed queue means the writer is gone; the connection is ending.
+                let _ = tx.send((bytes, slot, held)).await;
             });
         }
 

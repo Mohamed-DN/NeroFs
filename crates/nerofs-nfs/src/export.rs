@@ -22,7 +22,7 @@ use tokio::time::Instant;
 
 use crate::audit::LogLimiter;
 use crate::handle::{FileHandle, HandleError, HandleRegistry, export_id};
-use crate::replies::{ClientReplies, Replies};
+use crate::replies::{ConnReplies, Replies};
 use crate::rpc::{AuthSys, Credential, SquashPolicy};
 
 /// An inode and its generation: what a handle names.
@@ -1027,7 +1027,7 @@ pub struct ConnContext {
     authenticated: AtomicBool,
     auth_wake: Notify,
     lanes: Lanes,
-    replies: OnceLock<ClientReplies>,
+    replies: OnceLock<Arc<ConnReplies>>,
     on_authenticated: AuthHook,
     identity: Option<Credential>,
     withdrawn: Notify,
@@ -1106,14 +1106,15 @@ impl ConnContext {
         nerofs_core::net::canonical(self.peer.ip())
     }
 
-    /// The replies of this client address that wait to be written, among those of `all`. The first call
+    /// The replies of this connection that wait to be written, among those of `all`. The first call
     /// decides (the driver makes it before any request runs).
-    pub(crate) fn count_replies(&self, all: &Arc<Replies>) -> &ClientReplies {
-        self.replies.get_or_init(|| all.of_client(self.peer_ip()))
+    pub(crate) fn count_replies(&self, all: &Arc<Replies>) -> &Arc<ConnReplies> {
+        self.replies
+            .get_or_init(|| all.of_connection(self.peer_ip()))
     }
 
     /// The same for a program; `None` without a driver.
-    pub(crate) fn replies(&self) -> Option<&ClientReplies> {
+    pub(crate) fn replies(&self) -> Option<&Arc<ConnReplies>> {
         self.replies.get()
     }
 

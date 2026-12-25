@@ -1819,7 +1819,7 @@ impl Disks {
         connect(&self.service, "lan", opts, 64 * 1024)
     }
 
-    /// GETATTR (1), READ of 1 MiB (6) or REMOVE of `x` (12) on inode 9 through export `name`.
+    /// GETATTR (1), READ of 1 MiB (6), REMOVE of `x` (12) or READDIR (16) on inode 9 through export `name`.
     fn request(&self, name: &str, procedure: u32, xid: u32) -> Vec<u8> {
         let table = self.exports.load();
         let export = table.find_visible("lan", name).unwrap();
@@ -1832,6 +1832,7 @@ impl Disks {
         match procedure {
             6 => drop(w.u64(0).u32(1 << 20)),
             12 => drop(w.opaque(b"x")),
+            16 => drop(w.u64(0).fixed_opaque(&[0; 8]).u32(4096)),
             _ => {}
         }
         call(xid, NFS, 3, procedure, &w.finish().unwrap())
@@ -1954,12 +1955,12 @@ async fn a_call_refused_for_a_hung_dataset_is_run_when_the_client_tries_again() 
     );
 }
 
-/// A client with 16 connections (`nconnect`), all full of large reads from a disk that hangs. They count
-/// for nothing, because they have no reply.
+/// A client with 16 connections (`nconnect`), all full of large reads from a disk that hangs. They have
+/// no reply yet, so they do not count for the others.
 #[tokio::test(flavor = "multi_thread")]
 async fn large_reads_of_a_hung_dataset_do_not_stop_a_healthy_one() {
     let d = Disks::new();
-    let replies = Arc::new(Replies::new(4 << 20, 1 << 20, 1 << 20));
+    let replies = Arc::new(Replies::new(4 << 20, 1 << 20));
     let from = |octet| {
         let opts = ConnOptions {
             replies: Arc::clone(&replies),
@@ -2002,7 +2003,7 @@ async fn replies_that_nobody_reads_have_one_limit_for_all_connections() {
         w.u64(0).u32(u32::try_from(SIZE).unwrap());
         call(xid, NFS, 3, 6, &w.finish().unwrap())
     };
-    let replies = Arc::new(Replies::new(4 * SIZE, 4 * SIZE, SIZE));
+    let replies = Arc::new(Replies::new(4 * SIZE, 4 * SIZE));
     let from = |octet| {
         let opts = ConnOptions {
             replies: Arc::clone(&replies),
@@ -2018,23 +2019,80 @@ async fn replies_that_nobody_reads_have_one_limit_for_all_connections() {
         }
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
-    // What was running when the limit was reached comes on top.
-    let most = (4 + PERMITS) * (SIZE + 200);
+    // What was running when the limit was reached comes on top, and one for each connection.
+    let most = (4 + PERMITS + greedy.len()) * (SIZE + 200);
     let waiting = replies.waiting();
     assert!((4 * SIZE..=most).contains(&waiting), "{waiting} bytes wait");
 
-    let mut other = from(6);
+    let mut others = [from(6), from(5)];
     let request = read(1);
-    for _ in 0..5 {
-        let reply = tokio::time::timeout(Duration::from_millis(300), ask(&mut other, &request));
-        assert!(reply.await.expect("somebody else reads on").len() > SIZE);
+    for other in &mut others {
+        for _ in 0..5 {
+            let reply = tokio::time::timeout(Duration::from_millis(300), ask(other, &request));
+            assert!(reply.await.expect("whoever reads goes on").len() > SIZE);
+        }
     }
     for c in greedy {
         assert_eq!(c.done.await.unwrap(), CloseReason::WriteTimeout);
     }
-    drop(other.client);
-    other.done.await.unwrap();
+    for other in others {
+        drop(other.client);
+        other.done.await.unwrap();
+    }
     assert_eq!(replies.waiting(), 0);
+}
+
+/// Over the limit a connection has one reply with data at a time, of READ (6) and of READDIR (16).
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_and_lists_wait_and_small_calls_do_not() {
+    let d = Disks::new();
+    for (procedure, wait) in [(6, true), (16, true), (1, false)] {
+        let replies = Arc::new(Replies::new(1, 1));
+        let opts = ConnOptions {
+            replies: Arc::clone(&replies),
+            ..ConnOptions::default()
+        };
+        // Not one reply fits into the stream.
+        let mut c = connect(&d.service, "lan", opts, 16);
+        let send = d.send(&mut c, "healthy", procedure, 0..1);
+        tokio::time::timeout(SOON, send).await.unwrap();
+        let one = settled_bytes(&replies).await;
+        assert!(one > 0);
+        d.send(&mut c, "healthy", procedure, 1..5).await;
+        let all = settled_bytes(&replies).await;
+        assert_eq!(all, if wait { one } else { 5 * one }, "{procedure}");
+    }
+}
+
+/// A call that gave its slot back has its reply while every slot is taken by calls that wait for just that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_reply_does_not_wait_for_a_slot() {
+    let d = Disks::new();
+    let opts = ConnOptions {
+        replies: Arc::new(Replies::new(1, 1)),
+        slot_timeout: Duration::from_millis(100),
+        max_inflight: 2,
+        ..ConnOptions::default()
+    };
+    let mut c = connect(&d.service, "lan", opts.clone(), 64 * 1024);
+    d.send(&mut c, "hung0", 6, 0..1).await;
+    // Somebody who does not read uses up the limit.
+    let mut full = connect_from(9, &d.service, "lan", opts, 16);
+    d.send(&mut full, "healthy", 6, 0..1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.send(&mut c, "healthy", 6, 1..4).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.release.store(true, Ordering::SeqCst);
+    for _ in 0..4 {
+        let reply = tokio::time::timeout(SOON, read_record(&mut c.client)).await;
+        assert_eq!(status_in(&reply.expect("every read is answered")), 0);
+    }
+}
+
+/// What waits once nothing changes any more.
+async fn settled_bytes(replies: &Replies) -> usize {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    replies.waiting()
 }
 
 /// Whoever reads slowly gets everything: what has to wait is not refused.
@@ -2042,7 +2100,7 @@ async fn replies_that_nobody_reads_have_one_limit_for_all_connections() {
 async fn reads_that_wait_for_room_are_answered_in_the_end() {
     let d = Disks::new();
     let opts = ConnOptions {
-        replies: Arc::new(Replies::new(1000, 1000, 1)),
+        replies: Arc::new(Replies::new(1000, 1000)),
         slot_timeout: Duration::from_millis(50),
         ..ConnOptions::default()
     };
