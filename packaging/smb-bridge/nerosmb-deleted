@@ -170,6 +170,7 @@ def put_away(path, inode):
     """Moves a file where its owner cannot take it back any more. The new path, or None if it was another file.
 
     The folder is like those of cmd_retire. So what a power cut leaves there goes as they do, tags and all.
+    Accepted: if the power goes before another file is given back below, that file stays there and goes with them.
     """
     name = path.split("/")[1]
     if name.startswith("."):
