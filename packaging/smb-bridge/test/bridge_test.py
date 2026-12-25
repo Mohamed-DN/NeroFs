@@ -613,6 +613,7 @@ def main():
     p.add_argument("--large-mib", type=int, default=256)
     p.add_argument("--address", help="the one that was given to install, if any")
     p.add_argument("--only", default="", help="run the tests whose name contains this")
+    p.add_argument("--skip", action="append", default=[], help="leave out the test with this name")
     p.add_argument("command", choices=["suite", "load", "verify"])
     p.add_argument("rest", nargs="*")
     args = p.parse_args()
@@ -623,7 +624,8 @@ def main():
 
     b = Client(args, args.user[1])
     failed = []
-    tests = [(n[5:], f) for n, f in globals().items() if n.startswith("test_") and args.only in n]
+    tests = [(n[5:], f) for n, f in globals().items()
+             if n.startswith("test_") and args.only in n and n[5:] not in args.skip]
     for name, test in tests:
         d = a.path(f"bridge-test-{uuid.uuid4().hex[:8]}")
         a.mkdir(d)

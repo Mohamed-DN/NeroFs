@@ -1,6 +1,6 @@
 # WP-3: spaces on request
 
-> Status: **Step 1 written** (2026-12-24), the rest proposed. Decision record: `docs/adr/0023-spaces-on-request.md`. Written against `main` at `91669b1` with PR 69 on top.
+> Status: **Steps 1, 2 and the NeroFS half of 3 written** (2026-12-24), the rest proposed. Decision record: `docs/adr/0023-spaces-on-request.md`. Written against `main` at `91669b1` with PR 69 on top.
 
 ## 1. Goal
 
@@ -65,7 +65,7 @@ Every change writes the two audit lines of ADR-0020. `[spaces] socket` is off un
   accounts that it made itself for a space.
 - At each `sync` it compares **name and id**. An account whose pair is not in the list is switched off, so an old account never opens the share of the next `anna`. It refuses a name that is a user or group of the machine already.
 - `first-password` works once for each space, and only while its folder is empty. Later ones are made by root: `nerofs-smb-bridge add-user` for the shared folder, and the same kind of command for a space. That it was used is written down by name and id before the password leaves, with the time and the order. Root has one command that replaces every password made since a given time and ends those sessions: the way back after a takeover of NeroNet.
-- A new space does not restart Samba, so nobody's copy is cut off. Closing ends the sessions of that one person.
+- A new space does not restart Samba, so nobody's copy is cut off. Closing ends the sessions of that one person, after NeroFS closed the space: files that the device had finished are on the disk by then, and for the others it gets an error.
 - Deleted files stay for the time of the bridge, inside the space and its limit; when less than a tenth of the space is free, they go earlier.
 
 ## 5. NeroNet

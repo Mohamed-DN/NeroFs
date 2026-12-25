@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# Where a program that brings the orders of others, such as one for NeroNet, asks for the spaces it had made
+# (nerosmb-spaces, "answer"). The group nerofs-spaces belongs to NeroFS and is empty at first.
+
+[Unit]
+Description=Requests for spaces in the NeroFS SMB bridge
+Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/SMB_BRIDGE.md
+
+[Socket]
+ListenStream=/run/nerosmb-spaces.sock
+SocketUser=root
+SocketGroup=nerofs-spaces
+SocketMode=0660
+RemoveOnStop=yes
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target
