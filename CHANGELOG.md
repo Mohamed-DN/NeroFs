@@ -683,3 +683,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   SMB bridge, which are moved back without needing room.
 - 2026-12-25 — Web console (`nerofs-console`): a new access closes the old one at once. Before, a lost phone that knew the password could sign in again
   until the code was used. Now password, app and the way through NeroID end when an owner makes the code, and stay closed if it is cancelled or never used.
+- 2026-12-25 — **Security** (NFS): large requests, above all writes, have one memory bound for all connections (256 MiB, and 64 MiB for one client
+  address), as the replies have. Over it the server reads more slowly and refuses nothing; each connection can always have one large request running.
