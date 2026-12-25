@@ -20,6 +20,7 @@
 mod binding;
 mod crash;
 mod damage;
+mod find;
 mod gc;
 mod large_manifests;
 mod mb3;
