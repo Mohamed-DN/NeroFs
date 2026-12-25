@@ -10,6 +10,7 @@
 //! listener for a protocol without a handler is refused at start; the default configuration
 //! opens nothing and waits for a signal. The server never pretends to serve anything.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -20,10 +21,13 @@ use std::time::Duration;
 use nerofs_core::config::{
     Config, LogConfig, LogFormat, MAX_CONFIG_BYTES, ProfileConfig, Protocol,
 };
+use nerofs_core::{Error, ErrorKind};
 use nerofs_server::{
-    AdminChannel, AlertFiles, Alerts, DRAIN_TIMEOUT, HandlerRegistry, MetricsHandler,
-    NeroNetAlerts, NfsStack, OpenDataset, Server, ServerOptions, StorageServices, check_datasets,
-    generate_kek_file, harden_process, log_filter, semantic_profile, shares, verify_copies,
+    AdminChannel, AlertFiles, Alerts, DRAIN_TIMEOUT, HandlerRegistry, KeyCopyReport,
+    MetricsHandler, NeroNetAlerts, NfsStack, OpenDataset, RootKeySource, Server, ServerOptions,
+    StorageServices, check_datasets, check_root_key, generate_kek_file, give_up_key_copies,
+    harden_process, log_filter, prepare_key_copies, restore_keys, save_key_copy, semantic_profile,
+    shares, verify_copies,
 };
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 use nerofs_vfs::data_native::MAX_DIRTY_FILES;
@@ -41,6 +45,12 @@ Usage: nerofs-server serve --config <PATH>
        nerofs-server keygen --out <PATH>
        nerofs-server switch-profile --config <PATH> --dataset <NAME> --to <PROFILE>
        nerofs-server verify-copy --config <PATH>
+       nerofs-server key-copy prepare --config <PATH> [--holder <NAME>] [--take-over]
+       nerofs-server key-copy check --config <PATH> [--holder <NAME>] --kek <FILE>
+       nerofs-server key-copy save --config <PATH> --dataset <NAME>
+       nerofs-server key-copy restore --config <PATH> --dataset <NAME> [--from <DIR>]
+                      [--accept-older-keys]
+       nerofs-server key-copy give-up --config <PATH> --dataset <NAME> --id <ID>
        nerofs-server --version | --help
 
 Commands:
@@ -50,6 +60,12 @@ Commands:
   switch-profile Change the file name rules of a dataset (posix, windows or mixed); the
                  server must be stopped
   verify-copy    Check that every file in a restored copy has its data (not for live datasets)
+  key-copy       Copies of the keys of encrypted datasets, without which no backup opens
+                 (docs/OPERATIONS.md, section 6.2). All but check need the server to be stopped:
+                 prepare makes copy_dir the place for them; check tries the root key that you
+                 keep elsewhere (- reads it from the standard input); save writes a copy, and
+                 restore gives a restored dataset its keys, both for nerofs-backup; give-up ends
+                 the copies of one dataset
 
 Options:
   --config <PATH>  Configuration file (docs/CONFIGURATION.md)
@@ -75,7 +91,100 @@ enum Command {
         to: ProfileConfig,
     },
     VerifyCopy(PathBuf),
+    KeyCopy(PathBuf, KeyCopyCommand),
     Invalid(String),
+}
+
+/// `nerofs-server key-copy ...`
+#[derive(Debug, PartialEq, Eq)]
+enum KeyCopyCommand {
+    Prepare {
+        holder: Option<String>,
+        take_over: bool,
+    },
+    Save {
+        dataset: String,
+    },
+    Check {
+        holder: Option<String>,
+        key: RootKeySource,
+    },
+    GiveUp {
+        dataset: String,
+        id: String,
+    },
+    Restore {
+        dataset: String,
+        from: Option<PathBuf>,
+        accept_older_keys: bool,
+    },
+}
+
+/// `args` after `key-copy`.
+fn parse_key_copy(args: &[&str]) -> Result<Command, String> {
+    let (verb, mut rest) = args
+        .split_first()
+        .ok_or("key-copy needs prepare, save, check, give-up or restore")?;
+    let known: &[&str] = match *verb {
+        "prepare" => &["--config", "--holder"],
+        "save" => &["--config", "--dataset"],
+        "check" => &["--config", "--holder", "--kek"],
+        "give-up" => &["--config", "--dataset", "--id"],
+        "restore" => &["--config", "--dataset", "--from"],
+        other => return Err(format!("unknown command: key-copy {other}")),
+    };
+    let mut given: BTreeMap<&str, &str> = BTreeMap::new();
+    let (mut take_over, mut accept_older_keys) = (false, false);
+    while let Some((name, after)) = rest.split_first() {
+        rest = after;
+        if *name == "--take-over" && *verb == "prepare" && !take_over {
+            take_over = true;
+            continue;
+        }
+        if *name == "--accept-older-keys" && *verb == "restore" && !accept_older_keys {
+            accept_older_keys = true;
+            continue;
+        }
+        if !known.contains(name) {
+            return Err(format!("unknown argument: {name}"));
+        }
+        let (value, after) = rest
+            .split_first()
+            .ok_or_else(|| format!("{name} requires a value"))?;
+        rest = after;
+        if given.insert(name, value).is_some() {
+            return Err(format!("{name} is given twice"));
+        }
+    }
+    let may = |name: &str| given.get(name).map(|v| (*v).to_owned());
+    let need = |name: &str| may(name).ok_or_else(|| format!("key-copy {verb} requires {name}"));
+    let config = PathBuf::from(need("--config")?);
+    let command = match *verb {
+        "prepare" => KeyCopyCommand::Prepare {
+            holder: may("--holder"),
+            take_over,
+        },
+        "save" => KeyCopyCommand::Save {
+            dataset: need("--dataset")?,
+        },
+        "check" => KeyCopyCommand::Check {
+            holder: may("--holder"),
+            key: match need("--kek")?.as_str() {
+                "-" => RootKeySource::Stdin,
+                path => RootKeySource::File(PathBuf::from(path)),
+            },
+        },
+        "give-up" => KeyCopyCommand::GiveUp {
+            dataset: need("--dataset")?,
+            id: need("--id")?,
+        },
+        _ => KeyCopyCommand::Restore {
+            dataset: need("--dataset")?,
+            from: may("--from").map(PathBuf::from),
+            accept_older_keys,
+        },
+    };
+    Ok(Command::KeyCopy(config, command))
 }
 
 fn parse<I: IntoIterator<Item = String>>(args: I) -> Command {
@@ -88,6 +197,7 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Command {
         ["serve", "--config", path] => Command::Serve(PathBuf::from(path)),
         ["check", "--config", path] => Command::Check(PathBuf::from(path)),
         ["verify-copy", "--config", path] => Command::VerifyCopy(PathBuf::from(path)),
+        ["key-copy", rest @ ..] => parse_key_copy(rest).unwrap_or_else(Command::Invalid),
         ["keygen", "--out", path] => Command::Keygen(PathBuf::from(path)),
         ["keygen", ..] => Command::Invalid("keygen requires --out <PATH>".to_owned()),
         [
@@ -385,8 +495,8 @@ fn verify_copy(path: &Path) -> ExitCode {
                     eprintln!("dataset \"{}\": damaged: {line}", r.dataset);
                 }
                 println!(
-                    "dataset \"{}\": {} files checked, {} damaged",
-                    r.dataset, r.files, r.damaged
+                    "dataset \"{}\": {} files and {} snapshots checked, {} damaged",
+                    r.dataset, r.files, r.snapshots, r.damaged
                 );
             }
             if damaged == 0 {
@@ -400,6 +510,66 @@ fn verify_copy(path: &Path) -> ExitCode {
             ExitCode::from(EXIT_FAILURE)
         }
     }
+}
+
+fn key_copy(path: &Path, command: KeyCopyCommand) -> Result<(), String> {
+    let config = load_config(path)?;
+    init_logging(&config.log)?;
+    harden_process();
+    let print = |report: &KeyCopyReport| -> Result<(), String> {
+        let line = serde_json::to_string(report);
+        println!(
+            "{}",
+            line.map_err(|e| format!("cannot write the answer: {e}"))?
+        );
+        Ok(())
+    };
+    let text = |e: Error| match e.kind() {
+        ErrorKind::Unavailable if e.message().contains("already in use") => {
+            format!("{e}. Stop the server first: sudo systemctl stop nerofs")
+        }
+        _ => e.to_string(),
+    };
+    match command {
+        KeyCopyCommand::Prepare { holder, take_over } => {
+            let dir = prepare_key_copies(&config, holder.as_deref(), take_over).map_err(text)?;
+            println!(
+                "{}: ready. The server writes the first copy when it starts. Then try the root key that you keep elsewhere, \
+                 with nerofs-server key-copy check (docs/OPERATIONS.md, section 6.2)",
+                dir.display()
+            );
+        }
+        KeyCopyCommand::Save { dataset } => {
+            print(&save_key_copy(&config, &dataset).map_err(text)?)?;
+        }
+        KeyCopyCommand::Check { holder, key } => {
+            for name in check_root_key(&config, holder.as_deref(), &key).map_err(text)? {
+                println!("dataset \"{name}\": this root key opens the copy of its keys");
+            }
+            println!(
+                "This proves something only if the file came from the place where you keep it, away from this machine. \
+                 `nerofs status` shows it within a day."
+            );
+        }
+        KeyCopyCommand::GiveUp { dataset, id } => {
+            give_up_key_copies(&config, &dataset, &id).map_err(text)?;
+            println!(
+                "dataset \"{dataset}\": its keys have no copy from now on, and old wrapping keys are destroyed without one. \
+                 A backup of it opens only with a key copy that you still have: if there is none, all backups made until \
+                 now are lost. A key copy that turns up again still opens them, also what was erased since: destroy its disk. \
+                 For new copies, prepare a place again: docs/OPERATIONS.md, section 6.2"
+            );
+        }
+        KeyCopyCommand::Restore {
+            dataset,
+            from,
+            accept_older_keys,
+        } => {
+            let done = restore_keys(&config, &dataset, from.as_deref(), accept_older_keys);
+            print(&done.map_err(text)?)?;
+        }
+    }
+    Ok(())
 }
 
 fn switch_profile(path: &Path, dataset: &str, to: ProfileConfig) -> Result<(), String> {
@@ -465,6 +635,13 @@ fn main() -> ExitCode {
             }
         },
         Command::VerifyCopy(path) => verify_copy(&path),
+        Command::KeyCopy(config, command) => match key_copy(&config, command) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("nerofs-server: {message}");
+                ExitCode::from(EXIT_FAILURE)
+            }
+        },
         Command::Invalid(message) => {
             eprintln!("nerofs-server: {message}\n\n{USAGE}");
             ExitCode::from(EXIT_USAGE)
@@ -516,6 +693,53 @@ mod tests {
             parse(args(&["verify-copy", "--config", "a.toml"])),
             Command::VerifyCopy(PathBuf::from("a.toml"))
         );
+    }
+
+    #[test]
+    fn key_copy_commands() {
+        use super::{KeyCopyCommand, RootKeySource};
+        let command = |list: &[&str]| match parse(args(list)) {
+            Command::KeyCopy(config, command) if config.as_os_str() == "c" => Some(command),
+            _ => None,
+        };
+        let prepare = |take_over| {
+            Some(KeyCopyCommand::Prepare {
+                holder: None,
+                take_over,
+            })
+        };
+        assert_eq!(
+            command(&["key-copy", "prepare", "--config", "c"]),
+            prepare(false)
+        );
+        assert_eq!(
+            command(&["key-copy", "prepare", "--take-over", "--config", "c"]),
+            prepare(true)
+        );
+        assert_eq!(
+            command(&["key-copy", "check", "--config", "c", "--kek", "-"]),
+            Some(KeyCopyCommand::Check {
+                holder: None,
+                key: RootKeySource::Stdin
+            })
+        );
+        for (list, why) in [
+            (&["key-copy"][..], "needs prepare"),
+            (&["key-copy", "delete", "--config", "c"], "unknown command"),
+            (&["key-copy", "save", "--config", "c"], "requires --dataset"),
+            (&["key-copy", "save", "--dataset"], "requires a value"),
+            (&["key-copy", "save", "--take-over"], "unknown argument"),
+            (
+                &["key-copy", "save", "--dataset", "a", "--dataset", "b"],
+                "twice",
+            ),
+            (
+                &["key-copy", "give-up", "--config", "c", "--dataset", "a"],
+                "requires --id",
+            ),
+        ] {
+            assert!(invalid(list).contains(why), "{list:?}: {}", invalid(list));
+        }
     }
 
     #[test]

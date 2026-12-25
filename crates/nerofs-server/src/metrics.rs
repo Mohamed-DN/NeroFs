@@ -93,6 +93,8 @@ pub struct DatasetSample {
     pub scrub: Option<ScrubSample>,
     /// The snapshot schedule; `None` without one.
     pub snapshots: Option<SnapshotSample>,
+    /// The copy of its keys; `None` if it has none that could be copied.
+    pub key_copy: Option<crate::KeyCopySample>,
 }
 
 /// Something with a dataset's health. `sample` runs on the network runtime: it must not block.

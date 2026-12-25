@@ -389,6 +389,11 @@ impl DomainKeyStore for SimKeys {
         Ok(())
     }
 
+    fn renew_copy(&mut self) -> Result<()> {
+        self.state().saved = None;
+        self.save_copy()
+    }
+
     fn copy_saved(&self) -> bool {
         let s = self.state();
         s.saved == Some(s.current)

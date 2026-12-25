@@ -117,10 +117,33 @@ jobs:
       - run: sudo apt-get update
       - run: sudo packaging/test/package-test.sh dist/*.deb dist-newer/*.deb
 
+  blackout:
+    name: power cuts
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nerofs-amd64
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-newer-amd64
+          path: dist-newer
+      - run: docker build --tag nerofs-blackout - < packaging/test/blackout.Dockerfile
+      # Without "bridge", which has a trial of its own to come.
+      - run: >-
+          sudo ROUNDS=3 packaging/test/blackout.py dist/*.deb dist-newer/*.deb dist/*.tar.gz
+          install upgrade archive first_start configuration key backup restore console boot late_network
+
   release:
     name: draft release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
+    needs: [test, blackout]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

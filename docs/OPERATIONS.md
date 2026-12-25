@@ -89,7 +89,11 @@ sudo install -m 0644 usr/lib/systemd/system/nerofs.service /etc/systemd/system/
 sudo install -D -m 0644 etc/nerofs/nerofs.toml /etc/nerofs/nerofs.toml
 sudo systemd-sysusers usr/lib/sysusers.d/nerofs.conf
 sudo systemctl daemon-reload
+sync
 ```
+
+Do not leave out `sync`, here and after an upgrade: if the power fails within the next half minute, the new files can
+otherwise be there with nothing in them.
 
 ## 4. First share
 
@@ -146,8 +150,8 @@ identity, see the [export options](CONFIGURATION.md).
 
 **Experimental:** encryption, object mode and S3 copies are off unless you configure them
 ([user guide, section 13](USER_GUIDE.md#13-encrypted-datasets-and-s3-copies-experimental)).
-`nerofs-backup` leaves out a dataset with any of those settings, because it does not know about the key
-holder and the store. It saves the others and then fails, so the alert about it stays. Back it up as described there.
+`nerofs-backup` saves a dataset in object mode with its snapshots, and an encrypted one once a copy of its keys has a place
+on another disk (section 6.2). Without that it saves the others and then fails, so the alert about it stays.
 
 ## 5. Run the service
 
@@ -164,14 +168,17 @@ holder and the store. It saves the others and then fails, so the alert about it 
 
 A restart is a clean stop: the server finishes open requests (up to 30 seconds), syncs the journal
 and exits. Clients with a normal (`hard`) mount wait and carry on. After a crash, systemd starts the
-server again after 5 seconds and the journal is replayed; after five starts in one minute
-it stops trying, and `systemctl reset-failed nerofs` lets you start again.
+server again after 5 seconds and the journal is replayed. If it does not start, systemd goes on trying, with
+pauses that grow to a minute, until it works or you run `sudo systemctl stop nerofs`: after a power cut the network
+often comes back later than the server.
 
 ### 5.2 Datasets on their own disks
 
 List the disks in `/etc/fstab`, mounted at `/var/lib/nerofs/journal`, `/var/lib/nerofs/metadata` and `/var/lib/nerofs/data`
 (ext4 or XFS), and keep the datasets one level below, as in section 4. The service waits for mounts
-that are in `/etc/fstab` and does not start without them. **It cannot know about a disk you mount by
+that are in `/etc/fstab` and does not start without them. If a disk can take longer than 90 seconds to show up, for
+example in a USB case after a power cut, add `nofail,x-systemd.device-timeout=infinity` to its options there: the machine
+then starts without it, and the service follows as soon as the disk is there. **It cannot know about a disk you mount by
 hand.** If one or two of the three directories are on missing disks, the server does not open the dataset and writes
 nothing in their place. If all three directories are on missing disks it
 notices nothing and creates new, empty datasets on the directories below. If a disk is missing, mount
@@ -332,7 +339,7 @@ may still be whole.
 
 To start empty on purpose, stop the service, move all three directories away together, and start it again; it
 creates new ones. With separate disks, move the dataset directory of each (`.../journal/main` and so on), never the
-mount point. If the service was refused several times, run `sudo systemctl reset-failed nerofs` before the start.
+mount point.
 
 ### 5.7 The command `nerofs`
 
@@ -770,8 +777,8 @@ Before it stops the service the tool checks that the copy fits on the backup dis
 directory on the system disk or on the disk of a dataset, which is what you get when the backup disk is not mounted.
 
 Every backup is complete, not incremental, and the tool never deletes old ones. A backup contains
-all your files unencrypted and the keys that sign NFS handles; it is readable by root only. Keep it
-that way where you copy it.
+all your files unencrypted (those of an encrypted dataset stay encrypted) and the keys that sign NFS handles; it is readable
+by root only. Keep it that way where you copy it.
 
 **The checksums in a backup find damage, not a forgery.** They are stored next to the archives, so whoever can change
 the backup can change them too. A drill that passed does not say who made the backup either. `create` therefore
@@ -798,6 +805,8 @@ that every file still has its data to the end, and removes the copy. **Never del
 before the newest one has passed its drill:** `create` copies a dataset as it is, also one that has
 already lost files, for example because the data disk was not mounted. The drill cannot find bytes
 that changed on the disk before the backup; NeroFS does not checksum file contents in this mode.
+In object mode it can: the drill reads every byte, and also what only a snapshot still has. A dataset with an S3 store is saved from
+`data_dir` alone. The bucket is never asked, so the drill fails if only the bucket has a part of a file.
 `nerofs-backup verify --from ...` checks only the checksums and the contents list of the copy: it says that the
 copy is unchanged, the drill says that it is complete.
 
@@ -813,7 +822,7 @@ A drill that passes is noted in the backup. `create --drill` runs it at once, af
 drill, is more than 26 hours old (`--max-age HOURS` changes that). It reads these notes and the sizes of the archives, not their
 contents: run `drill` again now and then, because a disk can damage a backup later.
 
-### Every night
+### 6.1 Every night
 
 The package has two timers, both off until you turn them on:
 
@@ -826,7 +835,9 @@ sudo systemctl enable --now nerofs-backup.timer nerofs-backup-check.timer
 `nerofs-backup.timer` makes a backup at 02:00 and runs its drill. **The share is unavailable during the copy.** A machine that
 was off at 02:00 makes the backup when it starts again. The drill needs room for all your data in
 `NEROFS_BACKUP_WORKDIR`, a directory that only root can change or one like `/var/tmp`. A backup that takes longer than 12 hours is
-cut off; raise `TimeoutStartSec` with `systemctl edit nerofs-backup.service`. `nerofs-backup-check.timer` runs `status`
+cut off; raise `TimeoutStartSec` with `systemctl edit nerofs-backup.service`. If the power
+fails during a backup or a drill, the next one removes what it left unfinished, or says
+what to remove by hand: on some network disks it cannot tell whether another run still works there. `nerofs-backup-check.timer` runs `status`
 at 08:00, at 20:00 and an hour after a start (raise
 `NEROFS_BACKUP_MAX_AGE_HOURS` if a backup with its drill takes longer than six hours), so it also notices a backup that never started. A problem shows as a failed unit in `systemctl --failed` and in
 `journalctl -u nerofs-backup -u nerofs-backup-check`, and `sudo nerofs status` says for each dataset when its backup is late or could not save it. To hear of it on a phone, see "Alerts on your phone through NeroNet" above. For Prometheus, `status --metrics FILE`
@@ -845,6 +856,79 @@ ones yourself, never the newest that passed. If one of your datasets was left ou
 
 The tool leaves out a dataset with configuration keys it does not know, because part of such a dataset
 could be somewhere it does not look. It saves the other datasets, names the one it left out and fails.
+
+### 6.2 The keys of encrypted datasets
+
+For encrypted datasets with a `local-file` key holder. Three things together open a backup of one, and two of them open nothing:
+
+| What | Where | Who makes it |
+|---|---|---|
+| The backup, without any key | the backup disk | `nerofs-backup` |
+| The key copy: the keys of the dataset, sealed under the root key | `copy_dir`, on another disk than the data, the system **and** the backup | the server, by itself |
+| The root key (`kek_file`) | a place of your own, away from this machine: a password manager, a printed page in a safe | **you, once** |
+
+**No NeroFS program ever copies the root key.** If this machine is gone and you have no copy of that file, nobody can open the backups,
+the authors of NeroFS neither.
+
+Why the keys are not in the backup: backups live for years, and with keys in it an old one would bring back what was erased for good
+since. So only the newest key copy exists, and the server replaces it when keys change.
+
+**Set it up once.** A small disk or stick that stays connected is enough, formatted with ext4 or XFS (a new stick usually is not: FAT and
+exFAT know no owner of a file). A network disk is refused. A disk that hangs is given up after a minute, with the alert.
+While it hangs, systemd can need some minutes more to stop the server, because it waits for the process that waits for the disk: disconnect it.
+
+```sh
+sudo mkdir -m 0700 /mnt/keys/nerofs && sudo chown nerofs: /mnt/keys/nerofs   # /mnt/keys is the mounted disk
+sudoedit /etc/nerofs/nerofs.toml               # in the [[key_holder]] table: copy_dir = "/mnt/keys/nerofs"
+sudo systemctl edit nerofs                     # the two lines below
+sudo systemctl stop nerofs
+sudo -u nerofs nerofs-server key-copy prepare --config /etc/nerofs/nerofs.toml
+sudo systemctl start nerofs
+sudo nerofs status                             # "Keys    its keys are copied, ..."
+```
+
+```ini
+[Service]
+ReadWritePaths=-/mnt/keys/nerofs
+```
+
+The `-` lets the server start without the disk. Then it serves your files, says so with the alert `key-copy-failed`, and writes nothing to
+the empty directory: only the prepared place has the mark that it looks for. After you have connected the disk again, restart the server.
+
+**Show that you have the root key.** Bring the copy from where you keep it, for example on a stick, and try it. The server may run:
+
+```sh
+sudo sh -c 'runuser -u nerofs -- nerofs-server key-copy check --config /etc/nerofs/nerofs.toml --kek - < /mnt/stick/vault.kek'
+```
+
+It refuses the file that the server uses. It cannot know where another file came from: a copy that you make now, beside
+the original, passes too and proves nothing. Until a check has passed, the drill of such a backup ends with an error, and the backup does not count as
+proven. After six months `nerofs status` asks you to try it again.
+
+**Restore.** `sudo nerofs-backup restore` as in section 7, with `--original-is-gone`: the restored dataset takes over the keys of its original,
+so the two must never be in use together. The root key must be at `kek_file` first (owner `nerofs`, mode 0600) and the disk with the key copy
+mounted; `--keys DIR` names it if it is somewhere else now. What was erased for good after the backup was made
+is erased again, if the key copy was good at the time of that erase: while `key-copy-failed` is open it is not. A key holder that still knows newer keys
+makes the restore refuse such an old copy; `--accept-older-keys` overrules that. If the restore stops half way, the dataset stays closed and the message names the command that ends it, `nerofs-server key-copy restore`; it can be repeated. Then make the
+place yours, before you start the server:
+
+```sh
+sudo -u nerofs nerofs-server key-copy prepare --config /etc/nerofs/nerofs.toml --take-over
+```
+
+**The disk with the key copies is lost.** Nothing else is. Connect a new one, make the directory, and run `prepare` again.
+If there is to be none any more: `key-copy give-up --dataset NAME --id ID` for each dataset (the id is in `dataset-id` in its `metadata_dir`). After
+that no backup opens that was made until now, unless you still have a key copy.
+
+An old directory of the dataset that you moved away (section 7) uses the same keys. It is a way back only until something is erased for good in the
+restored one: then it never opens again.
+
+What this cannot do:
+
+- An old key copy that somebody kept (a snapshot of that disk, a copy in a cloud) still opens, together with the root key and an old backup, what was
+  erased since. Do not copy that disk, and destroy it when you no longer need it. Nobody can prove that a flash disk forgot a file.
+- Two partitions of one disk look like two disks. The server cannot tell; you can.
+- With an OpenBao key holder the keys are in OpenBao, which has backups of its own, and `nerofs-backup` leaves the dataset out.
 
 ## 7. Restore
 
@@ -865,12 +949,16 @@ On a new machine, install the package first and copy `nerofs.toml` from the back
 backup; the directories may be elsewhere. `--dataset NAME` restores one dataset, and `--owner USER`
 is for a server that does not run as `nerofs`.
 
-If one of your datasets is encrypted, in object mode or copied to S3, the backup does not hold it and the command above is refused. Do
+An encrypted dataset needs its keys as well: section 6.2, "Restore". Do not move its key holder directory away while other
+datasets use it.
+
+If the backup does not hold one of your datasets, the command above is refused. Do
 not move the whole `/var/lib/nerofs` away then: move only the directories of the datasets that you restore, and restore
 them one by one with `--dataset NAME`. A dataset whose directories are missing at the start of the server begins again as an empty one.
 
 For a dataset in object mode, from whatever copy it comes, set `gc_interval_secs = 0` before the first start and keep it until you have checked the
-files. Then the server deletes no data and removes no snapshot. When you allow it again, old snapshots go by their order and slowly, not because of their age.
+files. Then the server deletes no data and removes no snapshot. For one with an S3 store the tool insists on it, and on `--original-is-gone`: a copy uses the same bucket as its original, and two servers on
+one bucket destroy each other's data. When you allow it again, old snapshots go by their order and slowly, not because of their age.
 
 Everything written after the backup is gone. Clients must mount the share again: `nerofs-backup restore` leaves
 out the file `nfs-handle-keys`, so the server refuses every file handle from before the restore, and a client that stayed

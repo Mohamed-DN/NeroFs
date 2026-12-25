@@ -8,6 +8,7 @@ Run: python3 packaging/test/backup_test.py
 As root the restore runs as user nobody, as it runs as user nerofs on a real machine.
 """
 
+import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -21,7 +22,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
+import tomllib
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -363,6 +366,95 @@ class BackupTest(unittest.TestCase):
                 self.assertEqual((base / "main").stat().st_uid == 0, not theirs)
 
     @unittest.skipUnless(os.geteuid() == 0, "only root acts for another user")
+    def test_what_a_power_cut_left_behind_is_removed_and_nothing_else(self):
+        backups = self.work / "backups"
+        cut_off = backups / ".nerofs-20200101T000000Z.partial"
+        old = [self.work / "nerofs-drill-old", cut_off]
+        kept = [self.work / name for name in ("nerofs-drill-in-use", "nerofs-drill-new", "nerofs-drill-of-another")]
+        for place in (*old, *kept):
+            place.mkdir(mode=0o700)
+            (place / "data").write_text("x")
+            if place.name != "nerofs-drill-new":
+                os.utime(place, (1_500_000_000, 1_500_000_000))
+        os.chown(kept[2], 65534, 65534)
+        elsewhere = self.work / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "data").write_text("x")
+        os.utime(elsewhere, (1_500_000_000, 1_500_000_000))
+        (self.work / "nerofs-drill-link").symlink_to(elsewhere)
+        other_run = os.open(kept[0], os.O_RDONLY)
+        self.addCleanup(os.close, other_run)
+        fcntl.flock(other_run, fcntl.LOCK_EX)
+        self.create("--drill", "--owner", "nobody", "--workdir", self.work, "--server", self.server)
+        self.assertEqual([place for place in old if place.exists()], [])
+        for place in (*kept, elsewhere):
+            self.assertTrue((place / "data").exists(), place)
+        self.assertEqual(len(list(self.work.glob("nerofs-drill-*"))), 4)
+
+    def test_nothing_is_removed_where_others_could_exchange_it(self):
+        backup = self.create()
+        open_to_all = self.work / "open"
+        inner = open_to_all / "inner"
+        inner.mkdir(parents=True)
+        victims = [open_to_all / "nerofs-drill-victim", inner / "nerofs-drill-victim"]
+        for victim in victims:
+            victim.mkdir()
+            (victim / "data").write_text("x")
+            os.utime(victim, (1_500_000_000, 1_500_000_000))
+        open_to_all.chmod(0o777)
+        for workdir, victim in zip((open_to_all, inner), victims):
+            result = self.tool("drill", "--from", backup, "--owner", "nobody", "--workdir", workdir, "--server", self.server)
+            self.assertTrue((victim / "data").exists(), result.stderr)
+        open_to_all.chmod(0o1777)
+        result = self.tool("drill", "--from", backup, "--owner", "nobody", "--workdir", inner, "--server", self.server)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([v.exists() for v in victims], [True, False])
+
+    def test_a_directory_made_just_now_is_not_removed_and_its_run_waits_for_the_mark(self):
+        tool = load_tool()
+        place = self.work / "nerofs-drill-a"
+        place.mkdir()
+        os.utime(place, (1_500_000_000, 1_500_000_000))
+        real = fcntl.flock
+
+        def made_anew(fd, how):
+            os.utime(place)
+            real(fd, how)
+
+        with unittest.mock.patch.object(tool.fcntl, "flock", made_anew):
+            tool.remove_leftovers(self.work, "nerofs-drill-*")
+        self.assertTrue(place.exists())
+        other = os.open(place, os.O_RDONLY)
+        real(other, fcntl.LOCK_EX)
+        threading.Timer(0.3, os.close, (other,)).start()
+        mark = tool.in_use(place)
+        self.addCleanup(os.close, mark)
+        again = os.open(place, os.O_RDONLY)
+        self.addCleanup(os.close, again)
+        self.assertRaises(BlockingIOError, real, again, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_a_run_marks_its_unfinished_copy_as_in_use(self):
+        self.server.write_text("#!/bin/sh\nsleep 3\n")
+        backup = self.create()
+        drill = subprocess.Popen(
+            [sys.executable, str(TOOL), "drill", "--from", str(backup), "--owner", "nobody", "--workdir", str(self.work),
+             "--server", str(self.server)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        marked = False
+        while drill.poll() is None and not marked:
+            time.sleep(0.05)
+            for scratch in self.work.glob("nerofs-drill-*/0"):
+                fd = os.open(scratch.parent, os.O_RDONLY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    marked = True
+                finally:
+                    os.close(fd)
+        self.assertEqual(drill.wait(60), 0)
+        self.assertTrue(marked)
+
+    @unittest.skipUnless(os.geteuid() == 0, "only root acts for another user")
     def test_a_drill_refuses_a_workdir_of_the_user_and_says_so(self):
         theirs, sticky = self.work / "theirs", self.work / "sticky"
         theirs.mkdir()
@@ -486,9 +578,9 @@ class BackupTest(unittest.TestCase):
     # ---- S2: a drill that saw only a part --------------------------------------------------------
 
     def test_a_dataset_with_other_settings_does_not_cost_the_others_their_backup(self):
-        self.write_config("main", "extra", extra='mode = "object"\nkey_holder = "disk"\nencryption = true\n')
+        self.write_config("main", "extra", extra='mode = "object"\nkeys = "disk"\nencryption = true\n')
         result = self.tool("create", "--to", self.work / "backups", "--config", self.config)
-        self.refused(result, 'dataset "extra" uses encryption, key_holder, mode')
+        self.refused(result, 'dataset "extra" uses keys, which')
         backup = next((self.work / "backups").iterdir())
         manifest = json.loads((backup / "manifest.json").read_text())
         self.assertEqual((list(manifest["datasets"]), manifest["left_out"]), (["main"], ["extra"]))
@@ -508,6 +600,258 @@ class BackupTest(unittest.TestCase):
         self.write_config("main", extra='mode = "native"\nencryption = false\nprofile = "windows"\n')
         backup = self.create()
         self.assertEqual(self.drill(backup).returncode, 0)
+
+    OBJECT = 'mode = "object"\nencryption = false\nlocal_capacity_gib = 5\n'
+
+    def test_object_mode_is_saved_with_its_store_and_tables(self):
+        """The drill's configuration must be one that the server accepts."""
+        kept = self.work / "drill.toml"
+        kept.touch()
+        kept.chmod(0o666)
+        self.server.write_text(f'#!/bin/sh\ncat "$3" > {kept}\n')
+        extra = (
+            's3 = "far"\nallow_unencrypted_s3 = true\n[dataset.snapshots]\nhourly = 24\ndaily = 30\nweekly = 0\n'
+            'monthly = 0\n[dataset.scrub]\nenabled = false\n'
+            '[[s3]]\nname = "far"\nendpoint = "https://s3.example"\npath_style = false\n'
+            '[[s3]]\nname = "other"\n[[zone]]\nname = "lan"\n'
+        )
+        self.write_config("main", extra=self.OBJECT + extra)
+        backup = self.create()
+        result = self.drill(backup)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = tomllib.loads(kept.read_text())
+        self.assertEqual(sorted(config), ["config_version", "dataset", "s3"])
+        self.assertEqual(config["s3"], [{"name": "far", "endpoint": "https://s3.example", "path_style": False}])
+        dataset = config["dataset"][0]
+        self.assertEqual((dataset["mode"], dataset["encryption"], dataset["s3"]), ("object", False, "far"))
+        self.assertNotIn("snapshots", dataset)
+
+        # Newer objects in the bucket would look unused to the restored dataset.
+        def restore(more, *args):
+            self.write_config("main", base="restored", extra=self.OBJECT + more + 's3 = "far"\n')
+            return self.tool("restore", "--from", backup, "--config", self.config, "--owner", "nobody", *args)
+
+        gone = "--original-is-gone"
+        self.refused(restore("", gone), "gc_interval_secs = 0")
+        self.refused(restore("gc_interval_secs = 60\n", gone), "gc_interval_secs = 0")
+        self.refused(restore("gc_interval_secs = 0\n"), "--original-is-gone")
+        self.nothing_restored()
+        result = restore("gc_interval_secs = 0\n", gone)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("never run the original beside", result.stdout)
+
+    def test_encryption_that_is_on_by_itself_is_left_out(self):
+        incomplete = "cannot back up or restore completely"
+        for extra, why in (
+            ('mode = "object"\n', "its key_holder is not in this file"),
+            ('mode = "other"\nencryption = false\n', incomplete),
+            ("encryption = true\n", incomplete),
+            ('mode = "object"\nencryption = "no"\n', incomplete),
+        ):
+            self.write_config("main", extra=extra)
+            result = self.tool("create", "--to", self.work / "backups", "--config", self.config)
+            self.refused(result, why)
+        self.write_config("main", extra=self.OBJECT + "scrub = 3\n")
+        result = self.tool("create", "--to", self.work / "backups", "--config", self.config)
+        self.refused(result, "scrub must be a table")
+
+    # ---- encrypted datasets ----------------------------------------------------------------------
+
+    NEEDED = {"dataset_id": "0a" * 16, "epoch": 3, "hash": "5e" * 32, "live": ["1b" * 16], "erased": []}
+
+    LOCAL = 'kind = "local-file"\ndir = "/none/holder"\nkek_file = "/none/kek"\n'
+
+    def encrypted(self, *names):
+        """Encrypted datasets with a place for the copies of their keys, and a server that says yes to all."""
+        # Another file system than that of the backups.
+        place = tempfile.TemporaryDirectory(prefix="nerofs-backup-test-", dir="/dev/shm")
+        self.addCleanup(place.cleanup)
+        self.place = Path(place.name)
+        self.place.chmod(0o755)
+        self.said = self.work / "said"
+        self.said.touch()
+        self.said.chmod(0o666)
+        self.answer(root_key_checked=1_700_000_000)
+        for name in names:
+            keystore = self.directory(name, "metadata") / "keystore"
+            for directory in (keystore, keystore.with_name("keystore.unused-1")):
+                directory.mkdir(mode=0o700)
+                (directory / "keystore.nfks").write_text("wrapped keys")
+        self.write_encrypted(*names)
+
+    def write_encrypted(self, *names, base="live", holder=None):
+        table = holder or f'{self.LOCAL}copy_dir = "{self.place}"\n'
+        self.write_config(*names, base=base)
+        text = self.config.read_text()
+        text = text.replace("[[dataset]]", '[[dataset]]\nmode = "object"\nlocal_capacity_gib = 5\nkey_holder = "disk"')
+        self.config.write_text(f'{text}[[key_holder]]\nname = "disk"\n{table}')
+
+    def answer(self, root_key_checked=None, keys=None, fails="nothing"):
+        """The server notes how it was called and with which configuration; `fails` is what it refuses."""
+        report = json.dumps({"keys": keys or self.NEEDED, "root_key_checked": root_key_checked})
+        self.server.write_text(
+            f'#!/bin/sh\n[ "$1" = key-copy ] || exit 0\n'
+            f'{{ echo "== $*"; cat "$4"; }} >> {self.said}\n'
+            f'case "$*" in *"{fails}"*) echo "log line" >&2; echo "nerofs-server: it is away" >&2; exit 1;; esac\n'
+            f"echo '{report}'\n"
+        )
+
+    def calls(self):
+        """What the server was asked since the last look, each with the configuration."""
+        text = self.said.read_text()
+        self.said.write_text("")
+        return [(c.split("\n")[0].split(), tomllib.loads(c.split("\n", 1)[1])) for c in text.split("== ")[1:]]
+
+    def save(self):
+        place = ("--to", self.work / "backups", "--config", self.config)
+        return self.tool("create", *place, "--server", self.server, "--owner", "nobody")
+
+    def newest(self):
+        return max((self.work / "backups").glob("nerofs-*"))
+
+    def put_back(self, backup, *args):
+        return self.tool(
+            "restore", "--from", backup, "--config", self.config, "--owner", "nobody", "--server", self.server, *args
+        )
+
+    def test_a_backup_of_an_encrypted_dataset_holds_no_keys_and_says_which_it_needs(self):
+        self.encrypted("main")
+        result = self.save()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c[0] for c in self.calls()], [
+            ["key-copy", "save", "--config", str(self.config), "--dataset", "main"]
+        ])
+        backup = self.newest()
+        manifest = json.loads((backup / "manifest.json").read_text())
+        self.assertEqual(manifest["datasets"]["main"]["keys"], self.NEEDED)
+        with tarfile.open(backup / "main.metadata.tar") as archive:
+            self.assertFalse([n for n in archive.getnames() if "keystore" in n])
+
+        # Beside its original it would take over the keys, and a backup is not put where it cannot be opened.
+        self.write_encrypted("main", base="restored")
+        self.refused(self.put_back(backup), "--original-is-gone")
+        self.refused(self.put_back(backup, "--original-is-gone", "--keys", self.work / "none"), "no such directory")
+        self.write_config("main", base="restored", extra=self.OBJECT)
+        self.refused(self.put_back(backup), "is encrypted in this backup, but not so in the configuration")
+        self.nothing_restored()
+        self.assertEqual(self.calls(), [])
+
+        # Put in place, it waits for its keys.
+        self.write_encrypted("main", base="restored")
+        self.answer(fails="restore")
+        result = self.put_back(backup, "--original-is-gone")
+        self.refused(result, "it has no keys yet: it is away. Solve that and run")
+        self.assertIn(f"key-copy restore --config {self.config} --dataset main --from {self.place}", result.stderr)
+        note = self.directory("main", "metadata", "restored") / "restore-unfinished"
+        self.assertEqual(json.loads(note.read_text()), self.NEEDED)
+        self.assertEqual(stat.S_IMODE(note.stat().st_mode), 0o600)
+        self.assertEqual(note.stat().st_uid, note.parent.stat().st_uid)
+        self.calls()
+
+        shutil.rmtree(self.work / "restored")
+        self.answer()
+        result = self.put_back(backup, "--original-is-gone")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"nerofs-server key-copy prepare --config {self.config} --take-over", result.stdout)
+        self.assertEqual([c[0] for c in self.calls()], [[
+            "key-copy", "restore", "--config", str(self.config), "--dataset", "main", "--from", str(self.place)
+        ]])
+
+    def test_a_dataset_without_a_good_key_copy_does_not_cost_the_others_their_backup(self):
+        self.make_dataset("extra")
+        self.encrypted("main", "extra")
+
+        def left_out(why):
+            shutil.rmtree(self.work / "backups")
+            (self.work / "backups").mkdir(mode=0o700)
+            self.refused(self.save(), why)
+
+        self.answer(fails="--dataset main")
+        left_out('dataset "main" was not backed up: there is no good copy of its keys: it is away')
+        manifest = json.loads((self.newest() / "manifest.json").read_text())
+        self.assertEqual((list(manifest["datasets"]), manifest["left_out"]), (["extra"], ["main"]))
+        self.assertEqual(sorted(p.name for p in self.newest().glob("main.*")), [])
+        for keys in ({}, self.NEEDED | {"epoch": -1}, self.NEEDED | {"live": ["../x"]}, self.NEEDED | {"more": 1}):
+            self.answer(keys=keys or {"none": 1})
+            left_out("an answer that this tool does not understand")
+        # A server that hangs with the disk of the keys.
+        self.server.write_text("#!/bin/sh\nexec sleep 300\n")
+        tool = load_tool()
+        tool.KEY_COPY_PATIENCE = 0.2
+        with self.assertRaisesRegex(tool.Failure, "does not answer"):
+            tool.key_copy(str(self.server), self.config, None, "save", "--dataset", "main")
+        # It has ended, but for a thread that waits for the disk.
+        self.server.write_text(
+            f"#!{sys.executable}\nimport ctypes, os, threading, time\n"
+            "threading.Thread(target=time.sleep, args=(300,)).start()\n"
+            "ctypes.CDLL(None).syscall({'x86_64': 60}.get(os.uname().machine, 93), 1)\n"
+        )
+        with self.assertRaisesRegex(tool.Failure, "does not answer"):
+            tool.key_copy(str(self.server), self.config, None, "restore", "--dataset", "main")
+        self.answer()
+        near = self.work / "near"
+        near.mkdir()
+        self.calls()
+        for holder, why in (
+            (self.LOCAL, "name a copy_dir on another disk"),
+            (self.LOCAL + 'copy_dir = "keys"\n', "copy_dir must be an absolute path"),
+            (self.LOCAL + f'copy_dir = "{self.place}/away"\n', "is not there; is its disk mounted?"),
+            (self.LOCAL + f'copy_dir = "{near}"\n', "must be on another disk than the backup"),
+            ('kind = "openbao"\n', "in another key service"),
+        ):
+            self.write_encrypted("main", "extra", holder=holder)
+            left_out(why)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_drill_of_an_encrypted_dataset_uses_a_key_holder_of_its_own(self):
+        self.encrypted("main")
+        self.answer()
+        self.assertEqual(self.save().returncode, 0)
+        backup = self.newest()
+        self.calls()
+        # Nobody has shown that the root key is anywhere else.
+        self.refused(self.drill(backup), "it does not count yet")
+        self.assertFalse((backup / "drill-passed.json").exists())
+        [(call, config)] = self.calls()
+        self.assertEqual(call[:2] + call[4:], [
+            "key-copy", "restore", "--dataset", "main", "--from", str(self.place)
+        ])
+        [holder] = config["key_holder"]
+        self.assertEqual(sorted(holder), ["dir", "kek_file", "kind", "name"])
+        self.assertEqual(holder["name"], config["dataset"][0]["key_holder"])
+        self.assertEqual(holder["kek_file"], "/none/kek")
+        # Never on a disk, and gone afterwards.
+        self.assertRegex(holder["dir"], "^(/run|/dev/shm)/nerofs-drill-")
+        self.assertFalse(Path(holder["dir"]).parent.exists())
+
+        self.answer(root_key_checked=1_700_000_000)
+        result = self.drill(backup)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((backup / "drill-passed.json").exists())
+        self.answer(root_key_checked=1_700_000_000, fails="restore")
+        self.refused(self.drill(backup), "does not open this backup: it is away")
+        self.assertFalse((backup / "drill-passed.json").exists())
+
+    def test_keys_in_an_archive_or_a_wrong_note_are_refused(self):
+        for name, why in (
+            ("./keystore", "must hold no keys"),
+            ("./keystore.unused-1", "must hold no keys"),
+            ("./restore-unfinished", "a restore that has not ended"),
+        ):
+            backup = self.fresh_backup()
+            self.change_archive(backup, "metadata", member(name, content=b"x"))
+            self.refused(self.restore(backup), why)
+            self.nothing_restored()
+        for keys in (None, [], {"epoch": 1}, self.NEEDED | {"hash": "x"}, self.NEEDED | {"epoch": True}):
+            backup = self.fresh_backup()
+            self.change_manifest(backup, lambda m, keys=keys: m["datasets"]["main"].update(keys=keys))
+            self.refused(self.restore(backup), "no valid entry for the keys")
+        # Said to be encrypted, or the other way round: the configuration decides.
+        backup = self.fresh_backup()
+        self.change_manifest(backup, lambda m: m["datasets"]["main"].update(keys=self.NEEDED))
+        self.refused(self.drill(backup), "not so in the configuration")
+        self.refused(self.restore(backup), "not so in the configuration")
+        self.nothing_restored()
 
     def test_the_drill_fails_on_a_subset(self):
         self.make_dataset("extra")
