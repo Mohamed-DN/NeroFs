@@ -25,7 +25,7 @@ use nerofs_metadata::manifest::read_manifest;
 use nerofs_metadata::schema::{FileType, InodeRecord, XattrNamespace};
 use nerofs_metadata::snapshot::SnapshotRecord;
 
-use super::my_versions::{Person, nothing_there};
+use super::my_versions::{Person, is_private, log_private, nothing_there};
 use super::overlay::get_acl;
 use super::perm;
 use super::snapshot::SnapshotView;
@@ -45,7 +45,7 @@ const PAGE: u32 = 256;
 /// Longest name.
 const MAX_NAME: usize = 255;
 /// Names tried for the copy before giving up.
-const MOST_NAMES: u32 = 100;
+pub(super) const MOST_NAMES: u32 = 100;
 const NAMESPACES: [XattrNamespace; 5] = [
     XattrNamespace::User,
     XattrNamespace::Ea,
@@ -98,7 +98,7 @@ pub struct PathVersion {
     pub current: bool,
 }
 
-fn mistake(message: impl Into<String>) -> Error {
+pub(super) fn mistake(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidArgument, message.into())
 }
 
@@ -108,7 +108,7 @@ pub(super) fn is_missing(e: &Error) -> bool {
 }
 
 /// `name` with `label` in brackets, before the ending of a file so that programs still know it.
-fn labelled(name: &[u8], label: &str, is_folder: bool) -> Vec<u8> {
+pub(super) fn labelled(name: &[u8], label: &str, is_folder: bool) -> Vec<u8> {
     let dot = name
         .iter()
         .rposition(|b| *b == b'.')
@@ -510,6 +510,11 @@ where
             .map_or(Ok(true), |(person, _)| self.view.is_theirs(person, ino))
     }
 
+    /// Whether a person is not told that a folder has `name`.
+    fn is_hidden(&self, name: &[u8]) -> bool {
+        self.person.is_some() && is_private(name)
+    }
+
     /// Checks that everything can be copied and that there is room, before anything is written.
     fn measure(&self, source: &Attr) -> Result<()> {
         let mut bytes = 0_u64;
@@ -542,7 +547,9 @@ where
                 let page = self.view.readdir(&self.root, dir, cookie, 0, PAGE)?;
                 for entry in &page.entries {
                     cookie = entry.cookie;
-                    if self.may_come_back(entry.ino)? {
+                    if self.is_hidden(&entry.name) {
+                        log_private();
+                    } else if self.may_come_back(entry.ino)? {
                         look(entry.ino, &mut folders)?;
                     }
                 }
@@ -800,6 +807,9 @@ where
             let mut inner = None;
             for entry in &page.entries {
                 level.cookie = entry.cookie;
+                if self.is_hidden(&entry.name) {
+                    continue;
+                }
                 if !self.may_come_back(entry.ino)? {
                     self.done.left_out += 1;
                     continue;

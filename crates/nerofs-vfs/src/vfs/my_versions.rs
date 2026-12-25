@@ -15,6 +15,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::acl::Acl;
 use nerofs_metadata::engine::MetadataEngine;
+use nerofs_metadata::profile::fold_name_key;
 use nerofs_metadata::schema::{FileType, InodeRecord};
 use nerofs_metadata::snapshot::SnapshotRecord;
 
@@ -23,6 +24,27 @@ use super::recover::{PathVersion, RecoverRequest, Recovered, is_missing};
 use super::snapshot::SnapshotView;
 use super::{Attr, SnapshotState, Vfs};
 use crate::data::DataStore;
+
+/// Where the SMB bridge puts what its users delete, in the folder that they see
+/// (`packaging/smb-bridge/nerosmb-deleted`), with a folder for each of them.
+pub(super) const BIN: &[u8] = b".nerosmb-deleted";
+/// Where it keeps the tags of Apple devices.
+const STREAMS: &[u8] = b".nerosmb-streams";
+
+/// Whether `name` is one of those two. Every user of the bridge has the same number in its shared folder, so the
+/// rights there do not say whose a deleted file is: nobody is told that these folders exist.
+pub(super) fn is_private(name: &[u8]) -> bool {
+    // A dataset can take large and small letters for the same.
+    let folded = std::str::from_utf8(name).map(fold_name_key);
+    folded.is_ok_and(|name| name == BIN || name == STREAMS)
+}
+
+/// For the administrator, who can see the folder on the disk.
+pub(super) fn log_private() {
+    tracing::info!(
+        "the deleted files and the tags of the SMB bridge are left out: the rights do not say whose they are"
+    );
+}
 
 /// The one person that a share acts for, and where the share begins.
 #[derive(Debug, Clone)]
@@ -48,6 +70,10 @@ impl Person {
         }
         Ok(Self { who, share })
     }
+
+    pub(super) fn who(&self) -> &Principal {
+        &self.who
+    }
 }
 
 /// Names with what they name, and the cookie for more; none at the end.
@@ -58,9 +84,10 @@ pub(super) fn nothing_there() -> Error {
     Error::new(ErrorKind::NotFound, "there is no such file or folder")
 }
 
-/// Refuses the names that lead out of a share.
+/// Refuses the names that lead out of a share, and those that nobody is told about.
 fn inside(path: &[Vec<u8>]) -> Result<()> {
-    if path.iter().any(|name| matches!(&name[..], b"." | b"..")) {
+    let is_refused = |name: &Vec<u8>| matches!(&name[..], b"." | b"..") || is_private(name);
+    if path.iter().any(is_refused) {
         return Err(nothing_there());
     }
     Ok(())
@@ -126,7 +153,12 @@ where
     }
 
     /// Whether a list shows `ino`: a folder that the person can look into, or something of theirs.
-    fn is_shown(&self, person: &Person, ino: InodeId, file_type: FileType) -> Result<bool> {
+    pub(super) fn is_shown(
+        &self,
+        person: &Person,
+        ino: InodeId,
+        file_type: FileType,
+    ) -> Result<bool> {
         if file_type == FileType::Directory {
             self.open_to(&person.who, ino, R | X)
         } else {
@@ -170,6 +202,10 @@ where
         let last = page.entries.last().map(|e| e.cookie);
         let mut shown = Vec::new();
         for entry in page.entries {
+            if is_private(&entry.name) {
+                log_private();
+                continue;
+            }
             if self.is_shown(person, entry.ino, entry.file_type)? {
                 shown.push((entry.name, self.getattr(entry.ino)?));
             }

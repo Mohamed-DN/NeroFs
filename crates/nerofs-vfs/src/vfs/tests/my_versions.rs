@@ -20,31 +20,31 @@ use super::wp24c::allow;
 use super::wp25d_domains::{Setup, kind, mkdir, put_file, root};
 use crate::vfs::{Person, RecoverRequest, Recovered, SpecialFileKind};
 
-const ANNA: u32 = 1000;
-const BRUNO: u32 = 2000;
+pub(super) const ANNA: u32 = 1000;
+pub(super) const BRUNO: u32 = 2000;
 
 fn person(uid: u32, share: &str) -> Person {
     Person::new(Principal::new(uid, uid, &[]).unwrap(), path(share)).unwrap()
 }
 
-fn anna() -> Person {
+pub(super) fn anna() -> Person {
     person(ANNA, "open/anna")
 }
 
-fn folder(v: &ObjVfs, dir: InodeId, name: &str, uid: u32, mode: u32) -> InodeId {
+pub(super) fn folder(v: &ObjVfs, dir: InodeId, name: &str, uid: u32, mode: u32) -> InodeId {
     let ino = mkdir(v, dir, name.as_bytes());
     v.setattr(&root(), ino, owned(uid, uid, mode)).unwrap();
     ino
 }
 
-fn file(v: &ObjVfs, dir: InodeId, name: &str, uid: u32, mode: u32) -> InodeId {
+pub(super) fn file(v: &ObjVfs, dir: InodeId, name: &str, uid: u32, mode: u32) -> InodeId {
     let ino = put_file(v, dir, name.as_bytes(), format!("old {name}").as_bytes());
     v.setattr(&root(), ino, owned(uid, uid, mode)).unwrap();
     ino
 }
 
 /// `open/anna`, hers alone.
-fn home(v: &ObjVfs) -> InodeId {
+pub(super) fn home(v: &ObjVfs) -> InodeId {
     let open = folder(v, ROOT, "open", 0, 0o755);
     folder(v, open, "anna", ANNA, 0o700)
 }
@@ -65,7 +65,7 @@ fn back_until(
     v.recover_for(who, request, stop)
 }
 
-fn back(v: &ObjVfs, who: &Person, snapshot: u64, from: &str) -> Result<Recovered> {
+pub(super) fn back(v: &ObjVfs, who: &Person, snapshot: u64, from: &str) -> Result<Recovered> {
     back_until(v, who, snapshot, from, &|| false)
 }
 
@@ -85,12 +85,12 @@ fn seen_in_pages(v: &ObjVfs, who: &Person, id: u64, at: &str, limit: u32) -> Res
     Ok(all)
 }
 
-fn seen(v: &ObjVfs, who: &Person, id: u64, at: &str) -> Result<Vec<String>> {
+pub(super) fn seen(v: &ObjVfs, who: &Person, id: u64, at: &str) -> Result<Vec<String>> {
     seen_in_pages(v, who, id, at, 100)
 }
 
 /// Nothing says that `at` was ever there, and every answer is the one for a name that never was.
-fn hidden(v: &ObjVfs, who: &Person, id: u64, at: &str) {
+pub(super) fn hidden(v: &ObjVfs, who: &Person, id: u64, at: &str) {
     let never = back(v, who, id, "never").unwrap_err();
     assert_eq!(never.kind(), ErrorKind::NotFound);
     let answer = back(v, who, id, at).unwrap_err();
@@ -435,4 +435,50 @@ fn the_copy_counts_for_them() {
     v.set_quota(QuotaSubject::User(ANNA), limits).unwrap();
     assert_eq!(kind(back(&v, &anna(), id, "big")), ErrorKind::QuotaExceeded);
     assert_eq!(names(&v, home), ["big"]);
+}
+
+/// The bin of anna, and the one of somebody else under her number.
+pub(super) fn bins(v: &ObjVfs, home: InodeId) -> (InodeId, InodeId) {
+    let bin = folder(v, home, ".nerosmb-deleted", ANNA, 0o700);
+    (
+        folder(v, bin, "anna", ANNA, 0o700),
+        folder(v, bin, "bruno", ANNA, 0o700),
+    )
+}
+
+#[test]
+fn what_the_bridge_keeps_for_others_is_nowhere() {
+    let t = Setup::new(0x3EC_2003);
+    let v = t.open();
+    let home = home(&v);
+    let files = folder(&v, home, "files", ANNA, 0o700);
+    file(&v, files, "photo", ANNA, 0o600);
+    let deep = folder(&v, files, "deep", ANNA, 0o700);
+    for place in [home, files, deep] {
+        let (_, his) = bins(&v, place);
+        file(&v, his, "secret", ANNA, 0o600);
+        let bin = v.lookup(&root(), place, b".nerosmb-deleted").unwrap().ino;
+        let retired = folder(&v, bin, ".bruno-123", ANNA, 0o700);
+        file(&v, retired, "older", ANNA, 0o600);
+        folder(&v, place, ".nerosmb-streams", ANNA, 0o700);
+    }
+    let day = snap(&v, "one");
+    assert_eq!(seen(&v, &anna(), day, "").unwrap(), ["files"]);
+    assert_eq!(seen(&v, &anna(), day, "files").unwrap(), ["deep", "photo"]);
+    for at in [
+        ".nerosmb-deleted",
+        "files/.nerosmb-deleted",
+        "files/.nerosmb-deleted/bruno/secret",
+        "files/.nerosmb-deleted/.bruno-123",
+        "files/deep/.nerosmb-deleted",
+        ".nerosmb-streams",
+    ] {
+        hidden(&v, &anna(), day, at);
+    }
+    // Neither with the folder around it, and nothing says that something is missing.
+    v.rename(&root(), home, b"files", home, b"old").unwrap();
+    let done = back(&v, &anna(), day, "files").unwrap();
+    assert_eq!((done.files, done.folders, done.left_out), (1, 2, 0));
+    assert_eq!(names(&v, find(&v, "open/anna/files")), ["deep", "photo"]);
+    assert_eq!(names(&v, find(&v, "open/anna/files/deep")), [""; 0]);
 }
