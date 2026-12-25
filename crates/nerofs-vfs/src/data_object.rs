@@ -1484,6 +1484,21 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         self.read_manifest_slice(&self.open_manifest(id, manifest)?, off, len)
     }
 
+    fn manifest_ranges(&self, id: InodeId, manifest: &[u8]) -> Result<Vec<(u64, u64)>> {
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for extent in self.open_manifest(id, manifest)?.extents {
+            let (start, len) = (extent.file_offset, u64::from(extent.plain_len));
+            if extent.chunk_ref().is_none() || len == 0 {
+                continue;
+            }
+            match ranges.last_mut() {
+                Some((from, before)) if *from + *before == start => *before += len,
+                _ => ranges.push((start, len)),
+            }
+        }
+        Ok(ranges)
+    }
+
     fn create_empty(&self, id: InodeId, domain: DomainId) -> Result<()> {
         let mut st = self.lock()?;
         Self::writable(&st)?;

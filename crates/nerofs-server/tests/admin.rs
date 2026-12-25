@@ -26,15 +26,17 @@ use nerofs_core::config::Config;
 use nerofs_core::id::{DatasetId, InodeId};
 use nerofs_core::principal::Principal;
 use nerofs_core::time::Timestamp;
-use nerofs_core::{ErrorKind, Result};
+use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::SemanticProfile;
 use nerofs_metadata::schema::{QuotaLimits, QuotaSubject, QuotaUsage};
 use nerofs_metadata::snapshot::HoldMode;
 use nerofs_server::{
-    AdminChannel, AdminDataset, NfsStack, ScheduleNow, ScrubView, SnapshotSample, SnapshotsNow,
+    AdminChannel, AdminDataset, FolderNow, NfsStack, ScheduleNow, ScrubView, SnapshotSample,
+    SnapshotsNow,
 };
 use nerofs_vfs::vfs::{
-    QuotaMismatch, QuotaStatus, SnapshotOrigin, SnapshotRecord, SnapshotSchedule, SnapshotState,
+    PathVersion, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered, SnapshotOrigin,
+    SnapshotRecord, SnapshotSchedule, SnapshotState,
 };
 use nerofs_vfs::{FailureCause, StatFs};
 use serde_json::{Value, json};
@@ -884,6 +886,19 @@ impl AdminDataset for SlowDataset {
     fn delete_snapshot(&self, _: u64) -> Result<()> {
         panic!("a bug");
     }
+    fn snapshot_folder(&self, _: u64, _: &[Vec<u8>], _: u64, _: u32) -> Result<FolderNow> {
+        panic!("not asked here")
+    }
+    fn path_versions(&self, _: &[Vec<u8>]) -> Result<Vec<PathVersion>> {
+        panic!("not asked here")
+    }
+    /// Lasts until it is told to stop.
+    fn recover(&self, _: RecoverRequest<'_>, stop: &dyn Fn() -> bool) -> Result<Recovered> {
+        while !stop() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(Error::new(ErrorKind::Unavailable, "told to stop"))
+    }
     fn scrub(&self) -> Result<ScrubView> {
         panic!("not asked here")
     }
@@ -1244,6 +1259,24 @@ fn a_job_is_found_after_others_and_nothing_starts_once_the_stop_gave_up() {
     slow.release();
     assert!(!waited);
     assert!(answer.contains("503"), "{answer}");
+}
+
+/// It can take hours, and starts again after the restart; the server must not wait for it, nor be killed.
+#[test]
+fn a_stop_ends_a_recovery() {
+    let mut channel = Channel::slow(&Arc::new(Slow::default()));
+    let id = {
+        let (_, list) = channel.call("GET", "/v1/datasets/slow/snapshots", "");
+        list["snapshots"][0]["id"].as_str().unwrap().to_owned()
+    };
+    let path = format!("/v1/datasets/slow/snapshots/{id}/recover");
+    let (status, job) = channel.call("POST", &path, r#"{"path": "/a"}"#);
+    assert_eq!((status, &job["state"]), (202, &json!("running")));
+    let (status, e) = channel.call("POST", &path, r#"{"path": "/b"}"#);
+    assert_eq!((status, &e["error"]["code"]), (409, &json!("busy")));
+    let begun = Instant::now();
+    assert!(channel.stop(Duration::from_secs(20)));
+    assert!(begun.elapsed() < Duration::from_secs(10));
 }
 
 #[test]
@@ -1608,6 +1641,37 @@ fn spaces_from_the_command_line_survive_a_kill() {
     server.run("space close anna", 0);
     assert!(server.run("space open anna", 1).contains("--id"));
     server.run("space open anna --id 1900000000", 0);
+    assert_eq!(server.stop(), 0);
+}
+
+/// Anything else beside the spaces would make every later order for them fail.
+#[test]
+fn a_recovery_puts_nothing_among_the_spaces() {
+    let dir = private_dir();
+    let door_dir = private_dir();
+    let text = config_with_spaces(dir.path(), &door_dir.path().join("spaces.sock"));
+    let native = "[[dataset]]\nname = \"people\"\n";
+    let object =
+        format!("{native}mode = \"object\"\nencryption = false\nlocal_capacity_gib = 200\n");
+    let server = Server::start_text(dir.path(), "unlimited", &text.replace(native, &object));
+    server.run("space create anna --size 10GiB", 0);
+    server.run("snapshot create people monday", 0);
+    for asked in [
+        "/open/anna",
+        "/open",
+        "/open/anna --to /",
+        "/open/anna --to /closed",
+    ] {
+        let said = server.run(&format!("snapshot recover people monday {asked}"), 1);
+        assert!(said.contains("among the spaces"), "{asked}: {said}");
+    }
+    // Inside a space it is as everywhere.
+    server.run(
+        "snapshot recover people monday /open/anna --to /open/anna",
+        0,
+    );
+    assert!(server.run("space list", 0).contains("anna"));
+    server.run("space create bruno --size 1GiB", 0);
     assert_eq!(server.stop(), 0);
 }
 

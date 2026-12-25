@@ -903,6 +903,10 @@ where
         self.id
     }
 
+    pub(super) const fn vfs(&self) -> &Vfs<E, D, S> {
+        self.vfs
+    }
+
     /// Runs `f` on the rows of the snapshot. The records in the overlay are newer than every snapshot
     /// and play no part, but an erase waits for its lock to know that no operation still uses a key
     /// ([`Vfs::seal_erase`]).
@@ -919,7 +923,7 @@ where
 
     /// As [`Self::with`], for a call that names `ino`: an inode without a name left at the time of
     /// the snapshot is not part of it, and neither is one whose erase domain was sealed since.
-    fn with_inode<T>(
+    pub(super) fn with_inode<T>(
         &self,
         ino: InodeId,
         f: impl FnOnce(&SnapRead<'_, E::Read<'_>>, InodeRecord) -> Result<T>,

@@ -1678,7 +1678,7 @@ where
     /// R-MB3-9 order: `ReadOnly`, `Stale`, `NotADirectory`, `PermissionDenied`, name errors,
     /// `NotFound`, `PermissionDenied` (w+x), `NotPermitted` (sticky), `IsADirectory`.
     pub fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
-        self.remove_entry(p, dir, name, false)
+        self.remove_entry(p, dir, name, false, None)
     }
 
     /// `rmdir(p, dir, name)`: removes an empty directory.
@@ -1688,10 +1688,28 @@ where
     /// As [`Vfs::unlink`], with `NotADirectory` (target) and `DirectoryNotEmpty`. `NotPermitted` for
     /// a directory with an erase domain of its own.
     pub fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
-        self.remove_entry(p, dir, name, true)
+        self.remove_entry(p, dir, name, true, None)
     }
 
-    fn remove_entry(&self, p: &Principal, dir: InodeId, name: &[u8], want_dir: bool) -> Result<()> {
+    /// As [`Self::rmdir`], but only while `name` leads to `ino`; `NotFound` otherwise.
+    pub(super) fn rmdir_of(
+        &self,
+        p: &Principal,
+        dir: InodeId,
+        name: &[u8],
+        ino: InodeId,
+    ) -> Result<()> {
+        self.remove_entry(p, dir, name, true, Some(ino))
+    }
+
+    fn remove_entry(
+        &self,
+        p: &Principal,
+        dir: InodeId,
+        name: &[u8],
+        want_dir: bool,
+        only: Option<InodeId>,
+    ) -> Result<()> {
         {
             let lock = self.begin()?;
             let crypto = self.inner.crypto.as_deref();
@@ -1716,6 +1734,7 @@ where
                     crypto,
                     casefold,
                 )?
+                .filter(|(_, e)| only.is_none_or(|ino| e.child == ino))
                 .ok_or_else(|| Error::new(ErrorKind::NotFound, "no such entry"))?;
                 let victim = named_inode(v, e.child, crypto)?;
                 let victim_acl = get_acl_for_removal(v, p, e.child, crypto)?;
@@ -1880,6 +1899,26 @@ where
         ddir: InodeId,
         dname: &[u8],
     ) -> Result<()> {
+        self.rename_entry(p, (sdir, sname), (ddir, dname), true)
+    }
+
+    /// As [`Self::rename`], but `AlreadyExists` if the new name is taken.
+    pub(super) fn rename_new(
+        &self,
+        p: &Principal,
+        from: (InodeId, &[u8]),
+        to: (InodeId, &[u8]),
+    ) -> Result<()> {
+        self.rename_entry(p, from, to, false)
+    }
+
+    fn rename_entry(
+        &self,
+        p: &Principal,
+        (sdir, sname): (InodeId, &[u8]),
+        (ddir, dname): (InodeId, &[u8]),
+        replace: bool,
+    ) -> Result<()> {
         {
             let lock = self.begin()?;
             let crypto = self.inner.crypto.as_deref();
@@ -1938,6 +1977,9 @@ where
                     crypto,
                     casefold,
                 )?;
+                if dst.is_some() && !replace {
+                    return Err(Error::new(ErrorKind::AlreadyExists, "entry exists"));
+                }
                 // Same-directory case-only rename updates the stored spelling instead of no-oping;
                 // hard-link same-inode rename under a different spelling stays a POSIX no-op (I-1).
                 let case_only_rename = dst.as_ref().is_some_and(|(dst_stored, d)| {

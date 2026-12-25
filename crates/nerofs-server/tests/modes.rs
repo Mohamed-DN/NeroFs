@@ -2447,6 +2447,151 @@ fn snapshots_are_listed_taken_and_deleted_by_command() {
     s.term();
 }
 
+/// Somebody saves over a file, looks which versions there are, and gets the old one back beside the new.
+#[test]
+fn an_old_file_and_a_folder_come_back_by_command() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let view = "view_socket = \"@/view/view.sock\"\n";
+    let config = lab.config(
+        "",
+        &[OBJECT, SEALED].concat(),
+        &[DISK, ADMIN, view].concat(),
+    );
+    std::fs::create_dir(lab.path("view")).unwrap();
+    std::fs::set_permissions(lab.path("view"), PermissionsExt::from_mode(0o700)).unwrap();
+    let run = |line: &str, code: i32, needle: &str| {
+        let (got, text) = lab.nerofs(line);
+        assert!(
+            got == Some(code) && text.contains(needle),
+            "{line}: {got:?} {text}"
+        );
+        text
+    };
+    let s = lab.start(&config);
+    let mut c = s.client();
+    let plan = c.create("plan.txt");
+    let old: Vec<u8> = (0..3_000_000_u32)
+        .map(|n| n.wrapping_mul(n).to_le_bytes()[1])
+        .collect();
+    c.write(&plan, 0, &old, true);
+    run(
+        "snapshot create tank monday",
+        0,
+        "snapshot recover tank monday PATH",
+    );
+    c.write(&plan, 0, b"saved over it by mistake", true);
+    run("snapshot create tank tuesday", 0, "");
+    let today = c.read_all(&plan);
+
+    let text = run(
+        "snapshot versions tank plan.txt",
+        0,
+        "the newest version first",
+    );
+    let lines: Vec<_> = text.lines().filter(|l| l.contains("day")).collect();
+    assert!(
+        lines[0].contains("tuesday  as it is today") && lines[1].ends_with("monday"),
+        "{text}"
+    );
+    assert!(
+        text.contains("sudo nerofs snapshot recover tank monday /plan.txt"),
+        "{text}"
+    );
+    run("snapshot versions tank none.txt", 0, "No snapshot");
+    run("snapshot files tank monday", 0, "plan.txt");
+    run("snapshot files tank monday /none", 1, "no such folder");
+    run(
+        "snapshot files tank friday",
+        1,
+        "no snapshot with that name",
+    );
+
+    let text = run(
+        "snapshot recover tank monday plan.txt",
+        0,
+        "1 files in 0 folders",
+    );
+    let line = text.lines().next().unwrap();
+    let name = line.split_once(": /").unwrap().1;
+    assert!(
+        name.starts_with("plan (20") && name.ends_with(").txt"),
+        "{line}"
+    );
+    let copy = c.find(name).unwrap();
+    assert!(c.read_all(&copy) == old);
+    assert!(c.read_all(&plan) == today);
+    c.remove("plan.txt");
+    run("snapshot recover tank monday /plan.txt", 0, ": /plan.txt\n");
+    let back = c.find("plan.txt").unwrap();
+    assert!(c.read_all(&back) == old);
+
+    for (line, needle) in [
+        ("snapshot recover tank monday /", "name a file or folder"),
+        (
+            "snapshot recover tank monday /none",
+            "no such file or folder",
+        ),
+        (
+            "snapshot recover tank monday plan.txt --to /none",
+            "no such folder",
+        ),
+        (
+            "snapshot recover tank friday plan.txt",
+            "no snapshot with that name",
+        ),
+    ] {
+        run(line, 1, needle);
+    }
+    run(
+        "snapshot recover tank monday ../plan.txt",
+        2,
+        "without . and ..",
+    );
+    let recover = "/v1/datasets/tank/snapshots/1/recover";
+    let (status, text) = ask_admin(&lab, "POST", recover, r#"{"path":"/plan.txt"}"#);
+    assert!(status == 404 && text.contains("no_such_snapshot"), "{text}");
+    for bad in [r#"{"path":"/%zz"}"#, r#"{"path":"a/../b"}"#, r#"{}"#] {
+        assert_eq!(ask_admin(&lab, "POST", recover, bad).0, 400, "{bad}");
+    }
+    let versions = "/v1/datasets/tank/versions";
+    // The longest path, in letters that travel as three times their size.
+    let long = vec!["%E6%97%A5".repeat(85); 16].join("/");
+    let (status, text) = ask_admin(&lab, "GET", &format!("{versions}?path={long}"), "");
+    assert_eq!(status, 200, "{text}");
+    for bad in ["", "?path=a&path=b", "?path=a&limit=3", "?path=%2e%2e"] {
+        let (status, text) = ask_admin(&lab, "GET", &format!("{versions}{bad}"), "");
+        assert_eq!(status, 400, "{bad} {text}");
+    }
+
+    // Names of files are not for the page, nor in what it is told of the last work.
+    let page = |method: &str, path: &str| ask_socket(&lab.path("view/view.sock"), method, path, "");
+    let status = page("GET", "/v1/status").1;
+    assert!(
+        status.contains("snapshot_recover") || status.contains("last_job"),
+        "{status}"
+    );
+    assert!(!status.contains("plan.txt"), "{status}");
+    let job: serde_json::Value = {
+        let body = status.find('{').map(|at| &status[at..]).unwrap();
+        serde_json::from_str(body).unwrap()
+    };
+    let id = job["datasets"][0]["last_job"]["id"].as_str().unwrap();
+    let (code, text) = page("GET", &format!("/v1/datasets/tank/jobs/{id}"));
+    assert!(code == 200 && !text.contains("plan"), "{text}");
+    assert_eq!(page("GET", &format!("{versions}?path=plan.txt")).0, 404);
+    let folder = "/v1/datasets/tank/snapshots/1/folder?path=/";
+    assert_eq!(page("GET", folder).0, 404);
+    assert_eq!(page("POST", recover).0, 403);
+    s.term();
+
+    let s = lab.start(&config);
+    let mut c = s.client();
+    let back = c.find("plan.txt").unwrap();
+    assert!(c.read_all(&back) == old);
+    s.term();
+}
+
 /// Unmounts it at the end, also after a failed test.
 struct SmallDisk(PathBuf);
 

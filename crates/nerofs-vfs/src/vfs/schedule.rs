@@ -378,10 +378,13 @@ where
     /// [`Self::list_snapshots`].
     pub fn expired_snapshots(&self, schedule: &SnapshotSchedule) -> Result<Vec<u64>> {
         schedule.validate()?;
+        // It would have to start again from another one.
+        let in_use = self.recovering_from();
         let candidates: Vec<_> = self
             .scheduled_snapshots()?
             .into_iter()
             .filter(|s| s.hold_mode == HoldMode::None && s.keep_until.is_none())
+            .filter(|s| s.snapshot_id != in_use)
             .map(|s| (s.snapshot_id, s.created))
             .collect();
         Ok(schedule.expired(&candidates))

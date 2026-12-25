@@ -47,8 +47,8 @@ pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
 };
 pub use datasets::{
-    AdminDataset, DATASET_ID_FILE, FailedDataset, ObjectVfs, OpenDataset, RealEngine, RealVfs,
-    ScheduleNow, SnapshotsNow, check_datasets, semantic_profile,
+    AdminDataset, DATASET_ID_FILE, FailedDataset, FolderNow, ObjectVfs, OpenDataset, RealEngine,
+    RealVfs, ScheduleNow, SnapshotsNow, check_datasets, semantic_profile,
 };
 pub use hardening::harden_process;
 pub use logging::{AUDIT_TARGET, level_filter, log_filter};
