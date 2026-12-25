@@ -617,13 +617,10 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   what is deleted.
 - 2026-12-24 — `nerofs snapshot list, create, delete` (`nerofs-server`, `nerofs-api`, `nerofs-console`), for datasets in object mode: what
   there is, who took it and what the schedule does next; deleting asks for the name, and the server compares it with the id. It works when
-  the metadata disk is so full that not even files can be deleted, and the disk alerts name it.
+  the metadata disk is so full that not even files can be deleted, and the disk alerts name it. No command opens a snapshot or brings files back from it yet.
 - 2026-12-24 — Fix (`nerofs-vfs`): on a disk that something else had filled to the last bytes, taking or deleting a snapshot, or cleaning up after
   one, could make the dataset read-only until a restart; so could any large checkpoint, such as before a collection of unused data. Now it is refused, or
   waits, and the journal keeps the changes for a while until there is room.
-- 2026-12-24 — One file or folder back from a snapshot (`nerofs-vfs`, `nerofs-server`, `nerofs-api`), in object mode: `nerofs snapshot versions` shows
-  which versions there are, `files` what a folder held, and `recover` brings one back beside what is there today, which is never replaced. The dataset
-  stays in use. The copy has the rights of the original if those are still the same, there and in the folders above; if they were changed, or the original was moved, deleted or replaced, or the copy goes to another folder, only its owner can open the copy (`plan/phase-3/WP-3-RECOVER.md`).
 - 2026-12-24 — Fix (`nerofs-vfs`): a power cut right after the repair of a damaged journal had begun could leave a dataset that refused to open.
 - 2026-12-24 — Spaces for single persons (`nerofs-server`, `nerofs-nfs`, `nerofs-core`, `nerofs-api`; ADR-0023), Experimental: `nerofs space list, create, limit,
   close, open` makes a folder with a user id, a limit and an NFS export of its own while the server runs. `[spaces]` sets the ceilings, and its optional socket can do only that. An
@@ -644,13 +641,10 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   becomes an owner from there, and an owner's password here always works.
 - 2026-12-24 — Fix (`nerofs-metadata`): a server that was stopped hard twice, the second time in the short moment in which it repaired the
   metadata file after the first, could refuse a sound dataset as damaged. Nothing was lost, but no restart helped. Now it opens.
-- 2026-12-25 — One bound for NFS replies that wait to be written (`nerofs-nfs`): when 256 MiB wait in all, or 64 MiB for one client address, further reads
-  wait until some are written. Each connection can always have one, so nobody stops for what others do not read. Before, only each connection had a bound, so clients that ask for a lot and do not read could fill the memory of the server.
 - 2026-12-25 — **Fixed** (SMB bridge): a power cut during or shortly after `nerofs-smb-bridge install` could damage the files that it writes. Now each
   one is written whole or stays as it was, `install` replaces damaged ones, and `start` refuses them. The bridge also waits for a NeroFS that
   needs minutes until it answers, instead of staying down until somebody starts it.
 - 2026-12-25 — Fix (`nerofs-console`): with `[login]` set, a missing or unreadable file with the secret of the shared sign-in stopped the whole
   page, also for an owner with a password here. Now it starts and says what is wrong; who had to come in through the shared sign-in still has to.
-- 2026-12-25 — Web console (`nerofs-console`): deciding about people needs the password and a new code each time; everybody can change their
-  password under their name; passwords that people try first are refused; an owner gives a new access to somebody who lost phone or password; a
-  space is chosen by its name; whoever sees only their own space is told how to open their files (`files` in `console.toml`). Texts are in plain words and the same as in NeroNet and NeroID.
+- 2026-12-25 — **Fixed** (SMB bridge): a file that was taken back from the deleted ones in the moment in which its time was over could lose its tags. And
+  when the firewall rules are lost while the bridge runs and cannot be loaded again, the bridge stops.

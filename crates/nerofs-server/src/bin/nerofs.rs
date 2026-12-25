@@ -17,12 +17,11 @@ use hyper::{Method, Request, header};
 use hyper_util::rt::TokioIo;
 use jiff::tz::TimeZone;
 use nerofs_api::{
-    Alert, ApiError, Bytes, DEFAULT_SOCKET, DatasetState, DatasetStatus, ErrorReply, FileKind,
-    FolderEntry, FolderPage, Job, JobAction, JobState, LimitsPatch, NeroNetAlerts, NeroNetSetting,
-    Quota, QuotaAccounting, QuotaChange, QuotaPage, RecoveredPath, Scrub, ScrubActivity,
-    ScrubCheck, ScrubResult, ScrubStart, Snapshot, SnapshotCreate, SnapshotDelete, SnapshotList,
-    SnapshotOrigin, SnapshotPlan, SnapshotRecover, SpaceChange, SpaceCreate, SpaceLimit, SpaceList,
-    SpaceWhich, Status, Subject, Usage, VersionList, path,
+    Alert, ApiError, Bytes, DEFAULT_SOCKET, DatasetState, DatasetStatus, ErrorReply, Job,
+    JobAction, JobState, LimitsPatch, NeroNetAlerts, NeroNetSetting, Quota, QuotaAccounting,
+    QuotaChange, QuotaPage, Scrub, ScrubActivity, ScrubCheck, ScrubResult, ScrubStart, Snapshot,
+    SnapshotCreate, SnapshotDelete, SnapshotList, SnapshotOrigin, SnapshotPlan, SpaceChange,
+    SpaceCreate, SpaceLimit, SpaceList, SpaceWhich, Status, Subject, Usage,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -63,9 +62,6 @@ Usage: nerofs status [DATASET]
        nerofs snapshot list DATASET
        nerofs snapshot create DATASET NAME
        nerofs snapshot delete DATASET NAME [--confirm NAME]
-       nerofs snapshot versions DATASET PATH
-       nerofs snapshot files DATASET NAME [FOLDER]
-       nerofs snapshot recover DATASET NAME PATH [--to FOLDER]
        nerofs scrub status [DATASET]
        nerofs scrub start DATASET [--s3-full]
        nerofs scrub stop DATASET
@@ -88,13 +84,9 @@ Commands:
   quota set     Limit space, or the number of files, folders and links. What you leave
                 out stays as it is; `none` removes a limit
   snapshot list    Every snapshot, who took it and when, and what the schedule does next
-  snapshot create  Keep the dataset as it is now. It is on the same disks, so it is no backup
+  snapshot create  Keep the dataset as it is now. It is on the same disks, so it is no backup,
+                and no command can open it or bring files back from it yet
   snapshot delete  Delete one for good, also one of the schedule. Asks for its name first
-  snapshot versions  Which versions of a file or folder the snapshots have. PATH begins at the
-                top of the dataset
-  snapshot files   What a folder held then; without FOLDER, the top of the dataset
-  snapshot recover  Bring one file or folder back, beside that of today: nothing is replaced.
-                It goes where it was, or into the folder given with --to
   scrub status  When the stored data was last checked, and whether damage was found
   scrub start   Check everything now, in the background and at the configured pace, or go
                 on with a check that was stopped
@@ -116,7 +108,6 @@ Options:
   --beside-closed  Give the name of a closed space to a new one; both keep their own files
   --s3-full        Also read the whole copy in the S3 store, which may charge for it
   --yes            Do not ask before `quota on`, `quota repair` and `--s3-full`
-  --to FOLDER      An existing folder for what `snapshot recover` brings back
   --confirm NAME   The name of the snapshot once more, to delete it without a question
   --node-socket PATH   Where that node takes alerts (default /run/neronet/storage.sock)
   --output json    Print the server's answer as JSON
@@ -149,12 +140,6 @@ enum Action {
     SnapshotCreate(String, String),
     /// Dataset, name, and the name once more.
     SnapshotDelete(String, String, Option<String>),
-    /// Dataset and path.
-    SnapshotVersions(String, String),
-    /// Dataset, name of the snapshot and folder.
-    SnapshotFiles(String, String, String),
-    /// Dataset, name of the snapshot, path, and the folder to put it in.
-    SnapshotRecover(String, String, String, Option<String>),
     ScrubStatus(Option<String>),
     ScrubStart(String, ScrubStart),
     ScrubStop(String),
@@ -192,7 +177,6 @@ struct Options {
     socket: Option<PathBuf>,
     node_socket: Option<String>,
     confirm: Option<String>,
-    to: Option<String>,
     json: bool,
     yes: bool,
     s3_full: bool,
@@ -205,11 +189,14 @@ fn parse(args: &[String]) -> Parsed {
     // First: these take no options yet, and "unknown option" would hide the reason.
     if let [first, second, ..] = args
         && first == "snapshot"
-        && matches!(second.as_str(), "restore" | "rollback")
+        && matches!(
+            second.as_str(),
+            "restore" | "rollback" | "open" | "mount" | "show" | "copy"
+        )
     {
         return Parsed::NotYet(
-            "No command takes the whole dataset back to a snapshot yet. One file or folder comes back with: nerofs \
-             snapshot recover",
+            "No command can open a snapshot or bring files back from it yet. To get files back, use a backup: \
+             nerofs-backup --help",
         );
     }
     if let Some(first) = args.first()
@@ -291,7 +278,6 @@ fn option<'a>(
             | "--confirm"
             | "--size"
             | "--id"
-            | "--to"
     ) {
         return Err(format!("unknown option: {}", clean(name)));
     }
@@ -354,12 +340,6 @@ fn option<'a>(
         },
         "--confirm" => {
             if options.confirm.replace(value.to_owned()).is_some() {
-                return twice();
-            }
-            Ok(())
-        }
-        "--to" => {
-            if options.to.replace(value.to_owned()).is_some() {
                 return twice();
             }
             Ok(())
@@ -494,49 +474,16 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         ["snapshot", "delete", dataset, old] => {
             Action::SnapshotDelete(name(dataset)?, (*old).to_owned(), options.confirm.clone())
         }
-        ["snapshot", "versions", dataset, path] => {
-            Action::SnapshotVersions(name(dataset)?, (*path).to_owned())
-        }
-        ["snapshot", "files", dataset, old] => {
-            Action::SnapshotFiles(name(dataset)?, (*old).to_owned(), "/".to_owned())
-        }
-        ["snapshot", "files", dataset, old, folder] => {
-            Action::SnapshotFiles(name(dataset)?, (*old).to_owned(), (*folder).to_owned())
-        }
-        ["snapshot", "recover", dataset, old, path] => Action::SnapshotRecover(
-            name(dataset)?,
-            (*old).to_owned(),
-            (*path).to_owned(),
-            options.to.clone(),
-        ),
-        ["snapshot", "versions", _] => {
-            return Err("of which file or folder? Give its path after the dataset".to_owned());
-        }
-        ["snapshot", "recover", _, _] => {
-            return Err("which file or folder? Give its path after the snapshot".to_owned());
-        }
-        ["snapshot", "create" | "delete" | "files" | "recover", _] => {
+        ["snapshot", "create" | "delete", _] => {
             return Err("which snapshot? Give its name after that of the dataset".to_owned());
         }
-        [
-            "snapshot",
-            verb @ ("list" | "create" | "delete" | "versions" | "files" | "recover"),
-        ] => {
+        ["snapshot", verb @ ("list" | "create" | "delete")] => {
             return Err(format!(
                 "snapshot {verb} needs the name of a dataset; `nerofs status` lists them"
             ));
         }
-        ["snapshot"] => {
-            return Err(
-                "snapshot needs list, create, delete, versions, files or recover".to_owned(),
-            );
-        }
-        ["snapshot", verb, ..]
-            if !matches!(
-                *verb,
-                "list" | "create" | "delete" | "versions" | "files" | "recover"
-            ) =>
-        {
+        ["snapshot"] => return Err("snapshot needs list, create or delete".to_owned()),
+        ["snapshot", verb, ..] if !matches!(*verb, "list" | "create" | "delete") => {
             return Err(format!("unknown command: snapshot {}", clean(verb)));
         }
         ["scrub", "status"] => Action::ScrubStatus(None),
@@ -641,9 +588,6 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
     if options.confirm.is_some() && !matches!(action, Action::SnapshotDelete(..)) {
         return Err("--confirm belongs to `snapshot delete`".to_owned());
     }
-    if options.to.is_some() && !matches!(action, Action::SnapshotRecover(..)) {
-        return Err("--to belongs to `snapshot recover`".to_owned());
-    }
     if options.yes && !asks {
         return Err("--yes belongs to `quota on`, `quota repair` and `--s3-full`".to_owned());
     }
@@ -689,7 +633,6 @@ fn space_name(text: &str) -> Result<String, String> {
 }
 
 /// How a command ends when it does not work.
-#[derive(Debug)]
 struct Failure {
     exit: u8,
     error: ApiError,
@@ -1098,7 +1041,6 @@ const fn doing(action: JobAction) -> &'static str {
         JobAction::QuotaOff => "turning quotas off",
         JobAction::SnapshotCreate => "taking a snapshot",
         JobAction::SnapshotDelete => "deleting a snapshot",
-        JobAction::SnapshotRecover => "bringing back a file or folder from a snapshot",
         JobAction::Unknown => "something this command does not know",
     }
 }
@@ -1254,10 +1196,9 @@ fn job_text(dataset: &str, job: &Job) -> String {
         JobAction::QuotaOff => format!("Quotas are already off for dataset {dataset}.\n"),
         JobAction::QuotaRepair => format!("Counted again. The numbers of {dataset} are correct.\n"),
         // These have their own text.
-        JobAction::SnapshotCreate
-        | JobAction::SnapshotDelete
-        | JobAction::SnapshotRecover
-        | JobAction::Unknown => "Done.\n".to_owned(),
+        JobAction::SnapshotCreate | JobAction::SnapshotDelete | JobAction::Unknown => {
+            "Done.\n".to_owned()
+        }
         JobAction::QuotaCheck if result.differences_total == 0 => {
             format!("The numbers of dataset {dataset} are correct.\n")
         }
@@ -1643,11 +1584,6 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
         Action::SnapshotDelete(dataset, name, confirm) => {
             delete_snapshot(&client, dataset, name, confirm.as_deref(), invocation).await
         }
-        Action::SnapshotVersions(dataset, path) => versions(&client, dataset, path).await,
-        Action::SnapshotFiles(dataset, name, folder) => files(&client, dataset, name, folder).await,
-        Action::SnapshotRecover(dataset, name, path, to) => {
-            recover(&client, dataset, name, path, to.as_deref(), invocation).await
-        }
         Action::QuotaJob(dataset, action) => quota_job(&client, dataset, *action, invocation).await,
         Action::ScrubStatus(only) => scrub_status(&client, only.as_deref()).await,
         Action::ScrubStart(dataset, start) => {
@@ -1890,10 +1826,7 @@ async fn quota_job(
     let base = format!("/v1/datasets/{dataset}");
     let on = matches!(action, JobAction::QuotaOn);
     let job: Reply<Job> = match action {
-        JobAction::SnapshotCreate
-        | JobAction::SnapshotDelete
-        | JobAction::SnapshotRecover
-        | JobAction::Unknown => {
+        JobAction::SnapshotCreate | JobAction::SnapshotDelete | JobAction::Unknown => {
             return Err(Failure::new(
                 EXIT_FAILURE,
                 "internal",
@@ -1959,7 +1892,7 @@ async fn create_snapshot(
         "Snapshot {name} of dataset {dataset} is taken. It stays until you delete it:\n  \
          sudo nerofs snapshot delete {dataset} {name}\n\
          Until then the files that you delete or change keep taking up space. It is on the same disks, so it is no \
-         backup. One file or folder comes back with:\n  sudo nerofs snapshot recover {dataset} {name} PATH\n"
+         backup, and no command can open it or bring files back from it yet.\n"
     );
     // The snapshot is there, so a list that does not come is no failure.
     if !invocation.json
@@ -1993,7 +1926,14 @@ async fn delete_snapshot(
     invocation: &Invocation,
 ) -> Result<Output, Failure> {
     let list = snapshots(client, dataset).await?.known;
-    let found = named(&list, dataset, name)?;
+    let Some(found) = list.snapshots.iter().find(|s| s.name == name) else {
+        return Err(Failure::new(
+            EXIT_FAILURE,
+            "no_such_snapshot",
+            format!("dataset {dataset} has no snapshot with that name"),
+            format!("Look for the exact name: sudo nerofs snapshot list {dataset}"),
+        ));
+    };
     let zone = TimeZone::system();
     // The server would refuse it, but only after the question.
     if let Some(until) = found.held_until {
@@ -2039,230 +1979,6 @@ async fn delete_snapshot(
         NOTHING_COMES_BACK
     });
     Ok(Output::new(job.all, text, false))
-}
-
-fn named<'a>(list: &'a SnapshotList, dataset: &str, name: &str) -> Result<&'a Snapshot, Failure> {
-    let mut all = list.snapshots.iter();
-    all.find(|s| s.name == name).ok_or_else(|| {
-        Failure::new(
-            EXIT_FAILURE,
-            "no_such_snapshot",
-            format!("dataset {dataset} has no snapshot with that name"),
-            format!("Look for the exact name: sudo nerofs snapshot list {dataset}"),
-        )
-    })
-}
-
-/// What somebody typed as a path, for a request.
-fn typed_path(text: &str) -> Result<String, Failure> {
-    let encoded: Vec<_> = text
-        .split('/')
-        .map(|n| path::encode_name(n.as_bytes()))
-        .collect();
-    let names = path::decode(&encoded.join("/")).map_err(|e| {
-        Failure::new(
-            EXIT_USAGE,
-            "bad_path",
-            e.to_string(),
-            "Give the path from the top of the dataset, for example /photos/2026.",
-        )
-    })?;
-    Ok(path::encode(&names))
-}
-
-/// A path of an answer, for people.
-fn shown_path(encoded: &str) -> String {
-    let parts = encoded.split('/').map(|part| {
-        path::decode_name(part).map_or_else(
-            |_| part.to_owned(),
-            |name| String::from_utf8_lossy(&name).into_owned(),
-        )
-    });
-    clean(&parts.collect::<Vec<_>>().join("/"))
-}
-
-/// `text` as one word for a shell.
-fn quoted(text: &str) -> String {
-    let plain = |b: u8| b.is_ascii_alphanumeric() || b"/-_.".contains(&b);
-    if text.bytes().all(plain) && !text.is_empty() {
-        text.to_owned()
-    } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
-    }
-}
-
-fn amount(kind: FileKind, size: Bytes) -> String {
-    match kind {
-        FileKind::File => human(size),
-        FileKind::Folder if size.0 == 1 => "1 entry".to_owned(),
-        FileKind::Folder => format!("{} entries", size.0),
-        FileKind::Link => "link".to_owned(),
-        FileKind::Other => "special".to_owned(),
-    }
-}
-
-async fn versions(client: &Client, dataset: &str, typed: &str) -> Result<Output, Failure> {
-    let path = typed_path(typed)?;
-    let list: Reply<VersionList> = client
-        .get(&format!("/v1/datasets/{dataset}/versions?path={path}"))
-        .await?;
-    let text = versions_text(dataset, &path, &list.known, &TimeZone::system());
-    Ok(Output::new(list.all, text, false))
-}
-
-/// `path` is that of the request.
-fn versions_text(dataset: &str, path: &str, list: &VersionList, zone: &TimeZone) -> String {
-    // What cannot be shown as it is cannot be typed either.
-    let plain = path::decode(path).ok().and_then(|names| {
-        let text = String::from_utf8(names.join(&b'/')).ok()?;
-        (clean(&text) == text).then(|| quoted(&format!("/{text}")))
-    });
-    let path = &shown_path(path);
-    let Some(newest) = list.versions.first() else {
-        return format!(
-            "No snapshot of dataset {dataset} has {path}. Paths begin at the top of the dataset, not at that of a share. \
-             To look for it: sudo nerofs snapshot files {dataset} NAME\n"
-        );
-    };
-    let mut out = format!(
-        "{path} in the snapshots of dataset {dataset}, the newest version first. Times are those of this machine.\n\n\
-         {:<18}{:<14}Snapshot\n",
-        "Changed", "Size"
-    );
-    for v in &list.versions {
-        let also = if v.newest.id == v.oldest.id {
-            String::new()
-        } else {
-            format!(", back to {}", v.oldest.name)
-        };
-        let today = if v.current { "  as it is today" } else { "" };
-        // Writing to a String cannot fail.
-        let _ = writeln!(
-            out,
-            "{:<18}{:<14}{}{also}{today}",
-            local(v.changed_at, zone),
-            amount(v.kind, v.size),
-            v.newest.name
-        );
-    }
-    if newest.kind == FileKind::Folder {
-        out.push_str("\nA folder counts as changed when names directly in it or its rights change, not its files.\n");
-    }
-    let useful = list.versions.iter().find(|v| !v.current).unwrap_or(newest);
-    let _ = write!(
-        out,
-        "\nTo bring one back beside what is there today, for example:\n  sudo nerofs snapshot recover {dataset} {} {}\n",
-        quoted(&useful.newest.name),
-        plain.as_deref().unwrap_or("PATH")
-    );
-    out
-}
-
-async fn files(
-    client: &Client,
-    dataset: &str,
-    name: &str,
-    folder: &str,
-) -> Result<Output, Failure> {
-    let folder = typed_path(folder)?;
-    let list = snapshots(client, dataset).await?.known;
-    let id = &named(&list, dataset, name)?.id;
-    let (mut known, mut all, mut after) = (Vec::new(), Vec::new(), String::new());
-    loop {
-        let path =
-            format!("/v1/datasets/{dataset}/snapshots/{id}/folder?path={folder}&limit=1000{after}");
-        let mut page: Reply<FolderPage> = client.get(&path).await?;
-        known.extend(page.known.entries);
-        if let Some(entries) = page.all["entries"].as_array_mut() {
-            all.append(entries);
-        }
-        let Some(next) = page.known.next else { break };
-        after = format!("&after={next}");
-    }
-    let text = files_text(&shown_path(&folder), name, &mut known, &TimeZone::system());
-    Ok(Output::new(
-        json!({"entries": all, "next": null}),
-        text,
-        false,
-    ))
-}
-
-fn files_text(
-    folder: &str,
-    snapshot: &str,
-    entries: &mut [FolderEntry],
-    zone: &TimeZone,
-) -> String {
-    if entries.is_empty() {
-        return format!("{folder} was empty in snapshot {snapshot}.\n");
-    }
-    entries.sort_by_cached_key(|e| (e.kind != FileKind::Folder, shown_path(&e.name)));
-    let mut out = format!(
-        "{folder} in snapshot {snapshot}. Times are those of this machine.\n\n{:<18}{:<14}Name\n",
-        "Changed", "Size"
-    );
-    for e in entries {
-        // Writing to a String cannot fail.
-        let _ = writeln!(
-            out,
-            "{:<18}{:<14}{}{}",
-            local(e.changed_at, zone),
-            amount(e.kind, e.size),
-            shown_path(&e.name),
-            if e.kind == FileKind::Folder { "/" } else { "" }
-        );
-    }
-    out
-}
-
-async fn recover(
-    client: &Client,
-    dataset: &str,
-    name: &str,
-    path: &str,
-    to: Option<&str>,
-    invocation: &Invocation,
-) -> Result<Output, Failure> {
-    let body = SnapshotRecover {
-        path: typed_path(path)?,
-        to: to.map(typed_path).transpose()?,
-    };
-    let list = snapshots(client, dataset).await?.known;
-    let id = &named(&list, dataset, name)?.id;
-    let path = format!("/v1/datasets/{dataset}/snapshots/{id}/recover");
-    let job = client.call(Method::POST, &path, Some(&body)).await?;
-    let job = finished(client, dataset, job, invocation).await?;
-    let done = job.known.result.and_then(|r| r.recovered);
-    let text = done.map_or_else(|| "Done.\n".to_owned(), |done| recovered_text(name, &done));
-    Ok(Output::new(job.all, text, false))
-}
-
-fn recovered_text(snapshot: &str, done: &RecoveredPath) -> String {
-    let mut out = format!(
-        "Back from snapshot {snapshot}: {}\n{} files in {} folders, {}. Nothing that was there has changed.\n",
-        shown_path(&done.path),
-        done.files,
-        done.folders,
-        human(done.bytes)
-    );
-    if done.left_out > 0 {
-        // Writing to a String cannot fail.
-        let _ = writeln!(
-            out,
-            "Left out: {} pipes, sockets or devices, which have no content.",
-            done.left_out
-        );
-    }
-    if done.owner_only > 0 {
-        let _ = writeln!(
-            out,
-            "{} of them can be opened only by their owner, or by root if the owner changed: since the snapshot, who may\n\
-             open the original was changed, or it was moved, deleted or replaced, or the copy is in another folder.\n\
-             Look at the copy, then open it for others with chmod if you want to.",
-            done.owner_only
-        );
-    }
-    out
 }
 
 /// Says what is lost and has the name typed. `again`: the schedule may take another one at once. `Err` if
@@ -2386,8 +2102,8 @@ mod tests {
     use super::{
         Action, Bytes, DatasetState, JobAction, LimitsPatch, NeroNetSetting, Parsed, Scrub,
         ScrubActivity, ScrubStart, SnapshotList, SpaceCreate, SpaceWhich, Status, Subject,
-        TimeZone, VersionList, clean, human, json, local, needs_somebody, parse, quoted,
-        scrub_text, shown_path, size, snapshots_text, status_text, typed_path, versions_text,
+        TimeZone, clean, human, json, local, needs_somebody, parse, scrub_text, size,
+        snapshots_text, status_text,
     };
 
     fn args(line: &str) -> Parsed {
@@ -2486,7 +2202,7 @@ mod tests {
             ("status --yes=1", "takes no value"),
             ("status --frob", "unknown option: --frob"),
             ("status --output xml", "text"),
-            ("snapshot", "list, create, delete"),
+            ("snapshot", "list, create or delete"),
             ("snapshot frob main", "unknown command: snapshot frob"),
             ("snapshot list", "name of a dataset"),
             ("snapshot list main x", "too many words"),
@@ -2628,7 +2344,7 @@ mod tests {
     fn what_cannot_work_yet_says_why() {
         for line in [
             "snapshot restore main x --yes",
-            "snapshot rollback main x",
+            "snapshot open main x",
             "erase main",
             "gc main",
         ] {
@@ -2688,63 +2404,6 @@ mod tests {
         assert!(needs_somebody(&status, 10_301));
         status.uptime_seconds = 5;
         assert!(!status_text(&status, 10_301).contains("stopped looking"));
-    }
-
-    #[test]
-    fn old_versions_by_command() {
-        assert_eq!(
-            action("snapshot recover main monday a/b --to=/c"),
-            Action::SnapshotRecover(
-                "main".into(),
-                "monday".into(),
-                "a/b".into(),
-                Some("/c".into())
-            )
-        );
-        assert_eq!(
-            action("snapshot files main monday"),
-            Action::SnapshotFiles("main".into(), "monday".into(), "/".into())
-        );
-        for line in [
-            "snapshot recover main monday",
-            "snapshot recover main",
-            "snapshot versions main",
-            "snapshot files main",
-            "snapshot versions main a b",
-            "snapshot versions main a --to b",
-            "snapshot recover main monday a --to b --to c",
-            "snapshot recover main monday a --yes",
-        ] {
-            assert!(matches!(args(line), Parsed::Invalid(_)), "{line}");
-        }
-        assert_eq!(typed_path("così/100%/").unwrap(), "/cos%C3%AC/100%25");
-        assert_eq!(
-            shown_path("/cos%C3%AC/100%25%1B[1m"),
-            "/così/100%\\u{1b}[1m"
-        );
-        assert!(typed_path("a/../b").is_err());
-        assert_eq!(quoted("/a b/it's"), "'/a b/it'\\''s'");
-
-        let shot =
-            |name: &str| json!({"id": name, "name": name, "taken_at": 0, "taken_by": "manual"});
-        let list: VersionList = serde_json::from_value(json!({"versions": [
-            {"kind": "file", "size": "2500", "changed_at": 1_766_577_840, "newest": shot("d"), "oldest": shot("c"), "current": true},
-            {"kind": "file", "size": "7", "changed_at": 1_766_571_840, "newest": shot("b"), "oldest": shot("b"), "current": false},
-        ]}))
-        .unwrap();
-        let zone = TimeZone::fixed(jiff::tz::offset(1));
-        let text = versions_text("main", "/my%20plan", &list, &zone);
-        for line in [
-            "2025-12-24 13:04  2.4 KiB       d, back to c  as it is today",
-            "2025-12-24 11:24  7 B           b",
-            "  sudo nerofs snapshot recover main b '/my plan'",
-        ] {
-            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
-        }
-        for odd in ["/%1B[31m", "/%FF"] {
-            let text = versions_text("main", odd, &list, &zone);
-            assert!(text.ends_with("recover main b PATH\n"), "{text}");
-        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::cloth::{self, Spot};
 use crate::model::{
     Alert, Dataset, Event, PersonUse, Reason, Role, Room, Severity, Share, Time, View, Way,
 };
-use crate::text::{Lang, Words};
+use crate::text::Words;
 
 const DAY: i64 = 86_400;
 /// For a state that only a newer server knows.
@@ -93,7 +93,7 @@ pub(crate) fn shell(
 ) -> Html {
     let pages = [
         (Page::Today, "/", w.t("Oggi", "Today")),
-        (Page::Space, "/space", w.t("Dischi", "Disks")),
+        (Page::Space, "/space", w.t("Spazio", "Space")),
         (Page::Shares, "/shares", w.t("Cartelle", "Shares")),
         (Page::Copies, "/copies", w.t("Copie", "Backups")),
         (Page::People, "/people", w.t("Persone", "People")),
@@ -123,12 +123,12 @@ fn top(
         a.skip href="#main" { (w.t("Vai al contenuto", "Skip to content")) }
         header {
             a.word href="/" { (MARK) "NeroFS" }
-            @if !pages.is_empty() { nav aria-label=(w.t("Pagine", "Pages")) {
+            nav aria-label=(w.t("Pagine", "Pages")) {
                 // Who comes in is for owners; the door behind it checks that again.
                 @for (page, href, name) in pages.iter().filter(|p| p.0 != Page::People || me.role == Role::Owner) {
                     a href=(href) aria-current=[(Some(*page) == active).then_some("page")] { (name) }
                 }
-            } }
+            }
             a.me href="/me" title=(server) aria-current=[(active == Some(Page::Me)).then_some("page")] { (me.name) }
         }
     }
@@ -151,47 +151,6 @@ fn sign(kind: &str) -> Html {
     html! { svg class={ "sign " (kind) } viewBox="0 0 24 24" aria-hidden="true" { (Html::from_already_escaped_const(inside)) } }
 }
 
-/// What to type on the server, and what for. It stands apart, so that the sentences before it are for everybody.
-fn typed<'w>(w: &'w Words, a: &Alert) -> Vec<(&'w str, &'static str)> {
-    let why = |command| (w.t("Il motivo:", "The reason:"), command);
-    match a.code.as_str() {
-        "disk-low" | "disk-full" => vec![(
-            w.t(
-                "Quale disco è, e quanto è pieno:",
-                "Which disk it is, and how full:",
-            ),
-            "df -h",
-        )],
-        "backup-late" | "backup-incomplete" => vec![why("journalctl -u nerofs-backup")],
-        "snapshots-stopped" | UNKNOWN => vec![(
-            w.t("Il motivo e cosa fare:", "The reason and what to do:"),
-            "sudo nerofs status",
-        )],
-        "dataset-read-only" => vec![
-            why("journalctl -u nerofs"),
-            (
-                w.t("Dopo aver tolto la causa:", "Once the cause is gone:"),
-                "sudo systemctl restart nerofs",
-            ),
-        ],
-        "disk-hangs" => vec![(
-            w.t("Gli errori del disco:", "The errors of the disk:"),
-            "sudo dmesg",
-        )],
-        "disk-errors" => vec![
-            (
-                w.t("Gli errori del disco:", "The errors of the disk:"),
-                "sudo dmesg",
-            ),
-            (
-                w.t("La salute del disco:", "The health of the disk:"),
-                "sudo smartctl -a /dev/DISK",
-            ),
-        ],
-        _ => Vec::new(),
-    }
-}
-
 /// What an alert means and what to do: title, meaning, next step.
 fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
     let texts = |t: (&str, &str), m: (&str, &str), n: (&str, &str)| {
@@ -207,11 +166,11 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
             let left: String = low
                 .iter()
                 .map(|(_, name, r)| {
-                    let size = w.size(r.free);
-                    match w.lang {
-                        Lang::It => format!("Per {name} restano {size}. "),
-                        Lang::En => format!("Left for {name}: {size}. "),
-                    }
+                    format!(
+                        "{} {name}: {}. ",
+                        w.t("Restano per", "Left for"),
+                        w.size(r.free)
+                    )
                 })
                 .collect();
             let files = low.iter().any(|(files, ..)| *files);
@@ -221,7 +180,7 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                     format!(
                         "{} {}. ",
                         w.t(
-                            "Al ritmo dell'ultimo mese il disco è pieno verso il",
+                            "Al ritmo dell'ultimo mese finiscono verso il",
                             "At last month's pace it runs out around"
                         ),
                         w.day(at, a.since)
@@ -233,13 +192,13 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
             );
             let next = if files {
                 w.t(
-                    "Cancella dalle cartelle quello che non serve, oppure metti un disco più grande. La pagina Dischi dice chi ne usa di più.",
-                    "Remove files nobody needs, or put in a larger disk. The page Disks says who uses most.",
+                    "Togli file che non servono, oppure aggiungi spazio. In Spazio vedi chi ne usa di più.",
+                    "Remove files nobody needs, or add room. Space shows who uses most.",
                 )
             } else {
                 w.t(
-                    "Ingrandisci quel disco, o togli altro che ci sta sopra. Mai a mano dentro le cartelle di NeroFS.",
-                    "Enlarge that disk, or remove other things on it. Never by hand inside the directories of NeroFS.",
+                    "Con df vedi quale disco è. Ingrandiscilo, o togli altro che ci sta sopra. Mai a mano dentro le cartelle di NeroFS.",
+                    "df shows which disk it is. Enlarge it, or remove other things on it. Never by hand inside the directories of NeroFS.",
                 )
             };
             (
@@ -265,11 +224,11 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
         }
         "backup-late" => {
             let (title, _, next) = texts(
-                ("La copia di sicurezza è in ritardo", "The backup is late"),
+                ("La copia è in ritardo", "The backup is late"),
                 ("", ""),
                 (
-                    "Controlla che il disco delle copie sia collegato e acceso. Non cancellare le copie che hai, anche se serve spazio.",
-                    "Check that the backup disk is connected and switched on. Do not delete the backups you have, also when you need room.",
+                    "Tieni l'ultima copia buona, anche se serve spazio, e controlla che il disco delle copie sia collegato. Il motivo è nel registro: journalctl -u nerofs-backup",
+                    "Keep the newest good backup, also when you need room, and check that the backup disk is connected. The log has the reason: journalctl -u nerofs-backup",
                 ),
             );
             let last = d.backup.proven.map_or_else(
@@ -299,26 +258,23 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
         }
         "backup-incomplete" => texts(
             (
-                "L'ultima copia non comprende questi dati",
-                "The last backup does not hold this data",
+                "L'ultima copia lo ha lasciato fuori",
+                "The last backup left it out",
             ),
             (
-                "Gli altri dati sono stati copiati.",
-                "The other data was saved.",
+                "Gli altri dati sono stati copiati, questi no.",
+                "The other data was saved, this was not.",
             ),
             (
-                "Non cancellare le copie più vecchie: possono essere le uniche con questi dati.",
-                "Do not delete the older backups: they may be the only ones that hold it.",
+                "Tieni le copie più vecchie, che li hanno. Il motivo è nel registro: journalctl -u nerofs-backup",
+                "Keep the older backups, which hold it. The log has the reason: journalctl -u nerofs-backup",
             ),
         ),
         "backup-unknown" => texts(
+            ("Nessuno controlla le copie", "Nobody checks the backups"),
             (
-                "Non risulta nessuna copia di sicurezza",
-                "No backup is known",
-            ),
-            (
-                "Se non ne hai fatta una tu altrove, un disco rotto porta via tutto.",
-                "Unless you made one elsewhere, a broken disk takes everything with it.",
+                "Il server non sa di nessuna copia controllata.",
+                "The server knows of no proven backup.",
             ),
             (
                 "Accendi la copia di ogni notte: è nella guida, capitolo 6.",
@@ -326,17 +282,14 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
             ),
         ),
         "snapshots-stopped" => texts(
+            ("Gli snapshot si sono fermati", "Snapshots have stopped"),
             (
-                "Le versioni di prima dei file si sono fermate",
-                "Earlier versions of files have stopped",
+                "Le versioni di prima dei tuoi file non vengono più salvate, o quelle vecchie non vengono tolte.",
+                "Earlier versions of your files are no longer kept, or old ones are not removed.",
             ),
             (
-                "NeroFS non ne salva più di nuove, o non toglie più le vecchie.",
-                "NeroFS no longer keeps new ones, or no longer removes the old ones.",
-            ),
-            (
-                "Fino ad allora un file cambiato o cancellato per sbaglio può non avere una versione di prima.",
-                "Until then a file that is changed or deleted by mistake may have no earlier version.",
+                "Il motivo e cosa fare: sudo nerofs status",
+                "The reason and what to do: sudo nerofs status",
             ),
         ),
         "dataset-closed" => texts(
@@ -356,10 +309,13 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "This page does not know the state of this data",
             ),
             (
-                "Il server è più nuovo della pagina.",
-                "The server is newer than the page.",
+                "Il server ne dice uno nuovo per lei.",
+                "The server names one that is new to it.",
             ),
-            ("Aggiorna anche la console.", "Update the console too."),
+            (
+                "Guardalo con: sudo nerofs status",
+                "Look at it with: sudo nerofs status",
+            ),
         ),
         "dataset-newer-format" => texts(
             (
@@ -367,8 +323,8 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "A newer NeroFS wrote this data",
             ),
             (
-                "Questa versione sa solo leggerlo: non si salva niente di nuovo.",
-                "This version can only read it: nothing new is saved.",
+                "Questa versione lo può solo leggere.",
+                "This version can only read it.",
             ),
             (
                 "Installa di nuovo la versione più nuova e riavvia il server.",
@@ -396,8 +352,8 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "A disk or a check failed, and NeroFS stopped before doing harm.",
             ),
             (
-                "I file si possono ancora aprire e copiare altrove. Riavvia NeroFS solo dopo aver trovato e tolto la causa.",
-                "Files can still be opened and copied elsewhere. Restart NeroFS only once the cause is found and gone.",
+                "Leggi il registro (journalctl -u nerofs), ripara la causa, poi: sudo systemctl restart nerofs",
+                "Read the log (journalctl -u nerofs), repair the cause, then: sudo systemctl restart nerofs",
             ),
         ),
         "disk-hangs" => texts(
@@ -407,8 +363,8 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "Writes have been stuck for at least two minutes.",
             ),
             (
-                "Controlla il disco e i suoi cavi, e che ci sia una copia recente.",
-                "Look at the disk and its cables, and check that there is a recent backup.",
+                "Controlla il disco e i suoi cavi (dmesg mostra gli errori), e di avere una copia.",
+                "Look at the disk and its cables (dmesg shows errors), and check that you have a backup.",
             ),
         ),
         "disk-errors" => texts(
@@ -418,8 +374,8 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "Some files may not open.",
             ),
             (
-                "Controlla che ci sia una copia recente, poi guarda il disco e i suoi cavi.",
-                "Check that there is a recent backup, then look at the disk and its cables.",
+                "Controlla di avere una copia, poi guarda il disco e i suoi cavi (dmesg, smartctl).",
+                "Check that you have a backup, then look at the disk and its cables (dmesg, smartctl).",
             ),
         ),
         _ => (a.message.clone(), String::new(), a.next_step.clone()),
@@ -536,7 +492,7 @@ fn worst(v: &View) -> Vec<(&Dataset, &Alert)> {
 fn looked(w: &Words, v: &View) -> Html {
     match v.alerts_checked_at {
         Some(at) if v.now - at < 120 => html! {
-            (w.t("Ultimo controllo del server alle", "The server last checked at")) " " time datetime=(Words::iso(at)) { (w.clock(at)) }
+            (w.t("Controllato alle", "Checked at")) " " time datetime=(Words::iso(at)) { (w.clock(at)) }
         },
         _ => html! {
             strong { (w.t("Il server non sta controllando: qui può mancare un avviso.", "The server is not checking: an alert may be missing here.")) }
@@ -610,10 +566,7 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
     let looks = v.alerts_checked_at.is_some_and(|at| v.now - at < 120);
     let one = match list.first() {
         Some((d, _)) if v.datasets.len() > 1 && list.iter().all(|x| x.0.name == d.name) => {
-            match w.lang {
-                Lang::It => format!(" in «{}»", d.name),
-                Lang::En => format!(" in “{}”", d.name),
-            }
+            format!(" {} {}", w.t("in", "in"), d.name)
         }
         _ => String::new(),
     };
@@ -621,14 +574,14 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
         // Nothing heard is not the same as nothing wrong.
         0 if !looks => w
             .t(
-                "Non so se c'è qualcosa da sistemare",
+                "Non so se c'è qualcosa da fare",
                 "I cannot tell if there is anything to do",
             )
             .to_owned(),
-        0 => w.t("Niente da sistemare", "Nothing to do").to_owned(),
-        1 => format!("{}{one}", w.t("Una cosa da sistemare", "One thing to do")),
-        2 => format!("{}{one}", w.t("Due cose da sistemare", "Two things to do")),
-        n => format!("{n} {}{one}", w.t("cose da sistemare", "things to do")),
+        0 => w.t("Niente da fare", "Nothing to do").to_owned(),
+        1 => format!("{}{one}", w.t("Una cosa da fare", "One thing to do")),
+        2 => format!("{}{one}", w.t("Due cose da fare", "Two things to do")),
+        n => format!("{n} {}{one}", w.t("cose da fare", "things to do")),
     };
     let head = html! {
         h1 { (title) }
@@ -643,7 +596,6 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
                             @if one.is_empty() && v.datasets.len() > 1 { p.where { (d.name) } }
                             @if a.code != REFUSED && let Some(first) = &first { p { strong { (first) } } }
                             p { (meaning) @if !meaning.is_empty() { " " } (next) }
-                            (terminal(w, &typed(w, a)))
                             @if a.code.starts_with("dataset-") { @for p in &d.problems { p.where { (w.t("Il server dice:", "The server says:")) " " span lang="en" { (p.message) ". " (p.next_step) } } } }
                         }
                     }
@@ -662,7 +614,7 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
             }
         }
         @if !v.datasets.is_empty() {
-            p.key { (w.t("Ogni colore è lo spazio di una persona negli ultimi 30 giorni, e il disegno è alto quanto il disco. Ogni notte la copia tesse i fili insieme: dove sono sciolti, quella notte non risulta una copia.", "Each colour is the space of one person over the last 30 days, and the drawing is as high as the disk. Every night the backup weaves the threads together: where they hang loose, no backup is known of that night.")) }
+            p.key { (w.t("Ogni notte la copia tesse i fili insieme. Dove non se ne vede una, i fili restano sciolti.", "Every night the backup weaves the threads together. Where none was seen they hang loose.")) }
         }
     };
     shell(
@@ -674,15 +626,6 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
         w.t("Oggi", "Today"),
         body,
     )
-}
-
-/// Commands, folded away: whoever does not use a terminal loses nothing.
-fn terminal(w: &Words, commands: &[(&str, &str)]) -> Html {
-    html! { @if !commands.is_empty() {
-        details { summary { (w.t("Con il terminale del server", "With the terminal of the server")) }
-            @for (what, command) in commands { p { (what) " " code { (command) } } }
-        }
-    } }
 }
 
 /// Where the number of an alert stands on the cloth, if it is about something that is drawn there.
@@ -753,7 +696,7 @@ pub fn space(w: &Words, me: &Me, v: &View) -> Html {
             }
         } @else {
             h1 { (w.t("Chi usa lo spazio", "Who uses the space")) }
-            p { (w.t("I tuoi dati sono divisi in archivi. Se due archivi stanno sullo stesso disco si dividono lo spazio libero: non sommarlo.", "Your data is divided into datasets. Two of them on one disk share its free space: do not add it up.")) }
+            p { (w.t("Lo spazio libero è quello del disco. Due archivi sullo stesso disco se lo dividono.", "Free space is that of the disk. Two datasets on one disk share it.")) }
         }
     };
     let colours = cloth::colours(v);
@@ -764,7 +707,7 @@ pub fn space(w: &Words, me: &Me, v: &View) -> Html {
         &v.server,
         Page::Space,
         head,
-        w.t("Dischi", "Disks"),
+        w.t("Spazio", "Space"),
         body,
     )
 }
@@ -791,8 +734,8 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset, colours: &[u32]) -> Html {
                 table {
                     thead { tr {
                         th { (w.t("Persona", "Person")) }
-                        th.n { (w.t("Spazio usato", "Space used")) }
-                        th.meter { (w.t("Quanto del suo limite", "How much of their limit")) }
+                        th.n { (w.t("Usa", "Uses")) }
+                        th.meter { (w.t("Del suo limite", "Of their limit")) }
                         th.n { (w.t("File e cartelle", "Files and folders")) }
                     } }
                     tbody {
@@ -821,7 +764,7 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset, colours: &[u32]) -> Html {
                 )) }
             }
             p.rooms {
-                (w.t("Anche due parti interne di NeroFS non devono riempirsi:", "Two inner parts of NeroFS must not fill up either:")) " "
+                (w.t("NeroFS usa altri due posti:", "NeroFS uses two more places:")) " "
                 (journal(w)) " (" (room(w, d.journal)) ") "
                 (w.t("e il catalogo dei nomi", "and the catalogue of names")) " (" (room(w, d.metadata)) ")."
             }
@@ -871,7 +814,7 @@ fn growth(w: &Words, now: Time, d: &Dataset, r: Room) -> Html {
         Some(at) => format!(
             "{} {}",
             w.t(
-                "Di questo passo il disco è pieno verso il",
+                "A questo ritmo è pieno verso il",
                 "At this pace it is full around"
             ),
             w.day(at, now)
@@ -884,7 +827,7 @@ fn growth(w: &Words, now: Time, d: &Dataset, r: Room) -> Html {
             .to_owned(),
         None => w
             .t(
-                "Di questo passo lo spazio basta per più di due anni",
+                "A questo ritmo basta per più di due anni",
                 "At this pace it lasts for over two years",
             )
             .to_owned(),
@@ -893,7 +836,7 @@ fn growth(w: &Words, now: Time, d: &Dataset, r: Room) -> Html {
         figure.growth {
             figcaption {
                 strong { (sentence) }
-                @if known.is_some() { span { (w.t("cresce di circa", "grows by about")) " " (w.size(monthly)) " " (w.t("al mese", "a month")) } }
+                @if known.is_some() { span { (w.t("circa", "about")) " +" (w.size(monthly)) " " (w.t("al mese", "a month")) } }
             }
             svg.chart role="img" aria-label=(sentence) {
                 svg viewBox="0 0 1000 100" preserveAspectRatio="none" width="100%" height="140" {
@@ -922,14 +865,14 @@ fn growth(w: &Words, now: Time, d: &Dataset, r: Room) -> Html {
 pub fn shares(w: &Words, me: &Me, v: &View) -> Html {
     let head = html! {
         h1 { @if v.shares.len() == 1 { (w.t("Una cartella condivisa", "One shared folder")) } @else { (v.shares.len()) " " (w.t("cartelle condivise", "shared folders")) } }
-        p { (w.t("Qui vedi da dove si aprono le cartelle con Linux e Mac (NFS), e chi può farlo. iPhone e Windows passano dal ponte SMB, se l'hai acceso: chi entra da lì lo decide il ponte, e qui non si vede.", "Here you see from where the folders open with Linux and Mac (NFS), and who may do it. iPhone and Windows go through the SMB bridge, if you turned it on: it decides who comes in that way, and this page does not show it.")) }
+        p { (w.t("Con NFS entra solo chi è in questo elenco. Se hai acceso il ponte SMB, per iPhone e Windows, chi passa da lì lo decide il ponte: qui non si vede.", "Over NFS only those listed here come in. If you turned on the SMB bridge, for iPhone and Windows, it decides who comes in that way: this page does not show it.")) }
     };
     let body = html! {
     @for s in &v.shares { (share(w, v, s)) }
     section { ul.arrivals { li.stop {
                        div.from { strong { (w.t("Tutto il resto, con NFS", "Everything else, over NFS")) } span { (w.t("Internet compreso", "the internet too")) } }
                        (rail(false))
-                       div.to { strong { (w.t("Non entra", "Kept out")) } span { (w.t("la connessione viene chiusa subito", "the connection is closed at once")) } }
+                       div.to { strong { (w.t("Non entra", "Kept out")) } span { (w.t("chiuso prima di leggere un solo byte", "closed before a single byte is read")) } }
                    }
                 } }
     };
@@ -949,7 +892,7 @@ fn share(w: &Words, v: &View, s: &Share) -> Html {
         section {
             div.top {
                 h2 { (s.name) }
-                p { (w.t("nell'archivio", "in the dataset")) " " (s.dataset) ", " (s.path) }
+                p { (s.dataset) (s.path) }
             }
             ul.arrivals {
                 @for z in &s.from {
@@ -967,17 +910,17 @@ fn share(w: &Words, v: &View, s: &Share) -> Html {
                                 strong { @if people.is_empty() { (w.t("Nessuno", "Nobody")) } @else { (people.join(", ")) } }
                                 span { (w.t("riconosciuti da NeroNet, dispositivo per dispositivo", "recognised by NeroNet, device by device")) }
                             } @else {
-                                strong { (w.t("Chiunque sia su questa rete", "Anybody on this network")) }
-                                span { (w.t("ogni dispositivo dichiara da solo chi è: non c'è una password", "each device says by itself who it is: there is no password")) }
+                                strong { (w.t("Chi è su questa rete", "Whoever is on this network")) }
+                                span { (w.t("il dispositivo dice chi è, e NeroFS si fida", "the device says who it is, and NeroFS trusts it")) }
                             }
                         }
                     }
                 }
                 }
             @if let Some(port) = s.from.iter().find_map(|z| z.port) {
-                details.connect {
-                    summary { (w.t("Collegare un computer Linux", "Connect a Linux computer")) }
-                    p { code { "sudo mount -t nfs -o vers=3,proto=tcp,nolock,port=" (port) ",mountport=" (port) " " (v.server) ":/" (s.name) " /mnt" } }
+                p.connect {
+                    span { (w.t("Da Linux", "From Linux")) }
+                    code { "sudo mount -t nfs -o vers=3,proto=tcp,nolock,port=" (port) ",mountport=" (port) " " (v.server) ":/" (s.name) " /mnt" }
                 }
             }
             @if s.all_squash {
@@ -1023,23 +966,22 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
         h1 {
             @match (behind, v.datasets.len()) {
                 (_, 0) => { (w.t("Niente da copiare", "Nothing to back up")) }
-                (0, n) if unknown == n => { (w.t("Nessuna copia di sicurezza controllata", "No proven backup")) }
-                (0, _) if unknown > 0 => { (w.t("Manca una copia di sicurezza controllata", "A proven backup is missing")) }
-                (0, _) => { (w.t("Le copie di sicurezza sono in orario", "The backups are on time")) }
-                (1, 1) => { (w.t("La copia di sicurezza è in ritardo", "The backup is late")) }
-                (1, _) => { (w.t("Una copia di sicurezza è in ritardo", "One backup is late")) }
-                (n, _) => { (n) " " (w.t("copie di sicurezza sono in ritardo", "backups are late")) }
+                (0, n) if unknown == n => { (w.t("Nessuna copia controllata", "No proven backup")) }
+                (0, _) if unknown > 0 => { (w.t("Manca una copia controllata", "A proven backup is missing")) }
+                (0, _) => { (w.t("Le copie sono in orario", "The backups are on time")) }
+                (1, 1) => { (w.t("La copia è in ritardo", "The backup is late")) }
+                (1, _) => { (w.t("Una copia è in ritardo", "One backup is late")) }
+                (n, _) => { (n) " " (w.t("copie sono in ritardo", "backups are late")) }
             }
         }
-        p { (w.t("Conta solo una copia che il server ha riaperto e controllato.", "Only a backup that the server opened again and checked counts.")) }
-        @if behind > 0 { p { (w.t("Controlla che il disco delle copie sia collegato e acceso, e non cancellare le copie che hai.", "Check that the backup disk is connected and switched on, and do not delete the backups you have.")) } }
+        p { (w.t("Conta solo una copia che è stata riaperta e controllata.", "Only a backup that was opened again and checked counts.")) }
     };
     let body = html! {
         @for d in &v.datasets {
             section {
                 div.top {
                     h2 { (d.name) }
-                    p { @if let Some(at) = d.backup.proven { (w.t("ultima copia controllata:", "last checked backup:")) " " (w.moment(at, v.now)) } @else { (w.t("nessuna copia controllata", "no checked backup")) } }
+                    p { @if let Some(at) = d.backup.proven { (w.moment(at, v.now)) } @else { (w.t("mai", "never")) } }
                 }
                 @if !d.backup.nights.is_empty() {
                     @let missed = d.backup.nights.iter().filter(|n| !n.1).count();
@@ -1052,21 +994,21 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
                     }
                     div.axis aria-hidden="true" {
                         span { (w.day(d.backup.nights.first().map_or(v.now, |n| n.0), v.now)) }
-                        span { (w.day(d.backup.nights.last().map_or(v.now, |n| n.0), v.now)) }
+                        span { (w.t("stanotte", "last night")) }
                     }
                     p { (match missed {
                         0 => w.t("Nessuna notte saltata.", "No night missed.").to_owned(),
                         1 => w.t("Una notte saltata.", "One night missed.").to_owned(),
                         n => format!("{n} {}", w.t("notti saltate.", "nights missed.")),
-                    }) " " (w.t("Ogni quadrato è una notte con una copia controllata, ogni punto arancione una notte senza. Le notti di cui il server non sa niente qui mancano.", "Each square is a night with a checked backup, each orange dot a night without. Nights of which the server knows nothing are missing here.")) }
+                    }) " " (w.t("Le notti di cui non si sa niente non ci sono.", "Nights of which nothing is known are left out.")) }
                 }
             }
         }
         section {
-            h2 { (w.t("Tornare a una copia di sicurezza", "Going back to a backup")) }
+            h2 { (w.t("Tornare a una copia", "Going back to a backup")) }
             p.lead { (w.t(
-                "Una copia riporta indietro tutto l'archivio, non un file solo, e quello che è arrivato dopo la copia non c'è. Si fa dal terminale del server.",
-                "A backup brings a whole dataset back, not a single file, and what came after the backup is not in it. It is done in the terminal of the server.",
+                "Si torna indietro con tutto l'archivio, non con un file solo: quello che è arrivato dopo la copia si perde. Si fa dal server.",
+                "A whole dataset goes back, not a single file: what came after the backup is lost. It is done on the server.",
             )) }
             ol.steps {
                 li { (w.t("Guarda quali copie ci sono:", "See which backups there are:")) " " code { "sudo nerofs-backup status --in " (w.t("DISCO", "DISK")) } }
@@ -1100,7 +1042,7 @@ fn way_in(w: &Words, way: Way) -> &str {
         Way::Passkey => "passkey",
         Way::NeroNet => "NeroNet",
         Way::PasswordAndCode => w.t("password e codice", "password and code"),
-        Way::Shared => &w.login,
+        Way::Shared => w.t("accesso condiviso", "the shared sign-in"),
     }
 }
 
@@ -1140,8 +1082,8 @@ pub fn people(
         ),
         (
             w.t(
-                "Invita, cambia ruoli, fa uscire le persone",
-                "Invites, changes roles, signs people out",
+                "Invita, cambia ruoli, chiude le sessioni",
+                "Invites, changes roles, ends sessions",
             ),
             [true, false, false],
         ),
@@ -1165,7 +1107,7 @@ pub fn people(
                         } }
                         div.act {
                             @if a.sessions > 0 { a href={ "/person?name=" (encoded(&a.name)) } {
-                                (a.sessions) " " (if a.sessions == 1 { w.t("browser aperto", "open browser") } else { w.t("browser aperti", "open browsers") })
+                                (a.sessions) " " (if a.sessions == 1 { w.t("sessione aperta", "open session") } else { w.t("sessioni aperte", "open sessions") })
                             } } @else { a href={ "/person?name=" (encoded(&a.name)) } { (w.t("Gestisci", "Manage")) } }
                         }
                     }
@@ -1173,8 +1115,8 @@ pub fn people(
                 @for i in open {
                     li.waiting {
                         div { strong { (i.name) } span { (role(w, i.role)) } }
-                        div.ways { span { (if i.again { w.t("nuovo accesso, non ancora usato", "new access, not used yet") } else { w.t("invito non ancora usato", "invitation not used yet") }) } span { (w.t("vale fino a", "valid until")) " " (w.moment(i.until, now)) } }
-                        div.act { form method="post" action="/people/cancel" { input type="hidden" name="name" value=(i.name); button type="submit" { (if i.again { w.t("Annullalo", "Cancel it") } else { w.t("Annulla l'invito", "Cancel it") }) } } }
+                        div.ways { span { (w.t("invito non ancora usato", "invitation not used yet")) } span { (w.t("vale fino a", "valid until")) " " (w.moment(i.until, now)) } }
+                        div.act { form method="post" action="/people/cancel" { input type="hidden" name="name" value=(i.name); button type="submit" { (w.t("Annulla l'invito", "Cancel it")) } } }
                     }
                 }
             }
@@ -1220,13 +1162,8 @@ pub fn people(
     )
 }
 
-/// The texts say `NeroID`, which is how the shared sign-in is called unless the configuration names another one.
-pub(crate) fn called(w: &Words, text: &str) -> String {
-    text.replace("NeroID", &w.login)
-}
-
 fn event(w: &Words, e: &Event) -> String {
-    let text = match e {
+    match e {
         Event::SignedIn(way) => format!(
             "{} {}",
             w.t("è entrato con", "signed in with"),
@@ -1257,30 +1194,27 @@ fn event(w: &Words, e: &Event) -> String {
                 "confirmed with password and code",
             )
             .to_owned(),
-        Event::NewPassword => w
-            .t("ha cambiato la password", "changed their password")
-            .to_owned(),
         Event::Arrived(r) => format!(
             "{}: {}",
             w.t(
-                "è entrato per la prima volta con NeroID",
-                "came in through NeroID for the first time"
+                "è entrato per la prima volta con l'accesso condiviso",
+                "came in through the shared sign-in for the first time"
             ),
             role(w, *r)
         ),
         Event::RoleGiven(r) => format!(
             "{}: {}",
             w.t(
-                "ha un altro ruolo da NeroID",
-                "has another role from NeroID"
+                "ha un altro ruolo dall'accesso condiviso",
+                "has another role from the shared sign-in"
             ),
             role(w, *r)
         ),
         Event::NotWelcome(why) => format!(
             "{}: {}",
             w.t(
-                "non è entrato con NeroID",
-                "did not come in through NeroID"
+                "non è entrato con l'accesso condiviso",
+                "did not come in through the shared sign-in"
             ),
             match why {
                 Reason::NoRole => w.t("lì non ha un ruolo per questa pagina", "no role for this page there"),
@@ -1291,45 +1225,41 @@ fn event(w: &Words, e: &Event) -> String {
         ),
         Event::SharedEnded => w
             .t(
-                "è uscito, perché NeroID non lo conferma più",
-                "was signed out, because NeroID no longer confirms them",
+                "è uscito, perché l'accesso condiviso non lo conferma più",
+                "was signed out, because the shared sign-in no longer confirms them",
             )
             .to_owned(),
         Event::Connected(theirs) => format!(
             "{}: {theirs}",
             w.t(
-                "ha collegato NeroID, dove si chiama",
-                "connected NeroID, where they are called"
+                "ha collegato l'accesso condiviso, dove si chiama",
+                "connected the shared sign-in, where they are called"
             )
         ),
         Event::ClosedShared => w
             .t(
-                "non entra più con NeroID, dopo troppi codici sbagliati, finché non usa la password di NeroFS",
-                "cannot use NeroID after too many wrong codes, until they use their NeroFS password",
+                "non entra più con l'accesso condiviso, dopo troppi codici sbagliati, finché non usa la password di qui",
+                "cannot use the shared sign-in after too many wrong codes, until they use their password here",
             )
             .to_owned(),
         Event::Disconnected => w
             .t(
-                "ha scollegato NeroID",
-                "disconnected NeroID",
+                "ha scollegato l'accesso condiviso",
+                "disconnected the shared sign-in",
             )
             .to_owned(),
         Event::SharedOn => w
             .t(
-                "ha acceso NeroID e ne ha accettato le chiavi",
-                "turned NeroID on and accepted its keys",
+                "ha acceso l'accesso condiviso e ne ha accettato le chiavi",
+                "turned the shared sign-in on and accepted its keys",
             )
             .to_owned(),
         Event::SharedOff => w
-            .t("ha spento NeroID", "turned NeroID off")
+            .t("ha spento l'accesso condiviso", "turned the shared sign-in off")
             .to_owned(),
         Event::Invited(who, r) => {
             format!("{} {who}: {}", w.t("ha invitato", "invited"), role(w, *r))
         }
-        Event::NewAccess(who) => format!(
-            "{} {who}",
-            w.t("ha preparato un nuovo accesso per", "made a new access for")
-        ),
         Event::RoleChanged(who, r) => format!(
             "{} {who}: {}",
             w.t("ha cambiato il ruolo di", "changed the role of"),
@@ -1337,7 +1267,7 @@ fn event(w: &Words, e: &Event) -> String {
         ),
         Event::SessionsEnded(who) => format!(
             "{} {who}",
-            w.t("ha fatto uscire ovunque", "signed out everywhere")
+            w.t("ha chiuso le sessioni di", "ended the sessions of")
         ),
         Event::Joined(r) => format!(
             "{}: {}",
@@ -1350,13 +1280,12 @@ fn event(w: &Words, e: &Event) -> String {
         ),
         Event::Removed(who) => format!("{} {who}", w.t("ha tolto", "removed")),
         Event::SignedOut => w.t("è uscito", "signed out").to_owned(),
-    };
-    called(w, &text)
+    }
 }
 
 /// What somebody without a role in the storage sees: their own space, in every dataset that has some.
 #[must_use]
-pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: Option<&str>) -> Html {
+pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>) -> Html {
     let theirs = |d: &Dataset| {
         let people = d.people.as_ref()?;
         people.iter().find(|p| Some(p.uid) == uid).cloned()
@@ -1371,8 +1300,8 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: Option<&str>) 
     let body = html! {
         (top(w, me, &v.server, None, &[]))
         main #main { div.head {
-            h1 { @if uid.is_none() { (w.t("Il tuo spazio non è ancora scelto", "Your space is not chosen yet")) } @else if mine.is_empty() && unsure { (w.t("Non so quanto spazio usi", "I cannot tell how much you use")) } @else if mine.is_empty() { (w.t("Non hai ancora file qui", "You have no files here yet")) } @else { (w.t("Usi", "You use")) " " (w.size(used)) } }
-            @if uid.is_none() { p { (w.t("Chiedi a un proprietario di sceglierlo: tocca il tuo nome nella pagina Persone.", "Ask an owner to choose it: under your name on the page People.")) } } @else { p { @if mine.len() > 1 { (w.t("in tutto, su", "in all, on")) } @else { (w.t("su", "on")) } " " (v.server) } }
+            h1 { @if uid.is_none() { (w.t("Il tuo spazio non è ancora scelto", "Your space is not chosen yet")) } @else if mine.is_empty() && unsure { (w.t("Non so quanto spazio usi", "I cannot tell how much you use")) } @else if mine.is_empty() { (w.t("Non hai ancora file qui", "You have no files here yet")) } @else { (w.size(used)) " " (w.t("usati", "used")) } }
+            @if uid.is_none() { p { (w.t("Chiedi a un proprietario di scrivere qui il numero del tuo utente.", "Ask an owner to enter the number of your user here.")) } } @else { p { (w.t("il tuo spazio su", "your space on")) " " (v.server) } }
         } div.body {
             @for (d, p) in &mine {
                 section {
@@ -1380,36 +1309,17 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: Option<&str>) 
                     @if let Some(l) = p.limit {
                         @let s = percent(p.space, l);
                         svg.gauge.big class=[(s >= 90.0).then_some("near")] aria-hidden="true" { rect.rail width="100%" height="100%" {} rect.used width=(at(s)) height="100%" {} }
-                        p { (w.size(p.space)) " " (w.t("usati su", "used of")) " " (w.size(l)) ". " (if p.space >= l { w.t("Il limite è raggiunto: i file nuovi vengono rifiutati, quelli che hai restano.", "The limit is reached: new files are refused, those you have stay.") } else { w.t("Se arrivi al limite, i file nuovi vengono rifiutati e quelli che hai restano.", "If you reach the limit, new files are refused and those you have stay.") }) }
+                        p { (w.size(p.space)) " " (w.t("usati su", "used of")) " " (w.size(l)) }
                     } @else { p { (w.size(p.space)) ", " (w.t("senza limite", "no limit")) } }
                     p { (w.count(p.files)) " " (w.t("file e cartelle", "files and folders")) }
-                    p.state { @if let Some(at) = d.backup.proven { (sign("good")) span { (w.t("Ultima copia di sicurezza controllata:", "Last checked backup:")) " " (w.moment(at, v.now)) } } @else { (sign("unknown")) span { (w.t("Non c'è ancora una copia di sicurezza controllata", "There is no proven backup yet")) } } }
+                    p.state { @if let Some(at) = d.backup.proven { (sign("good")) span { (w.t("Copia fatta e controllata", "Backup made and checked")) " " (w.moment(at, v.now)) } } @else { (sign("unknown")) span { (w.t("Non c'è ancora una copia controllata", "There is no proven backup yet")) } } }
                 }
             }
-            @if let Some(address) = files.filter(|_| uid.is_some()) { (open_files(w, address)) }
             @if unsure { p.note { (w.t("Una parte dell'archivio non dice chi usa quanto: qui può mancare qualcosa.", "Part of the storage does not say who uses how much: something may be missing here.")) } }
-            p.note { (w.t("La copia di sicurezza serve se il disco si rompe: riporta tutto insieme, non un file solo. Se hai cancellato un file per sbaglio, dillo subito a chi gestisce il server.", "The backup is for a broken disk: it brings everything back together, not a single file. If you deleted a file by mistake, tell whoever runs the server at once.")) }
+            p.note { (w.t("La copia salva tutto l'archivio, se il disco si rompe. Per un file cancellato per sbaglio chiedi subito al proprietario.", "The backup saves the whole dataset if the disk breaks. For a file deleted by mistake ask the owner at once.")) }
         } }
     };
     document(w, w.t("Il tuo spazio", "Your space"), "own", body)
-}
-
-/// How somebody opens their files. `address`: `smb://host/share`.
-fn open_files(w: &Words, address: &str) -> Html {
-    let windows = address
-        .strip_prefix("smb:")
-        .unwrap_or(address)
-        .replace('/', "\\");
-    html! { section {
-        h2 { (w.t("Come apri i tuoi file", "How to open your files")) }
-        p { code { (address) } }
-        ul.how {
-            li { strong { "iPhone, iPad" } " " (w.t("App File, Sfoglia, i tre puntini in alto, «Connessione al server». Scrivi l'indirizzo qui sopra.", "The app Files, Browse, the three dots at the top, “Connect to Server”. Type the address above.")) }
-            li { strong { "Mac" } " " (w.t("Finder, menu Vai, «Connessione al server». Scrivi lo stesso indirizzo.", "Finder, menu Go, “Connect to Server”. Type the same address.")) }
-            li { strong { "Windows" } " " (w.t("Esplora file: nella barra dell'indirizzo scrivi", "File Explorer: in the address bar type")) " " code { (windows) } }
-        }
-        p.note { (w.t("Nome e password sono quelli dei file, non quelli di questa pagina: li dà chi gestisce il server. Fuori casa accendi prima NeroNet.", "The name and password are those for the files, not those of this page: whoever runs the server gives them. Away from home turn NeroNet on first.")) }
-    } }
 }
 
 /// The server does not answer. Nothing old is shown in its place.

@@ -159,15 +159,6 @@ class NeroNet:
         return json.loads(answer) if answer else None
 
 
-def sync_folder(path):
-    """After a rename: the new name is on the disk when this returns."""
-    folder = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(folder)
-    finally:
-        os.close(folder)
-
-
 # --- what was done -----------------------------------------------------------------------------
 
 class Record:
@@ -193,7 +184,11 @@ class Record:
             f.flush()
             os.fsync(f.fileno())
         os.rename(new, self.path)
-        sync_folder(self.path)
+        folder = os.open(os.path.dirname(self.path), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
 
     def begin(self, order):
         """False if this order was begun before."""
@@ -415,10 +410,7 @@ def cmd_connect(address, choice=None):
     for path, text in ((ADDRESS, address), (TOKEN, token)):
         with open(os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
             f.write(text + "\n")
-            f.flush()
-            os.fsync(f.fileno())
         os.rename(path + ".new", path)
-        sync_folder(path)
     subprocess.run(["systemctl", "enable", "--quiet", SERVICE], check=True)
     subprocess.run(["systemctl", "restart", SERVICE], check=True)
     print(f"Connected. This file server now makes the spaces that {parse_address(address)[0]} orders.")

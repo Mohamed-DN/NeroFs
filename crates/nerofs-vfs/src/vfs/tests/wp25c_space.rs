@@ -36,9 +36,7 @@ use super::wp25d_domains::admin;
 use super::{DATASET, env_count, root};
 use crate::data_object::ObjectData;
 use crate::state::{LockOwner, ProtocolKind, ShareAccess, ShareMode};
-use crate::vfs::{
-    EraseOptions, RecoverRequest, RestoreOptions, SetAttr, SnapshotState, Vfs, VfsOptions,
-};
+use crate::vfs::{EraseOptions, RestoreOptions, SetAttr, SnapshotState, Vfs, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
 
@@ -324,48 +322,6 @@ fn a_deleted_snapshot_hands_its_copies_on_without_room() {
     v.finish_snapshot_cleanup().unwrap();
     assert_eq!(Change::Chmod(0o600).until_refused(&v, 0..files), None);
     healthy(&v, "both deleted");
-}
-
-/// Bringing back a folder needs more room than is left. Nothing of it stays, and the dataset goes on.
-#[test]
-fn a_recovery_without_room_leaves_nothing() {
-    let Some(base) = small_dir() else { return };
-    let disk = Disk::new(&base);
-    let v = disk.open();
-    let dir = v.mkdir(&root(), ROOT, b"dir", 0o700).unwrap().ino;
-    let mut files = 0;
-    let room = || v.inner.engine.host_room().unwrap().unwrap();
-    while room().avail_bytes * 100 > room().total_bytes * 40 {
-        for _ in 0..200 {
-            v.create(&root(), dir, &name(files), 0o600).unwrap();
-            files += 1;
-        }
-        v.checkpoint().unwrap();
-    }
-    let id = v.create_snapshot("before").unwrap().snapshot_id;
-    let recover = |v: &SmallVfs, path: &[Vec<u8>]| {
-        let request = RecoverRequest {
-            snapshot: id,
-            path,
-            to: None,
-            label: "old",
-        };
-        v.recover_path(request, &|| false)
-    };
-    let shown = |v: &SmallVfs| {
-        let top = v.readdir(&root(), ROOT, 0, 0, 10).unwrap().entries.len();
-        (top, v.getattr(dir).unwrap().size)
-    };
-    let refused = recover(&v, &[b"dir".to_vec()]).unwrap_err();
-    assert_eq!(refused.kind(), ErrorKind::NoSpace, "{refused}");
-    healthy(&v, "refused");
-    let files = u64::try_from(files).unwrap();
-    assert_eq!(shown(&v), (1, files));
-    recover(&v, &[b"dir".to_vec(), name(0)]).unwrap();
-    v.close().unwrap();
-    let v = disk.open();
-    healthy(&v, "opened again");
-    assert_eq!(shown(&v), (1, files + 1));
 }
 
 /// Others have filled the file system to the last byte. Nothing about snapshots may then stop the dataset:

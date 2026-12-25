@@ -20,7 +20,7 @@ socket later.
 | Scrub | Yes, since step 1 of `WP-3-SCRUB.md` | Repair of file data and the list of damaged files come with its later steps |
 
 A command that cannot work is not offered. `nerofs erase` and `gc` answer with one sentence that says why and
-what to use instead, exit status 1, and are not in the help text.
+what to use instead (for old versions: `nerofs-backup`), exit status 1, and are not in the help text.
 
 ## 2. Steps
 
@@ -28,7 +28,6 @@ what to use instead, exit status 1, and are not in the help text.
 |---|---|---|
 | **A** (this work package's first pull request) | The channel, `status`, `quota` | Nothing |
 | B | `snapshot list, create, delete` (done); `verify, space`; `gc run` | Object mode in the server |
-| B2 | `snapshot versions, files, recover`: one file or folder back (done, `WP-3-RECOVER.md`) | B |
 | C | `snapshot restore` | B, and a dataset that can leave and rejoin the exports while the server runs (3A.8, item 2) |
 | D | `erase protect, list, request, cancel, receipt`, and the task that calls `advance_erases` | Encryption and a key store in the server; the purge of WP-2.5d |
 | E | `scrub`, `repair` | WP-2.5b. Its plan is `WP-3-SCRUB.md` |

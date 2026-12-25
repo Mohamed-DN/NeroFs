@@ -350,12 +350,6 @@ where
             ));
         }
         let (ns, canon_name) = resolve_xattr_target(self.inner.options.xattr_bridge, ns, name)?;
-        if !p.is_root() && canon_name.eq_ignore_ascii_case(super::recover::WORK_MARK) {
-            return Err(Error::new(
-                ErrorKind::NotPermitted,
-                "this attribute belongs to the server",
-            ));
-        }
         {
             let lock = self.begin()?;
             let crypto = self.inner.crypto.as_deref();

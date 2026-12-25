@@ -55,7 +55,6 @@ mod profile;
 mod purge;
 mod quota;
 mod read;
-mod recover;
 mod recovery;
 mod restore;
 mod schedule;
@@ -105,7 +104,6 @@ pub use nerofs_metadata::snapshot::{
 };
 pub use profile::{CasefoldCollision, ProfilePreflightReport};
 pub use quota::{QuotaMismatch, QuotaStatus};
-pub use recover::{PathVersion, RecoverRequest, Recovered};
 pub use restore::{RestoreError, RestoreOptions, RestoreReport};
 pub use schedule::{
     CLOCK_SLACK, Expired, Expiry, MAX_SCHEDULED_SNAPSHOTS, ScheduleReport, SnapshotSchedule, Taken,
@@ -626,10 +624,6 @@ struct Inner<E, D: JournalDir, S> {
     no_good_read: AtomicBool,
     /// One run of a snapshot schedule at a time. Taken before every other lock.
     schedule_lock: Mutex<schedule::Paces>,
-    /// Held by the one recovery of a file or folder that may run.
-    recover_lock: Mutex<()>,
-    /// The snapshot it reads, or 0. The schedule does not remove that one.
-    recovering_from: AtomicU64,
     failures: Failures,
     applier: Mutex<ApplierState>,
     /// Serializes concurrent `Vfs::drain_remote` and `Vfs::run_gc` calls so `W` advances

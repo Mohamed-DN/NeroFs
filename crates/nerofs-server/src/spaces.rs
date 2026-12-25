@@ -37,18 +37,6 @@ use crate::logging::AUDIT_TARGET;
 const OPEN: &str = "open";
 const CLOSED: &str = "closed";
 const NEW: &str = "new";
-
-/// Whether the folder at `path`, from the top of the dataset, belongs to the server: something else in it
-/// would make every later order fail.
-pub(crate) fn is_ours(path: &[Vec<u8>]) -> bool {
-    match path {
-        [] => true,
-        [one] => [OPEN, CLOSED, NEW]
-            .iter()
-            .any(|n| one.eq_ignore_ascii_case(n.as_bytes())),
-        _ => false,
-    }
-}
 /// What a space holds: the person's files, and what the SMB bridge keeps beside them.
 const INSIDE: [&str; 2] = ["files", "streams"];
 const GIB: u128 = 1 << 30;

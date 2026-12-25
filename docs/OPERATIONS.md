@@ -351,9 +351,6 @@ sudo nerofs quota check main        # count again and compare; changes nothing
 sudo nerofs snapshot list main      # object mode only: what there is, who took it, what the schedule does next
 sudo nerofs snapshot create main before-update
 sudo nerofs snapshot delete main before-update    # asks for the name before it deletes
-sudo nerofs snapshot versions main /docs/plan.txt        # which old versions of a file there are
-sudo nerofs snapshot files main before-update /docs      # what a folder held then
-sudo nerofs snapshot recover main before-update /docs/plan.txt    # bring it back beside that of today
 sudo nerofs scrub status            # was the stored data checked, and is it intact (section 5.10)
 ```
 
@@ -369,19 +366,7 @@ sudo nerofs scrub status            # was the stored data checked, and is it int
 - `quota set` prints the command that puts the old limits back. `quota off` needs all limits removed first.
 - **Snapshots** need a dataset in object mode, which is experimental. A snapshot keeps the whole dataset as it was when it was taken. What a program has not
   saved yet, or a client still holds in memory, is not in it.
-  - **They do not replace backups** (section 6): they are on the same disks as the files.
-  - **Bring back one file or folder** with `recover`, while everybody goes on working. Nothing is ever replaced: if the name is taken, the old version lies
-    beside it, as `plan (2026-12-24 10.05).txt`. `--to /FOLDER` puts it into another folder, which must exist. Then compare, and delete or rename yourself.
-  - Paths begin at the top of the dataset, not at that of a share: for a share with `path = "/photos"`, the file `a.jpg` in it is `/photos/a.jpg`. Put names with spaces in quotes.
-  - Who may open the old version: whoever may open the original, if nobody changed who may open it or a folder above it since the snapshot. If that was changed, or
-    it was moved, deleted or replaced by another file (some programs do that when they save), or with `--to` another folder, only its owner may, and the command says
-    how many. If it belongs to somebody else today, only root may. Look at the copy, then open it for others with `chmod` (`chmod -R` for a whole folder).
-    If you take rights away from a file while its folder is being recovered, look at those of the copy too.
-    The space counts for the owner. If there is not enough, or a limit is reached, nothing of it stays.
-  - A name with control characters, or that is not UTF-8, cannot be typed. Recover the folder around it.
-  - If the server stops in between, begin again. A folder `.nerofs-recovering-...` that is left over is removed by the next `recover` into the same place.
-  - A folder is copied file by file, so a large one takes time and as much space as it has files. Other changes with `nerofs` wait until then.
-  - In the dataset of the spaces (section 5.11), what is in a space comes back, not a whole space at once: only the server makes folders there.
+  - **They only prepare for now:** no command can open one or bring files back from it. They are also on the same disks as the files. So they do not replace backups (section 6).
   - One that you take stays until you delete it. It keeps the space of everything that is deleted or changed after it. A name has up to 64
     letters without accents, digits, `-`, `_` and `.`, and does not begin with `auto-`, as those of the schedule do.
   - `delete` removes any of them for good, also one of the schedule, and asks you to type its name; in a script, add `--confirm NAME`. `--yes` does not
@@ -428,7 +413,7 @@ the configuration comes from an older package and does not have the socket. Add 
 socket = "/run/nerofs/admin.sock"
 ```
 
-Taking a whole dataset back to a snapshot and secure erase have no command yet.
+Restoring a snapshot and secure erase have no command yet.
 
 ### 5.8 The web console
 
@@ -468,15 +453,9 @@ private networks, and runs as a user that cannot reach your files or keys.
 Changed `hosts` later? Restart the console: it makes a certificate for the new names, and browsers ask once more.
 
 Invite others from the page, under *People*. An **owner** sees everything and decides who comes in. A **viewer** sees everything. Somebody with
-**own space only** sees how much they use, the time of the last backup and, if `files` is set in `console.toml`, how to open their files. Choose their space by its name. These roles are about the page; who opens which file is decided by the shares and their permissions.
+**own space only** sees how much they use, and the time of the last backup. These roles are about the page; who opens which file is decided by the shares and their permissions.
 
-  Deciding about people needs your password and a new code of the app each time, so an open browser is not enough.
-
-- **You want another password:** choose your name, then *Change your password*, at home or through NeroNet. Your other browsers are signed out.
-- **Somebody lost their password or phone:** *People*, their name, *Did they lose their phone or password?* It signs them out everywhere at once and gives a code for them, for
-  24 hours, or one hour if they are an owner. Role and space stay; the old password, app and connection with NeroID end when the code is used.
-- **You remove an owner, or give them another role:** the open codes that they made in the page end with it.
-- **You lost yours, and there is no other owner:** run step 3 again with the same name, on the server. A second owner spares you this.
+- **You lost the password or the phone:** run step 3 again with the same name. The old password, code and sessions end when the new code is used.
 - **Somebody lost a device:** *People*, their name, *Sign them out everywhere*.
 - **Never forward this port from the internet.** From outside, use NeroNet or another VPN, or a public name as in section 5.9.
 - *"The server does not answer"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
@@ -534,7 +513,7 @@ From outside you can look, sign out, end sessions and take back an invitation. W
 roles, removing somebody. You sign in apart at each of the two.
 
 *"From the internet this account is closed"*: somebody typed 10 wrong codes with the right password. Sign in once at home and it opens again. If it
-was not you, your password is known: change it at home, under your name.
+was not you, your password is known: end all sessions, remove the account and invite it again.
 
 To close the door, remove `[public]` and restart the console.
 
@@ -701,10 +680,8 @@ and tells the result. NeroNet never connects to this server.
 - **Another NeroNet.** With spaces already here, `connect` to another address stops and asks which it is: `--moved` for the same NeroNet at a new address, which keeps its spaces, or
   `--another`, which gets none of them. Add `--another` also when a new, empty NeroNet has the old address.
 - While an order waits because `nerofs` does not answer, do not make a space of the same name by hand: the order would take yours as its own work.
-- `sudo nerofs space list` shows every space of this server, also one that NeroNet does not know. That can happen when this server was away for more than a day, and somebody asked for the
-  same name again meanwhile. Close it with `sudo nerofs space close NAME`; its files stay.
 
-### 5.13 The web console with a shared sign-in
+### 5.12 The web console with a shared sign-in
 Off without `[login]`. It lets people come in with the sign-in that they use for other programs too, such as NeroID. Any server for OpenID Connect works if it signs with `ES256`, gives
 renewal tokens for `offline_access`, and names the groups of a person as `nero_nerofs_viewer@HOST` or `nero_nerofs_person@HOST`, where `HOST` is the one of the issuer.
 
@@ -732,15 +709,15 @@ one owner with a password here: that is the way in when the shared sign-in is do
    ```
 
    If a firewall on this machine keeps the user `nerofs-console` from making connections, allow it this one address and port and no other.
-4. Sign in with your password here. Under *People*, *NeroID*, choose *Read the key*. Compare it with `sudo neroid-product show nerofs` on the other server, and turn it on.
+4. Sign in with your password here. Under *People*, *NeroID*, choose *Prepare the connection*. Compare the key with `sudo neroid-product show nerofs` on the other server, and turn it on.
 5. People who have an account here already connect it on their own page (their name, top right). Everybody else just signs in; they get the role of their group. For *own space only* an
-   owner then chooses their space under *People*.
+   owner then enters the number of their user under *People*.
 
 - **Block somebody**: at the shared sign-in. They are out here after 15 minutes at the latest, or at once with *Sign them out everywhere* on their page under *People*. An owner has a password here as well, so
   remove an owner here too.
-- **"NeroID comes with a key that nobody accepted"**: if somebody renewed the key there, compare and accept the new one under *People*, *NeroID*. If nobody did, do not.
-- **"NeroID refuses this console"**: the secret is wrong or was changed. Repeat step 2 and restart the page.
-- **"The file with its secret ... is missing or cannot be read"**: the page works, but only with passwords here, and connected people who are not owners wait. Repeat step 2 and restart the page.
+- **"It signs with a key that nobody accepted"**: if somebody renewed the key there, compare and accept the new one under *People*, *NeroID*. If nobody did, do not.
+- **"It refuses this page"**: the secret is wrong or was changed. Repeat step 2 and restart the page.
+- **"The file with its secret ... is missing or cannot be read"**: the page works, but only owners and people who are not connected come in, with their password here. Repeat step 2 and restart the page.
 - **"Too many wrong codes"**: an owner typed 10 wrong codes of the app after the shared sign-in, or somebody who uses theirs did. Their password here still works and opens this way again.
 - **Turn it off** in the page, or remove `[login]`. Whoever came in from there is signed out, and connected people can use their password here again, also those who are blocked there.
 - **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of

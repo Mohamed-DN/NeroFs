@@ -5,7 +5,7 @@
 //! The web server. In this order: the network of the browser, TLS, the name it asked for, for a form the
 //! page it came from, who it is, and what they may see. The first "no" ends it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -27,13 +27,13 @@ use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
-use crate::auth::{Arrived, Came, Denied, Door, Moment, Stay, Who, place};
+use crate::auth::{Arrived, Came, Denied, Door, Moment, Who, place};
 use crate::config::Config;
-use crate::forms::{self, Typed};
-use crate::iam::{self, Attempt, CODES, Iam, NoKeys, Purpose, Refused, Trouble};
+use crate::forms;
+use crate::iam::{self, Attempt, CODES, Iam, Purpose, Refused, Trouble};
 use crate::model::{Reason, Role, View};
-use crate::oidc::{self, Secrets};
-use crate::pages::{self, Me, called};
+use crate::oidc::Secrets;
+use crate::pages::{self, Me};
 use crate::secret;
 use crate::source::Source;
 use crate::store::{Link, Refusal};
@@ -339,67 +339,48 @@ impl Visit {
             }
             Denied::Busy => (StatusCode::SERVICE_UNAVAILABLE, w.t("Troppi accessi insieme. Riprova tra poco.", "Too many sign-ins at once. Try again soon.")),
             Denied::OnlyHome => (StatusCode::FORBIDDEN, w.t("Da internet questo accesso è chiuso: troppi codici sbagliati con la password giusta. Entra una volta da casa e si riapre. Se non eri tu, qualcuno conosce la tua password.", "From the internet this account is closed: too many wrong codes with the right password. Sign in once at home to open it again. If it was not you, somebody knows your password.")),
-            Denied::OnlyShared => (StatusCode::FORBIDDEN, w.t("Il tuo accesso è collegato: da casa entra con il pulsante «Entra con NeroID».", "Your account is connected: at home, use the button “Sign in with NeroID”.")),
-            Denied::OnlyPassword => (StatusCode::FORBIDDEN, w.t("Troppi codici sbagliati. Entra una volta con la password di NeroFS e questa strada si riapre. Se non eri tu, qualcuno usa il tuo accesso di NeroID.", "Too many wrong codes. Sign in once with your NeroFS password to open this way again. If it was not you, somebody uses your NeroID.")),
-            Denied::NotFresh => (StatusCode::FORBIDDEN, w.t("NeroID non ti ha chiesto di nuovo chi sei. Esci anche lì e riprova.", "NeroID did not ask you again who you are. Sign out there too and try again.")),
-            Denied::OnlyLocal => (StatusCode::FORBIDDEN, w.t("Sei entrato con NeroID. Per questo esci ed entra con la password di NeroFS.", "You signed in with NeroID. For this, sign out and sign in with your NeroFS password.")),
-            Denied::NoRole => (StatusCode::FORBIDDEN, w.t("NeroID ti conosce, ma lì nessuno ti ha dato un ruolo per questa console. Chiedilo a chi gestisce NeroID.", "NeroID knows you, but nobody gave you a role for this console there. Ask whoever manages NeroID.")),
-            Denied::NameTaken => (StatusCode::CONFLICT, w.t("Qui c'è già una persona con il tuo nome. Se sei tu, entra con la password di NeroFS, poi collega NeroID nella tua pagina.", "Somebody with your name is here already. If that is you, sign in with your NeroFS password, then connect NeroID on your own page.")),
-            Denied::NewKey => (StatusCode::BAD_GATEWAY, w.t("NeroID si presenta con una chiave nuova. Un proprietario deve prima controllarla, entrando con la password di NeroFS.", "NeroID comes with a new key. An owner has to check it first, signed in with the NeroFS password.")),
+            Denied::OnlyShared => (StatusCode::FORBIDDEN, w.t("Il tuo accesso è collegato: da casa entra con il pulsante dell'accesso condiviso.", "Your account is connected: at home, use the button of the shared sign-in.")),
+            Denied::OnlyPassword => (StatusCode::FORBIDDEN, w.t("Troppi codici sbagliati. Entra una volta con la password di qui e questa strada si riapre. Se non eri tu, qualcuno usa il tuo accesso condiviso.", "Too many wrong codes. Sign in once with your password here to open this way again. If it was not you, somebody uses your shared sign-in.")),
+            Denied::NotFresh => (StatusCode::FORBIDDEN, w.t("L'accesso condiviso non ti ha chiesto di nuovo chi sei. Esci anche lì e riprova.", "The shared sign-in did not ask you again who you are. Sign out there too and try again.")),
+            Denied::OnlyLocal => (StatusCode::FORBIDDEN, w.t("Per questo esci ed entra con la password di qui.", "For this, sign out and sign in with your password here.")),
+            Denied::NoRole => (StatusCode::FORBIDDEN, w.t("L'accesso condiviso ti conosce, ma non ti dà un ruolo per questa pagina. Chiedilo a chi lo gestisce.", "The shared sign-in knows you, but gives you no role for this page. Ask whoever manages it.")),
+            Denied::NameTaken => (StatusCode::CONFLICT, w.t("Qui c'è già una persona con il tuo nome. Se sei tu, entra come prima e collega l'accesso condiviso nella tua pagina.", "Somebody with your name is here already. If that is you, sign in as before and connect the shared sign-in on your own page.")),
+            Denied::NewKey => (StatusCode::BAD_GATEWAY, w.t("L'accesso condiviso usa una chiave nuova. Un proprietario deve prima controllarla, entrando con la password di qui.", "The shared sign-in uses a new key. An owner has to check it first, signed in with a password here.")),
             Denied::NotValid => (StatusCode::BAD_REQUEST, w.t("Questo tentativo non vale più. Ricomincia da qui.", "This attempt no longer counts. Begin again here.")),
-            Denied::Away => (StatusCode::BAD_GATEWAY, w.t("NeroID non risponde. Chi ha una password di NeroFS può usarla.", "NeroID does not answer. Whoever has a NeroFS password can use it.")),
-            Denied::Refused(Refusal::NoPassword) => (StatusCode::CONFLICT, w.t("Prima serve una password di NeroFS. Chi gestisce il server la dà con un invito allo stesso nome.", "A NeroFS password is needed first. Whoever runs the server gives one with an invitation for the same name.")),
+            Denied::Away => (StatusCode::BAD_GATEWAY, w.t("L'accesso condiviso non risponde. Chi ha una password di qui può usarla.", "The shared sign-in does not answer. Whoever has a password here can use it.")),
+            Denied::Refused(Refusal::NoPassword) => (StatusCode::CONFLICT, w.t("Serve prima una password di qui. Sul server si crea un invito con lo stesso nome.", "A password here is needed first. On the server, make an invitation for the same name.")),
             Denied::Refused(Refusal::Linked) => (StatusCode::CONFLICT, w.t("È già collegato con una persona.", "It is connected with a person already.")),
-            Denied::NotForOneself => (StatusCode::FORBIDDEN, w.t("Per te stesso lo fa un altro proprietario. Se non c'è, si fa sul server: guida, capitolo 5.8.", "For yourself another owner has to do this. If there is none, it is done on the server: guide, section 5.8.")),
             Denied::NotAllowed => (StatusCode::FORBIDDEN, w.t("Solo un proprietario può farlo.", "Only an owner can do this.")),
-            Denied::NoInvitation => (StatusCode::FORBIDDEN, w.t("Questo invito non vale: è già stato usato, è scaduto o il codice è sbagliato. Se il codice è giusto, chiedine un altro.", "This invitation does not work: it was used, it is too old, or the code is wrong. If the code is right, ask for another one.")),
-            Denied::NoKeys(NoKeys::Unreachable) => (StatusCode::BAD_GATEWAY, w.t("NeroID non si raggiunge. Controlla che sia acceso, che l'indirizzo nella configurazione sia giusto e che il firewall del server lasci passare la console. Non è cambiato niente.", "NeroID cannot be reached. Check that it is on, that the address in the configuration is right and that the server's firewall lets the console through. Nothing has changed.")),
-            Denied::NoKeys(NoKeys::Certificate) => (StatusCode::BAD_GATEWAY, w.t("A quell'indirizzo risponde qualcuno, ma il suo certificato non prova che sia NeroID. Controlla l'indirizzo e la scadenza del certificato. Non è cambiato niente.", "Somebody answers at that address, but the certificate does not prove that it is NeroID. Check the address and whether the certificate is too old. Nothing has changed.")),
-            Denied::NoKeys(NoKeys::Answer) => (StatusCode::BAD_GATEWAY, w.t("NeroID risponde, ma non come la console si aspetta. Il motivo è nel registro del server. Non è cambiato niente.", "NeroID answers, but not as the console expects. The log of the server says why. Nothing has changed.")),
-            Denied::NoKeys(NoKeys::Files) => (StatusCode::BAD_GATEWAY, w.t("Il file con il segreto di NeroID o quello dei certificati non si può usare. Il motivo è nel registro del server. Sistemalo e riavvia la console.", "The file with the secret of NeroID or the one with the certificates cannot be used. The log of the server says why. Repair it and restart the console.")),
-            Denied::NotProved => (StatusCode::FORBIDDEN, w.t("La password o le sei cifre non vanno bene. Ogni codice vale una volta: se l'hai appena usato, aspetta il prossimo.", "The password or the six digits are wrong. Each code works once: if you just used it, wait for the next one.")),
-            Denied::Easy => (StatusCode::BAD_REQUEST, w.t("Questa password è tra le prime che si provano. Scegline una senza il tuo nome, anni o parole come password: quattro o cinque parole a caso vanno bene.", "This password is among the first that people try. Choose one without your name, years or words like password: four or five random words are fine.")),
-            Denied::Differ => (StatusCode::BAD_REQUEST, w.t("Le due password nuove non sono uguali. Scrivile di nuovo.", "The two new passwords are not the same. Type them again.")),
+            Denied::NoInvitation => (StatusCode::FORBIDDEN, w.t("Questo invito non vale: è già stato usato, è scaduto o il codice è sbagliato.", "This invitation does not work: it was used, it is too old, or the code is wrong.")),
             Denied::Password => (StatusCode::BAD_REQUEST, w.t("La password deve avere almeno 12 caratteri.", "The password needs at least 12 characters.")),
-            Denied::Name => (StatusCode::BAD_REQUEST, w.t("Serve un nome. Per «Solo il suo spazio» scegli anche quale.", "A name is needed. For “Own space only” choose which one too.")),
-            Denied::Refused(Refusal::Taken) => (StatusCode::CONFLICT, w.t("C'è già una persona o un invito con questo nome.", "There is a person or an invitation with this name already.")),
+            Denied::Name => (StatusCode::BAD_REQUEST, w.t("Serve un nome, e per chi vede solo il suo spazio anche il numero dell'utente.", "A name is needed, and for whoever sees only their own space the number of the user too.")),
+            Denied::Refused(Refusal::Taken) => (StatusCode::CONFLICT, w.t("Questo nome c'è già.", "This name exists already.")),
             Denied::Refused(Refusal::Unknown) => (StatusCode::NOT_FOUND, w.t("Questa persona non c'è.", "There is no such person.")),
             Denied::Refused(Refusal::LastOwner) => (StatusCode::CONFLICT, w.t("È l'unico proprietario. Prima fai proprietario qualcun altro.", "This is the only owner. Make somebody else an owner first.")),
             Denied::Refused(Refusal::Full) => (StatusCode::CONFLICT, w.t("Ci sono troppe persone.", "There are too many people.")),
-            Denied::Refused(Refusal::Disk(_)) | Denied::Failed => (StatusCode::INTERNAL_SERVER_ERROR, w.t("Non è stato salvato. Riprova; se succede ancora, il motivo è nel registro del server.", "It was not saved. Try again; if it happens again, the log of the server says why.")),
+            Denied::Refused(Refusal::Disk(_)) | Denied::Failed => (StatusCode::INTERNAL_SERVER_ERROR, w.t("Non è stato salvato. Il motivo è nel registro del server.", "It was not saved. The log of the server says why.")),
         };
-        (status, called(w, text))
+        (status, text.to_owned())
     }
 
     /// What is wrong with the shared sign-in.
-    fn trouble(&self, t: Trouble) -> String {
+    fn trouble(&self, t: Trouble) -> &'static str {
         let w = &self.words;
-        let text = match t {
-            Trouble::NewKey => w.t("NeroID si presenta con una chiave che nessuno ha accettato, quindi da lì non entra nessuno. Rileggi le chiavi e confrontale.", "NeroID comes with a key that nobody accepted, so nobody comes in from there. Read the keys again and compare them."),
-            Trouble::Secret => w.t("NeroID rifiuta questa console, quindi da lì non entra nessuno. Di solito il segreto non è quello giusto: controlla il suo file sul server.", "NeroID refuses this console, so nobody comes in from there. Usually the secret is not the right one: check its file on the server."),
-            Trouble::Files => w.t("NeroID non si può usare: il file con il suo segreto o quello dei certificati manca o non si legge. Il motivo è nel registro del server. Sistemalo e riavvia la console.", "NeroID cannot be used: the file with its secret or the one with the certificates is missing or cannot be read. The log of the server says why. Repair it and restart the console."),
-            Trouble::Silent => w.t("L'ultima volta NeroID non ha risposto. Se dura, chi è entrato da lì esce dopo 15 minuti.", "NeroID did not answer the last time. If this lasts, whoever came in from there is signed out after 15 minutes."),
-        };
-        called(w, text)
+        match t {
+            Trouble::NewKey => w.t("Firma con una chiave che nessuno ha accettato. Leggi le chiavi di adesso e confrontale.", "It signs with a key that nobody accepted. Read the keys of now and compare them."),
+            Trouble::Secret => w.t("Rifiuta questa pagina. Controlla il file con il segreto: il motivo è nel registro del server.", "It refuses this page. Check the file with the secret: the log of the server says why."),
+            Trouble::Files => w.t("Non si può usare: il file con il suo segreto o quello dei certificati manca o non si legge. Il motivo è nel registro del server. Sistemalo e riavvia la console.", "It cannot be used: the file with its secret or the one with the certificates is missing or cannot be read. The log of the server says why. Repair it and restart the console."),
+            Trouble::Silent => w.t("L'ultima volta non ha risposto. Chi è entrato da lì esce dopo 15 minuti.", "It did not answer the last time. Whoever came in from there is signed out after 15 minutes."),
+        }
     }
 
     /// How the shared sign-in stands, in one sentence.
-    fn state(&self, iam: &Iam) -> String {
+    fn state(&self, iam: &Iam) -> &'static str {
         let w = &self.words;
         match (iam.connection(), iam.trouble()) {
             (_, Some(t @ Trouble::Files)) => self.trouble(t),
-            (None, _) => w
-                .t(
-                    "Un solo accesso per tutti i programmi della casa. È spento.",
-                    "One sign-in for all programs of the house. It is off.",
-                )
-                .to_owned(),
-            (Some(_), None) => w
-                .t(
-                    "Un solo accesso per tutti i programmi della casa. È acceso.",
-                    "One sign-in for all programs of the house. It is on.",
-                )
-                .to_owned(),
+            (None, _) => w.t("È spento.", "It is off."),
+            (Some(_), None) => w.t("È acceso.", "It is on."),
             (Some(_), Some(t)) => self.trouble(t),
         }
     }
@@ -426,7 +407,7 @@ impl Visit {
             forms::message(
                 w,
                 w.t("Qualcuno conosce la tua password?", "Does somebody know your password?"),
-                w.t("Da internet è stata scritta la tua password giusta con molti codici sbagliati. Se eri tu, non serve fare niente. Altrimenti cambiala appena sei a casa: tocca il tuo nome, poi «Cambia la password».", "Your right password was typed from the internet with many wrong codes. If it was you, there is nothing to do. Otherwise change it as soon as you are at home: choose your name, then “Change your password”."),
+                w.t("Da internet è stata scritta la tua password giusta con molti codici sbagliati. Se eri tu, non serve fare niente. Altrimenti cambiala: fatti invitare di nuovo da un proprietario con lo stesso nome, e scegline una nuova. Se sei l'unico proprietario, l'invito si fa con il comando sul server.", "Your right password was typed from the internet with many wrong codes. If it was you, there is nothing to do. Otherwise change it: let an owner invite you again under the same name, and choose a new one. If you are the only owner, the command on the server makes the invitation."),
                 Some(("/", w.t("Continua", "Continue"))),
             ),
         )
@@ -472,11 +453,9 @@ fn role_and_uid(form: &Form) -> Result<(Role, Option<u32>), Denied> {
         .into_iter()
         .find(|r| forms::role_value(*r) == field(form, "role"))
         .ok_or(Denied::Name)?;
-    // A number that somebody typed counts before the list.
-    let typed = [field(form, "other").trim(), field(form, "uid").trim()];
-    let uid = match typed.into_iter().find(|t| !t.is_empty()) {
-        None => None,
-        Some(text) => Some(text.parse().map_err(|_| Denied::Name)?),
+    let uid = match field(form, "uid").trim() {
+        "" => None,
+        text => Some(text.parse().map_err(|_| Denied::Name)?),
     };
     Ok((role, uid))
 }
@@ -603,10 +582,6 @@ impl Site {
                 lang: language(&head.headers, self.config.language),
                 zone: self.config.zone.clone(),
                 theme: theme(&head.headers),
-                login: self
-                    .iam
-                    .as_ref()
-                    .map_or_else(|| "NeroID".to_owned(), |i| i.login.name.clone()),
             },
             host: host.to_owned(),
             moment: Moment {
@@ -904,30 +879,16 @@ impl Site {
     }
 
     /// One's own page.
-    fn mine(
-        &self,
-        v: &Visit,
-        who: &Who,
-        path: &str,
-        status: StatusCode,
-        trouble: Option<&str>,
-    ) -> Reply {
+    fn mine(&self, v: &Visit, who: &Who, status: StatusCode, trouble: Option<&str>) -> Reply {
         let me = Me {
             name: who.name.clone(),
             role: who.role,
         };
         let mine = forms::Mine {
             shared: self.shared(v).map(|iam| iam.login.name.as_str()),
-            keys: self
-                .iam
-                .as_ref()
-                .filter(|_| who.linked && !v.moment.public)
-                .and_then(|iam| oidc::origin(&iam.login.issuer)),
             linked: who.linked,
             password: who.password,
             local: !who.shared,
-            home: !v.moment.public,
-            changing: path == "/me/password",
         };
         page(
             status,
@@ -950,7 +911,7 @@ impl Site {
                 ),
                 iam.login.page
             );
-            return self.mine(v, who, "/me", StatusCode::CONFLICT, Some(&text));
+            return self.mine(v, who, StatusCode::CONFLICT, Some(&text));
         }
         let done = if who.shared || who.linked {
             Err(Denied::Refused(Refusal::Linked))
@@ -970,23 +931,9 @@ impl Site {
             ),
             Err(d) => {
                 let (status, text) = v.why(&d);
-                self.mine(v, who, "/me", status, Some(&text))
+                self.mine(v, who, status, Some(&text))
             }
         }
-    }
-
-    /// Everything that has to be right before the role of `name` changes, or before they go.
-    async fn ready(
-        &self,
-        v: &Visit,
-        who: &Who,
-        name: &str,
-        role: Option<Role>,
-        form: &Form,
-    ) -> Result<(), Denied> {
-        let (door, by, name) = (Arc::clone(&self.door), who.clone(), name.to_owned());
-        apart(move || door.may_change(&by, &name, role)).await?;
-        self.prove(v, who, form).await
     }
 
     async fn prove(&self, v: &Visit, who: &Who, form: &Form) -> Result<(), Denied> {
@@ -996,41 +943,6 @@ impl Site {
             field(form, "code").to_owned(),
         );
         apart(move || door.prove(&by, &password, &code, &m)).await
-    }
-
-    async fn change_password(&self, v: &Visit, who: &Who, form: &Form) -> Reply {
-        let (door, m, by) = (Arc::clone(&self.door), v.moment, who.clone());
-        let token = v.token.clone().unwrap_or_default();
-        let all = ["password", "code", "new", "again"].map(|name| field(form, name).to_owned());
-        let done = apart(move || {
-            let [old, code, new, again] = all.each_ref().map(String::as_str);
-            if new != again {
-                return Err(Denied::Differ);
-            }
-            door.change_password(&by, &token, [old, code, new], &m)
-        });
-        let w = &v.words;
-        match done.await {
-            Ok(ended) => {
-                self.give_back(ended);
-                page(
-                    StatusCode::OK,
-                    forms::message(
-                        w,
-                        w.t("Password cambiata", "Password changed"),
-                        w.t(
-                            "Da adesso vale quella nuova. Dagli altri browser sei uscito.",
-                            "From now on the new one counts. You are signed out of your other browsers.",
-                        ),
-                        Some(("/", w.t("Torna all'inizio", "Back to the start"))),
-                    ),
-                )
-            }
-            Err(d) => {
-                let (status, text) = v.why(&d);
-                self.mine(v, who, "/me/password", status, Some(&text))
-            }
-        }
     }
 
     async fn disconnect(&self, v: &Visit, who: &Who, form: &Form) -> Reply {
@@ -1049,7 +961,7 @@ impl Site {
             Ok(()) => go("/me"),
             Err(d) => {
                 let (status, text) = v.why(&d);
-                self.mine(v, who, "/me", status, Some(&text))
+                self.mine(v, who, status, Some(&text))
             }
         }
     }
@@ -1066,15 +978,14 @@ impl Site {
             let (status, text) = v.why(d);
             (status, Some(text))
         });
-        let wrong = iam
-            .trouble()
-            .filter(|t| on.is_some() || *t == Trouble::Files);
-        let wrong = wrong.map(|t| v.trouble(t));
         let shown = forms::Shared {
             name: &iam.login.name,
             on: on.as_deref(),
             found: found.as_ref(),
-            trouble: wrong.as_deref(),
+            trouble: iam
+                .trouble()
+                .filter(|t| on.is_some() || *t == Trouble::Files)
+                .map(|t| v.trouble(t)),
         };
         page(
             status,
@@ -1096,7 +1007,10 @@ impl Site {
         if path == "/people/shared/look" {
             return match iam.look().await {
                 Ok(_) => self.settings(v, iam, who, true, None),
-                Err(why) => self.settings(v, iam, who, false, Some(&Denied::NoKeys(why))),
+                Err(e) => {
+                    tracing::warn!("the shared sign-in cannot be used: {e}");
+                    self.settings(v, iam, who, false, Some(&Denied::Away))
+                }
             };
         }
         let on = path == "/people/shared/on";
@@ -1174,24 +1088,14 @@ impl Site {
         };
         let seen = |all: bool| who.role != Role::Person || !all;
         match path {
-            "/me" => self.mine(v, &who, path, StatusCode::OK, None),
+            "/me" => self.mine(v, &who, StatusCode::OK, None),
             "/people/shared" if who.role == Role::Owner => match &self.iam {
                 Some(iam) => self.settings(v, iam, &who, false, None),
                 None => v.missing(),
             },
-            "/people/invite" if who.role == Role::Owner => page(
-                StatusCode::OK,
-                forms::invite(
-                    w,
-                    &me,
-                    self.server(),
-                    &Typed {
-                        known: self.source.known().await,
-                        ..Typed::default()
-                    },
-                    None,
-                ),
-            ),
+            "/people/invite" if who.role == Role::Owner => {
+                page(StatusCode::OK, forms::invite(w, &me, self.server(), None))
+            }
             "/person" if who.role == Role::Owner => {
                 let name = fields(query)
                     .and_then(|mut f| f.remove("name"))
@@ -1201,16 +1105,20 @@ impl Site {
             "/people" if who.role == Role::Owner => {
                 let (door, moment, by) = (Arc::clone(&self.door), v.moment, who.clone());
                 match apart(move || door.people(&by, &moment)).await {
-                    Ok(p) => {
-                        let iam = self.iam.as_deref().filter(|_| !v.moment.public);
-                        let state = iam.map(|iam| v.state(iam));
-                        let shared = state.as_deref().map(|s| (w.login.as_str(), s));
-                        let (server, now) = (self.server(), v.moment.now);
-                        page(
-                            StatusCode::OK,
-                            pages::people(w, &me, server, now, &p, shared),
-                        )
-                    }
+                    Ok(p) => page(
+                        StatusCode::OK,
+                        pages::people(
+                            w,
+                            &me,
+                            self.server(),
+                            v.moment.now,
+                            &p,
+                            self.iam
+                                .as_deref()
+                                .filter(|_| !v.moment.public)
+                                .map(|iam| (iam.login.name.as_str(), v.state(iam))),
+                        ),
+                    ),
                     Err(d) => v.refused(&d),
                 }
             }
@@ -1225,8 +1133,7 @@ impl Site {
                             news(&v)
                         } else {
                             // Not a word about others, not even that something changed.
-                            pages::own(w, &me, &v, who.uid, self.config.files.as_deref())
-                                .into_string()
+                            pages::own(w, &me, &v, who.uid).into_string()
                         }
                     }));
                 }
@@ -1243,10 +1150,7 @@ impl Site {
                 if !seen(true) {
                     // Only ever their own numbers, whatever they ask for.
                     return if path == "/" {
-                        page(
-                            StatusCode::OK,
-                            pages::own(w, &me, &view, who.uid, self.config.files.as_deref()),
-                        )
+                        page(StatusCode::OK, pages::own(w, &me, &view, who.uid))
                     } else {
                         v.refused(&Denied::NotAllowed)
                     };
@@ -1270,7 +1174,7 @@ impl Site {
         me: &Me,
         name: &str,
         status: StatusCode,
-        wrong: Option<(&str, Option<Typed>)>,
+        trouble: Option<&str>,
     ) -> Reply {
         let (door, moment, by) = (Arc::clone(&self.door), v.moment, who.clone());
         let people = match apart(move || door.people(&by, &moment)).await {
@@ -1278,21 +1182,10 @@ impl Site {
             Err(d) => return v.refused(&d),
         };
         match people.accounts.iter().find(|a| a.name == name) {
-            Some(a) => {
-                // What was chosen stays chosen if only the code was wrong.
-                let (text, typed) = wrong.map_or((None, None), |(text, typed)| (Some(text), typed));
-                let mut typed = typed.unwrap_or_else(|| Typed {
-                    role: a.role,
-                    uid: a.uid,
-                    ..Typed::default()
-                });
-                typed.known = self.source.known().await;
-                let (server, now) = (self.server(), v.moment.now);
-                page(
-                    status,
-                    forms::person(&v.words, me, server, a, &typed, now, text),
-                )
-            }
+            Some(a) => page(
+                status,
+                forms::person(&v.words, me, self.server(), a, a.uid, v.moment.now, trouble),
+            ),
             None => v.refused(&Denied::Refused(Refusal::Unknown)),
         }
     }
@@ -1307,10 +1200,8 @@ impl Site {
                     | "/oidc/code"
                     | "/me/connect"
                     | "/me/disconnect"
-                    | "/me/password"
                     | "/people/invite"
                     | "/people/role"
-                    | "/people/again"
                     | "/people/remove"
                     | "/people/shared/look"
                     | "/people/shared/on"
@@ -1368,23 +1259,9 @@ impl Site {
         };
         let name = field(&form, "name").to_owned();
         let (by, about) = (who.clone(), name.clone());
-        let ending = match path {
-            "/me/sessions" => Some(who.name.clone()),
-            "/people/sessions" | "/people/remove" | "/people/again" => Some(name.clone()),
-            _ => None,
-        };
-        let ended = match ending {
-            Some(whose) => {
-                let door = Arc::clone(&door);
-                apart(move || Ok(door.shared_sessions(&whose))).await
-            }
-            None => Ok(Vec::new()),
-        };
-        let ended = ended.unwrap_or_default();
         let done = match path {
             "/me/connect" => return self.connect(v, &who, &form).await,
             "/me/disconnect" => return self.disconnect(v, &who, &form).await,
-            "/me/password" => return self.change_password(v, &who, &form).await,
             "/people/shared/look" | "/people/shared/on" | "/people/shared/off" => {
                 return self.set_shared(v, &who, path, &form).await;
             }
@@ -1405,122 +1282,48 @@ impl Site {
             "/me/sessions" => {
                 let own = who.name.clone();
                 return match apart(move || door.end_sessions(&by, &own, &m)).await {
-                    Ok(()) => {
-                        self.give_back(ended);
-                        with_cookie(go("/sign-in"), None)
-                    }
+                    Ok(()) => with_cookie(go("/sign-in"), None),
                     Err(d) => v.refused(&d),
                 };
             }
             "/people/invite" => {
-                let wanted = role_and_uid(&form);
-                let (role, uid) = wanted.as_ref().copied().unwrap_or((Role::Person, None));
-                let mut typed = Typed {
-                    name: name.trim().to_owned(),
-                    role,
-                    uid,
-                    known: BTreeMap::new(),
+                let made = match role_and_uid(&form) {
+                    Ok((role, uid)) => {
+                        apart(move || door.invite(&by, about.trim(), role, uid, &m)).await
+                    }
+                    Err(d) => Err(d),
                 };
-                let made = async {
-                    wanted?;
-                    let (again, me, about) = (Arc::clone(&door), by.clone(), typed.name.clone());
-                    apart(move || again.may_invite(&me, &about, role, uid, &m)).await?;
-                    self.prove(v, &who, &form).await?;
-                    let about = typed.name.clone();
-                    apart(move || door.invite(&by, &about, role, uid, &m)).await
-                };
-                let made = made.await;
                 return match made {
                     Ok(code) => page(
                         StatusCode::OK,
-                        forms::invited(w, &me, self.server(), &v.host, name.trim(), &code, None),
+                        forms::invited(w, &me, self.server(), &v.host, name.trim(), &code),
                     ),
                     Err(d @ Denied::NotAllowed) => v.refused(&d),
                     Err(d) => {
                         let (status, text) = v.why(&d);
-                        typed.known = self.source.known().await;
-                        page(
-                            status,
-                            forms::invite(w, &me, self.server(), &typed, Some(&text)),
-                        )
+                        page(status, forms::invite(w, &me, self.server(), Some(&text)))
                     }
                 };
-            }
-            "/people/again" => {
-                let made = async {
-                    let (again, me, whom) = (Arc::clone(&door), by.clone(), about.clone());
-                    apart(move || again.may_renew(&me, &whom)).await?;
-                    self.prove(v, &who, &form).await?;
-                    apart(move || door.renew(&by, &about, &m)).await
-                };
-                match made.await {
-                    Ok((code, lasts)) => {
-                        let hours = Some(lasts / 3600);
-                        self.give_back(ended);
-                        return page(
-                            StatusCode::OK,
-                            forms::invited(w, &me, self.server(), &v.host, &name, &code, hours),
-                        );
-                    }
-                    Err(d) => Err(d),
-                }
             }
             "/people/cancel" => apart(move || door.cancel(&by, &about, &m)).await,
             "/people/role" => match role_and_uid(&form) {
-                Ok((role, uid)) => {
-                    let ready = self.ready(v, &who, &about, Some(role), &form).await;
-                    match ready {
-                        Ok(()) => apart(move || door.set_role(&by, &about, role, uid, &m)).await,
-                        Err(d) => Err(d),
-                    }
-                }
+                Ok((role, uid)) => apart(move || door.set_role(&by, &about, role, uid, &m)).await,
                 Err(d) => Err(d),
             },
             "/people/sessions" => apart(move || door.end_sessions(&by, &about, &m)).await,
             "/people/remove" if field(&form, "sure") == "yes" => {
-                match self.ready(v, &who, &about, None, &form).await {
-                    Ok(()) => apart(move || door.remove(&by, &about, &m)).await,
-                    Err(d) => Err(d),
-                }
+                apart(move || door.remove(&by, &about, &m)).await
             }
             _ => return v.missing(),
         };
         match done {
-            Ok(()) => {
-                self.give_back(ended);
-                go("/people")
-            }
-            Err(
-                d @ (Denied::Name
-                | Denied::NotProved
-                | Denied::Wait(_)
-                | Denied::Busy
-                | Denied::Refused(Refusal::LastOwner | Refusal::NoPassword)),
-            ) => {
+            Ok(()) => go("/people"),
+            Err(d @ (Denied::Name | Denied::Refused(Refusal::LastOwner | Refusal::NoPassword))) => {
                 let (status, text) = v.why(&d);
-                let wanted = role_and_uid(&form).ok().filter(|_| path == "/people/role");
-                let typed = wanted.map(|(role, uid)| Typed {
-                    role,
-                    uid,
-                    ..Typed::default()
-                });
-                let wrong = Some((text.as_str(), typed));
-                self.person(v, &who, &me, &name, status, wrong).await
+                self.person(v, &who, &me, &name, status, Some(&text)).await
             }
             Err(d) => v.refused(&d),
         }
-    }
-
-    /// Tells the shared sign-in that these sessions are over.
-    fn give_back(&self, ended: Vec<Arc<Stay>>) {
-        let Some(iam) = self.iam.clone().filter(|_| !ended.is_empty()) else {
-            return;
-        };
-        tokio::spawn(async move {
-            for stay in ended {
-                iam.forget(stay.turn.lock().await.refresh.clone());
-            }
-        });
     }
 
     async fn join(&self, v: &Visit, form: Form) -> Reply {
@@ -1542,7 +1345,7 @@ impl Site {
             )
             .clone_into(&mut text);
         }
-        if matches!(d, Denied::Wrong | Denied::Password | Denied::Easy) {
+        if matches!(d, Denied::Wrong | Denied::Password) {
             let (door, again) = (Arc::clone(&self.door), code.clone());
             if let Ok((i, app)) = apart(move || door.welcome(&again, &m)).await {
                 return page(

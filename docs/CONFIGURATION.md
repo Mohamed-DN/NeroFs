@@ -325,7 +325,8 @@ monthly = 0
 expire = true      # optional; false: take new ones, remove none
 ```
 
-- `sudo nerofs snapshot list` shows the snapshots, and `snapshot recover` brings one file or folder back from one (`OPERATIONS.md` 5.7).
+- **For now this only prepares.** `sudo nerofs snapshot list` shows the snapshots and `delete` removes one (`OPERATIONS.md` 5.7), but nothing can open
+  one or bring files back from it yet. Leave it off unless you test it.
 - The numbers say how many hours, days, weeks and months keep their last snapshot. They count periods *that have a snapshot*: a dataset
   that changes on two days a week keeps its 30 daily ones for months. All four are required and make at most 200 together.
   With `hourly = 0` one is taken each day at most. Days, weeks and months are in UTC.
@@ -650,7 +651,7 @@ example is `config/console.example.toml`.
 | `networks` | address prefixes | required, at least one | From where a browser may connect; anybody else is closed before a byte is read. Only loopback, private, link-local and `100.64.0.0/10` (NeroNet) prefixes are accepted |
 | `[public]` `host` | a name such as `nerofs.example.org` | none | Opens a second door for this name, behind a Cloudflare tunnel ([OPERATIONS.md](OPERATIONS.md#59-the-web-console-on-a-public-name)). It must not be in `hosts` too |
 | `[public]` `socket` | absolute path | `/run/nerofs-public/console.sock` | Where the tunnel connects. The directory belongs to the user that runs the page, and only its group may enter |
-| `[login]` `issuer` | `https://` address | none | A shared sign-in such as NeroID, letter by letter as it names itself. It counts once an owner has accepted its keys in the page ([OPERATIONS.md](OPERATIONS.md#513-the-web-console-with-a-shared-sign-in)) |
+| `[login]` `issuer` | `https://` address | none | A shared sign-in such as NeroID, letter by letter as it names itself. It counts once an owner has accepted its keys in the page ([OPERATIONS.md](OPERATIONS.md#512-the-web-console-with-a-shared-sign-in)) |
 | `[login]` `page` | `https://name:port` | required in `[login]` | The address of this page to which the browser comes back; its name must be in `hosts`. The shared sign-in has to know it as `page` followed by `/oidc/callback` |
 | `[login]` `client_id` | name | `nerofs` | The name of this page there |
 | `[login]` `secret_file` | absolute path | `/etc/nerofs/console-login.secret` | The secret that it gave us. Refused if everybody on the machine can read it |

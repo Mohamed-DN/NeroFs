@@ -7,7 +7,6 @@
 
 use nerofs_api::DatasetState;
 use nerofs_console::auth::People;
-use nerofs_console::forms;
 use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
 use nerofs_console::text::{Lang, Theme, Words};
@@ -213,7 +212,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         name: "Sara".into(),
         role: Role::Person,
         until: NOW + DAY - 6000,
-        again: false,
     }];
     let log = vec![
         Entry {
@@ -265,32 +263,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             lang,
             zone: jiff::tz::TimeZone::get("Europe/Rome")?,
             theme: Theme::Device,
-            login: "NeroID".into(),
         };
         let family = &v.datasets[0];
-        let known = family
-            .people
-            .iter()
-            .flatten()
-            .map(|p| (p.uid, p.name.clone()))
-            .collect();
-        let known: std::collections::BTreeMap<_, _> = known;
-        let typed = |a: Option<&Account>| forms::Typed {
-            role: a.map_or(Role::Person, |a| a.role),
-            uid: a.and_then(|a| a.uid),
-            known: known.clone(),
-            ..forms::Typed::default()
-        };
-        let account = people.accounts.last().ok_or("no accounts")?;
-        let mine = forms::Mine {
-            shared: Some("NeroID"),
-            keys: Some("https://iam.example.org"),
-            linked: true,
-            password: true,
-            local: true,
-            home: true,
-            changing: false,
-        };
         let own = &family.people.as_ref().ok_or("no people")?[0];
         for (name, page) in [
             ("today", pages::today(&w, &me, &v)),
@@ -309,48 +283,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Some(("NeroID", w.t("È acceso.", "It is on."))),
                 ),
             ),
-            (
-                "own",
-                pages::own(
-                    &w,
-                    &anna,
-                    &v,
-                    Some(own.uid),
-                    Some("smb://nerofs.example.org/family"),
-                ),
-            ),
-            (
-                "invite",
-                forms::invite(&w, &me, &v.server, &typed(None), None),
-            ),
-            (
-                "invited",
-                forms::invited(
-                    &w,
-                    &me,
-                    &v.server,
-                    "nerofs.example.org",
-                    "Sara",
-                    "ABCDE-FGHJK-LMNPQ-RSTUV",
-                    None,
-                ),
-            ),
-            (
-                "person",
-                forms::person(
-                    &w,
-                    &me,
-                    &v.server,
-                    account,
-                    &typed(Some(account)),
-                    v.now,
-                    None,
-                ),
-            ),
-            ("me", forms::account(&w, &me, &v.server, &mine, None)),
+            ("own", pages::own(&w, &anna, &v, Some(own.uid))),
             (
                 "sign-in",
-                forms::sign_in(&w, &v.server, false, Some("NeroID"), None),
+                nerofs_console::forms::sign_in(&w, &v.server, false, Some("NeroID"), None),
             ),
         ] {
             std::fs::write(dir.join(format!("{name}-{code}.html")), page.into_string())?;

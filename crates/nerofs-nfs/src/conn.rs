@@ -22,7 +22,6 @@ use tokio::time::Instant;
 use crate::export::{BUSY_WAIT, ConnContext};
 use crate::program::{Handling, RpcService};
 use crate::record::{RecordDecoder, RecordError};
-use crate::replies::{Held, Replies};
 
 /// Requests processed at once per connection (R-MB2-10).
 pub const MAX_INFLIGHT: usize = 16;
@@ -165,8 +164,6 @@ pub struct ConnOptions {
     pub post_auth_idle: Duration,
     /// Bytes of unauthenticated records all connections sharing this budget may hold (R-MB2-27).
     pub pre_auth_budget: Arc<PreAuthBudget>,
-    /// The replies that wait to be written, of all connections that share this (TM-MP-02).
-    pub replies: Arc<Replies>,
 }
 
 impl Default for ConnOptions {
@@ -178,7 +175,6 @@ impl Default for ConnOptions {
             write_timeout: REPLY_WRITE_TIMEOUT,
             post_auth_idle: POST_AUTH_IDLE_TIMEOUT,
             pre_auth_budget: Arc::new(PreAuthBudget::default()),
-            replies: Arc::new(Replies::default()),
         }
     }
 }
@@ -219,9 +215,8 @@ enum WriteEnd {
 }
 
 /// A reply and the in-flight permit of its request: the permit is free again only when the reply
-/// is written, so a peer that does not read holds at most `max_inflight` replies, and those of calls
-/// that gave their permit back. Until then its bytes count among those of all connections.
-type QueuedReply = (Vec<u8>, Option<OwnedSemaphorePermit>, Held);
+/// is written, so a peer that does not read holds at most `max_inflight` replies.
+type QueuedReply = (Vec<u8>, OwnedSemaphorePermit);
 
 async fn write_loop<W>(
     mut out: W,
@@ -231,7 +226,7 @@ async fn write_loop<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    while let Some((reply, _permit, _held)) = replies.recv().await {
+    while let Some((reply, _permit)) = replies.recv().await {
         // The whole reply, not "progress": a peer that reads a byte a second is closed too.
         let sent = tokio::time::timeout(deadline, async {
             out.write_all(&reply).await?;
@@ -294,7 +289,6 @@ where
     let mut partial_since: Option<Instant> = None;
     let mut seen_records = 0u64;
     let hold = Arc::new(Hold::new(Arc::clone(&opts.pre_auth_budget)));
-    let waiting = ctx.count_replies(&opts.replies, opts.slot_timeout).clone();
     tokio::pin!(shutdown);
 
     let reason = 'conn: loop {
@@ -327,53 +321,45 @@ where
                     break 'conn write_reason(end);
                 }
             };
-            let slot_timeout = opts.slot_timeout;
-            let (tx, service, ctx, closing, hold, waiting) = (
+            let (permits, slot_timeout) = (Arc::clone(&permits), opts.slot_timeout);
+            let (tx, service, ctx, closing, hold) = (
                 tx.clone(),
                 Arc::clone(&service),
                 Arc::clone(&ctx),
                 Arc::clone(&closing),
                 Arc::clone(&hold),
-                waiting.clone(),
             );
             tasks.spawn(async move {
                 let mut slot = Some(permit);
-                let handling = loop {
+                let handling = {
                     let mut call = std::pin::pin!(service.handle_record(&ctx, &record));
-                    let handling =
-                        if let Ok(h) = tokio::time::timeout(slot_timeout, &mut call).await {
-                            h
-                        } else {
-                            // The call goes on: it may be changing something.
-                            drop(slot.take());
-                            call.await
-                        };
-                    if handling != Handling::Later {
-                        break handling;
-                    }
-                    // Outside the time of the slot. It keeps the slot, unless the call was that slow
-                    // before it found no room.
-                    tokio::select! {
-                        () = waiting.room() => {}
-                        // Nobody is left to send the reply to.
-                        () = tx.closed() => break Handling::Drop,
+                    if let Ok(h) = tokio::time::timeout(slot_timeout, &mut call).await {
+                        h
+                    } else {
+                        // The call goes on: it may be changing something.
+                        drop(slot.take());
+                        call.await
                     }
                 };
                 // The request is done with its bytes: return the exact wire length (payload plus
                 // every fragment header) so multi-fragment records cannot leak budget (M-1).
                 drop(record);
                 hold.give(used);
-                let (bytes, mut held) = match handling {
-                    Handling::Reply(bytes) => (bytes, waiting.small()),
-                    Handling::Data(bytes, held) => (bytes, held),
-                    Handling::Drop | Handling::Later => return,
-                    Handling::Close => return closing.notify_one(),
-                };
-                held.count(bytes.len());
-                // Without a slot if it was given back. A new one could be taken by a call that waits for
-                // room, and so for this reply.
-                // A closed queue means the writer is gone; the connection is ending.
-                let _ = tx.send((bytes, slot, held)).await;
+                match handling {
+                    Handling::Reply(bytes) => {
+                        let slot = match slot {
+                            Some(s) => s,
+                            None => match permits.acquire_owned().await {
+                                Ok(s) => s,
+                                Err(_) => return,
+                            },
+                        };
+                        // A closed queue means the writer is gone; the connection is ending.
+                        let _ = tx.send((bytes, slot)).await;
+                    }
+                    Handling::Drop => {}
+                    Handling::Close => closing.notify_one(),
+                }
             });
         }
 

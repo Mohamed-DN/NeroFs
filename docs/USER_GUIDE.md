@@ -459,8 +459,8 @@ The authoritative list is in [`PROTOCOL_COMPATIBILITY.md`](PROTOCOL_COMPATIBILIT
 - **Write durability.** `UNSTABLE` writes are acknowledged before they reach the disk; `COMMIT`,
   `fsync` and synchronous writes make them durable. After a server restart clients resend writes
   they had not committed.
-- **Old versions come back by command only.** A dataset in object mode can take snapshots by command and by schedule
-  ([`[dataset.snapshots]`](CONFIGURATION.md)), and the administrator can bring one file or folder back from them; clients cannot open them. A whole dataset cannot go back yet. Quotas work: see [the command `nerofs`](OPERATIONS.md#57-the-command-nerofs). ACLs and extended
+- **Snapshots only prepare for now.** A dataset in object mode can take them by command and by schedule
+  ([`[dataset.snapshots]`](CONFIGURATION.md)), and a command lists and deletes them, but nothing can open one or bring files back from it so far. Quotas work: see [the command `nerofs`](OPERATIONS.md#57-the-command-nerofs). ACLs and extended
   attributes are not reachable over NFSv3.
 - **With snapshots:** while one exists and the metadata disk
   is nearly full, any change can fail with "no space left on device", even deleting a file, because the

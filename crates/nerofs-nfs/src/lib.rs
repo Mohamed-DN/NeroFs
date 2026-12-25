@@ -25,7 +25,6 @@ pub mod nfs;
 pub mod nfs3;
 pub mod program;
 pub mod record;
-pub mod replies;
 pub mod rpc;
 pub mod rpcbind;
 pub mod secure_file;

@@ -234,6 +234,11 @@ deleted_files_expire() {
     delete_one "$user" bin-c || return 1
     bin_tool expire --user "$name" --days 30 --reserve $(($(stat -f -c '%a * %S' /var/lib/nerosmb/share) + 1)) || return 1
     [[ "$(client "$user" list "$name-deleted")" == bin-c ]] || return 1
+    # Of what a power cut leaves half removed, nothing stays.
+    delete_one "$user" bin-d || return 1
+    # shellcheck disable=SC2016  # for the inner shell
+    as nerosmb sh -c 'cd /var/lib/nerosmb/share/files/.nerosmb-deleted && mkdir -p ".$1-0000000000" && mv "$1/bin-d" ".$1-0000000000/7"' - "$name" || return 1
+    [[ "$(client "$user" list "$name-deleted")" == bin-c ]] || return 1
     "$bridge" empty-deleted "$name" || return 1
     [[ -z "$(client "$user" list "$name-deleted")" && "$(find "$streams" -type f | wc -l)" == "$before" ]] || return 1
     systemctl start nerosmb-deleted.service && systemctl --quiet is-active nerosmb-deleted.timer
@@ -244,6 +249,14 @@ damaged_rules_are_refused() { # as after a power cut during an old install
     : > "$rules"
     ! systemctl restart nerosmb-firewall && ! systemctl --quiet is-active nerosmb || return 1
     ! "$bridge" start || return 1
+    # Lost while the bridge runs.
+    cp /tmp/rules.keep "$rules"
+    systemctl restart nerosmb-firewall && systemctl start nerosmb || return 1
+    : > "$rules"
+    nft delete table inet nerosmb
+    ! systemctl reload nerosmb-firewall || return 1
+    sleep 5
+    ! systemctl --quiet is-active nerosmb || return 1
     while read -r net; do again+=(--allow "$net"); done \
         < <(sed -n 's/^IPAddressAllow=\(.*\/.*\)/\1/p' /etc/systemd/system/nerosmb.service.d/10-allow.conf)
     address="$(sed -n 's/^interfaces = //p' /etc/nerosmb/allow.conf)"
