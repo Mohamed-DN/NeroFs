@@ -25,6 +25,7 @@ use nerofs_metadata::manifest::read_manifest;
 use nerofs_metadata::schema::{FileType, InodeRecord, XattrNamespace};
 use nerofs_metadata::snapshot::SnapshotRecord;
 
+use super::my_versions::{Person, nothing_there};
 use super::overlay::get_acl;
 use super::perm;
 use super::snapshot::SnapshotView;
@@ -102,7 +103,7 @@ fn mistake(message: impl Into<String>) -> Error {
 }
 
 /// Whether `e` says that a path does not exist.
-fn is_missing(e: &Error) -> bool {
+pub(super) fn is_missing(e: &Error) -> bool {
     matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
@@ -228,7 +229,7 @@ where
     }
 
     /// Row and ACL of `ino`.
-    fn inode_and_acl(&self, ino: InodeId) -> Result<(InodeRecord, Option<Acl>)> {
+    pub(super) fn inode_and_acl(&self, ino: InodeId) -> Result<(InodeRecord, Option<Acl>)> {
         self.with_inode(ino, |r, inode| {
             Ok((inode, get_acl(r, ino, self.vfs().inner.crypto.as_deref())?))
         })
@@ -241,7 +242,7 @@ where
     D: JournalDir + 'static,
     S: DataStore + 'static,
 {
-    fn resolve_live(&self, path: &[Vec<u8>]) -> Result<Attr> {
+    pub(super) fn resolve_live(&self, path: &[Vec<u8>]) -> Result<Attr> {
         let root = Principal::root();
         path.iter()
             .try_fold(self.getattr(InodeId::ROOT)?, |at, name| {
@@ -257,9 +258,20 @@ where
     ///
     /// `Unsupported` for a dataset without snapshots; engine errors.
     pub fn path_versions(&self, path: &[Vec<u8>]) -> Result<Vec<PathVersion>> {
-        self.require_snapshots()?;
         let root = Principal::root();
-        let today = match self.resolve_live(path) {
+        self.versions(&|| self.resolve_live(path), &|view| {
+            view.resolve(&root, path)
+        })
+    }
+
+    /// The versions of what `today` finds in the dataset and `then` in a snapshot, the newest first.
+    pub(super) fn versions(
+        &self,
+        today: &dyn Fn() -> Result<Attr>,
+        then: &dyn Fn(&SnapshotView<'_, E, D, S>) -> Result<Attr>,
+    ) -> Result<Vec<PathVersion>> {
+        self.require_snapshots()?;
+        let today = match today() {
             Ok(attr) => Some(attr),
             Err(e) if is_missing(&e) => None,
             Err(e) => return Err(e),
@@ -273,7 +285,7 @@ where
         for snapshot in snapshots.into_iter().rev() {
             let shown = self
                 .snapshot_view(snapshot.snapshot_id)
-                .and_then(|view| view.resolve(&root, path));
+                .and_then(|view| then(&view));
             let attr = match shown {
                 Ok(attr) => attr,
                 // Also one that was deleted meanwhile.
@@ -327,7 +339,17 @@ where
         request: RecoverRequest<'_>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Recovered> {
-        self.recover_once(request, stop).map_err(|e| {
+        self.recover_with(request, None, stop)
+    }
+
+    /// For the administrator, or for a person and the path from the top of their share.
+    pub(super) fn recover_with(
+        &self,
+        request: RecoverRequest<'_>,
+        person: Option<(&Person, &[Vec<u8>])>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Recovered> {
+        self.recover_once(request, person, stop).map_err(|e| {
             let there = || self.snapshot_view(request.snapshot)?.getattr(InodeId::ROOT);
             if e.kind() == ErrorKind::Stale && there().is_ok() {
                 let message =
@@ -342,6 +364,7 @@ where
     fn recover_once(
         &self,
         request: RecoverRequest<'_>,
+        person: Option<(&Person, &[Vec<u8>])>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Recovered> {
         self.require_snapshots()?;
@@ -367,6 +390,10 @@ where
         let Some((name, folder)) = request.path.split_last() else {
             return Err(mistake("name a file or folder, not the whole dataset"));
         };
+        // First, so that no other answer tells a person more.
+        if let Some((person, path)) = person {
+            allowed(&view, person, path)?;
+        }
         let source = view.resolve(&root, request.path).map_err(|e| {
             if is_missing(&e) {
                 mistake("the snapshot has no such file or folder").with_source(e)
@@ -393,6 +420,7 @@ where
             domain: self.inode_and_acl(target)?.0.domain_id,
             stop,
             path: request.path,
+            person,
             linked: BTreeMap::new(),
             done: Recovered::default(),
         };
@@ -414,6 +442,33 @@ where
     }
 }
 
+/// The folder for the copy of what the person finds at `path` in the snapshot, if that is theirs and they may
+/// put it back.
+fn allowed<E, D, S>(
+    view: &SnapshotView<'_, E, D, S>,
+    person: &Person,
+    path: &[Vec<u8>],
+) -> Result<InodeId>
+where
+    E: MetadataEngine + 'static,
+    D: JournalDir + 'static,
+    S: DataStore + 'static,
+{
+    let (_, folder) = path.split_last().ok_or_else(nothing_there)?;
+    let source = view.walk_for(person, path)?;
+    if !view.is_theirs(person, source.ino)? {
+        return Err(nothing_there());
+    }
+    let target = view.vfs().target_for(person, folder, source.file_type);
+    target.map_err(|e| match e.kind() {
+        // It says nothing new: what is in the share today, they see through the share.
+        ErrorKind::NotFound => mistake(
+            "the folder it was in is no longer there, or you may not add anything to it; bring back that folder instead",
+        ),
+        _ => e,
+    })
+}
+
 struct Copy<'a, E, D, S>
 where
     E: MetadataEngine + 'static,
@@ -428,6 +483,8 @@ where
     stop: &'a dyn Fn() -> bool,
     /// Where the original was.
     path: &'a [Vec<u8>],
+    /// For whom, and the path from the top of their share; `None` for the administrator.
+    person: Option<(&'a Person, &'a [Vec<u8>])>,
     /// The copies of files with more than one name.
     linked: BTreeMap<InodeId, InodeId>,
     done: Recovered,
@@ -447,6 +504,12 @@ where
             ));
         }
         Ok(())
+    }
+
+    /// Whether `ino` may be in the copy: for the administrator, everything.
+    fn may_come_back(&self, ino: InodeId) -> Result<bool> {
+        self.person
+            .map_or(Ok(true), |(person, _)| self.view.is_theirs(person, ino))
     }
 
     /// Checks that everything can be copied and that there is room, before anything is written.
@@ -481,7 +544,9 @@ where
                 let page = self.view.readdir(&self.root, dir, cookie, 0, PAGE)?;
                 for entry in &page.entries {
                     cookie = entry.cookie;
-                    look(entry.ino, &mut folders)?;
+                    if self.may_come_back(entry.ino)? {
+                        look(entry.ino, &mut folders)?;
+                    }
                 }
                 if page.eof {
                     break;
@@ -619,11 +684,16 @@ where
             self.vfs.sync()?;
             let narrowed = pass.shared.values().filter(|(_, narrowed)| *narrowed);
             self.done.owner_only = pass.narrowed.saturating_add(narrowed.count() as u64);
+            self.go_on()?;
+            if let Some((person, path)) = self.person
+                && allowed(&self.view, person, path)? != target
+            {
+                return Err(nothing_there());
+            }
             if !pass.changed && self.vfs.last_lsn() == before {
                 break;
             }
         }
-        self.go_on()?;
         for n in 0..=MOST_NAMES {
             let new = match n {
                 0 => name.to_vec(),
@@ -679,16 +749,10 @@ where
             (a.uid, a.gid, a.mode, a_acl) == (b.uid, b.gid, b.mode, b_acl)
         };
         let then = self.view.inode_and_acl(ino)?;
-        Ok(self.live(ino)?.is_some_and(|today| same(&then, &today)))
-    }
-
-    /// Row and ACL of `ino` today; `None` if it is gone.
-    fn live(&self, ino: InodeId) -> Result<Option<(InodeRecord, Option<Acl>)>> {
-        match self.vfs.inode_and_acl(ino) {
-            Ok(row) => Ok(Some(row).filter(|(inode, _)| inode.nlink > 0)),
-            Err(e) if e.kind() == ErrorKind::Stale => Ok(None),
-            Err(e) => Err(e),
-        }
+        Ok(self
+            .vfs
+            .live_row(ino)?
+            .is_some_and(|today| same(&then, &today)))
     }
 
     /// The rights for the copy of `at.from`: those of the original, if nothing about it changed, and
@@ -697,7 +761,7 @@ where
     fn rights(&self, at: &Level) -> Result<Given> {
         let then = self.view.inode_and_acl(at.from)?;
         let before = then.0.uid;
-        let row = self.live(at.from)?.unwrap_or(then);
+        let row = self.vfs.live_row(at.from)?.unwrap_or(then);
         let mut rights = Rights::of(row);
         if at.in_place {
             return Ok(Given {
@@ -738,6 +802,10 @@ where
             let mut inner = None;
             for entry in &page.entries {
                 level.cookie = entry.cookie;
+                if !self.may_come_back(entry.ino)? {
+                    self.done.left_out += 1;
+                    continue;
+                }
                 let mut next = self.below(level, entry.ino, &entry.name, entry.ino)?;
                 let given = self.rights(&next)?;
                 let owner = &given.rights;
@@ -797,6 +865,12 @@ where
     /// Gives the copy `at.to` its rights, if it does not have them. Where the names of a file disagree, only
     /// the owner may open it.
     fn give(&self, at: &Level, pass: &mut Pass) -> Result<()> {
+        if !self.may_come_back(at.from)? {
+            return Err(Error::new(
+                ErrorKind::Unavailable,
+                "who may open one of the files was changed meanwhile; nothing was recovered",
+            ));
+        }
         let Given {
             mut rights,
             narrowed,

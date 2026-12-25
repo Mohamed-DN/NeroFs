@@ -24,6 +24,7 @@ mod gc;
 mod large_manifests;
 mod mb3;
 mod metadata_damage;
+mod my_versions;
 mod new_blocks;
 mod object;
 mod object_crash;
