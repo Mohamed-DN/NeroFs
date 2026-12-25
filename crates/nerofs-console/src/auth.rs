@@ -457,7 +457,7 @@ impl Door {
     }
 
     /// Gives somebody who is signed in a new password: only with the old one and a fresh code. Their other
-    /// sessions end, `token` goes on.
+    /// sessions end, `token` goes on. What kept the ended ones going at the shared sign-in, to give it back.
     ///
     /// # Errors
     ///
@@ -468,7 +468,7 @@ impl Door {
         token: &str,
         [old, code, new]: [&str; 3],
         m: &Moment,
-    ) -> Result<(), Denied> {
+    ) -> Result<Vec<Arc<Stay>>, Denied> {
         good_password(new, &by.name)?;
         let stored = lock(&self.inside)
             .store
@@ -482,11 +482,13 @@ impl Door {
         let entry = m.entry(&by.name, Event::NewPassword);
         inside.store.set_password(&by.name, &stored, hash, entry)?;
         let this = fingerprint(token.as_bytes());
-        inside
+        let ended = inside
             .sessions
-            .retain(|key, s| s.name != by.name || *key == this);
+            .extract_if(|key, s| s.name == by.name && *key != this)
+            .filter_map(|(_, s)| s.stay)
+            .collect();
         inside.wrong_codes.remove(&by.name);
-        Ok(())
+        Ok(ended)
     }
 
     /// The name of the account whose password and code these are. Still locked, so that nothing about it changes
@@ -904,7 +906,8 @@ impl Door {
         uid: Option<u32>,
         m: &Moment,
     ) -> Result<String, Denied> {
-        let (code, invitation) = invitation(name, role, uid, m.now)?;
+        let (code, mut invitation) = invitation(name, role, uid, m.now)?;
+        invitation.by = Some(by.name.clone());
         let mut inside = lock(&self.inside);
         inside.may_decide(by, role == Role::Owner)?;
         let entry = m.entry(&by.name, Event::Invited(invitation.name.clone(), role));
@@ -946,6 +949,7 @@ impl Door {
             code: fingerprint(code.as_bytes()),
             until: m.now + lasts,
             again: true,
+            by: Some(by.name.clone()),
         };
         let entry = m.entry(&by.name, Event::NewAccess(invitation.name.clone()));
         let whose = invitation.name.clone();
@@ -1195,6 +1199,7 @@ pub fn invitation(
             code: hash,
             until: now + INVITATION_LASTS,
             again: false,
+            by: None,
         },
     ))
 }

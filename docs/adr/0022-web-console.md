@@ -31,7 +31,7 @@ Option 3, with HTML made on the server.
    certificate the page makes its own, and prints the fingerprint on the server for comparison.
    *Exception, only if the administrator asks for it with `[public]`:* one public name behind a Cloudflare tunnel, see "A public name" below.
 4. **Who comes in.** Password (Argon2id, 64 MiB, one at a time) and a one-time code (RFC 6238) that counts once. There is no first password and no open setup page: the first
-   owner needs an invitation made on the server by whoever runs it. Others are invited from the page. An invitation is 100 random bits, works once, for 24 hours; its hash is stored. Failed
+   owner needs an invitation made on the server by whoever runs it. Others are invited from the page. An invitation is 100 random bits, works once, for 24 hours; its hash is stored. It ends when the owner who made it is no owner any more. Failed
    sign-ins slow down their address, not the account. An address is a whole /64 in IPv6, because one device can take any address of it: so a hostile device on
    the same IPv6 network can make the others there wait, up to 15 minutes; they still get in over IPv4, or from another network.
 5. **What the browser may do.** A list of names (against DNS rebinding), forms only from our own page, a `__Host-` cookie with `SameSite=Strict`, a content policy without any inline

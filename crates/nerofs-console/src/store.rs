@@ -72,6 +72,9 @@ pub struct Invitation {
     /// An owner made it in the page for an account that exists: a new password and app, while role and space stay.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub again: bool,
+    /// The owner who made it in the page. It ends when they are no owner any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -117,6 +120,10 @@ pub struct Store {
 
 fn same(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
+}
+
+fn made_by(i: &Invitation, name: &str) -> bool {
+    i.by.as_deref().is_some_and(|by| same(by, name))
 }
 
 /// Reads a file of ours; `None` if there is none.
@@ -448,6 +455,9 @@ impl Store {
         self.change(entry, |all| {
             all.invitations.retain(|i| i.code != invitation.code);
             all.accounts.retain(|a| !same(&a.name, &account.name));
+            // The command may take the role of an owner away too.
+            all.invitations
+                .retain(|i| account.role == Role::Owner || !made_by(i, &account.name));
             all.accounts.push(account);
             Ok(())
         })
@@ -488,10 +498,17 @@ impl Store {
         entry: Entry,
     ) -> Result<(), Refusal> {
         self.change(entry, |all| {
-            let mut all = all.accounts.iter_mut();
+            let Everything {
+                accounts,
+                invitations,
+                ..
+            } = all;
+            let mut all = accounts.iter_mut();
             let a = all.find(|a| same(&a.name, name));
             let a = a.filter(|a| a.password.as_deref() == Some(old));
             a.ok_or(Refusal::Unknown)?.password = Some(new);
+            // They need no new access any more.
+            invitations.retain(|i| !(i.again && same(&i.name, name)));
             Ok(())
         })
     }
@@ -599,8 +616,9 @@ impl Store {
             a.role = role;
             a.uid = uid;
             // Whoever made it decided about somebody with the old role.
-            all.invitations
-                .retain(|i| !(i.again && same(&i.name, name)));
+            all.invitations.retain(|i| {
+                !(i.again && same(&i.name, name) || role != Role::Owner && made_by(i, name))
+            });
             Ok(())
         })
     }
@@ -615,7 +633,7 @@ impl Store {
             let before = all.accounts.len();
             all.accounts.retain(|a| !same(&a.name, name));
             all.invitations
-                .retain(|i| !(i.again && same(&i.name, name)));
+                .retain(|i| !(i.again && same(&i.name, name) || made_by(i, name)));
             if all.accounts.len() == before {
                 Err(Refusal::Unknown)
             } else {
@@ -670,6 +688,7 @@ mod tests {
             code: fingerprint(name.as_bytes()),
             until: 100,
             again: false,
+            by: None,
         }
     }
 
@@ -728,6 +747,54 @@ mod tests {
             s.invite(again("five"), entry(7)),
             Err(Refusal::Unknown)
         ));
+    }
+
+    /// Whoever is removed must not come back with a code that they made before.
+    #[test]
+    fn the_codes_of_an_owner_end_with_their_role() {
+        let d = dir();
+        let mut s = with_owner(d.path());
+        let made = |name: &str, by: &str| Invitation {
+            by: Some(by.into()),
+            ..invitation(name, Role::Viewer)
+        };
+        for remove in [false, true] {
+            let bob = Invitation {
+                code: fingerprint(if remove { b"b2" } else { b"b1" }),
+                ..invitation("Bob", Role::Owner)
+            };
+            s.invite(bob.clone(), entry(2)).unwrap();
+            s.join(&bob, account("Bob", Role::Owner), entry(2)).unwrap();
+            s.invite(made("Eve", "Bob"), entry(3)).unwrap();
+            s.invite(made("Carl", "Ada"), entry(3)).unwrap();
+            // Another space for an owner changes nothing.
+            s.set_role("bob", Role::Owner, Some(7), entry(3)).unwrap();
+            assert!(s.invitation("Eve", 4).is_some());
+            if remove {
+                s.remove("bob", entry(4)).unwrap();
+            } else {
+                s.set_role("bob", Role::Viewer, None, entry(4)).unwrap();
+            }
+            assert!(s.invitation("Eve", 4).is_none());
+            assert!(s.invitation("Carl", 4).is_some(), "somebody else's");
+            s.cancel("Carl", entry(4)).unwrap();
+            if !remove {
+                s.remove("Bob", entry(5)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_password_ends_a_new_access() {
+        let d = dir();
+        let mut s = with_owner(d.path());
+        let again = Invitation {
+            again: true,
+            ..invitation("Ada", Role::Owner)
+        };
+        s.invite(again, entry(2)).unwrap();
+        s.set_password("ada", "p", "new".into(), entry(3)).unwrap();
+        assert!(s.invitation("Ada", 3).is_none());
     }
 
     #[test]

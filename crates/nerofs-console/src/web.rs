@@ -1011,7 +1011,9 @@ impl Site {
         });
         let w = &v.words;
         match done.await {
-            Ok(()) => page(
+            Ok(ended) => {
+                self.give_back(ended);
+                page(
                 StatusCode::OK,
                 forms::message(
                     w,
@@ -1022,7 +1024,8 @@ impl Site {
                     ),
                     Some(("/", w.t("Torna all'inizio", "Back to the start"))),
                 ),
-            ),
+            )
+            }
             Err(d) => {
                 let (status, text) = v.why(&d);
                 self.mine(v, who, "/me/password", status, Some(&text))
