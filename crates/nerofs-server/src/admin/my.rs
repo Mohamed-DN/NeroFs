@@ -29,17 +29,47 @@ use nerofs_metadata::snapshot::SnapshotRecord;
 use nerofs_nfs::SharedExports;
 use nerofs_nfs::rpc::SquashPolicy;
 use nerofs_vfs::vfs::{Person, RecoverRequest};
+use tokio::sync::Semaphore;
 
 use super::recover::{Question, kind, label, names};
 use super::{Answer, Caller, Change, Refusal, Slot, State, audited, new_job, snapshot_id};
 use crate::datasets::AdminDataset;
 use crate::spaces::FILES;
 
+/// Searches at the same time.
+const SEARCHES: usize = 2;
 /// Recoveries of one share in [`TURN_TIME`]. Each writes to the disk, and the page is on the network.
 const TURNS: usize = 6;
 const TURN_TIME: Duration = Duration::from_secs(3600);
+/// Things that one share moves out of the bin in [`TURN_TIME`]. That writes almost nothing.
+const BIN_TURNS: usize = 60;
+/// Searches of one share in a minute.
+const FIND_TURNS: usize = 20;
 /// Jobs that are remembered for each share.
 const KEPT: usize = 16;
+
+/// For each share, when it did something of which there is only so much in a time.
+type Turns = Mutex<HashMap<String, VecDeque<Instant>>>;
+
+/// Takes one of the `most` turns that `share` has in `time`, or says how long to wait for the next.
+fn spend(
+    turns: &Turns,
+    share: &str,
+    (most, time): (usize, Duration),
+    now: Instant,
+) -> std::result::Result<(), Duration> {
+    let mut all = turns.lock().unwrap_or_else(PoisonError::into_inner);
+    let left = |begun: Instant| time.saturating_sub(now.saturating_duration_since(begun));
+    let turns = all.entry(share.to_owned()).or_default();
+    turns.retain(|begun| !left(*begun).is_zero());
+    match turns.front() {
+        Some(first) if turns.len() >= most => Err(left(*first)),
+        _ => {
+            turns.push_back(now);
+            Ok(())
+        }
+    }
+}
 
 /// What the socket answers for, and what it did.
 pub(super) struct My {
@@ -47,7 +77,13 @@ pub(super) struct My {
     listed: Vec<String>,
     exports: Weak<SharedExports>,
     /// When the recoveries of each share began.
-    turns: Mutex<HashMap<String, VecDeque<Instant>>>,
+    turns: Turns,
+    /// When each share moved something out of the bin.
+    bin_turns: Turns,
+    find_turns: Turns,
+    /// One search at a time for each share, and few for all, so that the other questions always get their answer.
+    searching: Mutex<HashMap<String, Arc<Semaphore>>>,
+    searches: Arc<Semaphore>,
     /// Nobody knows how many there were before.
     since: Instant,
     jobs: Mutex<HashMap<String, VecDeque<MyJob>>>,
@@ -59,6 +95,9 @@ struct Mine {
     identity: u32,
     slot: Arc<Slot>,
     person: Person,
+    /// What the bridge keeps deleted files under. Only for a space: in another folder it can serve several people with
+    /// one number.
+    bin: Option<Vec<u8>>,
 }
 
 impl My {
@@ -67,6 +106,10 @@ impl My {
             listed,
             exports,
             turns: Mutex::default(),
+            bin_turns: Mutex::default(),
+            find_turns: Mutex::default(),
+            searching: Mutex::default(),
+            searches: Arc::new(Semaphore::new(SEARCHES)),
             since: Instant::now(),
             jobs: Mutex::default(),
         }
@@ -74,22 +117,21 @@ impl My {
 
     /// Takes one of the turns of `share`, or says how long to wait for the next.
     fn take_turn(&self, share: &str, now: Instant) -> std::result::Result<(), Duration> {
-        let mut all = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
-        let left = |begun: Instant| TURN_TIME.saturating_sub(now.saturating_duration_since(begun));
         // As if all had been used right before the start.
-        let wait = left(self.since);
+        let wait = TURN_TIME.saturating_sub(now.saturating_duration_since(self.since));
         if !wait.is_zero() {
             return Err(wait);
         }
-        let turns = all.entry(share.to_owned()).or_default();
-        turns.retain(|begun| !left(*begun).is_zero());
-        match turns.front() {
-            Some(first) if turns.len() >= TURNS => Err(left(*first)),
-            _ => {
-                turns.push_back(now);
-                Ok(())
-            }
-        }
+        spend(&self.turns, share, (TURNS, TURN_TIME), now)
+    }
+
+    fn search_of(&self, share: &str) -> Arc<Semaphore> {
+        let mut all = self
+            .searching
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let new = || Arc::new(Semaphore::new(1));
+        Arc::clone(all.entry(share.to_owned()).or_insert_with(new))
     }
 
     fn set_job(&self, share: &str, job: MyJob) {
@@ -242,12 +284,15 @@ impl State {
             let inside = is_space.then_some(FILES);
             let top = e.components.iter().map(String::as_str).chain(inside);
             let top = top.map(|name| name.as_bytes().to_vec()).collect();
+            let bin = e.components.last().filter(|_| is_space);
+            let bin = bin.map(|name| name.as_bytes().to_vec());
             let who = Principal::new(e.policy.anon_uid, e.policy.anon_gid, &[]).ok()?;
             Some(Mine {
                 share: e.name.clone(),
                 identity: e.policy.anon_uid,
                 slot: Arc::clone(slot),
                 person: Person::new(who, top).ok()?,
+                bin,
             })
         });
         mine.collect()
@@ -464,6 +509,8 @@ impl State {
     }
 }
 
+mod find;
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a failure is a failed test")]
 mod tests {
@@ -530,7 +577,7 @@ mod tests {
     }
 
     /// One request; the status and the body as JSON.
-    async fn call(socket: &Path, method: &str, path: &str, body: &str) -> (u16, Value) {
+    pub(super) async fn call(socket: &Path, method: &str, path: &str, body: &str) -> (u16, Value) {
         let mut stream = UnixStream::connect(socket).await.unwrap();
         let length = body.len();
         let request = format!(
@@ -561,7 +608,7 @@ mod tests {
         job
     }
 
-    fn write(ds: &dyn Dataset, dir: InodeId, name: &str, uid: u32, text: &str) {
+    pub(super) fn write(ds: &dyn Dataset, dir: InodeId, name: &str, uid: u32, text: &str) {
         let root = Principal::root();
         let f = ds.create(&root, dir, name.as_bytes(), 0o600).unwrap().ino;
         ds.write(
@@ -576,7 +623,7 @@ mod tests {
         own(ds, f, uid);
     }
 
-    fn own(ds: &dyn Dataset, ino: InodeId, uid: u32) {
+    pub(super) fn own(ds: &dyn Dataset, ino: InodeId, uid: u32) {
         let set = SetAttr {
             uid: Some(uid),
             gid: Some(uid),
@@ -586,7 +633,7 @@ mod tests {
             .unwrap();
     }
 
-    fn find(ds: &dyn Dataset, path: &str) -> InodeId {
+    pub(super) fn find(ds: &dyn Dataset, path: &str) -> InodeId {
         path.split('/').fold(InodeId::ROOT, |dir, name| {
             ds.lookup(&Principal::root(), dir, name.as_bytes())
                 .unwrap()
@@ -594,8 +641,9 @@ mod tests {
         })
     }
 
-    const OBJECT: &str = "mode = \"object\"\nlocal_capacity_gib = 1\nencryption = false\n";
-    const SPACE: &str = "space-1900000000";
+    pub(super) const OBJECT: &str =
+        "mode = \"object\"\nlocal_capacity_gib = 1\nencryption = false\n";
+    pub(super) const SPACE: &str = "space-1900000000";
 
     #[tokio::test(flavor = "multi_thread")]
     async fn each_share_shows_its_person_their_own_and_nothing_else() {

@@ -3,7 +3,7 @@
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
 //! What a person deleted or looks for by name, in the bin of the SMB bridge and in the snapshots together
-//! (`plan/phase-3/WP-3-MY-VERSIONS.md`, section 5).
+//! (`plan/phase-3/WP-3-MY-VERSIONS.md`, section 4).
 //!
 //! In the bin everything is done with the rights of the person, as if they did it through their share. For the
 //! snapshots the rules of [`super::my_versions`] hold.
@@ -204,12 +204,13 @@ where
         Ok(Some(at.ino))
     }
 
-    /// The entries of a folder, as the person sees them; none if they may not look into it or it is gone.
-    fn whole_folder(&self, person: &Person, dir: InodeId) -> Result<Vec<DirEntry>> {
+    /// The entries of a folder, as the person sees them and as far as there is time; none if they may not look into
+    /// it or it is gone.
+    fn entries_now(&self, search: &mut Search<'_>, dir: InodeId) -> Result<Vec<DirEntry>> {
         let mut all: Vec<DirEntry> = Vec::new();
         let (mut cookie, mut verifier) = (0, 0);
         loop {
-            let page = match self.readdir(person.who(), dir, cookie, verifier, PAGE) {
+            let page = match self.readdir(search.person.who(), dir, cookie, verifier, PAGE) {
                 Ok(page) => page,
                 Err(e) if is_closed(&e) => return Ok(Vec::new()),
                 Err(e) => return Err(e),
@@ -217,7 +218,7 @@ where
             verifier = page.verifier;
             cookie = page.entries.last().map_or(cookie, |e| e.cookie);
             all.extend(page.entries);
-            if page.eof {
+            if page.eof || search.is_over() {
                 return Ok(all);
             }
         }
@@ -235,7 +236,7 @@ where
         // Folders to look at: where they were, and whether they are in a deleted folder.
         let mut folders = vec![(bin, Names::new(), false)];
         while let Some((dir, was, in_deleted)) = folders.pop() {
-            for entry in self.whole_folder(search.person, dir)? {
+            for entry in self.entries_now(search, dir)? {
                 if search.is_over() {
                     return Ok(());
                 }
@@ -301,7 +302,7 @@ where
         let mut pile = Pile::default();
         let mut folders = vec![(folder, 0)];
         while let Some((dir, deep)) = folders.pop() {
-            for entry in self.whole_folder(search.person, dir)? {
+            for entry in self.entries_now(search, dir)? {
                 if search.is_over() {
                     return Ok(pile);
                 }

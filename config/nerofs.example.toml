@@ -20,7 +20,7 @@ format = "text"
 socket = "/run/nerofs/admin.sock"
 # A second socket that only shows, for the web console (docs/OPERATIONS.md section 5.8).
 # view_socket = "/run/nerofs-view/view.sock"
-# A third one, for people's own old versions of files (docs/OPERATIONS.md section 5.13), and the shares it is for.
+# A third one, for people's own old versions of files (docs/OPERATIONS.md section 5.14), and the shares it is for.
 # versions_socket = "/run/nerofs-versions/versions.sock"
 # versions_shares = ["spaces"]
 

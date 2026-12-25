@@ -30,7 +30,7 @@ use hyper::header::{self, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use nerofs_api::my::MyRecover;
+use nerofs_api::my::{MyFindRecover, MyJob, MyRecover};
 use nerofs_api::{
     ApiError, BackupState, Bytes, DatasetState, DatasetStatus, Difference, ErrorReply, Job,
     JobAction, JobResult, JobState, LimitsPatch, MAX_PAGE, NeroNetSetting, NeroNetSubject,
@@ -755,7 +755,7 @@ impl State {
             path.as_slice(),
             ["v1", "datasets", _, "quotas" | "versions"]
                 | ["v1", "datasets", _, "snapshots", _, "folder"]
-                | ["v1", "my", _, "versions"]
+                | ["v1", "my", _, "versions" | "find"]
                 | ["v1", "my", _, "days", _, "folder"]
         );
         if query.is_some() && !takes_query {
@@ -887,12 +887,18 @@ impl State {
                 [share, "jobs", id] => {
                     only(Method::GET)?;
                     let job = self.my_job(caller, share, id)?;
-                    let status = if job.state == JobState::Running {
-                        StatusCode::ACCEPTED
-                    } else {
-                        StatusCode::OK
-                    };
-                    Ok(json(status, &job))
+                    Ok(json(my_job_status(&job), &job))
+                }
+                [share, "find"] => {
+                    only(Method::GET)?;
+                    let list = self.my_find(caller, share, query).await?;
+                    Ok(json(StatusCode::OK, &list))
+                }
+                [share, "find", "recover"] => {
+                    only(Method::POST)?;
+                    let wanted: MyFindRecover = read_body(caller, body).await?;
+                    let job = self.my_find_recover(caller, share, &wanted.id).await?;
+                    Ok(json(my_job_status(&job), &job))
                 }
                 _ => Err(my::not_there(caller)),
             },
@@ -1964,6 +1970,14 @@ fn audited<T, E: From<Error> + std::fmt::Display>(
         ),
     }
     result
+}
+
+fn my_job_status(job: &MyJob) -> StatusCode {
+    if job.state == JobState::Running {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    }
 }
 
 fn panicked() -> Error {

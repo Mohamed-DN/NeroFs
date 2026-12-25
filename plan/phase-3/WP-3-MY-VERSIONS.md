@@ -30,6 +30,8 @@ All of this must hold. A thing is looked up today by its inode, wherever it is n
 - The copy goes into the folder where the original was, if they may add to it today. If that folder is gone, they bring back the folder instead.
 - All rules are checked again while the copy is made, up to the moment before it gets its name.
 - The rest is as in `WP-3-RECOVER.md`: nothing is replaced, the copy is never more open than the original, one recovery at a time.
+- Folders named `.nerosmb-deleted` and `.nerosmb-streams` are nowhere: not in a list, by path, or in a folder that comes back, however deep. The SMB bridge
+  keeps there what its users delete, under the one number of the share, so the rights do not say whose it is. The server's log says that they were left out.
 - What does not exist, what is not for them and what the socket does not answer for get the same answer. Nothing is claimed about how long it takes.
 
 ## 3. The channel
@@ -41,11 +43,32 @@ in `nerofs-api/src/my.rs`. The socket answers nothing else: no status, no snapsh
 - The number of a job is random and good for its share only.
 - Each recovery is in the audit log with its share, as `my_recover`.
 
-**What a console that somebody took over could do:** see names, sizes and dates in the listed shares, also of what was deleted while snapshots have it, and have copies
-made there that count against the limit of that person. It could not read or delete a file, replace one, reach another share or open anything to anybody.
+**What a console that somebody took over could do:** see names, sizes and dates in the listed shares, also of what was deleted while snapshots or the bin of the bridge
+have it, have copies made there that count against the limit of that person, and move their deleted files back to where they were. It could not read or delete a file, replace one, reach another share or open anything to anybody.
 
-## 4. Tests
+## 4. One search: `find`
+
+People do not know whether a lost file is still in the bin of the bridge (30 days) or only in a snapshot. `GET /v1/my/SHARE/find` answers one list of both: without a
+name, what was deleted; with a part of a name, also what is still there.
+
+| Rule | Why |
+|---|---|
+| A row from a day follows all rules of section 2; one from the bin is reached with the person's rights, today | Nothing shows in a list, a count or `partial` that the other requests would hide |
+| Only spaces have their bin in the list: `.nerosmb-deleted/NAME` below their files, with NAME from the server's own table | A space has a number of its own; in another folder the bridge can serve several people with one |
+| Links are not followed, on no way | They could lead out |
+| A row carries inode and change counter; both are compared under the lock of the rename | A second request, or another file with that name, moves nothing |
+| From the bin a file is moved, never copied, to where it was. Missing folders are made for the person alone, and removed if the move fails | It needs no room, so it works when the limit is full |
+| Nothing is replaced: a taken name gets the date in brackets | As for copies |
+| A search ends after 3 seconds or 5,000 rows and says `partial`; folders deeper than 100 are not followed | One large folder must not hold the server |
+| One search at a time for each share, 20 a minute, and 2 in the whole server; days and folders have their own turns | Nobody keeps the others from their files |
+| 60 things an hour from the bin for each share, also right after a start; from a day as in section 3 | A move writes almost nothing |
+
+Apple devices rename a file before they delete it, and the bridge gives it a readable name within the hour. Until then it is only counted (`nameless`). The old name is not
+guessed. In a share that is not a space, a file that lies in the bin is found by name in a day, but is not among what was deleted: it still exists.
+
+## 5. Tests
 
 `vfs/tests/my_versions.rs`: closed, moved, given away, replaced and deleted since; folders of others on the way; rights taken at every step of a recovery; another person's space
-under the same path. `nerofs-server/src/admin/my.rs`: the socket, with a space, a listed share, one that is not listed and a dataset without snapshots. `nerofs-core/src/config.rs`: the
+under the same path; what the bridge keeps for others. `vfs/tests/find.rs`: the list, the way back, links and forged rows, a failed move, a search that is stopped.
+`nerofs-server/src/admin/my.rs` and `my/find.rs`: the socket, with a space, a listed share, one that is not listed and a dataset without snapshots. `nerofs-core/src/config.rs`: the
 configurations that are refused.

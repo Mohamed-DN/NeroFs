@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
-//! Tests of the search for what a person deleted (`plan/phase-3/WP-3-MY-VERSIONS.md`, section 5). The bin is laid out as
+//! Tests of the search for what a person deleted (`plan/phase-3/WP-3-MY-VERSIONS.md`, section 4). The bin is laid out as
 //! `packaging/smb-bridge/nerosmb-deleted` says.
 
 use std::cell::Cell;

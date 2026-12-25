@@ -745,7 +745,7 @@ one owner with a password here: that is the way in when the shared sign-in is do
 - **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of
   `/var/lib/nerofs-console` that you made before.
 
-### 5.13 Old versions for everybody, without commands
+### 5.14 Old versions for everybody, without commands
 Experimental, off by default. The server can let the web console show people their own files as they were on a day, and bring one back. This section sets up the server; the pages come with a later version of the
 console.
 
@@ -765,8 +765,11 @@ versions_shares = ["spaces"]        # all spaces; or the names of exports, such 
   was deleted, they find.
 - **To take a file away from somebody, change its owner or its rights.** Moving it into a folder that is closed to them is not enough: as long as the file is theirs, its old versions are too.
 - The old version lies beside the file of today, which is never replaced. It counts against their limit.
-- 6 things an hour for each share, and none in the first hour after the server started. With `nerofs snapshot recover` you can always do it for them.
+- **One search for everything that is gone**: in a space it also finds what the SMB bridge still has among the deleted files. Those are moved back to where they were, which works also when the space is full, 60 an hour.
+- 6 things an hour from the snapshots for each share, and none in the first hour after the server started. With `nerofs snapshot recover` you can always do it for them.
 - **Whoever is in the group `nerofs-versions` sees the names of files in these shares**, also of deleted ones. The user of the web console is, and nobody else should be. List only the shares that need it.
+- **Do not list a share that several people use**, for example a folder of the SMB bridge with more than one account: they all have the same number, so each of them would be shown everything in it. What the
+  bridge keeps of deleted files is left out there, because nothing says whose it is.
 - Who brought back what is in the log: `journalctl -u nerofs --grep my_recover`.
 
 ## 6. Backup

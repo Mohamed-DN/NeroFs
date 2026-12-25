@@ -80,7 +80,10 @@ pub(super) fn question(caller: &Caller, query: Option<&str>, pages: bool) -> Ans
 
 /// What a copy from this snapshot has in its name, if the name is taken.
 pub(super) fn label(snapshot: &SnapshotRecord) -> String {
-    let taken = jiff::Timestamp::from_second(snapshot.created.secs()).unwrap_or_default();
+    label_of(jiff::Timestamp::from_second(snapshot.created.secs()).unwrap_or_default())
+}
+
+pub(super) fn label_of(taken: jiff::Timestamp) -> String {
     // No colon: Windows takes none in a name.
     let taken = taken.to_zoned_datetime(TimeZone::system());
     taken.strftime("%Y-%m-%d %H.%M").to_string()

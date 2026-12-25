@@ -55,8 +55,8 @@ use nerofs_vfs::data::DataStore;
 use nerofs_vfs::data_native::NativeData;
 use nerofs_vfs::data_object::{DEFAULT_OBJECT_MAX_FILE_SIZE, ObjectData};
 use nerofs_vfs::vfs::{
-    PathVersion, Person, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered, SnapshotRecord,
-    SnapshotSchedule, SnapshotState,
+    FoundList, InBin, PathVersion, Person, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered,
+    SnapshotRecord, SnapshotSchedule, SnapshotState,
 };
 use nerofs_vfs::{
     Attr, DirPage, FailureCause, FileType, Limits, PathConf, SetAttr, StatFs, Vfs, VfsOptions,
@@ -1487,6 +1487,30 @@ pub trait AdminDataset: Send + Sync + 'static {
         request: RecoverRequest<'_>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Recovered>;
+    /// See [`Vfs::find_for`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn find_for(
+        &self,
+        person: &Person,
+        bin: Option<&[u8]>,
+        name: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<FoundList>;
+    /// See [`Vfs::take_from_bin`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn take_from_bin(
+        &self,
+        person: &Person,
+        bin: &[u8],
+        what: &InBin,
+        label: &str,
+    ) -> Result<Vec<Vec<u8>>>;
 }
 
 /// The answer of [`AdminDataset::snapshot_folder`]: names with what they name, and where the next page begins.
@@ -1691,6 +1715,26 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
         stop: &dyn Fn() -> bool,
     ) -> Result<Recovered> {
         self.with(|vfs| vfs.recover_for(person, request, stop))
+    }
+
+    fn find_for(
+        &self,
+        person: &Person,
+        bin: Option<&[u8]>,
+        name: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<FoundList> {
+        self.with(|vfs| vfs.find_for(person, bin, name, stop))
+    }
+
+    fn take_from_bin(
+        &self,
+        person: &Person,
+        bin: &[u8],
+        what: &InBin,
+        label: &str,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.with(|vfs| vfs.take_from_bin(person, bin, what, label))
     }
 
     fn scrub(&self) -> Result<ScrubView> {

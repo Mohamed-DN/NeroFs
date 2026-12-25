@@ -13,9 +13,12 @@
 //! | `GET /v1/my/SHARE/versions?path=P` | [`MyVersions`] |
 //! | `POST /v1/my/SHARE/days/ID/recover` with [`MyRecover`] | [`MyJob`] |
 //! | `GET /v1/my/SHARE/jobs/ID` | [`MyJob`] |
+//! | `GET /v1/my/SHARE/find?name=N&after=N&limit=N` | [`MyFinds`] |
+//! | `POST /v1/my/SHARE/find/recover` with [`MyFindRecover`] | [`MyJob`] |
 //!
 //! `SHARE` is written as one name of a [`path`](crate::path). Paths begin at the top of the share. A page of a
 //! folder leaves out what is not for the person, so it can be short, or empty, and still have a `next`.
+//! `name` is written as one name too. Without it, `find` lists what was deleted.
 //! What does not exist and what is not for the person get the same answer, `404` with the code
 //! [`NOT_THERE`].
 
@@ -29,6 +32,13 @@ pub const NOT_THERE: &str = "not_there";
 pub const TOO_MANY: &str = "too_many_recoveries";
 /// The code when another recovery is running. Trying again later helps.
 pub const BUSY: &str = "busy";
+
+/// The code when the share has searched too often in the last minute.
+pub const TOO_OFTEN: &str = "too_many_searches";
+/// Fewest letters of a name to look for.
+pub const FIND_LEAST: usize = 2;
+/// Most bytes of it.
+pub const FIND_MOST: usize = 255;
 
 /// The code when the dataset stores plain files, which have no old versions.
 pub const NO_VERSIONS: &str = "no_old_versions";
@@ -110,8 +120,63 @@ pub struct MyJob {
     /// How far it is.
     pub state: JobState,
     /// Only for [`JobState::Done`]. The path begins at the top of the share; what was not the person's counts as
-    /// left out.
+    /// left out. What came out of the bin was moved and not copied: `files`, `folders` and `bytes` are 0 then.
     pub result: Option<RecoveredPath>,
     /// Only for [`JobState::Failed`].
     pub error: Option<ApiError>,
+}
+
+/// `GET /v1/my/SHARE/find`: what was deleted, or what has a part of a name, today or then.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MyFinds {
+    /// What is there today first, then the newest first. Each path once.
+    pub found: Vec<MyFind>,
+    /// For `after`, if there is more. Each page is a search of its own, which can find something else by then.
+    pub next: Option<String>,
+    /// Whether the search ended before it had looked everywhere, because it took too long or found too much.
+    pub partial: bool,
+    /// Deleted files that are not in the list yet, because their name says nothing: Apple devices change it before
+    /// they delete. They get a readable name within the hour.
+    pub nameless: u64,
+}
+
+/// Where something was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundFrom {
+    /// Among the deleted files. Bringing it back moves it, and needs no room.
+    Bin,
+    /// In a snapshot. Bringing it back makes a copy.
+    Day,
+}
+
+/// Something that was found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MyFind {
+    /// For bringing it back: exactly this, and nothing else that has its name by then. It means nothing to
+    /// anybody but the server.
+    pub id: String,
+    /// Where it was, from the top of the share.
+    pub path: String,
+    /// What it is.
+    pub kind: FileKind,
+    /// Size of a file, or of everything in a deleted folder of the bin; 0 for a folder of a day.
+    pub size: Bytes,
+    /// For a folder of the bin, how many files are in it.
+    pub files: Option<u64>,
+    /// Where it is.
+    pub from: FoundFrom,
+    /// In seconds since 1970. From the bin, when it was deleted; from a day, that day, the last one that shows it: it
+    /// was deleted or moved after that. `None` for something of a day that is still there.
+    pub gone_at: Option<i64>,
+    /// Whether something has this path today. What is brought back then gets a name of its own.
+    pub there_today: bool,
+}
+
+/// The body of `POST /v1/my/SHARE/find/recover`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MyFindRecover {
+    /// [`MyFind::id`].
+    pub id: String,
 }

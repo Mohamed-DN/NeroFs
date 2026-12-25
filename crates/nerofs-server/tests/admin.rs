@@ -35,8 +35,8 @@ use nerofs_server::{
     SnapshotsNow,
 };
 use nerofs_vfs::vfs::{
-    PathVersion, Person, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered, SnapshotOrigin,
-    SnapshotRecord, SnapshotSchedule, SnapshotState,
+    FoundList, InBin, PathVersion, Person, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered,
+    SnapshotOrigin, SnapshotRecord, SnapshotSchedule, SnapshotState,
 };
 use nerofs_vfs::{FailureCause, StatFs};
 use serde_json::{Value, json};
@@ -917,6 +917,18 @@ impl AdminDataset for SlowDataset {
         _: RecoverRequest<'_>,
         _: &dyn Fn() -> bool,
     ) -> Result<Recovered> {
+        panic!("not asked here")
+    }
+    fn find_for(
+        &self,
+        _: &Person,
+        _: Option<&[u8]>,
+        _: &str,
+        _: &dyn Fn() -> bool,
+    ) -> Result<FoundList> {
+        panic!("not asked here")
+    }
+    fn take_from_bin(&self, _: &Person, _: &[u8], _: &InBin, _: &str) -> Result<Vec<Vec<u8>>> {
         panic!("not asked here")
     }
     fn scrub(&self) -> Result<ScrubView> {

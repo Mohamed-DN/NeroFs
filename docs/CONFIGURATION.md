@@ -89,7 +89,7 @@ any user id; keep trusted zones to networks you control. The one exception is th
 |---|---|---|---|
 | `socket` | absolute path, at most 107 bytes | required | The Unix socket the server creates for the command `nerofs` (ADR-0020). Without the table there is none |
 | `view_socket` | absolute path, at most 107 bytes | none | A second socket that only shows, for the web console (ADR-0022). It answers `GET /v1/overview`, the status and the usage of each person, and refuses every other method |
-| `versions_socket` | absolute path, at most 107 bytes | none | A third socket, for the web console: people see and bring back their own old versions of files (`OPERATIONS.md` 5.13). In a directory of its own |
+| `versions_socket` | absolute path, at most 107 bytes | none | A third socket, for the web console: people see and bring back their own old versions of files (`OPERATIONS.md` 5.14). In a directory of its own |
 | `versions_shares` | array of strings | empty | The shares that `versions_socket` answers for; required with it. Each is an `[[export]]` with `all_squash = true` and an `anon_uid` that no other export has. `"spaces"` stands for all spaces of `[spaces]` |
 
 The socket is never on the network, and only uid 0 and the account the server runs as get an answer; the kernel says who
