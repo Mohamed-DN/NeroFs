@@ -20,6 +20,7 @@ fn words() -> Words {
         lang: Lang::En,
         zone: TimeZone::UTC,
         theme: Theme::Dark,
+        login: "NeroID".into(),
     }
 }
 
@@ -108,7 +109,7 @@ fn nothing_to_do_is_said_only_if_it_is_so() {
         }];
         let page = today(vec![good("b"), d]);
         assert!(
-            page.contains("One thing to do in a")
+            page.contains("One thing to do in “a”")
                 && page.contains("the &lt;reason&gt;. Make a copy first."),
             "{page}"
         );
@@ -165,7 +166,7 @@ fn not_counted_not_read_and_empty_are_three_things() {
         f(&mut d);
         let v = view(vec![d]);
         let space = pages::space(&words(), &me(Role::Owner), &v).into_string();
-        let own = pages::own(&words(), &me(Role::Person), &v, Some(7)).into_string();
+        let own = pages::own(&words(), &me(Role::Person), &v, Some(7), None).into_string();
         (space, own)
     };
     let (space, own) = page(&|_| {});

@@ -648,3 +648,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   wait until some are written. Each connection can always have one, so nobody stops for what others do not read. Before, only each connection had a bound, so clients that ask for a lot and do not read could fill the memory of the server.
 - 2026-12-25 — Fix (`nerofs-console`): with `[login]` set, a missing or unreadable file with the secret of the shared sign-in stopped the whole
   page, also for an owner with a password here. Now it starts and says what is wrong; who had to come in through the shared sign-in still has to.
+- 2026-12-25 — Web console (`nerofs-console`): deciding about people needs the password and a new code each time; everybody can change their
+  password under their name; passwords that people try first are refused; an owner gives a new access to somebody who lost phone or password; a
+  space is chosen by its name; whoever sees only their own space is told how to open their files (`files` in `console.toml`). Texts are in plain words and the same as in NeroNet and NeroID.

@@ -133,6 +133,170 @@ pub fn password_fits(password: &str, stored: &str) -> bool {
     argon().is_ok_and(|a| a.verify_password(password.as_bytes(), stored).is_ok())
 }
 
+/// What people build passwords from first, in the languages of the page, without accents.
+const WORDS: &[&str] = &[
+    "accesso",
+    "admin",
+    "administrator",
+    "amministratore",
+    "amore",
+    "andrea",
+    "anna",
+    "apple",
+    "baseball",
+    "batman",
+    "benvenuta",
+    "benvenuti",
+    "benvenuto",
+    "buongiorno",
+    "calcio",
+    "cambiami",
+    "casa",
+    "changeme",
+    "ciao",
+    "computer",
+    "correcthorsebatterystaple",
+    "default",
+    "dragon",
+    "estate",
+    "facebook",
+    "football",
+    "forza",
+    "francesco",
+    "giulia",
+    "giuseppe",
+    "google",
+    "home",
+    "iloveyou",
+    "internet",
+    "inverno",
+    "italia",
+    "juventus",
+    "letmein",
+    "login",
+    "love",
+    "marco",
+    "maria",
+    "master",
+    "michael",
+    "milan",
+    "monkey",
+    "napoli",
+    "natale",
+    "nerofs",
+    "neroid",
+    "neronet",
+    "parola",
+    "pass",
+    "passw",
+    "password",
+    "passwort",
+    "pokemon",
+    "princess",
+    "principessa",
+    "prova",
+    "roma",
+    "root",
+    "secret",
+    "segreta",
+    "segreto",
+    "server",
+    "starwars",
+    "summer",
+    "sunshine",
+    "superman",
+    "test",
+    "tiamo",
+    "trustno",
+    "user",
+    "utente",
+    "welcome",
+    "winter",
+];
+/// Neighbours on a keyboard and in the alphabet.
+const ROWS: &[&str] = &[
+    "abcdefghijklmnopqrstuvwxyz",
+    "01234567890",
+    "qwertyuiop",
+    "qwertzuiop",
+    "asdfghjkl",
+    "zxcvbnm",
+];
+/// So many letters and digits have to be left without all of that.
+const OWN_LETTERS: usize = 5;
+
+/// Whether `password` is mostly made of what a guesser tries first: known words, the name of its owner, rows of
+/// the keyboard, years, repetitions. Its length alone does not help against that.
+#[must_use]
+pub fn too_easy(password: &str, name: &str) -> bool {
+    let like = |c: char| match c {
+        '@' | '4' => 'a',
+        '0' => 'o',
+        '1' => 'i',
+        '3' => 'e',
+        '$' | '5' => 's',
+        '7' => 't',
+        c => c,
+    };
+    let bare = |text: &str| -> Vec<char> {
+        let small = text.chars().flat_map(char::to_lowercase);
+        small
+            .filter(|c| c.is_alphanumeric() || matches!(c, '@' | '$'))
+            .collect()
+    };
+    let typed = bare(password);
+    let read: Vec<char> = typed.iter().copied().map(like).collect();
+    let mut known = vec![false; typed.len()];
+    let mut cross = |from: usize, len: usize| {
+        known
+            .iter_mut()
+            .skip(from)
+            .take(len)
+            .for_each(|k| *k = true);
+    };
+
+    let of_name = bare(name).into_iter().map(like).collect::<Vec<_>>();
+    let parts = name
+        .split_whitespace()
+        .map(|p| bare(p).into_iter().map(like).collect());
+    let words = WORDS.iter().map(|w| w.chars().collect());
+    for word in words
+        .chain(parts)
+        .chain([of_name])
+        .filter(|w: &Vec<char>| w.len() > 2)
+    {
+        for (at, w) in read.windows(word.len()).enumerate() {
+            if w == word {
+                cross(at, word.len());
+            }
+        }
+    }
+    let rows = ROWS
+        .iter()
+        .flat_map(|r| [r.chars().collect::<String>(), r.chars().rev().collect()]);
+    let rows: Vec<Vec<char>> = rows.map(|r| r.chars().collect()).collect();
+    for (at, w) in typed.windows(4).enumerate() {
+        let year =
+            matches!(w, ['1', '9', ..] | ['2', '0', ..]) && w.iter().all(char::is_ascii_digit);
+        if year || rows.iter().any(|r| r.windows(4).any(|x| x == w)) {
+            cross(at, 4);
+        }
+    }
+    // What was there one, two, three or more letters before, up to half of it: "abcabcabc" says no more than "abc".
+    let again = (1..=typed.len() / 2)
+        .find(|k| typed.iter().zip(typed.iter().skip(*k)).all(|(a, b)| a == b));
+    let mut left: Vec<char> = typed
+        .iter()
+        .zip(&known)
+        .take(again.unwrap_or(typed.len()))
+        .filter_map(|(c, k)| (!k).then_some(*c))
+        .collect();
+    let many = left.len();
+    left.sort_unstable();
+    left.dedup();
+    many < OWN_LETTERS || left.len() < OWN_LETTERS - 1
+}
+
 /// The secret that the app and this page share.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AppSecret([u8; 20]);
@@ -262,6 +426,40 @@ mod tests {
         assert_ne!(a, b);
         assert!(password_fits("correct horse", &a) && !password_fits("Correct horse", &a));
         assert!(!password_fits("", "nonsense"));
+    }
+
+    #[test]
+    fn a_password_that_is_tried_first_is_refused() {
+        for easy in [
+            "password1234",
+            "P@ssw0rd2026!",
+            "Password Password",
+            "123456789012",
+            "qwertyuiop12",
+            "Mohamed2026!!",
+            "m.o.h.a.m.e.d 1999",
+            "aaaaaaaaaaaa",
+            "abcabcabcabc",
+            "x1x1x1x1x1x1",
+            "correct horse battery staple",
+            "nerofsadmin2026",
+            "------------",
+            "forzanapoli1987",
+        ] {
+            assert!(too_easy(easy, "Mohamed"), "{easy}");
+        }
+        for good in [
+            "a long enough one",
+            "cavallo nuvola treno lampada",
+            "gT7#vq9!Lm2x",
+            "la casa di Marco ha tre gatti",
+            "日本語のとても長いパスワード",
+        ] {
+            assert!(!too_easy(good, "Mohamed"), "{good}");
+        }
+        // The name counts for its owner only, and a very short one not at all.
+        assert!(too_easy("Rosalinda 1999", "Rosalinda") && !too_easy("Rosalinda 1999", "Al"));
+        assert!(!too_easy("ada va al mercato", "Ada") && too_easy("", ""));
     }
 
     #[test]

@@ -474,7 +474,7 @@ fn draw(
                 }
             }
             @if wide && let Some(r) = d.data && labels.last().is_none_or(|t| t.0 > 40.0) {
-                text x=(n(text)) y="4" { (w.t("fine del disco", "end of the disk")) }
+                text x=(n(text)) y="4" { (w.t("tutto il disco", "the whole disk")) }
                 text x=(n(text)) y="22" { (w.size(r.total)) }
             }
             text x=(n(f(first.min(NIGHTS - 4)) * l.night)) y=(n(foot)) { (date(first)) }
@@ -566,6 +566,7 @@ mod tests {
             lang: Lang::En,
             zone: TimeZone::UTC,
             theme: Theme::Device,
+            login: "NeroID".into(),
         }
     }
 
