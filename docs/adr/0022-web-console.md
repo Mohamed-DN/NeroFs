@@ -74,6 +74,7 @@ nothing changes. It is OpenID Connect with a code and PKCE, and needs a client w
 - **No group, no access.** Only `nero_nerofs_viewer` and `nero_nerofs_person` count, with the domain of the server. There is no default. The role is applied at each sign-in and each renewal.
 - **Nobody becomes an owner from there.** Who owns the page is decided here, and an owner who comes in that way types the code of the app too. Owners can always use their password here, and
   the settings of the shared sign-in can only be changed by an owner who did. So a shared sign-in that is broken, or taken over, neither locks the owner out nor decides about itself.
+  Nor does a missing file with the secret: the page starts, says so, and who had to come in there still has to.
   For the same reason only an owner with a password session makes or removes owners, and who becomes one signs in again. After 10 wrong codes this way is closed for that account until they sign in with the password.
 - **Accounts meet only while signed in to both.** Somebody new gets an account of their own. If the name exists here, they are refused and told to sign in as before and connect the two on
   their own page, with password and code. There they prove again who they are (`prompt=login`, and an `auth_time` that is not older than the question), so that
