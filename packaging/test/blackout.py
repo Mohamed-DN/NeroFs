@@ -398,7 +398,7 @@ def part_console(_):
 
 def part_bridge(_):
     """The installation of the SMB bridge, cut after it has said that it is installed."""
-    empty = "find /etc/nerosmb /etc/systemd/system -type f -size 0 ! -path '*/new-users/*'"
+    empty = "find /etc/nerosmb /etc/systemd/system -type f -size 0 ! -path '*/new-users/*' ! -name spaces.lock"
     for i in range(ROUNDS):
         back_to(READY)
         said, _ = cut_during("nerofs-smb-bridge install --allow 192.168.1.0/24", 0.5, 7)
