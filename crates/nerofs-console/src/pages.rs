@@ -1239,7 +1239,7 @@ pub fn people(
                 @for a in accounts {
                     li {
                         div { strong { (a.name) } span { (role(w, a.role)) } }
-                        div.ways { span { (a.ways.iter().map(|x| way_in(w, *x)).collect::<Vec<_>>().join(w.t(" o ", " or "))) } span {
+                        div.ways { span { @if a.closed { (w.t("fuori, serve un nuovo accesso", "out, needs a new access")) } @else { (a.ways.iter().map(|x| way_in(w, *x)).collect::<Vec<_>>().join(w.t(" o ", " or "))) } } span {
                             @if let Some(at) = a.last_seen { (value(w.t("Ultimo accesso", "Last sign-in"), &w.moment(at, now))) } @else { (w.t("mai entrato", "never signed in")) }
                         } }
                         div.act {
@@ -1370,6 +1370,7 @@ fn event(w: &Words, e: &Event) -> String {
             match why {
                 Reason::NoRole => w.t("lì non ha un ruolo per questa pagina", "no role for this page there"),
                 Reason::NameTaken => w.t("il nome è già di un'altra persona qui", "the name belongs to somebody else here"),
+                Reason::Closed => w.t("deve prima usare il nuovo accesso", "has to use the new access first"),
                 Reason::NewKey => w.t("la firma ha una chiave che nessuno ha accettato", "signed with a key that nobody accepted"),
                 Reason::BadToken => w.t("la risposta non era valida", "the answer was not valid"),
             }

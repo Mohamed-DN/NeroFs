@@ -833,6 +833,53 @@ async fn an_account_is_connected_only_by_whoever_is_signed_in_to_it() {
     assert!(!page.body.contains("Connected with"));
 }
 
+/// A lost phone is often signed in at the shared sign-in too.
+#[tokio::test]
+async fn a_new_access_closes_the_way_through_the_shared_sign_in_too() {
+    let h = Home::new(CALM).await;
+    let mut ada = h.on(true).await;
+    let mut vera = h.local("Vera", Role::Viewer, None).await;
+    h.iam.is("s-vera", "v.rossi", &[VIEWER]);
+    let form = proof(&vera, 0);
+    let r = h.post(&mut vera, "/me/connect", &form).await;
+    let to = r.body.split("content=\"0;url=").nth(1).unwrap();
+    let to = to.split('"').next().unwrap().replace("&amp;", "&");
+    let back = h.iam.signs_in(&to);
+    assert_eq!(h.get(&mut vera, &back).await.status, 200);
+    let mut phone = Browser::default();
+    h.through(&mut phone).await;
+    assert!(h.get(&mut phone, "/me").await.body.contains("Vera"));
+    // One more is on its way while the owner decides.
+    let mut late = Browser::default();
+    let out = h.get(&mut late, "/oidc/start").await;
+    let back = h.iam.signs_in(&out.location);
+
+    let form = format!("name=Vera&{}", proof(&ada, 1));
+    let r = h.post(&mut ada, "/people/again", &form).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let code = r.body.split("class=\"big\">").nth(1).unwrap();
+    let code = code.split('<').next().unwrap().to_owned();
+    assert_eq!(h.get(&mut phone, "/me").await.location, "/sign-in");
+    let r = h.get(&mut late, &back).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    let r = h.through(&mut phone).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(r.body.contains("A new access is waiting"), "{}", r.body);
+    assert!(h.log().contains("{\"not_welcome\":\"closed\"}"));
+    // Taken back, it opens nothing again, and the page of the people says so.
+    let r = h.post(&mut ada, "/people/cancel", "name=Vera").await;
+    assert_eq!(r.status, 303, "{}", r.body);
+    assert_eq!(h.through(&mut phone).await.status, 403);
+    let r = h
+        .post(&mut phone, "/welcome", &format!("invitation={code}"))
+        .await;
+    assert_eq!(r.status, 403);
+    let page = h.get(&mut ada, "/people").await.body;
+    assert!(page.contains("out, needs a new access"), "{page}");
+    let page = h.get(&mut ada, "/person?name=Vera").await.body;
+    assert!(page.contains("action=\"/people/again\""), "{page}");
+}
+
 /// The password of an owner is the way in when the shared sign-in fails, so a missing file must not close that too.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_the_secret_owners_still_come_in_and_nobody_gets_around_it() {

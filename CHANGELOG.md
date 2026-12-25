@@ -679,3 +679,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   The page of a person says where the SMB bridge keeps what they deleted (`deleted_days`), and the first page says when NeroFS last started.
   Explanations stand behind a small "i" instead of in the pages. `nerofs-console.service` never gives up starting: after a power cut its address can come back late.
   SMB bridge, which are moved back without needing room.
+- 2026-12-25 — Web console (`nerofs-console`): a new access closes the old one at once. Before, a lost phone that knew the password could sign in again
+  until the code was used. Now password, app and the way through NeroID end when an owner makes the code, and stay closed if it is cancelled or never used.

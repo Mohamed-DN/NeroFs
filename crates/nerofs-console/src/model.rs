@@ -215,6 +215,8 @@ pub struct Account {
     pub last_seen: Option<Time>,
     /// Browsers that are signed in now.
     pub sessions: usize,
+    /// Only a new access lets them in again.
+    pub closed: bool,
 }
 
 /// A way to sign in.
@@ -265,6 +267,8 @@ pub enum Reason {
     NoRole,
     /// Their name belongs to an account that is not connected.
     NameTaken,
+    /// Their account waits for a new access to be used.
+    Closed,
     /// It signs with a key that no owner accepted.
     NewKey,
     /// What it signed is damaged, too old or meant for something else.

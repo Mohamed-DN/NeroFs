@@ -72,6 +72,8 @@ pub enum Denied {
     NoRole,
     /// The name of somebody from the shared sign-in belongs to an account that is not connected.
     NameTaken,
+    /// They come in only with the code of their new access.
+    Closed,
     /// The shared sign-in signs with a key that no owner accepted.
     NewKey,
     /// Too many wrong codes after the shared sign-in: this account comes in with its password only.
@@ -599,7 +601,7 @@ impl Door {
     ///
     /// # Errors
     ///
-    /// `NoRole`, `NameTaken`, `Refused`.
+    /// `NoRole`, `Closed`, `NameTaken`, `Refused`.
     pub fn arrive(
         &self,
         claims: &Claims,
@@ -620,6 +622,10 @@ impl Door {
             inside.not_welcome(name.unwrap_or_default(), Reason::NoRole, m)?;
             return Err(Denied::NoRole);
         };
+        if let Some(a) = account.as_ref().filter(|a| a.closed) {
+            inside.not_welcome(&a.name, Reason::Closed, m)?;
+            return Err(Denied::Closed);
+        }
         let Some(account) = account else {
             // Never connected by the name: whoever gives themselves this name there would get the account.
             let name = theirs.ok_or(Denied::NameTaken)?;
@@ -657,7 +663,8 @@ impl Door {
     pub fn owner_code(&self, link: &Link, code: &str, m: &Moment) -> Result<String, Denied> {
         let attempt = self.try_from(m)?;
         let mut inside = lock(&self.inside);
-        let account = inside.store.linked(link).cloned().ok_or(Denied::NotValid)?;
+        let account = inside.store.linked(link).filter(|a| !a.closed).cloned();
+        let account = account.ok_or(Denied::NotValid)?;
         let wrong = inside.wrong_shared.get(&account.name).copied();
         let wrong = wrong.unwrap_or(0);
         // Also for the right code: otherwise the answer would tell which one it is.
@@ -700,9 +707,10 @@ impl Door {
         let mut inside = lock(&self.inside);
         inside.still(&stay.mark)?;
         let account = inside.store.account(name);
-        // Somebody may have become an owner since they were let in.
-        let fits =
-            |a: &Account| a.link.as_ref() == Some(&stay.link) && (code || a.role != Role::Owner);
+        // Somebody may have become an owner since they were let in, or got a new access.
+        let fits = |a: &Account| {
+            a.link.as_ref() == Some(&stay.link) && !a.closed && (code || a.role != Role::Owner)
+        };
         if !account.is_some_and(fits) {
             return Err(Denied::NotValid);
         }
@@ -736,7 +744,8 @@ impl Door {
     pub fn stays(&self, link: &Link, role: Role, mark: &str, m: &Moment) -> Result<(), Denied> {
         let mut inside = lock(&self.inside);
         inside.still(mark)?;
-        let Some(account) = inside.store.linked(link).cloned() else {
+        let account = inside.store.linked(link).filter(|a| !a.closed).cloned();
+        let Some(account) = account else {
             return Ok(());
         };
         if account.role != Role::Owner {
@@ -834,7 +843,7 @@ impl Door {
             session.seen = m.tick;
         }
         let (name, stay) = (session.name.clone(), session.stay.clone());
-        let a = inside.store.account(&name)?;
+        let a = inside.store.account(&name).filter(|a| !a.closed)?;
         if stay
             .as_ref()
             .is_some_and(|s| a.link.as_ref() != Some(&s.link))
@@ -940,9 +949,10 @@ impl Door {
     }
 
     /// Makes the code with which somebody who is here gets a new password and a new app, because they lost one of
-    /// them, and for how many seconds it works. Their sessions end now, the old password and app and a connection
-    /// with the shared sign-in when it is used. Role and space stay. Nobody makes one for themselves: whoever took
-    /// over a browser would get a way in that lasts.
+    /// them, and for how many seconds it works. Whoever has the lost phone is out at once: the sessions, the old
+    /// password and app and the way through the shared sign-in end now, and do not come back if the code is never
+    /// used. Role and space stay. Nobody makes one for themselves: whoever took over a browser would get a way in
+    /// that lasts.
     ///
     /// # Errors
     ///
@@ -1108,6 +1118,7 @@ impl Door {
             app_step: step,
             last_seen: Some(m.now),
             link: None,
+            closed: false,
         };
         let mut inside = lock(&self.inside);
         // An owner may have turned the shared sign-in on since: then a password is no way in any more.
@@ -1149,7 +1160,7 @@ impl Door {
             uid: a.uid,
             ways: [
                 a.password.is_some().then_some(Way::PasswordAndCode),
-                a.link.is_some().then_some(Way::Shared),
+                (a.link.is_some() && !a.closed).then_some(Way::Shared),
             ]
             .into_iter()
             .flatten()
@@ -1157,6 +1168,7 @@ impl Door {
             .collect(),
             last_seen: a.last_seen,
             sessions: sessions(&a.name),
+            closed: a.closed,
         });
         let open = inside.store.open_invitations(m.now);
         let open = open.into_iter().map(|i| model::Invitation {
@@ -1251,7 +1263,7 @@ impl Inside {
             return Err(Denied::NotForOneself);
         }
         let account = self.store.account(name).ok_or(Refusal::Unknown)?;
-        if account.password.is_none() || self.has_to_share(account) {
+        if (account.password.is_none() && !account.closed) || self.has_to_share(account) {
             return Err(Refusal::NoPassword.into());
         }
         Ok(account)

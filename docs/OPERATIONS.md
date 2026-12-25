@@ -480,11 +480,13 @@ Invite others from the page, under *People*. An **owner** sees everything and de
   Deciding about people needs your password and a new code of the app each time, so an open browser is not enough.
 
 - **You want another password:** choose your name, then *Change your password*, at home or through NeroNet. Your other browsers are signed out.
-- **Somebody lost their password or phone:** *People*, their name, *Did they lose their phone or password?* It signs them out everywhere at once and gives a code for them, for
-  24 hours, or one hour if they are an owner. Role and space stay; the old password, app and connection with NeroID end when the code is used.
+- **Somebody lost their password or phone:** *People*, their name, *Did they lose their phone or password?* From that moment the old password, app and connection
+  with NeroID no longer open this page, so whoever has the lost phone is out at once. You get a code for them, for 24 hours, or one hour if they are an owner. Role and space stay. If the code
+  ends unused or you cancel it, they stay out until you make another. An older version of `nerofs-console` does not start while somebody is out like this.
+  The password for opening files is another one: if the lost phone had it, change it with `sudo nerofs-smb-bridge add-user NAME`, or `space-password NAME` for a space of their own.
 - **You remove an owner, or give them another role:** the open codes that they made in the page end with it.
 - **You lost yours, and there is no other owner:** run step 3 again with the same name, on the server. A second owner spares you this.
-- **Somebody lost a device:** *People*, their name, *Sign them out everywhere*.
+- **Somebody left a browser open somewhere:** *People*, their name, *Sign them out everywhere*. Their password and app still work; for a lost phone make a new access.
 - **Never forward this port from the internet.** From outside, use NeroNet or another VPN, or a public name as in section 5.9.
 - **Somebody deleted or spoiled a file:** if `versions` is set in `console.toml` and `versions_socket` and `versions_shares` in `nerofs.toml`, a person with *own space only*
   finds *Find a file again* on their page: what they deleted lately, a search by name, and every moment that was kept, with the folder as it was. One click brings a file or a folder back. Nothing is replaced; if the name is taken, the

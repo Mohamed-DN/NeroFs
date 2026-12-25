@@ -195,6 +195,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ways: vec![Way::PasswordAndCode],
             last_seen: Some(NOW - 120),
             sessions: 2,
+            closed: false,
         },
         Account {
             name: "Marco".into(),
@@ -203,6 +204,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ways: vec![Way::PasswordAndCode],
             last_seen: Some(NOW - DAY - 20_000),
             sessions: 1,
+            closed: false,
         },
         Account {
             name: "Anna".into(),
@@ -211,6 +213,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ways: vec![Way::PasswordAndCode],
             last_seen: Some(NOW - 5 * DAY),
             sessions: 0,
+            closed: false,
         },
     ];
     let open = vec![Invitation {

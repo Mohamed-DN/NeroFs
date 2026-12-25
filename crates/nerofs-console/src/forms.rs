@@ -395,7 +395,7 @@ pub fn invited(
             li { (w.t("Da casa o con NeroNet, apre", "At home or through NeroNet, they open")) " " code { "https://" (host) "/welcome" } " " (w.t("e scrive il codice.", "and type the code.")) }
             li { (w.t("Sceglie una password e collega un'app per i codici sul telefono. La pagina spiega come.", "They choose a password and connect an app for codes on their phone. The page explains how.")) }
         }
-        @if again.is_some() { p { (called(w, w.t("È già uscito da tutti i browser. Password, app e collegamento con NeroID di prima smettono di valere quando usa il codice.", "They are signed out of every browser already. The old password, app and connection with NeroID stop working when they use the code."))) } }
+        @if again.is_some() { p { (called(w, w.t("Password, app e NeroID di prima non aprono più questa pagina. Se il codice scade o lo annulli, resta fuori finché non ne fai un altro.", "The old password, app and NeroID no longer open this page. If the code ends or you cancel it, they stay out until you make another."))) } }
         @if again == Some(1) { p { strong { (w.t("Vale un'ora sola, perché è per un proprietario.", "It works for one hour only, because it is for an owner.")) } } }
         @else { p { (w.t("Vale 24 ore.", "It works for 24 hours.")) } }
         p { (w.t("Vale una volta sola. Copialo adesso: poi non si vede più. Se si perde, fanne un altro.", "It works once. Copy it now: it is not shown again. If it gets lost, make another.")) }
@@ -440,11 +440,13 @@ pub fn person(
             h2 { (w.t("Browser in cui è entrato", "Browsers where they are signed in")) ": " (a.sessions) }
             button type="submit" { (w.t("Fallo uscire ovunque", "Sign them out everywhere")) }
         } }
-        @if a.name != me.name && a.ways.contains(&Way::PasswordAndCode) { details { summary { (w.t("Ha perso il telefono o la password?", "Did they lose their phone or password?")) }
+        @if a.name != me.name && (a.closed || a.ways.contains(&Way::PasswordAndCode)) { details open[a.closed] { summary { @if a.closed { (w.t("È fuori finché non usa un nuovo accesso", "They are out until they use a new access")) } @else { (w.t("Ha perso il telefono o la password?", "Did they lose their phone or password?")) } }
         form method="post" action="/people/again" {
             (name())
             @let how = w.t("Un nuovo accesso", "A new access");
-            (beside(html! { p { (w.t("Esce subito da tutti i browser. Dai il codice solo a chi riconosci di persona o al telefono.", "They are signed out of every browser at once. Give the code only to somebody whom you recognise in person or on the phone.")) } }, info(w, "again", how, w.t("Con il codice questa persona sceglie una password nuova e collega di nuovo l'app per i codici. Ruolo e spazio restano.", "With the code this person chooses a new password and connects the app for codes again. Role and space stay."))))
+            (beside(html! { p { (w.t("Da subito password, app e NeroID di prima non aprono più questa pagina, e non tornano a valere. Dai il codice solo a chi riconosci di persona o al telefono.", "From now on the old password, app and NeroID no longer open this page, and they do not work again. Give the code only to somebody whom you recognise in person or on the phone.")) } }, info(w, "again", how, w.t("Con il codice questa persona sceglie una password nuova e collega di nuovo l'app per i codici. Ruolo e spazio restano.", "With the code this person chooses a new password and connects the app for codes again. Role and space stay."))))
+            (beside(html! { p { (w.t("La password per aprire i file è un'altra, e su un telefono perso vale ancora.", "The password for opening files is another one, and on a lost phone it still works.")) } }, info(w, "again-files", w.t("La password dei file", "The password for files"), w.t("Se il telefono apriva i file, sul server fanne una nuova con: sudo nerofs-smb-bridge add-user NOME. Se la persona ha uno spazio suo: sudo nerofs-smb-bridge space-password NOME.", "If the phone opened files, make a new one on the server with: sudo nerofs-smb-bridge add-user NAME. If the person has a space of their own: sudo nerofs-smb-bridge space-password NAME."))))
+            @if a.ways.contains(&Way::Shared) { p { (called(w, w.t("Se il telefono era entrato anche in NeroID, chiudi il suo accesso anche lì.", "If the phone was signed in to NeroID too, close its access there as well."))) } }
             (confirm(w, "sure-again"))
             button type="submit" { (w.t("Prepara un nuovo accesso", "Make a new access")) }
         } } }
