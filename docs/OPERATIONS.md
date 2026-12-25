@@ -680,8 +680,10 @@ and tells the result. NeroNet never connects to this server.
 - **Another NeroNet.** With spaces already here, `connect` to another address stops and asks which it is: `--moved` for the same NeroNet at a new address, which keeps its spaces, or
   `--another`, which gets none of them. Add `--another` also when a new, empty NeroNet has the old address.
 - While an order waits because `nerofs` does not answer, do not make a space of the same name by hand: the order would take yours as its own work.
+- `sudo nerofs space list` shows every space of this server, also one that NeroNet does not know. That can happen when this server was away for more than a day, and somebody asked for the
+  same name again meanwhile. Close it with `sudo nerofs space close NAME`; its files stay.
 
-### 5.12 The web console with a shared sign-in
+### 5.13 The web console with a shared sign-in
 Off without `[login]`. It lets people come in with the sign-in that they use for other programs too, such as NeroID. Any server for OpenID Connect works if it signs with `ES256`, gives
 renewal tokens for `offline_access`, and names the groups of a person as `nero_nerofs_viewer@HOST` or `nero_nerofs_person@HOST`, where `HOST` is the one of the issuer.
 
