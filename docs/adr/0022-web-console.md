@@ -39,6 +39,12 @@ Option 3, with HTML made on the server.
    something changed, and loads again if so; neither keeps the session alive.
 6. **Roles.** Owner, viewer, and own space only. The role is read again at each request, so a change counts at once. An operator role exists in the model and is offered when there is
    something it may do. The last owner cannot be removed. No role reads files.
+   Inviting, changing a role, removing somebody and giving a new access need the password and a new code each time, because a session can be stolen or left open. So does a
+   new password; it ends the other sessions of that person. A password that people try first (common words, years, the own name, rows of keys) is refused when it is chosen.
+   A **new access** is an invitation for an account that exists: it replaces password and app, ends a connection with
+   the shared sign-in, and leaves role and space. Making it ends the sessions of that person. Nobody makes one for themselves; for another owner it takes an owner with a password session
+   and works for one hour. It ends when the role changes or the account is removed, so nobody can
+   keep one for the day on which that person becomes an owner. Whoever has to come in through the shared sign-in gets none.
 7. **The page never claims more than is known.** Unknown is shown as unknown (also a night of which no later check of the backups was seen), a dataset without a proven backup or one that does not work is always something to do, and a silent server is said to be silent instead of
    showing its last numbers. It does not say that all files are intact, and it does not promise a single file back, because `nerofs-backup restore` restores a dataset.
 8. **History belongs to the page**: used space of each day for 400 days, the largest twenty users of each of the last 30 days, and the backups it has seen. What was before its first look is empty.
@@ -74,6 +80,7 @@ nothing changes. It is OpenID Connect with a code and PKCE, and needs a client w
 - **No group, no access.** Only `nero_nerofs_viewer` and `nero_nerofs_person` count, with the domain of the server. There is no default. The role is applied at each sign-in and each renewal.
 - **Nobody becomes an owner from there.** Who owns the page is decided here, and an owner who comes in that way types the code of the app too. Owners can always use their password here, and
   the settings of the shared sign-in can only be changed by an owner who did. So a shared sign-in that is broken, or taken over, neither locks the owner out nor decides about itself.
+  Nor does a missing file with the secret: the page starts, says so, and who had to come in there still has to.
   For the same reason only an owner with a password session makes or removes owners, and who becomes one signs in again. After 10 wrong codes this way is closed for that account until they sign in with the password.
 - **Accounts meet only while signed in to both.** Somebody new gets an account of their own. If the name exists here, they are refused and told to sign in as before and connect the two on
   their own page, with password and code. There they prove again who they are (`prompt=login`, and an `auth_time` that is not older than the question), so that

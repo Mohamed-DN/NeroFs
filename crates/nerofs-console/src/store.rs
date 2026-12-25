@@ -69,6 +69,9 @@ pub struct Invitation {
     pub code: String,
     /// When it stops working.
     pub until: Time,
+    /// An owner made it in the page for an account that exists: a new password and app, while role and space stay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -332,9 +335,15 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// `Taken` if the name has an account or an invitation, `Full`, `Disk`.
+    /// `Taken` if the name has an account or an invitation, `Full`, `Disk`. One that is for an account takes the
+    /// place of an earlier one: `Unknown` without the account, `NoPassword` if it has none to replace.
     pub fn invite(&mut self, invitation: Invitation, entry: Entry) -> Result<(), Refusal> {
-        if self.account(&invitation.name).is_some()
+        let account = self.account(&invitation.name);
+        if invitation.again {
+            if account.ok_or(Refusal::Unknown)?.password.is_none() {
+                return Err(Refusal::NoPassword);
+            }
+        } else if account.is_some()
             || self
                 .invitations(entry.at)
                 .any(|i| same(&i.name, &invitation.name))
@@ -343,8 +352,9 @@ impl Store {
         }
         let now = entry.at;
         self.change(entry, |all| {
-            all.invitations.retain(|i| i.until > now);
-            if all.invitations.len() >= MOST || all.accounts.len() >= MOST {
+            all.invitations
+                .retain(|i| i.until > now && !same(&i.name, &invitation.name));
+            if all.invitations.len() >= MOST || (all.accounts.len() >= MOST && !invitation.again) {
                 return Err(Refusal::Full);
             }
             all.invitations.push(invitation);
@@ -390,7 +400,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// `Unknown` if the invitation is gone, `Taken` if somebody took the name since, `Disk`.
+    /// `Unknown` if the invitation or the account that it is for is gone, `Taken` if somebody took the name since,
+    /// `Disk`.
     pub fn join(
         &mut self,
         invitation: &Invitation,
@@ -402,6 +413,20 @@ impl Store {
         let file = command_file(&self.dir, &invitation.code);
         if !listed && !file.exists() {
             return Err(Refusal::Unknown);
+        }
+        if invitation.again {
+            return self.change(entry, |all| {
+                let mut accounts = all.accounts.iter_mut();
+                let a = accounts.find(|a| same(&a.name, &account.name));
+                let a = a.ok_or(Refusal::Unknown)?;
+                a.password = account.password;
+                a.app = account.app;
+                a.app_step = account.app_step;
+                a.last_seen = account.last_seen;
+                a.link = None;
+                all.invitations.retain(|i| i.code != invitation.code);
+                Ok(())
+            });
         }
         // Only the command on the server may replace an account.
         if listed && self.account(&account.name).is_some() {
@@ -446,6 +471,27 @@ impl Store {
             }
             a.app_step = step;
             a.last_seen = Some(at);
+            Ok(())
+        })
+    }
+
+    /// Replaces the password `old` of somebody by `new`, both in their stored form.
+    ///
+    /// # Errors
+    ///
+    /// `Unknown` if the account is gone or has another password by now, `Disk`.
+    pub fn set_password(
+        &mut self,
+        name: &str,
+        old: &str,
+        new: String,
+        entry: Entry,
+    ) -> Result<(), Refusal> {
+        self.change(entry, |all| {
+            let mut all = all.accounts.iter_mut();
+            let a = all.find(|a| same(&a.name, name));
+            let a = a.filter(|a| a.password.as_deref() == Some(old));
+            a.ok_or(Refusal::Unknown)?.password = Some(new);
             Ok(())
         })
     }
@@ -552,6 +598,9 @@ impl Store {
                 .ok_or(Refusal::Unknown)?;
             a.role = role;
             a.uid = uid;
+            // Whoever made it decided about somebody with the old role.
+            all.invitations
+                .retain(|i| !(i.again && same(&i.name, name)));
             Ok(())
         })
     }
@@ -565,6 +614,8 @@ impl Store {
         self.change(entry, |all| {
             let before = all.accounts.len();
             all.accounts.retain(|a| !same(&a.name, name));
+            all.invitations
+                .retain(|i| !(i.again && same(&i.name, name)));
             if all.accounts.len() == before {
                 Err(Refusal::Unknown)
             } else {
@@ -618,6 +669,7 @@ mod tests {
             uid: None,
             code: fingerprint(name.as_bytes()),
             until: 100,
+            again: false,
         }
     }
 
@@ -640,6 +692,42 @@ mod tests {
         let i = s.invitation("Ada", 1).unwrap();
         s.join(&i, account("Ada", Role::Owner), entry(1)).unwrap();
         s
+    }
+
+    /// The code of a new access that somebody kept must not open what the account became since.
+    #[test]
+    fn a_new_access_ends_with_the_role_it_was_made_for() {
+        let d = dir();
+        let mut s = with_owner(d.path());
+        let bob = invitation("Bob", Role::Viewer);
+        s.invite(bob.clone(), entry(2)).unwrap();
+        s.join(&bob, account("Bob", Role::Viewer), entry(2))
+            .unwrap();
+        let again = |code: &str| Invitation {
+            code: fingerprint(code.as_bytes()),
+            again: true,
+            ..invitation("bob", Role::Viewer)
+        };
+        s.invite(again("one"), entry(3)).unwrap();
+        s.invite(again("two"), entry(3)).unwrap();
+        assert!(s.invitation("one", 4).is_none(), "the newest counts");
+        s.set_role("Bob", Role::Owner, None, entry(4)).unwrap();
+        assert!(s.invitation("two", 4).is_none());
+        assert!(matches!(
+            s.join(&again("two"), account("Bob", Role::Viewer), entry(4)),
+            Err(Refusal::Unknown)
+        ));
+        s.invite(again("three"), entry(5)).unwrap();
+        s.join(&again("three"), account("Bob", Role::Viewer), entry(5))
+            .unwrap();
+        assert_eq!(s.account("Bob").unwrap().role, Role::Owner);
+        s.invite(again("four"), entry(6)).unwrap();
+        s.remove("Bob", entry(6)).unwrap();
+        assert!(s.invitation("four", 6).is_none());
+        assert!(matches!(
+            s.invite(again("five"), entry(7)),
+            Err(Refusal::Unknown)
+        ));
     }
 
     #[test]

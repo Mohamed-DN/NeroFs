@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::iam::NoKeys;
 use crate::model::{self, Entry, Event, Reason, Role, Time, Way};
 use crate::oidc::{Claims, Connection};
 use crate::secret::{self, AppSecret, MAX_PASSWORD, MIN_PASSWORD, fingerprint};
@@ -27,6 +28,8 @@ const LONGEST: Duration = Duration::from_secs(24 * 3600);
 const MAX_SESSIONS: usize = 10;
 /// How long an invitation works, in seconds.
 pub const INVITATION_LASTS: Time = 24 * 3600;
+/// How long the code works with which another owner gets a new password and app, in seconds.
+const OWNER_ACCESS_LASTS: i64 = 3600;
 /// Mistakes from one address before it has to wait.
 const FREE_TRIES: u32 = 5;
 /// The first wait; each further mistake doubles it.
@@ -81,12 +84,22 @@ pub enum Denied {
     NotValid,
     /// The shared sign-in does not answer, or not to us.
     Away,
+    /// An owner wanted to read its keys, and this went wrong.
+    NoKeys(NoKeys),
     /// Their role does not allow it.
     NotAllowed,
+    /// Somebody else has to do this for them.
+    NotForOneself,
     /// The invitation does not exist, was used, or is too old.
     NoInvitation,
+    /// Password or code are wrong for somebody who is signed in, or the code was used already.
+    NotProved,
     /// The new password is too short or too long.
     Password,
+    /// The new password is one that people try first.
+    Easy,
+    /// The new password was typed in two ways.
+    Differ,
     /// The name cannot be used, or a person without a number of a user has no space of their own.
     Name,
     /// The change was refused.
@@ -429,14 +442,51 @@ impl Door {
     ///
     /// # Errors
     ///
-    /// As [`Self::sign_in`].
+    /// `NotProved` for any mistake, otherwise as [`Self::sign_in`].
     pub fn prove(&self, by: &Who, password: &str, code: &str, m: &Moment) -> Result<(), Denied> {
         let attempt = self.try_from(m)?;
         let right = self.check(&by.name, password, code, m, &attempt, Event::Proved);
         if !matches!(right, Err(Denied::Wrong | Denied::OnlyHome)) {
             attempt.does_not_count();
         }
-        right.map(drop)
+        match right {
+            Ok(_) => Ok(()),
+            Err(Denied::Wrong) => Err(Denied::NotProved),
+            Err(d) => Err(d),
+        }
+    }
+
+    /// Gives somebody who is signed in a new password: only with the old one and a fresh code. Their other
+    /// sessions end, `token` goes on.
+    ///
+    /// # Errors
+    ///
+    /// `Password`, `Easy`, `Refused(NoPassword)` if they have none here, and as [`Self::prove`].
+    pub fn change_password(
+        &self,
+        by: &Who,
+        token: &str,
+        [old, code, new]: [&str; 3],
+        m: &Moment,
+    ) -> Result<(), Denied> {
+        good_password(new, &by.name)?;
+        let stored = lock(&self.inside)
+            .store
+            .account(&by.name)
+            .and_then(|a| a.password.clone())
+            .ok_or(Refusal::NoPassword)?;
+        self.prove(by, old, code, m)?;
+        let hash = self.hashed(m.public, || secret::hash_password(new))??;
+        let mut inside = lock(&self.inside);
+        // If the account got another password meanwhile, the old one proves nothing any more.
+        let entry = m.entry(&by.name, Event::NewPassword);
+        inside.store.set_password(&by.name, &stored, hash, entry)?;
+        let this = fingerprint(token.as_bytes());
+        inside
+            .sessions
+            .retain(|key, s| s.name != by.name || *key == this);
+        inside.wrong_codes.remove(&by.name);
+        Ok(())
     }
 
     /// The name of the account whose password and code these are. Still locked, so that nothing about it changes
@@ -652,6 +702,15 @@ impl Door {
         session.stay.clone().filter(|_| lives)
     }
 
+    /// The same for every session of somebody.
+    #[must_use]
+    pub fn shared_sessions(&self, name: &str) -> Vec<Arc<Stay>> {
+        let inside = lock(&self.inside);
+        let all = inside.sessions.values();
+        let theirs = all.filter(|s| s.name.to_lowercase() == name.to_lowercase());
+        theirs.filter_map(|s| s.stay.clone()).collect()
+    }
+
     /// Applies what the shared sign-in says about somebody who stays.
     ///
     /// # Errors
@@ -786,6 +845,52 @@ impl Door {
         }
     }
 
+    /// Whether [`Self::invite`] would work now. Asked before password and code, so that a mistake in the name does
+    /// not cost a code.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::invite`].
+    pub fn may_invite(
+        &self,
+        by: &Who,
+        name: &str,
+        role: Role,
+        uid: Option<u32>,
+        m: &Moment,
+    ) -> Result<(), Denied> {
+        let inside = lock(&self.inside);
+        inside.may_decide(by, role == Role::Owner)?;
+        invitation(name, role, uid, m.now)?;
+        let mut open = inside.store.open_invitations(m.now).into_iter();
+        let same = |other: &str| other.to_lowercase() == name.to_lowercase();
+        if inside.store.account(name).is_some() || open.any(|i| same(&i.name)) {
+            return Err(Refusal::Taken.into());
+        }
+        Ok(())
+    }
+
+    /// The same for [`Self::set_role`], and without a `role` for [`Self::remove`].
+    ///
+    /// # Errors
+    ///
+    /// As these two.
+    pub fn may_change(&self, by: &Who, name: &str, role: Option<Role>) -> Result<(), Denied> {
+        let inside = lock(&self.inside);
+        inside.owner(by)?;
+        let was = inside.is_owner(name);
+        inside.may_decide(by, was || role == Some(Role::Owner))?;
+        if inside.store.account(name).is_none() {
+            return Err(Refusal::Unknown.into());
+        }
+        let accounts = inside.store.accounts();
+        let owners = accounts.iter().filter(|a| a.role == Role::Owner).count();
+        if was && role != Some(Role::Owner) && owners == 1 {
+            return Err(Refusal::LastOwner.into());
+        }
+        Ok(())
+    }
+
     /// Makes an invitation: the code for whoever gets it. The page keeps only its hash.
     ///
     /// # Errors
@@ -801,13 +906,52 @@ impl Door {
     ) -> Result<String, Denied> {
         let (code, invitation) = invitation(name, role, uid, m.now)?;
         let mut inside = lock(&self.inside);
-        if role == Role::Owner {
-            inside.local_owner(by)?;
-        }
-        inside.owner(by)?;
+        inside.may_decide(by, role == Role::Owner)?;
         let entry = m.entry(&by.name, Event::Invited(invitation.name.clone(), role));
         inside.store.invite(invitation, entry)?;
         Ok(code)
+    }
+
+    /// Whether [`Self::renew`] would work now.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::renew`].
+    pub fn may_renew(&self, by: &Who, name: &str) -> Result<(), Denied> {
+        lock(&self.inside).renewable(by, name).map(drop)
+    }
+
+    /// Makes the code with which somebody who is here gets a new password and a new app, because they lost one of
+    /// them, and for how many seconds it works. Their sessions end now, the old password and app and a connection
+    /// with the shared sign-in when it is used. Role and space stay. Nobody makes one for themselves: whoever took
+    /// over a browser would get a way in that lasts.
+    ///
+    /// # Errors
+    ///
+    /// `NotAllowed`, `OnlyLocal`, `NotForOneself`, `Refused(Unknown)`, `Refused(NoPassword)` for somebody who has to come in through
+    /// the shared sign-in, `Failed`.
+    pub fn renew(&self, by: &Who, name: &str, m: &Moment) -> Result<(String, i64), Denied> {
+        let code = secret::invitation_code()?;
+        let mut inside = lock(&self.inside);
+        let account = inside.renewable(by, name)?;
+        let lasts = if account.role == Role::Owner {
+            OWNER_ACCESS_LASTS
+        } else {
+            INVITATION_LASTS
+        };
+        let invitation = Invitation {
+            name: account.name.clone(),
+            role: account.role,
+            uid: account.uid,
+            code: fingerprint(code.as_bytes()),
+            until: m.now + lasts,
+            again: true,
+        };
+        let entry = m.entry(&by.name, Event::NewAccess(invitation.name.clone()));
+        let whose = invitation.name.clone();
+        inside.store.invite(invitation, entry)?;
+        inside.end(&whose);
+        Ok((code, lasts))
     }
 
     /// Takes an invitation back.
@@ -932,9 +1076,7 @@ impl Door {
         m: &Moment,
     ) -> Result<String, Denied> {
         let (invitation, app) = self.welcome(code, m)?;
-        if password.chars().count() < MIN_PASSWORD || password.len() > MAX_PASSWORD {
-            return Err(Denied::Password);
-        }
+        good_password(password, &invitation.name)?;
         let step = app.accepts(app_code, m.now, 0).ok_or(Denied::Wrong)?;
         let hash = self.hashed(m.public, || secret::hash_password(password))??;
         let token = secret::token()?;
@@ -949,6 +1091,15 @@ impl Door {
             link: None,
         };
         let mut inside = lock(&self.inside);
+        // An owner may have turned the shared sign-in on since: then a password is no way in any more.
+        if invitation.again
+            && inside
+                .store
+                .account(&invitation.name)
+                .is_some_and(|a| inside.has_to_share(a))
+        {
+            return Err(Denied::OnlyShared);
+        }
         inside.store.join(
             &invitation,
             account,
@@ -993,6 +1144,7 @@ impl Door {
             name: i.name,
             role: i.role,
             until: i.until,
+            again: i.again,
         });
         Ok(People {
             accounts: accounts.collect(),
@@ -1006,6 +1158,16 @@ impl Door {
     pub fn is_new(&self) -> bool {
         self.new.load(Ordering::Relaxed)
     }
+}
+
+fn good_password(new: &str, name: &str) -> Result<(), Denied> {
+    if new.chars().count() < MIN_PASSWORD || new.len() > MAX_PASSWORD {
+        return Err(Denied::Password);
+    }
+    if secret::too_easy(new, name) {
+        return Err(Denied::Easy);
+    }
+    Ok(())
 }
 
 /// A new invitation and its code.
@@ -1032,6 +1194,7 @@ pub fn invitation(
             uid,
             code: hash,
             until: now + INVITATION_LASTS,
+            again: false,
         },
     ))
 }
@@ -1059,6 +1222,28 @@ impl Inside {
             return Err(Denied::OnlyLocal);
         }
         Ok(())
+    }
+
+    /// The account of somebody who may get a new password and app from `by`.
+    fn renewable(&self, by: &Who, name: &str) -> Result<&Account, Denied> {
+        self.may_decide(by, self.is_owner(name))?;
+        if by.name.to_lowercase() == name.to_lowercase() {
+            return Err(Denied::NotForOneself);
+        }
+        let account = self.store.account(name).ok_or(Refusal::Unknown)?;
+        if account.password.is_none() || self.has_to_share(account) {
+            return Err(Refusal::NoPassword.into());
+        }
+        Ok(account)
+    }
+
+    /// `about_owner`: it makes or removes one.
+    fn may_decide(&self, by: &Who, about_owner: bool) -> Result<(), Denied> {
+        if about_owner {
+            self.local_owner(by)
+        } else {
+            self.owner(by)
+        }
     }
 
     fn is_owner(&self, name: &str) -> bool {

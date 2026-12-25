@@ -238,6 +238,8 @@ pub struct Invitation {
     pub role: Role,
     /// When it stops working.
     pub until: Time,
+    /// Whether it is for somebody who is here already.
+    pub again: bool,
 }
 
 /// Something that happened on this page.
@@ -281,6 +283,8 @@ pub enum Event {
     ClosedOutside,
     /// Password and code were right once more, before something that matters.
     Proved,
+    /// Somebody chose a new password. Their other sessions ended.
+    NewPassword,
     /// The shared sign-in sent somebody for the first time.
     Arrived(Role),
     /// The shared sign-in gave another role.
@@ -301,6 +305,8 @@ pub enum Event {
     SharedOff,
     /// Somebody was invited.
     Invited(String, Role),
+    /// Somebody who is here already gets a new password and app.
+    NewAccess(String),
     /// A role was changed.
     RoleChanged(String, Role),
     /// All sessions of somebody were ended.

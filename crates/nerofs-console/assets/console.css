@@ -92,7 +92,7 @@ thead th { border: 0; color: var(--soft); font-size: .875rem; padding-bottom: 8p
 .arrivals li { display: grid; grid-template-columns: minmax(0, 1fr) 140px minmax(0, 1.4fr); gap: 28px; align-items: center; padding: 16px 0; border-top: 1px solid var(--rule); }
 .arrivals strong, .arrivals span { display: block; } .arrivals span { color: var(--soft); }
 .rail-line { width: calc(100% - 4px); height: 24px; overflow: visible; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; } .rail-line circle { fill: currentColor; stroke: none; } .stop .rail-line { color: var(--soft); }
-.connect { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; margin-top: 14px; } .connect span { color: var(--soft); }
+.connect { margin-top: 10px; }
 
 .nights { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 3px; margin-top: 8px; }
 .nights li { height: 28px; background: color-mix(in srgb, var(--soft) 40%, var(--ground)); }
@@ -107,10 +107,12 @@ thead th { border: 0; color: var(--soft); font-size: .875rem; padding-bottom: 8p
 form { display: grid; gap: 18px; justify-items: start; max-width: 520px; }
 label { display: grid; gap: 6px; width: 100%; font-weight: 700; }
 input:not([type="radio"], [type="checkbox"], [type="hidden"]) { width: 100%; font: 400 1.0625rem Familjen, system-ui, sans-serif; color: inherit; background: var(--field); border: 1.5px solid var(--soft); border-radius: 3px; min-height: 48px; padding: 0 12px; }
+select { width: 100%; font: 400 1.0625rem Familjen, system-ui, sans-serif; color: inherit; background: var(--field); border: 1.5px solid var(--soft); border-radius: 3px; min-height: 48px; padding: 0 10px; }
 fieldset { border: 0; padding: 0; display: grid; gap: 12px; width: 100%; } legend { font-weight: 700; padding: 0 0 10px; }
 .choice { grid-template-columns: 22px 1fr; gap: 10px; font-weight: 400; align-items: start; } .choice input { width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--ink); }
 .trouble { font-weight: 700; padding-left: 26px; position: relative; } .trouble::before { content: ""; position: absolute; left: 0; top: .36em; width: 12px; height: 12px; border-radius: 50%; background: var(--dot); }
-.big { font-size: 1.5rem; } details { width: 100%; } summary { cursor: pointer; } summary + p { margin-top: 10px; }
+.big { font-size: 1.5rem; } .hint { color: var(--soft); max-width: 60ch; }
+details { width: 100%; } summary { cursor: pointer; padding: 6px 0; color: var(--soft); text-decoration: underline; text-decoration-color: var(--rule); text-underline-offset: 4px; } summary:hover { color: var(--ink); } summary ~ p, summary + form { margin-top: 10px; } details code, .how code { user-select: all; } summary + label { margin-top: 10px; } .how { display: grid; gap: 14px; margin: 18px 0; } .how strong { display: block; }
 .qr { width: 220px; height: 220px; }
 
 .accounts li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) 170px; gap: 24px; padding: 16px 0; border-top: 1px solid var(--rule); align-items: center; }

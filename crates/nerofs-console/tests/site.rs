@@ -224,7 +224,7 @@ impl Home {
             .next()
             .unwrap();
         *self.key.lock().unwrap() = key.to_owned();
-        let six = app(key, 0);
+        let six = app(key, -1);
         let came = self
             .post(
                 "/join",
@@ -242,28 +242,25 @@ impl Home {
     }
 
     async fn owner(&self) -> String {
+        self.invited("Ada", Role::Owner, None).await
+    }
+
+    /// Somebody whom the command on the server invited.
+    async fn invited(&self, name: &str, role: Role, uid: Option<u32>) -> String {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let (code, i) = invitation("Ada", Role::Owner, None, i64::try_from(now).unwrap()).unwrap();
+        let (code, i) = invitation(name, role, uid, i64::try_from(now).unwrap()).unwrap();
         leave_invitation(self.dir.path(), &i).unwrap();
         self.come(&code).await
     }
 
-    async fn invited(&self, owner: &str, form: &str) -> String {
-        let page = self.post("/people/invite", owner, form).await;
-        assert_eq!(page.status, 200, "{}", page.body);
-        let code = page
-            .body
-            .split("class=\"big\">")
-            .nth(1)
-            .unwrap()
-            .split('<')
-            .next()
-            .unwrap()
-            .to_owned();
-        self.come(&code).await
+    /// Password and code of whoever came last. They came with the code before the one of now, so there are two:
+    /// `ahead` 0 and 1.
+    fn proof(&self, ahead: i64) -> String {
+        let key = self.key.lock().unwrap();
+        format!("password={PASSWORD}&code={}", app(&key, ahead))
     }
 }
 
@@ -283,7 +280,7 @@ fn token(g: &Got) -> String {
 
 /// An authenticator app (RFC 6238), written apart from the code under test.
 /// `ahead`: how many codes after the one of now.
-fn app(key: &str, ahead: u64) -> String {
+fn app(key: &str, ahead: i64) -> String {
     let (mut bits, mut n, mut secret) = (0_u64, 0, Vec::new());
     for c in key.bytes() {
         let v = if c.is_ascii_uppercase() {
@@ -303,7 +300,10 @@ fn app(key: &str, ahead: u64) -> String {
         .unwrap()
         .as_secs();
     let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &secret);
-    let mac = aws_lc_rs::hmac::sign(&key, &(now / 30 + ahead).to_be_bytes());
+    let mac = aws_lc_rs::hmac::sign(
+        &key,
+        &(now / 30).checked_add_signed(ahead).unwrap().to_be_bytes(),
+    );
     let at = usize::from(mac.as_ref()[19] & 15);
     let four = u32::from_be_bytes(mac.as_ref()[at..at + 4].try_into().unwrap()) & 0x7fff_ffff;
     format!("{:06}", four % 1_000_000)
@@ -313,8 +313,9 @@ fn app(key: &str, ahead: u64) -> String {
 async fn each_role_sees_its_pages_and_no_more() {
     let h = Home::new(true);
     let ada = h.owner().await;
-    let vera = h.invited(&ada, "name=Vera&role=viewer&uid=").await;
-    let anna = h.invited(&ada, "name=Anna&role=person&uid=1000").await;
+    let sure = format!("name=Vera&sure=yes&{}", h.proof(0));
+    let vera = h.invited("Vera", Role::Viewer, None).await;
+    let anna = h.invited("Anna", Role::Person, Some(1000)).await;
     // Owner, viewer, person, nobody.
     for (path, want) in [
         ("/", [200, 200, 200, 303]),
@@ -347,6 +348,7 @@ async fn each_role_sees_its_pages_and_no_more() {
         "/people/role",
         "/people/sessions",
         "/people/remove",
+        "/people/again",
     ] {
         for token in [&vera, &anna] {
             let got = h
@@ -377,15 +379,176 @@ async fn each_role_sees_its_pages_and_no_more() {
     );
     // Whoever goes is out at once.
     assert_eq!(
-        h.post("/people/remove", &ada, "name=Vera&sure=yes")
-            .await
-            .location,
+        h.post("/people/remove", &ada, &sure).await.location,
         "/people"
     );
     assert_eq!(h.get("/", &vera).await.location, "/sign-in");
     let out = h.post("/sign-out", &anna, "").await;
     assert!(out.cookie.unwrap().contains("Max-Age=0"));
     assert_eq!(h.get("/", &anna).await.location, "/sign-in");
+}
+
+/// Somebody finds the browser of an owner open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_alone_decides_nothing_about_people() {
+    let h = Home::new(true);
+    let vera = h.invited("Vera", Role::Viewer, None).await;
+    let ada = h.owner().await;
+    let wrong = "&password=wrong&code=000000";
+    {
+        for (path, form) in [
+            ("/people/invite", "name=Eve&role=viewer&uid="),
+            ("/people/role", "name=Vera&role=person&uid=1000"),
+            ("/people/again", "name=Vera"),
+        ] {
+            let got = h.post(path, &ada, &format!("{form}{wrong}")).await;
+            assert_eq!(got.status, 403, "{path} {}", got.body);
+            assert!(got.body.contains("six digits are wrong"), "{}", got.body);
+        }
+        // Nothing at all is as good as something wrong.
+        let got = h.post("/people/remove", &ada, "name=Vera&sure=yes").await;
+        assert_eq!(got.status, 403, "{}", got.body);
+    }
+    let people = h.get("/people", &ada).await.body;
+    assert!(!people.contains("Eve") && people.contains("Vera"));
+    assert_eq!(h.get("/space", &vera).await.status, 200, "still a viewer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_invites_with_a_fresh_code_and_a_mistake_costs_none() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let proof = h.proof(0);
+    // The name is taken, the number is missing: the code is still good afterwards, and what was typed is still there.
+    for (form, status) in [
+        ("name=ADA&role=viewer&uid=", 409),
+        ("name=Anna&role=person&uid=", 400),
+    ] {
+        let form = format!("{form}&{proof}");
+        let got = h.post("/people/invite", &ada, &form).await;
+        assert_eq!(got.status, status, "{}", got.body);
+        let name = form.split(['=', '&']).nth(1).unwrap();
+        assert!(got.body.contains(&format!("value=\"{name}\"")));
+        assert!(!got.body.contains("long&amp;enough"), "never the password");
+    }
+    let form = format!("name=Anna&role=person&uid=1000&{proof}");
+    let got = h.post("/people/invite", &ada, &form).await;
+    assert_eq!(got.status, 200, "{}", got.body);
+    let code = got.body.split("class=\"big\">").nth(1).unwrap();
+    let code = code.split('<').next().unwrap().to_owned();
+    // The same code again does nothing.
+    let form = format!("name=Eve&role=viewer&uid=&{proof}");
+    assert_eq!(h.post("/people/invite", &ada, &form).await.status, 403);
+    let form = format!("name=Anna&role=viewer&uid=&{}", h.proof(1));
+    let anna = h.come(&code).await;
+    assert_eq!(h.get("/space", &anna).await.status, 403);
+    let got = h.post("/people/role", &ada, &form).await;
+    assert_eq!(got.status, 303, "{}", got.body);
+}
+
+/// Somebody lost their phone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_access_replaces_password_and_app_and_nothing_else() {
+    let h = Home::new(true);
+    let anna = h.invited("Anna", Role::Person, Some(1000)).await;
+    let old = h.proof(0);
+    let ada = h.owner().await;
+    // Not for oneself, and that costs no code.
+    let form = format!("name=ADA&{}", h.proof(0));
+    let got = h.post("/people/again", &ada, &form).await;
+    assert!(
+        got.status == 403 && got.body.contains("another owner"),
+        "{}",
+        got.body
+    );
+    let page = h.get("/person?name=Ada", &ada).await.body;
+    assert!(!page.contains("/people/again"), "{page}");
+    let form = format!("name=anna&{}", h.proof(0));
+    let got = h.post("/people/again", &ada, &form).await;
+    assert_eq!(got.status, 200, "{}", got.body);
+    let code = got.body.split("class=\"big\">").nth(1).unwrap();
+    let code = code.split('<').next().unwrap().to_owned();
+    // Whoever has the lost phone is out at once.
+    assert_eq!(h.get("/", &anna).await.location, "/sign-in");
+    let page = h.get("/people", &ada).await.body;
+    assert!(page.contains("new access, not used yet"), "{page}");
+    let again = h.come(&code).await;
+    let page = h.get("/", &again).await.body;
+    assert!(page.contains("5\u{a0}GB"), "still their space: {page}");
+    let got = h.post("/sign-in", "", &format!("name=Anna&{old}")).await;
+    assert_eq!(got.status, 403, "the lost phone");
+    let got = h.post("/welcome", "", &format!("invitation={code}")).await;
+    assert_eq!(got.status, 403, "it works once");
+}
+
+/// People come with a name, not with a number.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_is_chosen_by_name() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let page = h.get("/people/invite", &ada).await.body;
+    assert!(
+        page.contains("value=\"1000\">Anna (1000)") && page.contains("value=\"1001\">Marco"),
+        "{page}"
+    );
+    // Somebody who is not in the list, and a mistake elsewhere: the number is still there.
+    let form = "name=Eva&role=person&uid=1000&other=4242&password=x&code=1";
+    let got = h.post("/people/invite", &ada, form).await;
+    assert!(
+        got.status == 403 && got.body.contains("value=\"4242\""),
+        "{}",
+        got.body
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_is_changed_with_the_old_one_and_a_code() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let form = format!("name=Ada&{}", h.proof(0));
+    let other = token(&h.post("/sign-in", "", &form).await);
+    assert_eq!(h.get("/", &other).await.status, 200);
+    let six = app(&h.key.lock().unwrap(), 1);
+    let new = "copper+river+lantern+oats";
+    for (form, status, says) in [
+        (
+            format!("password={PASSWORD}&code={six}&new={new}&again={new}x"),
+            400,
+            "not the same",
+        ),
+        (
+            format!("password={PASSWORD}&code={six}&new=password2026&again=password2026"),
+            400,
+            "among the first",
+        ),
+        (
+            format!("password={PASSWORD}&code={six}&new=short&again=short"),
+            400,
+            "at least 12",
+        ),
+        (
+            format!("password=wrong&code={six}&new={new}&again={new}"),
+            403,
+            "digits are wrong",
+        ),
+    ] {
+        let got = h.post("/me/password", &ada, &form).await;
+        assert_eq!(got.status, status, "{}", got.body);
+        assert!(got.body.contains(says), "{}", got.body);
+    }
+    assert_eq!(h.get("/", &other).await.status, 200, "nothing changed yet");
+    let form = format!("password={PASSWORD}&code={six}&new={new}&again={new}");
+    let got = h.post("/me/password", &ada, &form).await;
+    assert_eq!(got.status, 200, "{}", got.body);
+    assert_eq!(h.get("/", &ada).await.status, 200, "this one goes on");
+    assert_eq!(h.get("/", &other).await.location, "/sign-in");
+    let people = h.get("/people", &ada).await.body;
+    assert!(people.contains("password") && !people.contains("copper"));
+    let kept = std::fs::read_to_string(h.dir.path().join("log.jsonl")).unwrap();
+    assert!(kept.contains("new_password") && !kept.contains("copper"));
+    // Each code of this minute is used, so only a new reading of the account shows which password counts.
+    let door = Door::open(h.dir.path());
+    assert!(door.is_ok(), "a restart finds the account again");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -427,7 +590,7 @@ async fn a_dataset_without_a_backup_is_never_passed_over() {
     let ada = h.owner().await;
     // The server of this test says nothing about backups.
     let page = h.get("/", &ada).await.body;
-    assert!(page.contains("Nobody checks the backups"), "{page}");
+    assert!(page.contains("No backup is known"), "{page}");
     let page = h.get("/copies", &ada).await.body;
     assert!(
         page.contains("No proven backup") && !page.contains("on time"),
@@ -566,7 +729,7 @@ async fn without_the_server_people_still_come_in_and_nothing_old_is_shown() {
 async fn an_open_page_loads_again_only_for_what_it_shows() {
     let h = Home::new(true);
     let ada = h.owner().await;
-    let anna = h.invited(&ada, "name=Anna&role=person&uid=1000").await;
+    let anna = h.invited("Anna", Role::Person, Some(1000)).await;
     let both = async || {
         (
             h.get("/pulse", &ada).await.body,
@@ -689,6 +852,8 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
         "/people/invite",
         "/people/role",
         "/people/remove",
+        "/people/again",
+        "/me/password",
         "/welcome",
         "/join",
     ] {
@@ -705,7 +870,7 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
             "{path}"
         );
     }
-    let vera = h.invited(&at_home, "name=Vera&role=viewer&uid=").await;
+    let vera = h.invited("Vera", Role::Viewer, None).await;
     assert_eq!(
         ask("POST", "/people/sessions", &ada, &good, "name=Vera")
             .await

@@ -11,7 +11,7 @@ promise for every acknowledged write.
 >
 > | You can use it today | Experimental: off unless you configure it | In the code and tested, but the server cannot turn it on yet | Not written yet |
 > |---|---|---|---|
-> | NFSv3 server for Linux clients, network zones that deny by default, crash-tested journal, offline backup and restore, health checks and metrics | Encryption, object mode with copies in S3, garbage collection, case-insensitive names ([guide](docs/USER_GUIDE.md#13-encrypted-datasets-and-s3-copies-experimental)) | Access control lists (ACLs), extended attributes, file locks | NFSv4, SMB, an S3 server, WebDAV, SFTP, web interface, users and groups, high availability |
+> | NFSv3 server for Linux clients, network zones that deny by default, crash-tested journal, offline backup and restore, health checks and metrics | SMB through a [bridge](docs/SMB_BRIDGE.md), a [web console](docs/OPERATIONS.md#58-the-web-console), encryption, object mode with copies in S3, garbage collection, case-insensitive names ([guide](docs/USER_GUIDE.md#13-encrypted-datasets-and-s3-copies-experimental)) | Access control lists (ACLs), extended attributes, file locks | NFSv4, a built-in SMB server, an S3 server, WebDAV, SFTP, users and groups, high availability |
 >
 > There is no release yet, and the on-disk format may still change without a converter
 > ([upgrade policy](docs/OPERATIONS.md#8-upgrade)).

@@ -77,6 +77,43 @@ pub enum Trouble {
     Secret,
     /// It did not answer the last time.
     Silent,
+    /// Our file with the secret, or the one with the authorities, cannot be used.
+    Files,
+}
+
+/// Why an owner cannot read its keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoKeys {
+    /// Nothing is there, or nothing lets us through.
+    Unreachable,
+    /// Something is there, but no authority that we trust says that it is the right one.
+    Certificate,
+    /// It answered something else.
+    Answer,
+    /// Our file with the secret, or the one with the authorities, cannot be used.
+    Files,
+}
+
+/// A question without a useful answer.
+struct Silence {
+    why: NoKeys,
+    /// For the log.
+    text: String,
+}
+
+impl From<String> for Silence {
+    fn from(text: String) -> Self {
+        Self {
+            why: NoKeys::Answer,
+            text,
+        }
+    }
+}
+
+impl std::fmt::Display for Silence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 /// Why an attempt begins.
@@ -125,7 +162,9 @@ pub struct Iam {
     /// The configuration.
     pub login: Login,
     pace: Pace,
-    client: Client,
+    /// `None` if one of its files cannot be used. What an owner accepted counts all the same: whoever has to come
+    /// in there does not get in with a password only because a file is missing.
+    client: Option<Client>,
     file: PathBuf,
     connection: Mutex<Option<Arc<Connection>>>,
     /// What an owner is looking at before they accept it.
@@ -152,25 +191,29 @@ enum Answer {
 }
 
 impl Iam {
-    /// Reads the secret, the authorities, and what an owner accepted.
+    /// Reads the secret, the authorities, and what an owner accepted. Without the first two nobody comes in there,
+    /// but the page opens, because the password of an owner is the way in when the shared sign-in fails.
     ///
     /// # Errors
     ///
-    /// If one of the files cannot be used.
+    /// If what an owner accepted cannot be read.
     pub fn open(login: Login, dir: &Path, pace: Pace) -> io::Result<Self> {
         let file = dir.join("login.json");
         let connection = store::read::<Connection>(&file)?
             // Another server in the configuration is another shared sign-in.
             .filter(|c| c.issuer == login.issuer && c.client == login.client_id);
+        let client = Client::new(&login)
+            .inspect_err(|e| tracing::error!("nobody can sign in through {}: {e}", login.name))
+            .ok();
         Ok(Self {
-            client: Client::new(&login)?,
+            trouble: Mutex::new(client.is_none().then_some(Trouble::Files)),
+            client,
             login,
             pace,
             file,
             connection: Mutex::new(connection.map(Arc::new)),
             found: Mutex::new(None),
             attempts: Mutex::new(HashMap::new()),
-            trouble: Mutex::new(None),
             exchanges: Semaphore::new(MAX_EXCHANGES),
         })
     }
@@ -195,20 +238,35 @@ impl Iam {
         }
     }
 
+    fn client(&self) -> Result<&Client, Silence> {
+        self.client.as_ref().ok_or_else(|| Silence {
+            why: NoKeys::Files,
+            text: "its files could not be read at the start".to_owned(),
+        })
+    }
+
     /// Asks the shared sign-in who it is, for an owner to look at. Nothing counts yet.
     ///
     /// # Errors
     ///
-    /// A sentence for the log.
-    pub async fn look(&self) -> Result<Connection, String> {
+    /// What to tell the owner. The log has the details.
+    pub async fn look(&self) -> Result<Connection, NoKeys> {
+        self.read_keys().await.map_err(|e| {
+            tracing::warn!("the keys of the shared sign-in cannot be read: {e}");
+            e.why
+        })
+    }
+
+    async fn read_keys(&self) -> Result<Connection, Silence> {
+        let client = self.client()?;
         let url = format!("{}/.well-known/openid-configuration", self.login.issuer);
         let d = oidc::discovered(
             &self.login.issuer,
             &self.login.client_id,
-            &self.client.get(&url).await?,
+            &client.get(&url).await?,
         )?;
         let mut c = d.connection;
-        c.keys = oidc::keys(&self.client.get(&d.keys).await?)?;
+        c.keys = oidc::keys(&client.get(&d.keys).await?)?;
         *lock(&self.found) = Some(c.clone());
         Ok(c)
     }
@@ -254,7 +312,7 @@ impl Iam {
             _ => {}
         }
         *lock(&self.connection) = None;
-        *lock(&self.trouble) = None;
+        *lock(&self.trouble) = self.client.is_none().then_some(Trouble::Files);
         lock(&self.attempts).clear();
         Ok(())
     }
@@ -351,7 +409,10 @@ impl Iam {
         struct Error {
             error: String,
         }
-        let (status, body) = match self.client.post(&c.token, fields).await {
+        let Some(client) = &self.client else {
+            return Answer::Silent;
+        };
+        let (status, body) = match client.post(&c.token, fields).await {
             Ok(answer) => answer,
             Err(e) => {
                 tracing::warn!("the shared sign-in does not answer: {e}");
@@ -397,7 +458,9 @@ impl Iam {
         let Some(url) = self.connection().and_then(|c| c.revoke.clone()) else {
             return;
         };
-        let client = self.client.clone();
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         tokio::spawn(async move {
             let fields = [
                 ("token", refresh.as_str()),
@@ -548,6 +611,18 @@ struct Client {
     basic: String,
 }
 
+fn no_keys(e: &(dyn std::error::Error + Send + Sync + 'static)) -> NoKeys {
+    let Some(e) = e.downcast_ref::<io::Error>() else {
+        return NoKeys::Answer;
+    };
+    let tls = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
+    match tls {
+        Some(rustls::Error::InvalidCertificate(_)) => NoKeys::Certificate,
+        Some(_) => NoKeys::Answer,
+        None => NoKeys::Unreachable,
+    }
+}
+
 fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
@@ -607,12 +682,12 @@ impl Client {
         })
     }
 
-    async fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+    async fn get(&self, url: &str) -> Result<Vec<u8>, Silence> {
         let (status, body) = self.send(url, None).await?;
         if status == StatusCode::OK {
             Ok(body)
         } else {
-            Err(format!("{url} answers {status}"))
+            Err(format!("{url} answers {status}").into())
         }
     }
 
@@ -620,15 +695,19 @@ impl Client {
         &self,
         url: &str,
         fields: &[(&str, &str)],
-    ) -> Result<(StatusCode, Vec<u8>), String> {
+    ) -> Result<(StatusCode, Vec<u8>), Silence> {
         self.send(url, Some(oidc::form(fields))).await
     }
 
-    async fn send(&self, url: &str, form: Option<String>) -> Result<(StatusCode, Vec<u8>), String> {
+    async fn send(
+        &self,
+        url: &str,
+        form: Option<String>,
+    ) -> Result<(StatusCode, Vec<u8>), Silence> {
         let path = url
             .strip_prefix(&self.home)
             .filter(|p| p.starts_with('/'))
-            .ok_or("this address is not at the shared sign-in")?;
+            .ok_or_else(|| "this address is not at the shared sign-in".to_owned())?;
         let mut request = Request::get(path)
             .header(header::HOST, &self.host)
             .header(header::ACCEPT, "application/json");
@@ -643,8 +722,14 @@ impl Client {
             .map_err(|e| e.to_string())?;
         tokio::time::timeout(PATIENCE, self.exchange(request))
             .await
-            .map_err(|_| "no answer in time".to_owned())?
-            .map_err(|e| e.to_string())
+            .map_err(|_| Silence {
+                why: NoKeys::Unreachable,
+                text: format!("{} did not answer in time", self.to),
+            })?
+            .map_err(|e| Silence {
+                why: no_keys(&*e),
+                text: format!("{}: {e}", self.to),
+            })
     }
 
     async fn exchange(
