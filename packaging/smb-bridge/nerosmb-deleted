@@ -180,8 +180,16 @@ def put_away(path, inode):
     os.rename(path, away)
     if os.lstat(away).st_ino == inode:
         return away
-    os.link(away, path, follow_symlinks=False)
-    os.unlink(away)
+    folder, base = os.path.split(path)
+    stem, extension = os.path.splitext(base)
+    # Its name can be taken again by now, or its folder gone.
+    for back in (path, f"{folder}/{stem[:30]} {os.urandom(4).hex()}{extension[:20]}", f"{BIN}/{name}/{os.urandom(8).hex()}"):
+        try:
+            os.link(away, back, follow_symlinks=False)
+            os.unlink(away)
+            break
+        except (FileExistsError, FileNotFoundError):
+            continue
     return None
 
 
