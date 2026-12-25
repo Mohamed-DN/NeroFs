@@ -11,9 +11,9 @@ use nerofs_console::auth::People;
 use nerofs_console::forms;
 use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
-use nerofs_console::past::{Kept, Past};
+use nerofs_console::past::{Kept, Past, Search};
 use nerofs_console::text::{Lang, Theme, Words};
-use nerofs_console::versions::{Folder, Item, Way as Place};
+use nerofs_console::versions::{Folder, Hit, Hits, Item, Way as Place};
 
 const NOW: Time = 1_798_044_120; // 2026-12-23 17:42 in Rome
 const DAY: i64 = 86_400;
@@ -313,11 +313,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             id: back.to_string(),
             taken_at: NOW - back,
         };
+        let hit = |at: &str, kind, size, deleted, back: Option<i64>| Hit {
+            id: at.into(),
+            at: Place::read(at).unwrap_or_default(),
+            kind,
+            size: Some(size),
+            files: None,
+            deleted,
+            gone_at: back.map(|b| NOW - b),
+        };
         let hours = (0..24).map(|h| day(h * 3600 + 2520));
         let moments = hours.chain((2..30).map(|d| day(d * DAY + 63_720)));
         let kept = Kept {
             share: "space-1".into(),
             days: Some(moments.collect()),
+            gone: Some(Hits {
+                all: vec![
+                    hit(
+                        "/Foto/Mare 2026/IMG_2041.HEIC",
+                        FileKind::File,
+                        3_100_000,
+                        true,
+                        Some(4000),
+                    ),
+                    Hit {
+                        files: Some(212),
+                        ..hit(
+                            "/Foto/Compleanno",
+                            FileKind::Folder,
+                            1_900_000_000,
+                            true,
+                            Some(2 * DAY),
+                        )
+                    },
+                    hit("/Bozza.docx", FileKind::File, 48_000, false, Some(3 * DAY)),
+                ],
+                next: Some("10".into()),
+                partial: false,
+                nameless: 2,
+            }),
+        };
+        let found = Hits {
+            all: vec![
+                hit(
+                    "/Documenti/Ricette della nonna.docx",
+                    FileKind::File,
+                    184_000,
+                    false,
+                    None,
+                ),
+                hit(
+                    "/Ricette vecchie.pdf",
+                    FileKind::File,
+                    920_000,
+                    true,
+                    Some(DAY),
+                ),
+                Hit {
+                    size: None,
+                    ..hit(
+                        "/Archivio/Ricette",
+                        FileKind::Folder,
+                        0,
+                        false,
+                        Some(6 * DAY),
+                    )
+                },
+            ],
+            ..Hits::default()
         };
         let item = |name: &str, kind, size, back| Item {
             name: name.into(),
@@ -371,6 +434,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         for (name, page) in [
             ("past", past.days(&[kept])),
+            (
+                "past-find",
+                past.found(&Search {
+                    share: "space-1",
+                    name: "ricette",
+                    hits: Some(&found),
+                    day: Some("2520"),
+                }),
+            ),
             (
                 "past-folder",
                 past.folder("space-1", &day(2 * DAY), &documents, &held, false),

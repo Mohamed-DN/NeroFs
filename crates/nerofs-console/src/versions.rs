@@ -12,7 +12,10 @@ use std::time::Duration;
 
 use hyper::Method;
 use hyper::body::Bytes;
-use nerofs_api::my::{MyDay, MyDays, MyJob, MyRecover, MyShare, MyShares, MyVersion, MyVersions};
+use nerofs_api::my::{
+    FoundFrom, MyDay, MyDays, MyFind, MyFindRecover, MyFinds, MyJob, MyRecover, MyShare, MyShares,
+    MyVersion, MyVersions,
+};
 use nerofs_api::{ApiError, ErrorReply, FileKind, FolderEntry, FolderPage, path};
 use serde::de::DeserializeOwned;
 
@@ -110,6 +113,38 @@ pub struct Folder {
     pub items: Vec<Item>,
     /// Where the next part begins, if there is one.
     pub next: Option<String>,
+}
+
+/// Something that a search found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    /// What the server wants to hear for bringing it back.
+    pub id: String,
+    /// Where it was.
+    pub at: Way,
+    /// What it is.
+    pub kind: FileKind,
+    /// Size of a file or of a deleted folder; `None` where the server does not know it.
+    pub size: Option<u64>,
+    /// How many files a deleted folder holds.
+    pub files: Option<u64>,
+    /// Whether it lies among the deleted files. Otherwise it is in an earlier version.
+    pub deleted: bool,
+    /// When it was deleted, or the last moment that shows it; `None` if it is still there.
+    pub gone_at: Option<i64>,
+}
+
+/// What a search found, or a part of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hits {
+    /// In the order of the server.
+    pub all: Vec<Hit>,
+    /// Where the next part begins, if there is one.
+    pub next: Option<String>,
+    /// Whether not everything was looked at.
+    pub partial: bool,
+    /// Deleted files that come into the list within the hour.
+    pub nameless: u64,
 }
 
 /// The number of a day or of a place in a folder, as the server gives it. Anything else would lead to another
@@ -284,6 +319,56 @@ impl Versions {
         self.call(Method::POST, &path, body.into()).await
     }
 
+    /// What was deleted, or with `name` what has that in its name, today or then.
+    ///
+    /// # Errors
+    ///
+    /// What the server says.
+    pub async fn find(
+        &self,
+        share: &MyShare,
+        name: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Hits, Trouble> {
+        let share = path::encode_name(share.name.as_bytes());
+        let mut ask = format!("/v1/my/{share}/find?limit={limit}");
+        if !name.is_empty() {
+            ask.push_str("&name=");
+            ask.push_str(&path::encode_name(name.as_bytes()));
+        }
+        if let Some(after) = after {
+            ask.push_str("&after=");
+            ask.push_str(number(after)?);
+        }
+        let found: MyFinds = self.get(&ask).await?;
+        let many = found.found.len();
+        let all: Vec<Hit> = found.found.into_iter().filter_map(hit).collect();
+        Ok(Hits {
+            // What makes no sense is left out, and said.
+            partial: found.partial || all.len() < many,
+            all,
+            next: match found.next {
+                Some(next) => Some(number(&next)?.to_owned()),
+                None => None,
+            },
+            nameless: found.nameless,
+        })
+    }
+
+    /// Brings back what a search found, by the `id` that came with it.
+    ///
+    /// # Errors
+    ///
+    /// What the server says; [`Trouble::NotThere`] also if it came back already.
+    pub async fn bring_back(&self, share: &MyShare, id: &str) -> Result<MyJob, Trouble> {
+        let name = path::encode_name(share.name.as_bytes());
+        let body = serde_json::to_vec(&MyFindRecover { id: id.to_owned() })
+            .map_err(|e| Trouble::Silent(e.to_string()))?;
+        let path = format!("/v1/my/{name}/find/recover");
+        self.call(Method::POST, &path, body.into()).await
+    }
+
     /// How far a recovery is.
     ///
     /// # Errors
@@ -300,6 +385,22 @@ impl Versions {
         let name = path::encode_name(share.name.as_bytes());
         self.get(&format!("/v1/my/{name}/jobs/{id}")).await
     }
+}
+
+/// A row with a place of its own. The top of the share is none.
+fn hit(f: MyFind) -> Option<Hit> {
+    let at = Way::read(&f.path).filter(|at| !at.is_top())?;
+    let deleted = f.from == FoundFrom::Bin;
+    let known = deleted || f.kind == FileKind::File;
+    Some(Hit {
+        id: f.id,
+        at,
+        kind: f.kind,
+        size: known.then(|| u64::try_from(f.size.0).unwrap_or(u64::MAX)),
+        files: f.files,
+        deleted,
+        gone_at: f.gone_at,
+    })
 }
 
 /// An entry whose name is one. A server that sends another kind of name is not believed.

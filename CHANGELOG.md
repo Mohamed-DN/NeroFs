@@ -661,6 +661,10 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-25 — Web console (`nerofs-console`): deciding about people needs the password and a new code each time; everybody can change their
   password under their name; passwords that people try first are refused; an owner gives a new access to somebody who lost phone or password; a
   space is chosen by its name; whoever sees only their own space is told how to open their files (`files` in `console.toml`). Texts are in plain words and the same as in NeroNet and NeroID.
+- 2026-12-25 — Web console (`nerofs-console`, `versions` in `console.toml`): whoever sees only their own space can look at their files as they were at an earlier
+  moment, search by name, also among what they deleted, and bring a file or a folder back. Off by default, for datasets in object mode, at home or through NeroNet only.
+  The page of a person says where the SMB bridge keeps what they deleted (`deleted_days`), and the first page says when NeroFS last started.
+  Explanations stand behind a small "i" instead of in the pages. `nerofs-console.service` never gives up starting: after a power cut its address can come back late.
 - 2026-12-25 — Power cuts around the storage engine (`packaging`, new trial `packaging/test/blackout.py`): the machine loses whatever was not
   synced while NeroFS is installed, upgraded, configured, started, backed up and restored. **Fixed:** the service gave up for good after five
   failed starts, for example when the network came back later than the server; it now goes on trying, with pauses up to a minute. `nerofs-backup`
@@ -674,3 +678,4 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   moment and bring a file or a folder back. Off by default, for datasets in object mode, at home or through NeroNet only.
   The page of a person says where the SMB bridge keeps what they deleted (`deleted_days`), and the first page says when NeroFS last started.
   Explanations stand behind a small "i" instead of in the pages. `nerofs-console.service` never gives up starting: after a power cut its address can come back late.
+  SMB bridge, which are moved back without needing room.

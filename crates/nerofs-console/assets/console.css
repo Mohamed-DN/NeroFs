@@ -116,7 +116,7 @@ nav.way { display: block; margin: 0 0 22px; } .way ol { display: flex; flex-wrap
 nav.way :is(a, span) { display: inline-block; padding: 6px 0; } nav.way [aria-current]::after { content: none; }
 .names { margin-top: 0; table-layout: auto; } .names th { overflow-wrap: anywhere; } .names .when { color: var(--soft); }
 .kept li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px 24px; padding: 16px 0; border-top: 1px solid var(--rule); align-items: center; } .kept strong, .kept div > span { display: block; } .kept span { color: var(--soft); }
-.bring { display: block; } .lead + .bring { margin-top: 16px; }
+.find label { width: auto; } .find .ask { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; margin-top: 8px; max-width: 640px; } .find .ask input { margin: 0; } .kept bdi { overflow-wrap: anywhere; } .bring { display: block; } .lead + .bring { margin-top: 16px; }
 
 /* Forms. */
 .button, button { display: inline-flex; justify-content: center; align-items: center; min-height: 46px; padding: 0 20px; border-radius: 3px; border: 1.5px solid var(--ink); background: none; color: var(--ink); font: 700 1.0625rem/1 Familjen, system-ui, sans-serif; text-decoration: none; cursor: pointer; }

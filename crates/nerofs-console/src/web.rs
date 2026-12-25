@@ -27,6 +27,8 @@ use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
+use nerofs_api::my::{FIND_LEAST, FIND_MOST};
+
 use crate::auth::{Arrived, Came, Denied, Door, Moment, Stay, Who, place};
 use crate::config::Config;
 use crate::forms::{self, Typed};
@@ -55,6 +57,10 @@ const LONGEST: Duration = Duration::from_secs(300);
 const MAX_HEAD: usize = 16 * 1024;
 /// Largest form.
 const MAX_FORM: usize = 8 * 1024;
+/// Deleted files on the first page of the earlier versions.
+const LATELY: usize = 10;
+/// Rows of a search on one page.
+const FOUND: usize = 50;
 /// Requests through the public door at one time; the others wait. They have seats of their own, so nobody on
 /// the internet takes those of home.
 const MAX_PUBLIC: usize = 64;
@@ -528,9 +534,18 @@ async fn past_page(
             } else {
                 None
             };
+            // The rest of the page is worth showing without it.
+            let gone = match versions.find(&share, "", None, LATELY).await {
+                Ok(hits) => Some(hits),
+                Err(t) => {
+                    tracing::warn!("the deleted files are not known: {t:?}");
+                    None
+                }
+            };
             all.push(past::Kept {
                 share: share.name,
                 days,
+                gone,
             });
         }
         return ok(past.days(&all));
@@ -539,6 +554,38 @@ async fn past_page(
     if path == "/past/job" {
         let job = versions.job(&share, field(asked, "job")).await?;
         return ok(past.job(&share.name, &job));
+    }
+    if path == "/past/find" {
+        // Somebody may paste a whole path; the server looks for one name.
+        let name = field(asked, "name").trim();
+        let name = name.rsplit('/').next().unwrap_or_default().trim();
+        let after = asked.get("after").map(String::as_str);
+        let long = name.is_empty()
+            || (name.chars().count() >= FIND_LEAST && name.len() <= FIND_MOST && name != "..");
+        let hits = if long {
+            Some(versions.find(&share, name, after, FOUND).await?)
+        } else {
+            None
+        };
+        let there = hits
+            .iter()
+            .flat_map(|h| &h.all)
+            .any(|h| h.gone_at.is_none());
+        let days = if there && share.keeps_versions {
+            versions.days(&share).await?
+        } else {
+            Vec::new()
+        };
+        return ok(past.found(&past::Search {
+            share: &share.name,
+            name,
+            hits: hits.as_ref(),
+            day: days.first().map(|d| &*d.id),
+        }));
+    }
+    if path == "/past/find/recover" {
+        let job = versions.bring_back(&share, field(asked, "id")).await?;
+        return Ok(lead(&past::job_link(&share.name, &job.id)));
     }
     let at = Way::read(field(asked, "path")).ok_or(versions::Trouble::NotThere)?;
     let day = field(asked, "day");
@@ -1256,7 +1303,10 @@ impl Site {
         };
         let seen = |all: bool| who.role != Role::Person || !all;
         // Nothing begins with a link.
-        if matches!(path, "/past" | "/past/folder" | "/past/file" | "/past/job") {
+        if matches!(
+            path,
+            "/past" | "/past/find" | "/past/folder" | "/past/file" | "/past/job"
+        ) {
             return self.past(v, &who, &me, path, fields(query)).await;
         }
         match path {
@@ -1417,7 +1467,7 @@ impl Site {
             None => Err(versions::Trouble::NotThere),
         };
         // After the server's yes: it allows a few in an hour, so nobody can fill the log with this.
-        if path == "/past/recover" && answer.is_ok() {
+        if matches!(path, "/past/recover" | "/past/find/recover") && answer.is_ok() {
             let (door, name, m) = (Arc::clone(&self.door), who.name.clone(), v.moment);
             // It has begun by now, so the person sees it even if the log cannot take it.
             if apart(move || door.brings_back(&name, &m)).await.is_err() {
@@ -1520,7 +1570,9 @@ impl Site {
         };
         let ended = ended.unwrap_or_default();
         let done = match path {
-            "/past/recover" => return self.past(v, &who, &me, path, Some(form)).await,
+            "/past/recover" | "/past/find/recover" => {
+                return self.past(v, &who, &me, path, Some(form)).await;
+            }
             "/me/connect" => return self.connect(v, &who, &form).await,
             "/me/disconnect" => return self.disconnect(v, &who, &form).await,
             "/me/password" => return self.change_password(v, &who, &form).await,

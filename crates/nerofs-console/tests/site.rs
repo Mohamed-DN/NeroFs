@@ -1019,6 +1019,11 @@ fn past_answer(address: &str) -> (u16, String) {
             file("a%2Fb", "file"),
         ),
         "GET /v1/my/space-1/versions?path=/citt%C3%A0/%FF.txt" => r#"{"versions":[{"kind":"file","size":"2000","changed_at":1690000500,"newest":{"id":"4","taken_at":1700003600},"oldest":{"id":"4","taken_at":1700003600},"current":true},{"kind":"file","size":"1500","changed_at":1690000000,"newest":{"id":"3","taken_at":1700000000},"oldest":{"id":"3","taken_at":1700000000},"current":false}]}"#.to_owned(),
+        "GET /v1/my/space-1/find?limit=10" => r#"{"found":[{"id":"bin:7:2:/a/x.txt","path":"/a/x.txt","kind":"file","size":"1500","files":null,"from":"bin","gone_at":1690000000,"there_today":true},{"id":"day:3:/b","path":"/b","kind":"folder","size":"0","files":null,"from":"day","gone_at":1700000000,"there_today":false}],"next":"10","partial":false,"nameless":2}"#.to_owned(),
+        "GET /v1/my/space-1/find?limit=50&after=10" => r#"{"found":[],"next":null,"partial":false,"nameless":0}"#.to_owned(),
+        "GET /v1/my/space-1/find?limit=50&name=citt%C3%A0%20%26" => r#"{"found":[{"id":"day:4:/citt%C3%A0%20%26.txt","path":"/citt%C3%A0%20%26.txt","kind":"file","size":"1500","files":null,"from":"day","gone_at":null,"there_today":true},{"id":"x","path":"/../etc","kind":"file","size":"1","files":null,"from":"day","gone_at":1,"there_today":false}],"next":null,"partial":false,"nameless":0}"#.to_owned(),
+        "GET /v1/my/space-1/find?limit=50&name=often" => return error(429, "too_many_searches", "Too many."),
+        "POST /v1/my/space-1/find/recover" => r#"{"id":"b1n","state":"done","result":{"path":"/a/x (2023).txt","files":0,"folders":0,"bytes":"0","left_out":0,"owner_only":0},"error":null}"#.to_owned(),
         "POST /v1/my/space-1/days/3/recover" => r#"{"id":"j0b","state":"running","result":null,"error":null}"#.to_owned(),
         "POST /v1/my/space-1/days/4/recover" => return error(429, "too_many_recoveries", "Again in 12 minutes."),
         "GET /v1/my/space-1/jobs/j0b" => r#"{"id":"j0b","state":"done","result":{"path":"/citt%C3%A0/%FF%20(2023).txt","files":1,"folders":0,"bytes":"1500","left_out":0,"owner_only":0},"error":null}"#.to_owned(),
@@ -1153,6 +1158,80 @@ async fn a_person_brings_an_old_version_back() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_person_finds_a_deleted_file_and_brings_it_back() {
+    let h = Home::with(true, true);
+    let asked = past_server(&h);
+    let anna = h.invited("Anna", Role::Person, Some(1000)).await;
+
+    let first = h.get("/past", &anna).await.body;
+    assert!(first.contains("value=\"bin:7:2:/a/x.txt\""), "{first}");
+    assert!(first.contains("deleted 22 Jul 2023"), "{first}");
+    // A day shows only that it was still there, not when it went.
+    assert!(first.contains("folder, still there 14 Nov 2023"), "{first}");
+    assert!(first.contains("2 just deleted"), "{first}");
+    let more = "/past/find?share=space%2D1&amp;name=&amp;after=10";
+    assert!(first.contains(more), "{first}");
+    let rest = h.get(&more.replace("&amp;", "&"), &anna).await;
+    assert!(rest.status == 200 && rest.body.contains("Nothing."));
+
+    // What is still there leads to its versions, and a path that leads out is left out and counted as such.
+    let found = h
+        .get("/past/find?share=space-1&name=a%2Fcitt%C3%A0+%26", &anna)
+        .await;
+    assert_eq!(found.status, 200, "{}", found.body);
+    assert!(
+        found.body.contains(
+            "/past/file?share=space%2D1&amp;day=4&amp;path=%2Fcitt%25C3%25A0%2520%2526%2Etxt"
+        ),
+        "{}",
+        found.body
+    );
+    assert!(!found.body.contains("action=\"/past/find/recover\"") && !found.body.contains("etc"));
+    assert!(found.body.contains("Not everything was looked at"));
+    let often = h.get("/past/find?share=space-1&name=often", &anna).await;
+    assert!(often.status == 409 && often.body.contains("many searches in a row"));
+
+    let before = asked.lock().unwrap().len();
+    for short in ["x", "..", "a%2F+b"] {
+        let got = h
+            .get(&format!("/past/find?share=space-1&name={short}"), &anna)
+            .await;
+        assert!(got.body.contains("at least two letters"), "{short}");
+    }
+    assert!(
+        !asked
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(before)
+            .any(|a| a.contains("/find"))
+    );
+
+    // A link brings nothing back.
+    let form = "share=space-1&id=bin%3A7%3A2%3A%2Fa%2Fx.txt";
+    let link = format!("/past/find/recover?{form}");
+    assert_eq!(h.get(&link, &anna).await.status, 404);
+    let went = h.post("/past/find/recover", &anna, form).await;
+    assert_eq!(
+        (went.status, went.location.as_str()),
+        (303, "/past/job?share=space%2D1&job=b1n")
+    );
+    let posts: Vec<String> = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| a.starts_with("POST"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        posts,
+        [r#"POST /v1/my/space-1/find/recover {"id":"bin:7:2:/a/x.txt"}"#]
+    );
+    let log = std::fs::read_to_string(h.dir.path().join("log.jsonl")).unwrap();
+    assert!(log.matches("brought_back").count() == 1 && !log.contains("x.txt"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn nobody_reaches_the_old_versions_of_somebody_else() {
     let h = Home::with(true, true);
     let asked = past_server(&h);
@@ -1165,6 +1244,11 @@ async fn nobody_reaches_the_old_versions_of_somebody_else() {
         let r = h
             .get("/past/folder?share=space-1&day=4&path=%2F", token)
             .await;
+        assert_eq!(r.status, 404);
+        let r = h.get("/past/find?share=space-1&name=x.txt", token).await;
+        assert_eq!(r.status, 404);
+        let form = "share=space-1&id=bin%3A7%3A2%3A%2Fa%2Fx.txt";
+        let r = h.post("/past/find/recover", token, form).await;
         assert_eq!(r.status, 404);
         assert_eq!(
             h.post("/past/recover", token, "share=space-1&day=3&path=a")
@@ -1193,6 +1277,8 @@ async fn nobody_reaches_the_old_versions_of_somebody_else() {
         "/past/folder?share=space-2&day=4&path=..%2Fx",
         "/past/folder?share=space-2&day=4&path=%2F&after=1%26path%3D%2F",
         "/past/job?share=space-2&job=..%2F..%2Fspace-1%2Fjobs%2Fj0b",
+        "/past/find?share=space-1&name=x.txt",
+        "/past/find?share=space-2&name=xx&after=1%26name%3Da",
         "/past/folder?share=space-2",
         "/past/folder?x",
     ] {
@@ -1200,6 +1286,12 @@ async fn nobody_reaches_the_old_versions_of_somebody_else() {
     }
     assert_eq!(
         h.post("/past/recover", &marco, "share=space-1&day=3&path=a")
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        h.post("/past/find/recover", &marco, "share=space-1&id=a")
             .await
             .status,
         404
@@ -1259,6 +1351,8 @@ async fn old_versions_are_not_shown_to_the_internet() {
         ("GET", "/past/folder?share=space-1&day=4&path=%2F"),
         ("GET", "/past/job?share=space-1&job=j0b"),
         ("POST", "/past/recover"),
+        ("GET", "/past/find?share=space-1&name=x.txt"),
+        ("POST", "/past/find/recover"),
     ] {
         let got = ask(method, path, &anna, way.clone()).await;
         assert_eq!(got.status, 403, "{method} {path}");

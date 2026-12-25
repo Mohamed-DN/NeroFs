@@ -487,7 +487,7 @@ Invite others from the page, under *People*. An **owner** sees everything and de
 - **Somebody lost a device:** *People*, their name, *Sign them out everywhere*.
 - **Never forward this port from the internet.** From outside, use NeroNet or another VPN, or a public name as in section 5.9.
 - **Somebody deleted or spoiled a file:** if `versions` is set in `console.toml` and `versions_socket` and `versions_shares` in `nerofs.toml`, a person with *own space only*
-  finds *Find a file again* on their page: they choose a moment, open the folder as it was, and bring a file or a folder back. Nothing is replaced; if the name is taken, the
+  finds *Find a file again* on their page: what they deleted lately, a search by name, and every moment that was kept, with the folder as it was. One click brings a file or a folder back. Nothing is replaced; if the name is taken, the
   copy has the date in its name. It works only at home or through NeroNet, for a share that opens with their own number, and only in object mode, which is experimental.
   With `files` and `deleted_days` the same page says where the SMB bridge keeps what they deleted.
   Owners and viewers do not see these names; use `nerofs snapshot recover` (section 5.7).
@@ -759,8 +759,8 @@ one owner with a password here: that is the way in when the shared sign-in is do
   `/var/lib/nerofs-console` that you made before.
 
 ### 5.14 Old versions for everybody, without commands
-Experimental, off by default. The server can let the web console show people their own files as they were on a day, and bring one back. This section sets up the server; the pages come with a later version of the
-console.
+Experimental, off by default. The server can let the web console show people their own files as they were on a day, and bring one back. This section sets up the server; the page needs
+`versions` in `console.toml` too (section 5.8).
 
 It works for shares with one person behind them, in a dataset in object mode that has snapshots (section 5.7):
 

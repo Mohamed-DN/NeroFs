@@ -12,7 +12,7 @@ use nerofs_api::{ApiError, FileKind, JobState};
 use crate::model::Time;
 use crate::pages::{Files, Me, beside, document, encoded, info, leading, sign, top, value};
 use crate::text::Words;
-use crate::versions::{Folder, Way};
+use crate::versions::{Folder, Hit, Hits, Way};
 
 /// The code of a recovery that found no folder to put the copy into.
 const REFUSED: &str = "refused";
@@ -41,6 +41,21 @@ pub struct Kept {
     pub share: String,
     /// When it was kept, the newest first; `None` if it cannot keep anything.
     pub days: Option<Vec<MyDay>>,
+    /// What was deleted lately; `None` if the server did not say.
+    pub gone: Option<Hits>,
+}
+
+/// A search and its answer.
+#[derive(Debug, Clone, Copy)]
+pub struct Search<'a> {
+    /// The share.
+    pub share: &'a str,
+    /// Part of a name; empty for everything that was deleted.
+    pub name: &'a str,
+    /// What was found; `None` if the name is too short to look for.
+    pub hits: Option<&'a Hits>,
+    /// The newest day, through which one comes to what is still there.
+    pub day: Option<&'a str>,
 }
 
 /// A name as it can be shown. A name can hold bytes that are no text, or signs that turn the words around it.
@@ -64,6 +79,14 @@ fn folder_link(share: &str, day: &str, at: &Way) -> String {
 fn file_link(share: &str, day: &str, at: &Way) -> String {
     let (share, at) = (encoded(share), encoded(&at.text()));
     format!("/past/file?share={share}&day={}&path={at}", encoded(day))
+}
+
+fn more_link(share: &str, name: &str, after: &str) -> String {
+    let (share, name) = (encoded(share), encoded(name));
+    format!(
+        "/past/find?share={share}&name={name}&after={}",
+        encoded(after)
+    )
 }
 
 /// Where the browser waits for a recovery.
@@ -113,8 +136,22 @@ impl Past<'_> {
             "Apri i tuoi file com'erano allora e ne riporti indietro uno. Niente viene sostituito. I momenti più vecchi se ne vanno con il tempo, e se il disco si rompe se ne vanno tutti.",
             "You open your files as they were then and bring one back. Nothing is replaced. The oldest moments go away with time, and if the disk breaks all of them do.",
         );
+        let gone = w.t("Cancellati da poco", "Deleted lately");
         let body = html! {
-            @if let Some(bin) = &bin { (bin) }
+            @for (id, kept) in all.iter().enumerate() {
+                section {
+                    @if all.len() > 1 { h2 { bdi { (shown(kept.share.as_bytes())) } } }
+                    (self.asks(&kept.share, "", id))
+                }
+                section {
+                    h2 { (gone) }
+                    @match &kept.gone {
+                        Some(hits) => { (self.hits(&Search { share: &kept.share, name: "", hits: Some(hits), day: None }, hits)) },
+                        None => p.lead { (w.t("Adesso il server non lo dice. Riprova tra un minuto.", "The server does not say so now. Try again in a minute.")) },
+                    }
+                }
+            }
+            @if let Some(bin) = &bin { @if all.is_empty() { (bin) } @else { details { summary { (w.t("Altri file cancellati, dall'app File", "Other deleted files, from the app Files")) } (bin) } } }
             @if all.is_empty() && bin.is_none() { p { (w.t("Per i tuoi file le versioni di prima non sono accese. Le accende chi gestisce il server.", "Earlier versions are not turned on for your files. Whoever runs the server can do that.")) } }
             @for (id, kept) in all.iter().enumerate() {
                 section {
@@ -130,6 +167,105 @@ impl Past<'_> {
                 }
             }
             p { a href="/" { (w.t("Torna al tuo spazio", "Back to your space")) } }
+        };
+        self.page(title, html! { h1 { (title) } }, body)
+    }
+
+    /// The field for a name.
+    fn asks(&self, share: &str, name: &str, id: usize) -> Html {
+        let w = self.w;
+        let what = w.t("Nome, o una parte", "Name, or a part of it");
+        html! { form.find method="get" action="/past/find" role="search" {
+            input type="hidden" name="share" value=(share);
+            (beside(html! { label for=(format!("name-{id}")) { (what) } }, info(w, &format!("find-{id}"), what, w.t("Cerca tra i file che hai adesso, tra quelli cancellati e in quelli di prima. Quello che riporti torna dov'era. Se il nome è già preso ne riceve uno con la data, e niente viene sostituito.", "Looks among the files you have now, the deleted ones and the earlier ones. What you bring back returns to where it was. If the name is taken it gets one with the date, and nothing is replaced."))))
+            div.ask {
+                input #(format!("name-{id}")) type="search" name="name" value=(name) minlength=(nerofs_api::my::FIND_LEAST) maxlength="200" autocomplete="off";
+                button.go type="submit" { (w.t("Cerca", "Search")) }
+            }
+        } }
+    }
+
+    fn hits(&self, s: &Search<'_>, hits: &Hits) -> Html {
+        let w = self.w;
+        html! {
+            @if hits.all.is_empty() {
+                p.lead { @if s.name.is_empty() { (w.t("Niente.", "Nothing.")) } @else if hits.partial { (w.t("Finora niente.", "Nothing so far.")) } @else { (w.t("Non c'è niente con questo nome.", "There is nothing with this name.")) } }
+            } @else { ol.kept { @for h in &hits.all { (self.hit(s, h)) } } }
+            @if hits.partial { p.note { (w.t("Non ho guardato dappertutto. Scrivi un nome più preciso.", "Not everything was looked at. Type a more exact name.")) } }
+            @if hits.nameless > 0 { p.note { (w.count(hits.nameless)) " " (w.t("appena cancellati: arrivano qui entro un'ora.", "just deleted: they arrive here within the hour.")) } }
+            @if let Some(next) = &hits.next { p.lead { a href=(more_link(s.share, s.name, next)) { (w.t("Mostra gli altri", "Show the others")) } } }
+        }
+    }
+
+    fn hit(&self, s: &Search<'_>, h: &Hit) -> Html {
+        let w = self.w;
+        let name = shown(h.at.name().unwrap_or_default());
+        let steps: Vec<String> =
+            h.at.folder()
+                .steps()
+                .iter()
+                .filter_map(|s| s.name().map(shown))
+                .collect();
+        let is_folder = h.kind == FileKind::Folder;
+        let facts = [
+            is_folder.then(|| w.t("cartella", "folder").to_owned()),
+            h.files
+                .map(|n| format!("{} {}", w.count(n), w.t("file", "files"))),
+            h.size.map(|n| w.size(n)),
+        ];
+        let facts = facts.into_iter().flatten().collect::<Vec<_>>().join(", ");
+        // A day only shows that it was still there: it went at some time after that.
+        let when = h.gone_at.map(|at| {
+            let how = if h.deleted && is_folder {
+                w.t("cancellata", "deleted")
+            } else if h.deleted {
+                w.t("cancellato", "deleted")
+            } else {
+                w.t("c'era ancora", "still there")
+            };
+            format!("{how} {}", w.moment(at, self.now))
+        });
+        let link = s.day.filter(|_| h.gone_at.is_none()).map(|day| {
+            if is_folder {
+                folder_link(s.share, day, &h.at)
+            } else {
+                file_link(s.share, day, &h.at)
+            }
+        });
+        html! { li {
+            div {
+                strong { bdi { (name) } }
+                @if !steps.is_empty() { span { bdi { (steps.join(" / ")) } } }
+                span { (facts) @if let Some(when) = &when { @if !facts.is_empty() { ", " } (when) } }
+            }
+            @if h.gone_at.is_some() {
+                form.bring method="post" action="/past/find/recover" {
+                    input type="hidden" name="share" value=(s.share);
+                    input type="hidden" name="id" value=(h.id);
+                    button.go type="submit" aria-label={ (w.t("Riporta indietro", "Bring back")) " " (name) } { (w.t("Riporta indietro", "Bring back")) }
+                }
+            } @else if let Some(link) = link {
+                a href=(link) aria-label={ (w.t("Com'era prima", "As it was before")) ": " (name) } { (w.t("Com'era prima", "As it was before")) }
+            } @else { span.quiet { (w.t("C'è ancora", "Still there")) } }
+        } }
+    }
+
+    /// What a search found.
+    #[must_use]
+    pub fn found(&self, s: &Search<'_>) -> Html {
+        let w = self.w;
+        let title = if s.name.is_empty() {
+            w.t("Cancellati da poco", "Deleted lately")
+        } else {
+            w.t("Ritrova un file", "Find a file again")
+        };
+        let body = html! {
+            section { (self.asks(s.share, s.name, 0)) }
+            section { @match s.hits {
+                Some(hits) => (self.hits(s, hits)),
+                None => p.lead role="status" { (w.t("Scrivi almeno due lettere.", "Type at least two letters.")) },
+            } }
+            p { a href="/past" { (w.t("Torna indietro", "Go back")) } }
         };
         self.page(title, html! { h1 { (title) } }, body)
     }
@@ -302,6 +438,10 @@ impl Past<'_> {
                 "Per ora basta: ogni ora si possono riportare indietro poche cose, e nella prima ora dopo un riavvio del server nessuna. Niente è andato perso, riprova più tardi.",
                 "That is enough for now: only a few things can be brought back in an hour, and none in the first hour after a restart of the server. Nothing is lost, try again later.",
             ),
+            nerofs_api::my::TOO_OFTEN => w.t(
+                "Hai cercato tante volte di fila. Riprova tra un minuto.",
+                "Those were many searches in a row. Try again in a minute.",
+            ),
             nerofs_api::my::BUSY => w.t(
                 "Il server ha già molto da fare con le versioni di prima. Riprova tra poco.",
                 "The server is busy with earlier versions already. Try again soon.",
@@ -327,7 +467,7 @@ impl Past<'_> {
     #[must_use]
     pub fn refused(&self, e: &ApiError) -> Html {
         let title = self.w.t("Adesso non si può", "Not possible now");
-        let body = html! { (self.said(e)) p { a href="/past" { (self.w.t("Torna a tutti i giorni", "Back to all days")) } } };
+        let body = html! { (self.said(e)) p { a href="/past" { (self.w.t("Torna indietro", "Go back")) } } };
         self.page(title, html! { h1 { (title) } }, body)
     }
 }

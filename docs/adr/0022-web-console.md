@@ -104,6 +104,8 @@ A person can bring back a file of theirs without anybody's help (`versions` in `
 - **Not at the public door.** The names would pass through Cloudflare.
 - **The log of the page says who brought something back,** not what: the server knows only the share, and owners read the log. The entry comes after the server's yes, so its limit is also one for the log.
 - **Nothing is replaced and nothing is deleted,** so no second code is asked for. The server limits how often it can be done, and the copy counts against the person's limit.
+- **One search.** Whoever lost a file does not know whether it is still among the deleted ones or only in an earlier version, so one field looks in both, and what was deleted lately stands
+  there without a question. The number that comes with a row goes back to the server unread, in a form; the server decides about it anew. What a search could not look at is said: "nothing" is never claimed for it.
 - **Names are shown, never trusted.** They can hold any byte. Signs that turn or hide text are replaced, and addresses carry them as the server writes them.
 
 ### Look
