@@ -5,6 +5,7 @@
 > <https://github.com/Mohamed-DN/neronet-proxy>, protocol version 1. NeroNet's CI runs both programs together.
 > The alerts of `nerofs status` can go to NeroNet's administrators through a second socket of the node, off until somebody turns it on:
 > `sudo nerofs alerts neronet on` (`OPERATIONS.md`, `plan/phase-3/ALERTS.md` section 5).
+> Without a node here, `nerofs-spaces` brings them, Experimental (`OPERATIONS.md` section 5.14).
 
 ## 1. Principles
 

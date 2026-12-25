@@ -654,3 +654,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-25 — Web console (`nerofs-console`): deciding about people needs the password and a new code each time; everybody can change their
   password under their name; passwords that people try first are refused; an owner gives a new access to somebody who lost phone or password; a
   space is chosen by its name; whoever sees only their own space is told how to open their files (`files` in `console.toml`). Texts are in plain words and the same as in NeroNet and NeroID.
+- 2026-12-25 — Alerts of NeroFS reach NeroNet also from a machine without a NeroNet node, Experimental: `nerofs-spaces alerts on`, or `connect --alerts-only`
+  where nobody orders spaces. Needs a NeroNet that takes them.

@@ -404,6 +404,7 @@ sudo nerofs alerts neronet          # how it goes, and which id stands for which
 sudo nerofs alerts neronet off
 ```
 
+- No NeroNet node on this machine? Section 5.14 has another way.
 - Allow alerts from NeroFS in NeroNet: its node needs `-storage-socket /run/neronet/storage.sock` and `-whois-group nerofs`, and that group must
   be able to enter the directory of the socket. For another path add `--node-socket PATH`, not below `/tmp` or `/home`, which the server cannot see.
 - Only the node's account may write to that directory. Whoever puts a socket there gets the lists and can say "taken", so you would hear nothing.
@@ -745,6 +746,25 @@ one owner with a password here: that is the way in when the shared sign-in is do
 - **Turn it off** in the page, or remove `[login]`. Whoever came in from there is signed out, and connected people can use their password here again, also those who are blocked there.
 - **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of
   `/var/lib/nerofs-console` that you made before.
+
+### 5.14 Alerts through NeroNet without a node here
+
+**Status: Experimental.** `nerofs-spaces` can bring the alerts of `nerofs status` to NeroNet, which tells its administrators on their phones. Use it when no NeroNet node runs on this
+machine. If one does, use that (section 5, *Alerts on your phone through NeroNet*): NeroFS has one receiver only.
+
+- **This server is connected for spaces already** (section 5.12): `sudo nerofs-spaces alerts on`. `sudo nerofs-spaces alerts off` ends it, and the spaces go on.
+- **Without spaces:** in NeroNet add this file server, then `sudo nerofs-spaces connect https://neronet.example.org --alerts-only`, and paste the token. `[spaces]` and the SMB bridge are not
+  needed, and nobody can ask for a space here. `sudo nerofs-spaces disconnect` ends it.
+
+`sudo nerofs alerts neronet` shows how it goes. What NeroNet gets, and how often a phone rings, is as with a node: codes and times with made-up ids, never a name or a path.
+
+- NeroNet cannot turn it on or off from there.
+- *"this NeroNet does not take alerts from a file server yet"*: update NeroNet.
+- If NeroNet is away, the lists wait here and NeroFS says that they were taken. They are in memory only; after a restart NeroFS brings them again within a minute.
+- NeroNet says when it hears nothing from here for 15 minutes, or for 2 hours after an orderly stop. While the power is off at home and NeroNet runs there too, nobody can tell you.
+- Only the server and root can write to `/run/nerofs-alerts/neronet.sock`. `nerofs-spaces` cannot change anything in NeroFS through it.
+- **If somebody stole the token,** they could send NeroNet false alerts, or say that all is well here. `sudo nerofs status` and the web console go on telling the truth. A new token in NeroNet ends it;
+  `connect` again with that one.
 
 ## 6. Backup
 
