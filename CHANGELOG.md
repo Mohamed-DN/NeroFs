@@ -654,3 +654,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-25 — Web console (`nerofs-console`): deciding about people needs the password and a new code each time; everybody can change their
   password under their name; passwords that people try first are refused; an owner gives a new access to somebody who lost phone or password; a
   space is chosen by its name; whoever sees only their own space is told how to open their files (`files` in `console.toml`). Texts are in plain words and the same as in NeroNet and NeroID.
+- 2026-12-25 — **Fixed** (SMB bridge): a file that was taken back from the deleted ones in the moment in which its time was over could lose its tags. And
+  when the firewall rules are lost while the bridge runs and cannot be loaded again, the bridge stops.
