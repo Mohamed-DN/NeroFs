@@ -55,8 +55,8 @@ sudo systemctl disable --now smbd nmbd          # the bridge has its own service
 sudo nerofs-smb-bridge install --allow 192.168.1.0/24
 ```
 
-The last command creates the user `nerosmb`, the services `nerosmb`, `nerosmb-files`, `nerosmb-firewall`
-and `var-lib-nerosmb-share.mount`, and `/etc/nerosmb/`. It starts nothing.
+The last command creates the user `nerosmb`, the services `nerosmb`, `nerosmb-files`, `nerosmb-firewall`,
+`nerosmb-wait` and `var-lib-nerosmb-share.mount`, and `/etc/nerosmb/`. It starts nothing.
 
 After an upgrade of the `nerofs` package, run the same `install` command again and then
 `sudo nerofs-smb-bridge start`: the package does not touch an installed bridge. Users, `share.conf` and
@@ -245,6 +245,8 @@ the dataset and in its backup.
 | Copies fail after the disk was full | Free some space, then `sudo systemctl restart nerofs` |
 | After a stop or crash NeroFS does not come back, and `systemctl` does not answer | Only with a bridge installed before 2026-12-25: its clean-up of deleted files, every five minutes, could make systemd itself wait for NeroFS. Restart the machine, then run `install` and `start` of this version. Until then, before you restart NeroFS: `sudo systemctl stop nerosmb-deleted.timer`, and start it again afterwards |
 | `nerosmb` does not start | It never starts without the NeroFS mount: `systemctl status var-lib-nerosmb-share.mount nerosmb-files nerofs`. Nor without the folder `files`: if somebody renamed it over NFS, give it its name back |
+| `start` says that a file is missing or damaged | Run `install` again, with the same networks, and then `start`. Users and files stay |
+| After the start of the machine the bridge is not there yet | It waits until NeroFS answers, which can take minutes after a power cut: `systemctl status nerosmb-wait nerofs` |
 | A deleted file still uses space | It is kept for 30 days: section 5, *Files you deleted* |
 | Names look strange on Linux | Apple devices send `:` and other characters that SMB forbids as substitutes; Apple and Windows clients show them correctly |
 

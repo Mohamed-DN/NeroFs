@@ -6,6 +6,7 @@
 # For the units of the SMB bridge.
 #
 #   nerosmb-share mounted DIR...   exit status 0 only if NeroFS is mounted on each DIR
+#   nerosmb-share wait             returns once NeroFS answers on the port of the mount
 #   nerosmb-share limit DIR        (root) limits what the kernel holds back for this mount
 #
 # While NeroFS is down, whoever touches the mount waits until it is back. systemd must therefore never look at it
@@ -14,7 +15,7 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: nerosmb-share mounted DIR... | limit DIR" >&2
+    echo "usage: nerosmb-share mounted DIR... | wait | limit DIR" >&2
     exit 2
 }
 
@@ -25,6 +26,12 @@ mount_of() { # DIR: the device number of the NFS mount on it
 }
 
 case "$#:${1:-}" in
+    1:wait)
+        # Limited: the firewall drops the answers of another program that has taken the port.
+        port="$(systemctl show -p Options --value var-lib-nerosmb-share.mount | sed -n 's/^\(.*,\)\?port=\([0-9]\+\).*/\2/p')"
+        [[ -n "$port" ]] || { echo "var-lib-nerosmb-share.mount names no port" >&2; exit 1; }
+        until timeout 5 bash -c ": < /dev/tcp/127.0.0.1/$port" 2>/dev/null; do sleep 2; done
+        ;;
     1:* | 0:*) usage ;;
     *:mounted)
         for dir in "${@:2}"; do

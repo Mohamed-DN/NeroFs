@@ -32,6 +32,23 @@ TEXT
 
 die() { echo "error: $*" >&2; exit 1; }
 
+# Standard input becomes the file TARGET. After a power cut or on a full disk there is the old file or the whole new
+# one: without the first sync the new one could be there and empty.
+put() { # MODE TARGET
+    cat > "$2.new" && chmod "$1" "$2.new" && sync "$2.new" && mv -f "$2.new" "$2" && sync "$(dirname "$2")"
+}
+
+put_files() { # MODE DIRECTORY FILE...
+    local file
+    for file in "${@:3}"; do put "$1" "$2/${file##*/}" < "$file" || return 1; done
+}
+
+# What other programs wrote, such as the accounts. Not a plain sync, which also waits for a NeroFS that is down.
+settle() { sync --file-system /etc "$conf" "$units" "$base"; }
+
+# False for what a power cut makes of a file that was not synced: nothing, or zeros.
+whole() { [[ -s "$1" ]] && ! LC_ALL=C grep -qaP '\x00' "$1"; }
+
 as_bridge() { setpriv --reuid=nerosmb --regid=nerosmb --clear-groups --no-new-privs "$@"; }
 
 # The accounts, in a directory that only root can read or write.
@@ -57,11 +74,8 @@ check_name() {
 
 bridge_users() { getent group nerosmb-users | cut -d: -f4 | tr , '\n' | grep -v '^$' || true; }
 
-# In a second file first: a full disk must not leave an empty one, which would mean the 30 days again.
-set_keep_deleted() {
-    echo "$1" > "$conf/keep-deleted.new" && chmod 0644 "$conf/keep-deleted.new" \
-        && mv "$conf/keep-deleted.new" "$conf/keep-deleted"
-}
+# An empty file would mean the 30 days again.
+set_keep_deleted() { echo "$1" | put 0644 "$conf/keep-deleted"; }
 
 # What Samba needs to keep deleted files, and for each user a share that shows only what they deleted.
 # The setting is the number of days, with "off" before it when nothing new is kept.
@@ -115,11 +129,9 @@ TEXT
 # Fails, and leaves the old file, if the new one cannot be written whole.
 write_deleted_conf() {
     local text
-    [[ -s "$conf/keep-deleted" ]] || set_keep_deleted 30 || return 1
+    whole "$conf/keep-deleted" || set_keep_deleted 30 || return 1
     text="$(deleted_conf)" || return 1
-    printf '%s\n' "$text" > "$conf/deleted.conf.new" \
-        && chmod 0644 "$conf/deleted.conf.new" \
-        && mv "$conf/deleted.conf.new" "$conf/deleted.conf"
+    printf '%s\n' "$text" | put 0644 "$conf/deleted.conf"
 }
 
 # systemd refuses more than five starts within ten seconds. Those that the administrator asks for, such as for several
@@ -212,39 +224,38 @@ PY
 
     install -d -m 0755 "$conf"
     install -d -m 0700 "$conf/private"
-    install -m 0644 "$here/smb.conf" "$here/admin.conf" "$conf/"
-    if [[ ! -e "$conf/firewall.nft" ]]; then
-        install -m 0644 "$here/firewall.nft" "$conf/firewall.nft"
+    put_files 0644 "$conf" "$here/smb.conf" "$here/admin.conf"
+    if ! whole "$conf/firewall.nft"; then
+        put_files 0644 "$conf" "$here/firewall.nft"
     elif ! cmp -s "$here/firewall.nft" "$conf/firewall.nft"; then
         echo "note: kept $conf/firewall.nft, which differs from $here/firewall.nft" >&2
     fi
     # The version without the bin for deleted files, if nobody changed it, can be replaced.
-    if [[ ! -e "$conf/share.conf" ]] || sha256sum "$conf/share.conf" \
+    if ! whole "$conf/share.conf" || sha256sum "$conf/share.conf" \
             | grep -q '^0144d45b9a0354250766938a89ae10ef15cfd48cc0ae192f68500d41c81c29ae '; then
-        install -m 0644 "$here/share.conf" "$conf/share.conf"
+        put_files 0644 "$conf" "$here/share.conf"
     elif ! cmp -s "$here/share.conf" "$conf/share.conf"; then
         echo "note: kept $conf/share.conf, which differs from $here/share.conf" >&2
         grep -q '^ *include = /etc/nerosmb/deleted.conf' "$conf/share.conf" \
             || echo "note: it does not keep deleted files; copy the last lines of the new one, from \"veto files\"" >&2
     fi
     write_deleted_conf
-    install -m 0755 "$here/nerosmb-deleted" "$here/nerosmb-share" "$conf/"
+    put_files 0755 "$conf" "$here/nerosmb-deleted" "$here/nerosmb-share"
     local before
     before="$(sed -n 's/^interfaces = //p' "$conf/allow.conf" 2>/dev/null || true)"
-    printf '# Written by nerofs-smb-bridge install.\nhosts allow = 127.0.0.1 %s\nhosts deny = ALL\n' \
-        "${allow[*]}" > "$conf/allow.conf"
     # A client opens more connections to the addresses that the server tells it (SMB multichannel), and one behind a
     # VPN cannot reach them all.
-    if [[ -n "$address" ]]; then
-        echo "interfaces = $address" >> "$conf/allow.conf"
-    elif [[ -n "$before" ]]; then
+    {
+        printf '# Written by nerofs-smb-bridge install.\nhosts allow = 127.0.0.1 %s\nhosts deny = ALL\n' "${allow[*]}"
+        [[ -z "$address" ]] || echo "interfaces = $address"
+    } | put 0644 "$conf/allow.conf"
+    if [[ -z "$address" && -n "$before" ]]; then
         echo "note: clients are told every address of this machine again; before, only $before (--address)" >&2
     fi
-    chmod 0644 "$conf/allow.conf"
 
-    install -m 0644 "$here/nerosmb.service" "$here/nerosmb-files.service" "$here/nerosmb-firewall.service" \
+    put_files 0644 "$units" "$here/nerosmb.service" "$here/nerosmb-files.service" "$here/nerosmb-firewall.service" \
         "$here/nerosmb-firewall-again.service" "$here/nerosmb-deleted.service" "$here/nerosmb-deleted.timer" \
-        "$here/$mount_unit" "$units/"
+        "$here/nerosmb-wait.service" "$here/$mount_unit"
     install -d -m 0755 "$units/nerosmb.service.d"
     {
         echo '# Written by nerofs-smb-bridge install.'
@@ -252,14 +263,16 @@ PY
         echo 'IPAddressDeny=any'
         echo 'IPAddressAllow=localhost'
         printf 'IPAddressAllow=%s\n' "${allow[@]}"
-    } > "$units/nerosmb.service.d/10-allow.conf"
-    chmod 0644 "$units/nerosmb.service.d/10-allow.conf"
+    } | put 0644 "$units/nerosmb.service.d/10-allow.conf"
     # The directories in /run exist only while the service runs.
     as_bridge testparm --option='state directory=/tmp' --option='cache directory=/tmp' \
         -s "$conf/smb.conf" >/dev/null 2>&1 || die "Samba refuses $conf/smb.conf; run testparm -s $conf/smb.conf"
     nft --check --file "$conf/firewall.nft" || die "nft refuses $conf/firewall.nft"
+    # An empty database holds nothing, and Samba makes a new one.
+    find "$conf/private" -name '*.tdb' -type f -size 0 -delete
     # Creates the empty list of accounts, which the service needs to start.
     passdb --list >/dev/null 2>&1 || die "cannot create $conf/private/passdb.tdb"
+    settle
     systemctl daemon-reload
 
     local uid gid
@@ -301,12 +314,23 @@ TEXT
 }
 
 cmd_start() {
+    # Samba without its settings or its rules would let everybody in who reaches it.
+    local file
+    for file in "$conf"/{smb,share,admin,allow}.conf "$conf"/{firewall.nft,nerosmb-deleted,nerosmb-share} \
+        "$units"/nerosmb{,-files,-firewall,-firewall-again,-deleted,-wait}.service "$units/nerosmb-deleted.timer" \
+        "$units/$mount_unit" "$units/nerosmb.service.d/10-allow.conf"; do
+        whole "$file" || die "$file is missing or damaged; run install again, with your networks"
+    done
     write_deleted_conf || echo "note: cannot write $conf/deleted.conf; is the disk full?" >&2
     systemctl enable --quiet nerosmb.service nerosmb-firewall-again.service nerosmb-deleted.timer
     uncounted
     # Also stops and mounts again whatever needs the rules, so that every changed file is used.
     systemctl restart nerosmb-firewall.service || die "no firewall rules; see: journalctl -u nerosmb-firewall -n 30"
-    systemctl start "$mount_unit" || die "NeroFS is not mounted; see: journalctl -u nerofs -u $mount_unit -n 30"
+    # At the start of the machine nerosmb-wait has no limit. Here somebody is looking.
+    if ! timeout 60 systemctl start "$mount_unit"; then
+        systemctl stop nerosmb-wait.service "$mount_unit" || true
+        die "NeroFS is not mounted; see: journalctl -u nerofs -u $mount_unit -n 30"
+    fi
     local owner
     owner="$(as_bridge stat -c %U "$base/share")"
     [[ "$owner" == nerosmb ]] || die "the exported directory belongs to $owner, it must belong to nerosmb (docs/SMB_BRIDGE.md, step 3)"
@@ -330,6 +354,7 @@ cmd_add_user() {
     if ! in_group "$1"; then
         install -d -m 0700 "$conf/new-users"
         : > "$conf/new-users/$1"
+        settle
     fi
     if ! getent passwd "$1" >/dev/null; then
         useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin \
@@ -342,6 +367,7 @@ cmd_add_user() {
     printf '%s\n%s\n' "$password" "$password" \
         | passdb --password-from-stdin --create --user="$1" >/dev/null
     has_account "$1" || die "the account was not created"
+    settle
     write_deleted_conf
     # Shows the new user their deleted files, and restarts the bridge with it.
     restart_bridge
@@ -358,6 +384,7 @@ cmd_remove_user() {
     ! has_account "$1" || passdb --delete --user="$1" || true
     ! in_group "$1" || gpasswd --delete "$1" nerosmb-users >/dev/null || true
     ! is_ours "$1" || userdel "$1" || true
+    settle || true
     # What can fail here must not keep the next steps from ending the access.
     write_deleted_conf || echo "note: cannot write $conf/deleted.conf; is the disk full?" >&2
     # Ends the sessions that the user still has.
@@ -460,7 +487,7 @@ cmd_status() {
 
 cmd_uninstall() {
     systemctl disable --now --quiet nerosmb.service nerosmb-firewall-again.service nerosmb-deleted.timer || true
-    systemctl stop nerosmb-deleted.service nerosmb-files.service "$mount_unit" || true
+    systemctl stop nerosmb-deleted.service nerosmb-files.service "$mount_unit" nerosmb-wait.service || true
     ! mountpoint -q "$base/files" || die "$base/files is still mounted; nothing was removed"
     ! mountpoint -q "$base/share" || die "$base/share is still mounted; nothing was removed"
     systemctl stop nerosmb-firewall.service || true
@@ -472,7 +499,8 @@ cmd_uninstall() {
     rm -f -- "${units:?}/nerosmb.service.d/10-allow.conf" "${units:?}/nerosmb.service" "${units:?}/nerosmb-files.service" \
         "${units:?}/nerosmb-firewall.service" "${units:?}/nerosmb-firewall-again.service" "${units:?}/${mount_unit:?}" "${conf:?}/smb.conf" \
         "${units:?}/nerosmb-deleted.service" "${units:?}/nerosmb-deleted.timer" "${conf:?}/nerosmb-deleted" "${conf:?}/nerosmb-share" \
-        "${conf:?}/deleted.conf" "${conf:?}/keep-deleted" "${conf:?}/keep-deleted.new" "${conf:?}"/new-users/* \
+        "${units:?}/nerosmb-wait.service" "${units:?}"/{nerosmb*,"$mount_unit",nerosmb.service.d/10-allow.conf}.new "${conf:?}"/*.new \
+        "${conf:?}/deleted.conf" "${conf:?}/keep-deleted" "${conf:?}"/new-users/* \
         "${conf:?}/admin.conf" "${conf:?}/allow.conf" "${conf:?}/firewall.nft" \
         "${conf:?}/private/passdb.tdb" "${conf:?}/private/secrets.tdb"
     systemctl daemon-reload

@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# NeroFS opens its port when its journal is recovered, which can take minutes after a power cut, or when somebody
+# has repaired it. systemd does not try a failed mount again, so the mount starts only after this.
+
+[Unit]
+Description=Wait until NeroFS answers, for the SMB bridge
+Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/SMB_BRIDGE.md
+Requires=nerosmb-firewall.service
+After=nerofs.service nerosmb-firewall.service
+
+[Service]
+Type=oneshot
+ExecStart=/etc/nerosmb/nerosmb-share wait
+TimeoutStartSec=infinity
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_INET AF_UNIX

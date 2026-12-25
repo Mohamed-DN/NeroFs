@@ -636,3 +636,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   becomes an owner from there, and an owner's password here always works.
 - 2026-12-24 — Fix (`nerofs-metadata`): a server that was stopped hard twice, the second time in the short moment in which it repaired the
   metadata file after the first, could refuse a sound dataset as damaged. Nothing was lost, but no restart helped. Now it opens.
+- 2026-12-25 — **Fixed** (SMB bridge): a power cut during or shortly after `nerofs-smb-bridge install` could damage the files that it writes. Now each
+  one is written whole or stays as it was, `install` replaces damaged ones, and `start` refuses them. The bridge also waits for a NeroFS that
+  needs minutes until it answers, instead of staying down until somebody starts it.
