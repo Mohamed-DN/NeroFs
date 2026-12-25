@@ -15,6 +15,8 @@ if [ "$1" = configure ]; then
         fi
         # Nothing is written through the web console, so it can start again at once.
         systemctl try-restart nerofs-console.service || true
+        # An order that this cuts short goes on afterwards.
+        systemctl try-restart nerofs-spaces.service || true
         # The server learns from the check what it knows of the backups; the next one may be hours away.
         if systemctl is-active --quiet nerofs-backup-check.timer; then
             systemctl start --no-block nerofs-backup-check.service || true
@@ -24,7 +26,7 @@ if [ "$1" = configure ]; then
         for file in /usr/lib/nerofs/smb-bridge/*; do
             case "$file" in
                 */nerofs-smb-bridge | */share.conf) continue ;;
-                *.service | *.timer | *.mount) installed="/etc/systemd/system/${file##*/}" ;;
+                *.service | *.timer | *.socket | *.mount) installed="/etc/systemd/system/${file##*/}" ;;
                 *) installed="/etc/nerosmb/${file##*/}" ;;
             esac
             if ! cmp -s "$file" "$installed"; then

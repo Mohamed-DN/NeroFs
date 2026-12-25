@@ -39,6 +39,7 @@ fi
 install -d -m 0700 "$root/root/.ssh"
 install -m 0600 "$key" "$root/root/.ssh/authorized_keys"
 install -m 0755 "$binary" "$root/root/nerofs-server"
+install -m 0755 "$(dirname "$binary")/nerofs" "$root/root/nerofs"
 install -m 0644 "$service" "$root/root/nerofs.service"
 cp -r "$here/.." "$root/root/smb-bridge"
 printf '[Match]\nName=eth* en*\n[Network]\nDHCP=yes\n' > "$root/etc/systemd/network/10.network"

@@ -7,6 +7,7 @@
 #
 #   nerosmb-share mounted DIR...   exit status 0 only if NeroFS is mounted on each DIR
 #   nerosmb-share limit DIR        (root) limits what the kernel holds back for this mount
+#   nerosmb-share limit-below DIR  (root) the same for all mounts below DIR together, the spaces of single persons
 #
 # While NeroFS is down, whoever touches the mount waits until it is back. systemd must therefore never look at it
 # itself (ConditionPathIsMountPoint= and the like): it would wait for the server that only it can start. This program
@@ -14,7 +15,7 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: nerosmb-share mounted DIR... | limit DIR" >&2
+    echo "usage: nerosmb-share mounted DIR... | limit DIR | limit-below DIR" >&2
     exit 2
 }
 
@@ -22,6 +23,15 @@ mount_of() { # DIR: the device number of the NFS mount on it
     # The type counts: ReadWritePaths= makes a mount point even of an empty directory, for the unit that uses it.
     awk -v dir="$1" '$5 == dir { number = / - nfs / ? $3 : "" } END { print number; exit number == "" }' \
         /proc/self/mountinfo
+}
+
+mounts_below() { # DIR: the device number of each NFS mount below it
+    awk -v dir="$1/" 'index($5, dir) == 1 && / - nfs / { print $3 }' /proc/self/mountinfo
+}
+
+set_limit() { # DEVICE PARTS: in millionths of the limit for the whole machine
+    echo 1 > "/sys/class/bdi/$1/strict_limit"
+    echo "$2" > "/sys/class/bdi/$1/max_ratio_fine"
 }
 
 case "$#:${1:-}" in
@@ -35,9 +45,17 @@ case "$#:${1:-}" in
         # What clients save waits in memory until NeroFS has it, also while NeroFS is down. When this fills the
         # kernel's limit for the whole machine (vm.dirty_ratio), the kernel slows down every program that writes:
         # NeroFS too, which would have to empty it. With a limit of its own, only the clients wait.
-        bdi="/sys/class/bdi/$(mount_of "$2")"
-        echo 1 > "$bdi/strict_limit"
-        echo 25 > "$bdi/max_ratio"
+        device="$(mount_of "$2")"
+        set_limit "$device" 250000
+        ;;
+    2:limit-below)
+        # The kernel begins to slow down everybody at three quarters of its limit (as it is set by default). All
+        # spaces have 40 % together, and the shared folder has its 25 %: that is never reached from here.
+        mapfile -t devices < <(mounts_below "$2")
+        for device in "${devices[@]}"; do
+            # One that was just unmounted must not keep the others from theirs.
+            set_limit "$device" $((400000 / ${#devices[@]})) || true
+        done
         ;;
     *) usage ;;
 esac

@@ -13,6 +13,8 @@ binary="$1" service="$2" out="$3"
 shift 3
 
 install -m 0755 "$binary" /usr/bin/nerofs-server
+# The command beside it, for spaces-test.sh.
+install -m 0755 "$(dirname "$binary")/nerofs" /usr/bin/nerofs
 install -m 0644 "$service" /etc/systemd/system/nerofs.service
 getent passwd nerofs >/dev/null || useradd --system --no-create-home --shell /usr/sbin/nologin nerofs
 install -d -m 0755 /etc/nerofs
