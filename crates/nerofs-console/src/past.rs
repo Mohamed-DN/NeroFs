@@ -14,6 +14,8 @@ use crate::pages::{Me, document, encoded, leading, sign, top};
 use crate::text::Words;
 use crate::versions::{Folder, Way};
 
+/// The code of a recovery that found no folder to put the copy into.
+const REFUSED: &str = "refused";
 /// Seconds between two looks at a recovery that is running.
 const AGAIN: u8 = 3;
 
@@ -298,8 +300,12 @@ impl Past<'_> {
                 "That is enough for now: only a few things can be brought back in an hour, and none in the first hour after a restart of the server. Nothing is lost, try again later.",
             ),
             nerofs_api::my::BUSY => w.t(
-                "Il server sta già riportando indietro qualcosa. Riprova tra qualche minuto.",
-                "The server is bringing something back already. Try again in a few minutes.",
+                "Il server ha già molto da fare con le versioni di prima. Riprova tra poco.",
+                "The server is busy with earlier versions already. Try again soon.",
+            ),
+            REFUSED => w.t(
+                "La cartella dove stava il file non c'è più, o non puoi più aggiungerci niente. Riporta indietro la cartella intera: aprila com'era allora, il pulsante è in fondo.",
+                "The folder of the file is gone, or you may no longer add anything to it. Bring the whole folder back: open it as it was then, the button is at the bottom.",
             ),
             _ => w.t(
                 "Il server dice di no. Se non è chiaro perché, mostra queste parole a chi lo gestisce:",

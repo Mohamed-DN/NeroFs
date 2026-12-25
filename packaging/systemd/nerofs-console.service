@@ -17,10 +17,11 @@ StartLimitBurst=5
 
 [Service]
 Type=exec
-# A user of its own. Its group opens the door that only shows; it reaches no file and no key of NeroFS.
+# A user of its own. Its groups open the door that only shows and the one for earlier versions, if there is one; it
+# reaches no content of a file and no key of NeroFS.
 User=nerofs-console
 Group=nerofs-console
-SupplementaryGroups=nerofs-view
+SupplementaryGroups=nerofs-view nerofs-versions
 ExecStart=/usr/bin/nerofs-console serve
 Restart=on-failure
 RestartSec=5s

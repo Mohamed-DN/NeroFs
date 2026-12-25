@@ -1022,6 +1022,7 @@ fn past_answer(address: &str) -> (u16, String) {
         "POST /v1/my/space-1/days/3/recover" => r#"{"id":"j0b","state":"running","result":null,"error":null}"#.to_owned(),
         "POST /v1/my/space-1/days/4/recover" => return error(429, "too_many_recoveries", "Again in 12 minutes."),
         "GET /v1/my/space-1/jobs/j0b" => r#"{"id":"j0b","state":"done","result":{"path":"/citt%C3%A0/%FF%20(2023).txt","files":1,"folders":0,"bytes":"1500","left_out":0,"owner_only":0},"error":null}"#.to_owned(),
+        "GET /v1/my/space-1/jobs/gone" => r#"{"id":"gone","state":"failed","result":null,"error":{"code":"refused","message":"The folder is gone.","next_step":"Bring back the folder.","request_id":"r"}}"#.to_owned(),
         "GET /v1/my/space-1/jobs/more" => r#"{"id":"more","state":"running","result":null,"error":null}"#.to_owned(),
         _ => return error(404, "not_there", "It is not there."),
     };
@@ -1134,6 +1135,9 @@ async fn a_person_brings_an_old_version_back() {
         "{}",
         more.body
     );
+
+    let gone = h.get("/past/job?share=space-1&job=gone", &anna).await;
+    assert!(gone.body.contains("Bring the whole folder back"));
 
     let full = h.post("/past/recover", &anna, way).await;
     assert_eq!(full.status, 409);
