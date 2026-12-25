@@ -300,6 +300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             address: Some("smb://nerofs.example.org/family"),
             deleted_days: Some(30),
             past: true,
+            home: true,
         };
         let past = Past {
             files,

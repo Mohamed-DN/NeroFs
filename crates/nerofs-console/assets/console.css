@@ -101,6 +101,14 @@ thead th { border: 0; color: var(--soft); font-size: .875rem; padding-bottom: 8p
 .lead { margin-top: 8px; max-width: 70ch; }
 .steps { counter-reset: s; margin-top: 18px; display: grid; gap: 12px; max-width: 70ch; } .steps li { counter-increment: s; padding-left: 32px; position: relative; } .steps li::before { content: counter(s) "."; position: absolute; left: 0; font-weight: 700; }
 
+/* The small "i" and its bubble. Where the browser cannot put the bubble beside it, it stands in the middle. */
+.beside { display: flex; align-items: center; gap: 10px; width: 100%; } .beside > :is(p, h1, h2) { min-width: 0; } .beside > p { margin: 0; } .beside:has(> :is(.key, .rooms)) { margin-top: 24px; } .beside:has(> .state) { margin-top: 14px; } .head h1 + .beside { margin-top: 14px; color: var(--soft); } .beside + .moments { margin-top: 12px; } .looked p { color: var(--soft); }
+.beside:has(> label) { align-items: flex-start; }
+.i { flex: none; position: relative; min-height: 0; width: 22px; height: 22px; padding: 0; border: 1.5px solid var(--soft); border-radius: 50%; color: var(--soft); font-size: .8125rem; line-height: 1; }
+.i::after { content: ""; position: absolute; inset: -11px; } .i:is(:hover, :focus-visible) { color: var(--ink); border-color: var(--ink); opacity: 1; }
+.bubble { max-width: min(340px, calc(100vw - 32px)); padding: 12px 14px; border: 1.5px solid var(--ink); border-radius: 6px; background: var(--field); color: var(--ink); font: 400 1rem/1.45 Familjen, system-ui, sans-serif; letter-spacing: 0; white-space: pre-line; }
+@supports (position-area: bottom) { .bubble { inset: auto; margin: 8px 0; position-area: bottom span-right; position-try-fallbacks: flip-inline, flip-block, flip-inline flip-block; } }
+
 /* Earlier versions. */
 .moments li { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 4px 24px; padding: 10px 0; border-top: 1px solid var(--rule); align-items: baseline; }
 .moments strong::first-letter { text-transform: uppercase; } .moments span { display: flex; flex-wrap: wrap; gap: 0 8px; } .moments span { margin: 0 -8px; } .moments a { padding: 6px 8px; font-variant-numeric: tabular-nums; }
@@ -116,12 +124,13 @@ nav.way :is(a, span) { display: inline-block; padding: 6px 0; } nav.way [aria-cu
 form { display: grid; gap: 18px; justify-items: start; max-width: 520px; }
 label { display: grid; gap: 6px; width: 100%; font-weight: 700; }
 input:not([type="radio"], [type="checkbox"], [type="hidden"]) { width: 100%; font: 400 1.0625rem Familjen, system-ui, sans-serif; color: inherit; background: var(--field); border: 1.5px solid var(--soft); border-radius: 3px; min-height: 48px; padding: 0 12px; }
+input.hidden.hidden { width: 1px; min-height: 0; padding: 0; border: 0; }
 select { width: 100%; font: 400 1.0625rem Familjen, system-ui, sans-serif; color: inherit; background: var(--field); border: 1.5px solid var(--soft); border-radius: 3px; min-height: 48px; padding: 0 10px; }
 fieldset { border: 0; padding: 0; display: grid; gap: 12px; width: 100%; } legend { font-weight: 700; padding: 0 0 10px; }
 .choice { grid-template-columns: 22px 1fr; gap: 10px; font-weight: 400; align-items: start; } .choice input { width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--ink); }
 .trouble { font-weight: 700; padding-left: 26px; position: relative; } .trouble::before { content: ""; position: absolute; left: 0; top: .36em; width: 12px; height: 12px; border-radius: 50%; background: var(--dot); }
 .big { font-size: 1.5rem; } .hint { color: var(--soft); max-width: 60ch; }
-details { width: 100%; } summary { cursor: pointer; padding: 6px 0; color: var(--soft); text-decoration: underline; text-decoration-color: var(--rule); text-underline-offset: 4px; } summary:hover { color: var(--ink); } summary ~ p, summary + form { margin-top: 10px; } details code, .how code { user-select: all; } summary + label { margin-top: 10px; } .how { display: grid; gap: 14px; margin: 18px 0; } .how strong { display: block; }
+details { width: 100%; } section > details:first-child > summary { font-size: 1.375rem; font-weight: 700; color: var(--ink); } summary { cursor: pointer; padding: 6px 0; color: var(--soft); text-decoration: underline; text-decoration-color: var(--rule); text-underline-offset: 4px; } summary:hover { color: var(--ink); } summary ~ p, summary + form { margin-top: 10px; } details code, .how code { user-select: all; } summary + label { margin-top: 10px; } .how { display: grid; gap: 14px; margin: 18px 0; } .how strong { display: block; }
 .qr { width: 220px; height: 220px; }
 
 .accounts li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) 170px; gap: 24px; padding: 16px 0; border-top: 1px solid var(--rule); align-items: center; }

@@ -10,7 +10,7 @@ use nerofs_api::my::{MyDay, MyJob, MyVersion};
 use nerofs_api::{ApiError, FileKind, JobState};
 
 use crate::model::Time;
-use crate::pages::{Files, Me, document, encoded, leading, sign, top};
+use crate::pages::{Files, Me, beside, document, encoded, info, leading, sign, top};
 use crate::text::Words;
 use crate::versions::{Folder, Way};
 
@@ -93,7 +93,7 @@ impl Past<'_> {
         let steps = at.steps();
         let last = steps.len();
         html! { nav.way aria-label=(self.w.t("Dove sei", "Where you are")) { ol {
-            li { a href="/past" { (self.w.t("Tutti i giorni", "All days")) } }
+            li { a href="/past" { (self.w.t("Ritrova un file", "Find a file again")) } }
             li { @if last > 0 || below { a href=(folder_link(share, &day.id, &Way::default())) { (self.w.moment(day.taken_at, self.now)) } } @else { span aria-current="page" { (self.w.moment(day.taken_at, self.now)) } } }
             @for (i, step) in steps.iter().enumerate() {
                 @let name = shown(step.name().unwrap_or_default());
@@ -106,33 +106,32 @@ impl Past<'_> {
     #[must_use]
     pub fn days(&self, all: &[Kept]) -> Html {
         let w = self.w;
-        let title = w.t("Versioni di prima", "Earlier versions");
-        let some = all
-            .iter()
-            .any(|k| k.days.as_ref().is_some_and(|d| !d.is_empty()));
-        let head = html! {
-            h1 { (title) }
-            @if some { p { (w.t("Scegli un momento in cui il file c'era ancora ed era come lo vuoi. Lo apri com'era allora e lo riporti indietro accanto a quello di oggi.", "Choose a moment when the file was still there and was as you want it. You open it as it was then and bring it back beside the one of today.")) } }
-        };
+        let title = w.t("Ritrova un file", "Find a file again");
+        let earlier = w.t("Com'era in un altro momento", "As it was at another moment");
+        let bin = self.files.bin(w);
+        let how = w.t(
+            "Apri i tuoi file com'erano allora e ne riporti indietro uno. Niente viene sostituito. I momenti più vecchi se ne vanno con il tempo, e un disco rotto li porta via: non sono una copia di sicurezza.",
+            "You open your files as they were then and bring one back. Nothing is replaced. The oldest moments go away with time, and a broken disk takes them with it: they are not a backup.",
+        );
         let body = html! {
-            @if all.is_empty() { p { (w.t("Per i tuoi file le versioni di prima non sono accese. Le accende chi gestisce il server.", "Earlier versions are not turned on for your files. Whoever runs the server can do that.")) } }
-            @for kept in all {
+            @if let Some(bin) = &bin { (bin) }
+            @if all.is_empty() && bin.is_none() { p { (w.t("Per i tuoi file le versioni di prima non sono accese. Le accende chi gestisce il server.", "Earlier versions are not turned on for your files. Whoever runs the server can do that.")) } }
+            @for (id, kept) in all.iter().enumerate() {
                 section {
-                    @if all.len() > 1 { h2 { bdi { (shown(kept.share.as_bytes())) } } }
+                    @let heading = html! { h2 { (earlier) @if all.len() > 1 { ": " bdi { (shown(kept.share.as_bytes())) } } } };
                     @match &kept.days {
                         None => {
-                            p { (w.t("Questi file sono in un archivio che non tiene le versioni di prima.", "These files are in a storage that keeps no earlier versions.")) }
-                            @if let Some(bin) = self.files.bin(w) { (bin) } @else { p { (w.t("Se ne hai cancellato uno per sbaglio, dillo subito a chi gestisce il server.", "If you deleted one by mistake, tell whoever runs the server at once.")) } }
+                            (heading)
+                            p.lead { (w.t("Questi file sono in un archivio che non tiene le versioni di prima.", "These files are in a storage that keeps no earlier versions.")) @if bin.is_none() { " " (w.t("Se ne hai cancellato uno per sbaglio, dillo subito a chi gestisce il server.", "If you deleted one by mistake, tell whoever runs the server at once.")) } }
                         },
-                        Some(days) if days.is_empty() => p { (w.t("Non c'è ancora nessuna versione di prima: si comincia dal prossimo momento che NeroFS conserva.", "There is no earlier version yet: they begin with the next moment that NeroFS keeps.")) },
-                        Some(days) => (self.calendar(&kept.share, days)),
+                        Some(days) if days.is_empty() => { (heading) p.lead { (w.t("Non c'è ancora nessuna versione di prima.", "There is no earlier version yet.")) } },
+                        Some(days) => { (beside(heading, info(w, &format!("days-{id}"), earlier, how))) (self.calendar(&kept.share, days)) },
                     }
                 }
             }
-            @if some { p.note { (w.t("NeroFS conserva i momenti più vecchi solo per un po', poi li toglie. Stanno sullo stesso disco dei file: non sono una copia di sicurezza.", "NeroFS keeps older moments only for a while, then removes them. They are on the same disk as the files: they are not a backup.")) } }
             p { a href="/" { (w.t("Torna al tuo spazio", "Back to your space")) } }
         };
-        self.page(title, head, body)
+        self.page(title, html! { h1 { (title) } }, body)
     }
 
     fn calendar(&self, share: &str, days: &[MyDay]) -> Html {
@@ -190,11 +189,10 @@ impl Past<'_> {
                 (w.t("Questa cartella è grande: qui ce n'è una parte.", "This folder is large: this is a part of it.")) " "
                 @if let Some(next) = &held.next { a href={ (folder_link(share, &day.id, at)) "&after=" (encoded(next)) } { (w.t("Vai alla parte dopo", "Go to the next part")) } }
             } }
-            @if !at.is_top() { section {
-                h2 { (w.t("Serve tutta la cartella?", "Need the whole folder?")) }
-                p.lead { (w.t("Arriva una copia della cartella com'era allora, accanto a quella di oggi. Occupa spazio come ogni altro file.", "A copy of the folder as it was then arrives beside the one of today. It takes room like any other file.")) }
-                (self.bring(share, &day.id, at, w.t("Riporta indietro la cartella", "Bring the folder back"), true))
-            } }
+            @if !at.is_top() {
+                @let label = w.t("Riporta indietro tutta la cartella", "Bring the whole folder back");
+                (beside(self.bring(share, &day.id, at, label, true), info(w, "folder", label, w.t("Arriva una copia della cartella com'era allora, accanto a quella di oggi. Occupa spazio come ogni altro file.", "A copy of the folder as it was then arrives beside the one of today. It takes room like any other file."))))
+            }
         };
         self.page(&title, head, body)
     }
@@ -213,11 +211,11 @@ impl Past<'_> {
     pub fn file(&self, share: &str, day: &MyDay, at: &Way, all: &[MyVersion]) -> Html {
         let w = self.w;
         let title = shown(at.name().unwrap_or_default());
-        let gone = !all.iter().any(|v| v.current);
+        let gone = !all.is_empty() && !all.iter().any(|v| v.current);
         let head = html! {
             (self.steps(share, day, at, true))
-            h1 { bdi { (title) } }
-            @if !all.is_empty() { p { @if gone { (w.t("Oggi in quel posto non c'è, o è diverso da tutte queste.", "Today it is not in that place, or is different from all of these.")) } @else { (w.t("Una di queste è uguale a quella di oggi.", "One of these is the same as today's.")) } } }
+            (beside(html! { h1 { bdi { (title) } } }, info(w, "file", w.t("Riportare indietro", "Bringing back"), w.t("Se oggi c'è un file con lo stesso nome, la copia gli arriva accanto con la data nel nome. Niente viene sostituito.", "If there is a file with the same name today, the copy arrives beside it with the date in its name. Nothing is replaced."))))
+            @if gone { p { (w.t("Oggi in quel posto non c'è, o è diverso da tutte queste.", "Today it is not in that place, or is different from all of these.")) } }
         };
         let body = html! {
             @if all.is_empty() { p { (w.t("Di questo file non c'è più nessuna versione che puoi vedere.", "There is no version of this file left that you can see.")) } } @else { section {
@@ -235,7 +233,7 @@ impl Past<'_> {
                     @else if v.kind != FileKind::Other { (self.bring(share, &v.newest.id, at, w.t("Riporta indietro questa", "Bring this one back"), false)) }
                 } } }
             }
-            p.note { (w.t("Se oggi c'è un file con lo stesso nome, la copia gli arriva accanto con la data nel nome. Niente viene sostituito.", "If there is a file with the same name today, the copy arrives beside it with the date in its name. Nothing is replaced.")) } }
+            }
         };
         self.page(&title, head, body)
     }
@@ -266,7 +264,7 @@ impl Past<'_> {
                     w.t("È tornato", "It is back"),
                     html! { section {
                         p.state { (sign("good")) span { (w.t("Si chiama", "It is called")) " " strong { bdi { (shown(at.name().unwrap_or_default())) } } } }
-                        p.lead { @if names.is_empty() { (w.t("È nella prima cartella dei tuoi file.", "It is in the first folder of your files.")) } @else { (w.t("È nella cartella", "It is in the folder")) " " strong { bdi { (names.join(" / ")) } } "." } " " (w.t("Lo apri come gli altri tuoi file.", "You open it like your other files.")) }
+                        p.lead { @if names.is_empty() { (w.t("È nella prima cartella dei tuoi file.", "It is in the first folder of your files.")) } @else { (w.t("È nella cartella", "It is in the folder")) " " strong { bdi { (names.join(" / ")) } } "." } }
                         @if r.files + r.folders > 1 { p.lead { (w.count(r.files)) " " (w.t("file,", "files,")) " " (w.size(u64::try_from(r.bytes.0).unwrap_or(u64::MAX))) } }
                         @if r.left_out > 0 { p.note { (w.count(r.left_out)) " " (w.t("cose non sono tornate: non erano tue, o non sono file.", "things did not come back: they were not yours, or are not files.")) } }
                     } },
@@ -284,7 +282,7 @@ impl Past<'_> {
                 html! { p { (w.t("Guarda nella cartella dove stava il file: la copia ha lo stesso nome, o la data nel nome. Se non c'è, riprova.", "Look in the folder where the file was: the copy has the same name, or the date in its name. If it is not there, try again.")) } },
             ),
         };
-        let body = html! { (body) p { a href="/past" { (w.t("Riporta indietro altro", "Bring something else back")) } } };
+        let body = html! { (body) p { a href="/past" { (w.t("Ritrova un altro file", "Find another file")) } } };
         self.waiting(title, to, html! { h1 { (title) } }, body)
     }
 

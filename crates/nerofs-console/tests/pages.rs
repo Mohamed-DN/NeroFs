@@ -9,6 +9,7 @@ use jiff::tz::TimeZone;
 use nerofs_api::DatasetState;
 use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
+use nerofs_console::past::Past;
 use nerofs_console::text::{Lang, Theme, Words};
 
 const DAY: i64 = 86_400;
@@ -259,7 +260,7 @@ fn the_disk_that_is_nearly_full_is_named() {
         d.alerts = vec![alert(code, Severity::Warning)];
         let page = today(vec![d.clone()]);
         assert!(
-            page.contains("Snapshots now: 54. ") && page.contains("nerofs snapshot list a"),
+            page.contains("Snapshots now: 54.") && page.contains("nerofs snapshot list a"),
             "{page}"
         );
     }
@@ -279,12 +280,30 @@ fn the_bin_is_promised_only_if_somebody_said_that_it_is_there() {
             address: Some("smb://nero.local/family"),
             deleted_days,
             past: false,
+            home: true,
         };
         pages::own(&words(), &me(Role::Person), &v, Some(7), &files).into_string()
     };
     let (with, without) = (own(Some(7)), own(None));
-    assert!(with.contains("for 7 days") && with.contains("smb://nero.local/NAME-deleted"));
-    assert!(!with.contains("tell whoever runs the server at once"));
-    assert!(!without.contains("-deleted"));
-    assert!(without.contains("tell whoever runs the server at once"));
+    let tell = "Tell whoever runs the server at once";
+    assert!(with.contains("href=\"/past\"") && !with.contains(tell));
+    assert!(!without.contains("/past") && without.contains(tell));
+    let find = |deleted_days| {
+        let files = pages::Files {
+            address: Some("smb://nero.local/family"),
+            deleted_days,
+            ..pages::Files::default()
+        };
+        let past = Past {
+            w: &words(),
+            me: &me(Role::Person),
+            server: "nero",
+            now: NOW,
+            files,
+        };
+        past.days(&[]).into_string()
+    };
+    let with = find(Some(7));
+    assert!(with.contains("For 7 days") && with.contains("smb://nero.local/NAME-deleted"));
+    assert!(!find(None).contains("-deleted"));
 }

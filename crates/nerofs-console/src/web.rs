@@ -1384,7 +1384,8 @@ impl Site {
         Files {
             address: self.config.files.as_deref(),
             deleted_days: self.config.deleted_days,
-            past: self.versions.is_some() && !v.moment.public,
+            past: self.versions.is_some(),
+            home: !v.moment.public,
         }
     }
 
@@ -1394,7 +1395,7 @@ impl Site {
         if v.moment.public {
             return v.past_only_home();
         }
-        let (Some(versions), Role::Person, Some(uid)) = (&self.versions, who.role, who.uid) else {
+        let (Role::Person, Some(uid)) = (who.role, who.uid) else {
             return v.missing();
         };
         let past = Past {
@@ -1403,6 +1404,13 @@ impl Site {
             server: self.server(),
             now: v.moment.now,
             files: self.files(v),
+        };
+        let Some(versions) = &self.versions else {
+            // Without earlier versions there is still the bin of the SMB server.
+            return match past.files.bin(&v.words) {
+                Some(_) if path == "/past" => page(StatusCode::OK, past.days(&[])),
+                _ => v.missing(),
+            };
         };
         let answer = match asked {
             Some(asked) => past_page(versions, past, uid, path, &asked).await,

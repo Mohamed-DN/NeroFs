@@ -12,7 +12,7 @@ use qrcodegen::{QrCode, QrCodeEcc};
 
 use crate::model::{Account, Role, Time, Way};
 use crate::oidc::Connection;
-use crate::pages::{MARK, Me, OFFERED, Page, called, document, leading, role, shell};
+use crate::pages::{MARK, Me, OFFERED, Page, beside, called, document, info, leading, role, shell};
 use crate::secret::{AppSecret, MIN_PASSWORD};
 use crate::store::Invitation;
 use crate::text::{Theme, Words};
@@ -106,9 +106,10 @@ fn proof(w: &Words) -> Html {
 }
 
 /// The same with the reason, for what decides who comes in.
-fn confirm(w: &Words) -> Html {
+fn confirm(w: &Words, id: &str) -> Html {
+    let title = w.t("Conferma che sei tu", "Confirm that it is you");
     html! {
-        p.hint { (w.t("Conferma che sei tu: chi trova il tuo browser aperto non deve poter decidere chi entra.", "Confirm that it is you: whoever finds your browser open must not decide who comes in.")) }
+        (beside(html! { p { strong { (title) } } }, info(w, id, title, w.t("Chi trova il tuo browser aperto non deve poter decidere chi entra.", "Whoever finds your browser open must not decide who comes in."))))
         (proof(w))
     }
 }
@@ -134,6 +135,7 @@ pub fn shared(w: &Words, me: &Me, server: &str, now: Time, s: &Shared<'_>, t: Tr
             li { code { (k.thumbprint()) } @if s.found.is_some() && s.on.is_some_and(|on| !on.keys.contains(k)) { " " strong { (w.t("nuova", "new")) } } }
         } } }
     };
+    let about = called(w, w.t("Con NeroID una persona usa lo stesso accesso per tutti i programmi della casa. Il suo ruolo in questa console si decide lì, e chi lì non ne ha uno non entra. Chi è proprietario, e di chi è ogni spazio, si decide solo qui.", "With NeroID a person uses one sign-in for all programs of the house. Their role in this console is decided there, and whoever has none there does not come in. Who is an owner, and whose each space is, is decided only here."));
     let body = html! {
         (trouble(t))
         (trouble(s.trouble))
@@ -149,7 +151,6 @@ pub fn shared(w: &Words, me: &Me, server: &str, now: Time, s: &Shared<'_>, t: Tr
         } @else {
             p { (w.t("È spento. Nella console si entra solo con la password di NeroFS e il codice.", "It is off. The console opens only with the NeroFS password and the code.")) }
         }
-        p { (called(w, w.t("Con NeroID una persona usa lo stesso accesso per tutti i programmi della casa. Il suo ruolo in questa console si decide lì, e chi lì non ne ha uno non entra. Chi è proprietario, e di chi è ogni spazio, si decide solo qui.", "With NeroID a person uses one sign-in for all programs of the house. Their role in this console is decided there, and whoever has none there does not come in. Who is an owner, and whose each space is, is decided only here."))) }
         }
         @if let Some(c) = s.found {
             form method="post" action="/people/shared/on" {
@@ -164,14 +165,14 @@ pub fn shared(w: &Words, me: &Me, server: &str, now: Time, s: &Shared<'_>, t: Tr
             }
         } @else {
             form method="post" action="/people/shared/look" {
-                @if s.on.is_none() { p { (w.t("Questo passo legge solo la chiave. Accendi dopo, quando l'hai confrontata.", "This step only reads the key. You turn it on afterwards, once you compared it.")) } }
-                button type="submit" { (if s.on.is_some() { w.t("Rileggi la chiave", "Read the key again") } else { w.t("Leggi la chiave", "Read the key") }) }
+                @let read = if s.on.is_some() { w.t("Rileggi la chiave", "Read the key again") } else { w.t("Leggi la chiave", "Read the key") };
+                (beside(html! { button type="submit" { (read) } }, info(w, "read", read, w.t("Non accende ancora niente. Accendi dopo, quando hai confrontato la chiave.", "It turns nothing on yet. You do that afterwards, once you compared the key."))))
             }
         }
         @if s.on.is_some() {
             form method="post" action="/people/shared/off" {
-                h2 { (w.t("Spegni", "Turn off")) }
-                p { (w.t("Chi è entrato da lì esce subito. Chi ha una password di NeroFS può usarla di nuovo, anche se lì è bloccato.", "Whoever came in from there is signed out at once. Whoever has a NeroFS password can use it again, even if they are blocked there.")) }
+                @let off = w.t("Spegni", "Turn off");
+                (beside(html! { h2 { (off) } }, info(w, "off", off, w.t("Chi è entrato da lì esce subito. Chi ha una password di NeroFS può usarla di nuovo, anche se lì è bloccato.", "Whoever came in from there is signed out at once. Whoever has a NeroFS password can use it again, even if they are blocked there."))))
                 (proof(w))
                 button.danger type="submit" { (w.t("Spegni", "Turn off")) }
             }
@@ -182,7 +183,7 @@ pub fn shared(w: &Words, me: &Me, server: &str, now: Time, s: &Shared<'_>, t: Tr
         me,
         server,
         Page::People,
-        html! { h1 { (name) } },
+        beside(html! { h1 { (name) } }, info(w, "shared", name, &about)),
         name,
         body,
     )
@@ -237,37 +238,46 @@ pub fn join(
     let title = format!("{} {}", w.t("Ciao", "Hello"), invitation.name);
     let body = html! {
         form method="post" action="/join" {
-            h1 { (title) }
+            (beside(html! { h1 { (title) } }, info(w, "why", w.t("Perché un'app", "Why an app"), w.t("Le sei cifre cambiano di continuo, sul tuo telefono. Così la password da sola non basta a nessuno.", "The six digits keep changing, on your phone. So the password alone is of no use to anybody."))))
             (trouble(t))
             input type="hidden" name="invitation" value=(code);
             // A password manager keeps the name with the password.
             input.hidden name="name" autocomplete="username" value=(invitation.name) readonly tabindex="-1" aria-hidden="true";
-            p { (w.t("Per entrare servono la tua password e sei cifre che cambiano di continuo, sul tuo telefono. Così la password da sola non basta a nessuno.", "To come in you need your password and six digits that keep changing, on your phone. So the password alone is of no use to anybody.")) }
             p { (w.t("Apri sul telefono un'app per i codici, per esempio Password su iPhone o Google Authenticator su Android, e inquadra questo disegno.", "On your phone open an app for codes, for example Passwords on an iPhone or Google Authenticator on Android, and scan this picture.")) }
             (qr(&app.uri(server, &invitation.name), w.t("Codice QR per l'app", "QR code for the app")))
             p { a href=(app.uri(server, &invitation.name)) { (w.t("Sei già sul telefono? Apri l'app da qui", "Already on the phone? Open the app from here")) } }
             details { summary { (w.t("Non riesci a inquadrarlo?", "Cannot scan it?")) } p { (w.t("Scrivi nell'app questa chiave:", "Type this key into the app:")) " " code { (app.text()) } } }
             label { (w.t("Le sei cifre che l'app mostra", "The six digits that the app shows")) input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required; }
-            label { (w.t("Una password nuova, almeno 12 caratteri", "A new password, at least 12 characters")) input name="password" type="password" autocomplete="new-password" minlength=(MIN_PASSWORD) maxlength="256" required; }
-            p.hint { (advice(w)) }
+            (beside(html! { label { (w.t("Una password nuova, almeno 12 caratteri", "A new password, at least 12 characters")) input name="password" type="password" autocomplete="new-password" minlength=(MIN_PASSWORD) maxlength="256" required; } }, advice(w)))
             button.go type="submit" { (w.t("Entra", "Sign in")) }
         }
     };
     door(w, server, &title, body)
 }
 
-fn advice(w: &Words) -> &str {
-    w.t(
+fn advice(w: &Words) -> Html {
+    let text = w.t(
         "Quattro o cinque parole a caso vanno bene. Non il tuo nome, un anno o parole come password.",
         "Four or five random words are fine. Not your name, a year or words like password.",
+    );
+    info(
+        w,
+        "advice",
+        w.t("Una buona password", "A good password"),
+        text,
     )
 }
 
 fn roles(w: &Words, now: Role) -> Html {
-    html! { @for r in OFFERED { label.choice {
+    let title = w.t("Che cosa può vedere", "What they may see");
+    let all: Vec<String> = OFFERED
+        .iter()
+        .map(|r| format!("{}: {}.", role(w, *r), what(w, *r)))
+        .collect();
+    html! { fieldset aria-label=(title) { (beside(html! { p { strong { (title) } } }, info(w, "roles", title, &all.join("\n")))) @for r in OFFERED { label.choice {
         input type="radio" name="role" value=(role_value(r)) checked[r == now] required;
-        span { strong { (role(w, r)) } " " (what(w, r)) }
-    } } }
+        span { (role(w, r)) }
+    } } } }
 }
 
 /// The value of a role in a form.
@@ -346,9 +356,9 @@ pub fn invite(w: &Words, me: &Me, server: &str, typed: &Typed, t: Trouble<'_>) -
         form method="post" action="/people/invite" {
             (trouble(t))
             label { (w.t("Nome", "Name")) input name="name" autocomplete="off" maxlength="64" value=(typed.name) required; }
-            fieldset { legend { (w.t("Che cosa può vedere", "What they may see")) } (roles(w, typed.role)) }
+            (roles(w, typed.role))
             (space(w, &typed.known, typed.uid))
-            (confirm(w))
+            (confirm(w, "sure"))
             button type="submit" { (w.t("Crea l'invito", "Make the invitation")) }
         }
     };
@@ -422,23 +432,22 @@ pub fn person(
         form method="post" action="/people/role" {
             (name())
             @if a.ways.contains(&Way::Shared) { p { (called(w, w.t("Il ruolo arriva da NeroID: se lo cambi qui, dura solo finché NeroID lo conferma di nuovo, pochi minuti. Lo spazio resta.", "The role comes from NeroID: a change here lasts only until NeroID confirms it again, a few minutes. Their space stays."))) } }
-            fieldset { legend { (w.t("Che cosa può vedere", "What they may see")) } (roles(w, typed.role)) }
+            (roles(w, typed.role))
             (space(w, &typed.known, typed.uid))
-            (confirm(w))
+            (confirm(w, "sure"))
             button type="submit" { (w.t("Salva", "Save")) }
         }
         @if a.sessions > 0 { form method="post" action="/people/sessions" {
             (name())
             h2 { (w.t("Browser in cui è entrato", "Browsers where they are signed in")) ": " (a.sessions) }
-            p { (w.t("Per usare di nuovo la pagina dovrà entrare un'altra volta.", "To use the page again they have to sign in once more.")) }
             button type="submit" { (w.t("Fallo uscire ovunque", "Sign them out everywhere")) }
         } }
         @if a.name != me.name && a.ways.contains(&Way::PasswordAndCode) { details { summary { (w.t("Ha perso il telefono o la password?", "Did they lose their phone or password?")) }
         form method="post" action="/people/again" {
             (name())
-            p { (w.t("Ricevi un codice da dare a questa persona. Con quello sceglie una password nuova e collega di nuovo l'app per i codici. Intanto esce da tutti i browser. Ruolo e spazio restano.", "You get a code to give to this person. With it they choose a new password and connect the app for codes again. They are signed out of every browser at once. Role and space stay.")) }
-            p { (w.t("Dallo solo a chi riconosci di persona o al telefono.", "Give it only to somebody whom you recognise in person or on the phone.")) }
-            (confirm(w))
+            @let how = w.t("Un nuovo accesso", "A new access");
+            (beside(html! { p { (w.t("Esce subito da tutti i browser. Dai il codice solo a chi riconosci di persona o al telefono.", "They are signed out of every browser at once. Give the code only to somebody whom you recognise in person or on the phone.")) } }, info(w, "again", how, w.t("Con il codice questa persona sceglie una password nuova e collega di nuovo l'app per i codici. Ruolo e spazio restano.", "With the code this person chooses a new password and connects the app for codes again. Role and space stay."))))
+            (confirm(w, "sure-again"))
             button type="submit" { (w.t("Prepara un nuovo accesso", "Make a new access")) }
         } } }
         details { summary { (w.t("Togli", "Remove")) " " (a.name) }
@@ -448,7 +457,7 @@ pub fn person(
             p { (w.t("Se ha una password per aprire i file, quella vale ancora. Sul server la togli con", "If they have a password for opening files, that one still works. On the server, take it away with")) " " code { "sudo nerofs-smb-bridge remove-user " (w.t("NOME", "NAME")) } }
             @if a.ways.contains(&Way::Shared) { p { (called(w, w.t("Prima togli il ruolo a questa persona in NeroID, altrimenti può entrare di nuovo come se fosse nuova.", "First take this person's role away in NeroID, or they can come in again as if they were new."))) } }
             label.choice { input type="checkbox" name="sure" value="yes" required; span { (w.t("Sì, toglilo", "Yes, remove them")) } }
-            (confirm(w))
+            (confirm(w, "sure-remove"))
             button.danger type="submit" { (w.t("Togli", "Remove")) }
         } }
     };
@@ -486,14 +495,13 @@ pub struct Mine<'a> {
 pub fn account(w: &Words, me: &Me, server: &str, mine: &Mine<'_>, t: Trouble<'_>) -> Html {
     let body = html! {
         (trouble(t))
-        p { (role(w, me.role)) ": " (what(w, me.role)) }
         @if let Some(name) = mine.shared {
             @if mine.linked && !mine.password {
                 p { (w.t("Entri con", "You sign in with")) " " (name) "." }
             } @else if mine.linked {
                 form method="post" action="/me/disconnect" {
-                    h2 { (w.t("Collegato con", "Connected with")) " " (name) }
-                    @if me.role == Role::Owner { p { (w.t("Puoi entrare anche con la password di NeroFS. Un blocco lì non chiude questa strada.", "You can also sign in with your NeroFS password. A block there does not close this way.")) } }
+                    @let title = html! { h2 { (w.t("Collegato con", "Connected with")) " " (name) } };
+                    @if me.role == Role::Owner { (beside(title, info(w, "linked", name, w.t("Puoi entrare anche con la password di NeroFS. Un blocco lì non chiude questa strada.", "You can also sign in with your NeroFS password. A block there does not close this way.")))) } @else { (title) }
                     @if mine.local {
                         (proof(w))
                         button type="submit" { (called(w, w.t("Scollega NeroID", "Disconnect NeroID"))) }
@@ -501,8 +509,7 @@ pub fn account(w: &Words, me: &Me, server: &str, mine: &Mine<'_>, t: Trouble<'_>
                 }
             } @else if mine.local {
                 form method="post" action="/me/connect" {
-                    h2 { (w.t("Entrare con", "Sign in with")) " " (name) }
-                    p { (w.t("Da allora entri con un solo accesso, quello che usi anche per gli altri programmi. Chi è proprietario si decide sempre qui.", "From then on you come in with one sign-in, the one you use for the other programs too. Who is an owner is still decided here.")) }
+                    (beside(html! { h2 { (w.t("Entrare con", "Sign in with")) " " (name) } }, info(w, "link", name, w.t("Da allora entri con un solo accesso, quello che usi anche per gli altri programmi. Chi è proprietario si decide sempre qui.", "From then on you come in with one sign-in, the one you use for the other programs too. Who is an owner is still decided here."))))
                     (proof(w))
                     button type="submit" { (called(w, w.t("Collega NeroID", "Connect NeroID"))) }
                 }
@@ -515,12 +522,11 @@ pub fn account(w: &Words, me: &Me, server: &str, mine: &Mine<'_>, t: Trouble<'_>
                 form method="post" action="/me/password" {
                     input.hidden name="name" autocomplete="username" value=(me.name) readonly tabindex="-1" aria-hidden="true";
                     label { (w.t("La password di adesso", "Your password of now")) input name="password" type="password" autocomplete="current-password" maxlength="256" required; }
-                    label { (w.t("Quella nuova, almeno 12 caratteri", "The new one, at least 12 characters")) input name="new" type="password" autocomplete="new-password" minlength=(MIN_PASSWORD) maxlength="256" required; }
-                    p.hint { (advice(w)) }
+                    (beside(html! { label { (w.t("Quella nuova, almeno 12 caratteri", "The new one, at least 12 characters")) input name="new" type="password" autocomplete="new-password" minlength=(MIN_PASSWORD) maxlength="256" required; } }, advice(w)))
                     label { (w.t("Quella nuova, ancora una volta", "The new one once more")) input name="again" type="password" autocomplete="new-password" minlength=(MIN_PASSWORD) maxlength="256" required; }
                     label { (w.t("Le sei cifre dell'app per i codici", "The six digits from the app for codes")) input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required; }
-                    button type="submit" { (w.t("Cambia la password", "Change the password")) }
-                    p.hint { (w.t("Dagli altri browser esci, qui resti dentro.", "You are signed out of your other browsers and stay in here.")) }
+                    @let change = w.t("Cambia la password", "Change the password");
+                    (beside(html! { button type="submit" { (change) } }, info(w, "change", change, w.t("Dagli altri browser esci, qui resti dentro.", "You are signed out of your other browsers and stay in here."))))
                 }
             } } @else { p { (w.t("Si cambia da casa o con NeroNet, non da internet.", "This is done at home or through NeroNet, not from the internet.")) } }
         } }
@@ -534,8 +540,8 @@ pub fn account(w: &Words, me: &Me, server: &str, mine: &Mine<'_>, t: Trouble<'_>
         }
         form method="post" action="/sign-out" { button type="submit" { (w.t("Esci", "Sign out")) } }
         form method="post" action="/me/sessions" {
-            p { (w.t("Hai perso un telefono o un computer?", "Lost a phone or a computer?")) }
-            button type="submit" { (w.t("Esci da tutti i browser", "Sign out everywhere")) }
+            @let out = w.t("Esci da tutti i browser", "Sign out everywhere");
+            (beside(html! { button type="submit" { (out) } }, info(w, "out", out, w.t("Per quando hai perso un telefono o un computer.", "For when you lost a phone or a computer."))))
         }
     };
     shell(
@@ -543,7 +549,10 @@ pub fn account(w: &Words, me: &Me, server: &str, mine: &Mine<'_>, t: Trouble<'_>
         me,
         server,
         Page::Me,
-        html! { h1 { (me.name) } },
+        html! {
+            h1 { (me.name) }
+            (beside(html! { p { (role(w, me.role)) } }, info(w, "role", role(w, me.role), what(w, me.role))))
+        },
         &me.name,
         body,
     )
