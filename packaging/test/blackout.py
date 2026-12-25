@@ -79,7 +79,7 @@ def run(*command, check=True, **options):
 
 def inside(command, check=False):
     """Runs a command on the machine."""
-    return run("docker", "exec", MACHINE, "sh", "-c", command, check=check)
+    return run("docker", "exec", MACHINE, "sh", "-c", f"umask 022; {command}", check=check)
 
 
 def result(text, good, why=""):
@@ -149,7 +149,7 @@ def cut_during(command, least, most):
     Returns what it had said until then, and whether it had ended.
     """
     child = subprocess.Popen(
-        ["docker", "exec", MACHINE, "sh", "-c", command],
+        ["docker", "exec", MACHINE, "sh", "-c", f"umask 022; {command}"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
     )
     time.sleep(random.uniform(least, most))
