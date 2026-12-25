@@ -828,7 +828,8 @@ sudo systemctl enable --now nerofs-backup.timer nerofs-backup-check.timer
 was off at 02:00 makes the backup when it starts again. The drill needs room for all your data in
 `NEROFS_BACKUP_WORKDIR`, a directory that only root can change or one like `/var/tmp`. A backup that takes longer than 12 hours is
 cut off; raise `TimeoutStartSec` with `systemctl edit nerofs-backup.service`. If the power
-fails during a backup or a drill, the next one removes what it left unfinished. `nerofs-backup-check.timer` runs `status`
+fails during a backup or a drill, the next one removes what it left unfinished, or says
+what to remove by hand: on some network disks it cannot tell whether another run still works there. `nerofs-backup-check.timer` runs `status`
 at 08:00, at 20:00 and an hour after a start (raise
 `NEROFS_BACKUP_MAX_AGE_HOURS` if a backup with its drill takes longer than six hours), so it also notices a backup that never started. A problem shows as a failed unit in `systemctl --failed` and in
 `journalctl -u nerofs-backup -u nerofs-backup-check`, and `sudo nerofs status` says for each dataset when its backup is late or could not save it. To hear of it on a phone, see "Alerts on your phone through NeroNet" above. For Prometheus, `status --metrics FILE`

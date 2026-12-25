@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -389,6 +390,48 @@ class BackupTest(unittest.TestCase):
         for place in (*kept, elsewhere):
             self.assertTrue((place / "data").exists(), place)
         self.assertEqual(len(list(self.work.glob("nerofs-drill-*"))), 4)
+
+    def test_nothing_is_removed_where_others_could_exchange_it(self):
+        backup = self.create()
+        open_to_all = self.work / "open"
+        inner = open_to_all / "inner"
+        inner.mkdir(parents=True)
+        victims = [open_to_all / "nerofs-drill-victim", inner / "nerofs-drill-victim"]
+        for victim in victims:
+            victim.mkdir()
+            (victim / "data").write_text("x")
+            os.utime(victim, (1_500_000_000, 1_500_000_000))
+        open_to_all.chmod(0o777)
+        for workdir, victim in zip((open_to_all, inner), victims):
+            result = self.tool("drill", "--from", backup, "--owner", "nobody", "--workdir", workdir, "--server", self.server)
+            self.assertTrue((victim / "data").exists(), result.stderr)
+        open_to_all.chmod(0o1777)
+        result = self.tool("drill", "--from", backup, "--owner", "nobody", "--workdir", inner, "--server", self.server)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([v.exists() for v in victims], [True, False])
+
+    def test_a_directory_made_just_now_is_not_removed_and_its_run_waits_for_the_mark(self):
+        tool = load_tool()
+        place = self.work / "nerofs-drill-a"
+        place.mkdir()
+        os.utime(place, (1_500_000_000, 1_500_000_000))
+        real = fcntl.flock
+
+        def made_anew(fd, how):
+            os.utime(place)
+            real(fd, how)
+
+        with unittest.mock.patch.object(tool.fcntl, "flock", made_anew):
+            tool.remove_leftovers(self.work, "nerofs-drill-*")
+        self.assertTrue(place.exists())
+        other = os.open(place, os.O_RDONLY)
+        real(other, fcntl.LOCK_EX)
+        threading.Timer(0.3, os.close, (other,)).start()
+        mark = tool.in_use(place)
+        self.addCleanup(os.close, mark)
+        again = os.open(place, os.O_RDONLY)
+        self.addCleanup(os.close, again)
+        self.assertRaises(BlockingIOError, real, again, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_a_run_marks_its_unfinished_copy_as_in_use(self):
         self.server.write_text("#!/bin/sh\nsleep 3\n")

@@ -567,6 +567,7 @@ def create(args):
         both = workdir.stat().st_dev == parent.stat().st_dev
         try:
             check_workdir(workdir, owner)
+            remove_leftovers(workdir, "nerofs-drill-*")
             need_space(workdir, 2 * size if both else size, "this backup with its drill" if both else "the drill")
         except Failure as e:
             # A backup without a proof is better than none; the drill reports the failure in the end.
@@ -802,7 +803,7 @@ def status(args):
         result = f"passed its drill on {passed:%Y-%m-%d %H:%M} UTC" if passed else "never passed a drill"
         say(f"{path.name}: {result}" + (f"; WITHOUT {', '.join(left_out)}" if left_out else ""))
     for path in sorted(args.directory.glob(".nerofs-*.partial")):
-        say(f"{path.name}: a backup that is being made now or was cut off; the next one removes it")
+        say(f"{path.name}: a backup that is being made now or was cut off; the next one removes it or says why not")
     limit = datetime.timedelta(hours=args.max_age)
     for what, moment in (("backup", newest), ("backup that passed its drill", newest_proven)):
         if moment is None:
@@ -1345,34 +1346,80 @@ def find_server(name):
 def in_use(directory):
     """Marks a directory as one that this run works in, until it ends. See remove_leftovers."""
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    with contextlib.suppress(OSError):
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    return fd
+    for _ in range(50):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            # Another run looks at it, for a moment.
+            time.sleep(0.1)
+        except OSError:
+            # A file system without such marks. There no run removes anything.
+            return fd
+    os.close(fd)
+    raise Failure(f"{directory}: another program holds it")
+
+
+def only_ours(directory):
+    """Whether nobody but root and this user can exchange what lies in a directory, or the directory itself."""
+    for place, _ in way_to(directory):
+        status = os.stat(place)
+        open_to_others = status.st_mode & 0o022 and not status.st_mode & stat.S_ISVTX
+        if status.st_uid not in (0, os.geteuid()) or open_to_others:
+            return False
+    return True
 
 
 def remove_leftovers(parent, pattern):
     """Removes the unfinished copies of runs that a power cut or a kill ended: each is as large as the data."""
-    for path in sorted(parent.glob(pattern)):
-        # Others may write in the parent: never through a link, and only what this user made.
+    old = [path for path in sorted(parent.glob(pattern)) if is_old(path)]
+    if not old:
+        return
+    if not only_ours(parent):
+        say(f"others can change {parent}: remove by hand what interrupted runs left there: {', '.join(map(str, old))}")
+        return
+    above = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for path in old:
+            remove_leftover(above, path)
+    finally:
+        os.close(above)
+
+
+def is_old(path):
+    # A run marks its directory right after it has made it.
+    try:
+        return abs(time.time() - os.lstat(path).st_mtime) >= 60
+    except OSError:
+        return False
+
+
+def remove_leftover(above, path):
+    # Never through a link, and only what this user made.
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=above)
+    except OSError:
+        return
+    try:
+        if os.fstat(fd).st_uid != os.geteuid():
+            return
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError:
-            continue
-        try:
-            status = os.fstat(fd)
-            if status.st_uid != os.geteuid():
-                continue
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            # Another run marks its directory right after it has made it.
-            if abs(time.time() - status.st_mtime) < 60:
-                continue
-            say(f"removing {path}, which an interrupted run left behind")
-            shutil.rmtree(path, ignore_errors=True)
+        except BlockingIOError:
+            return
         except OSError:
-            # In use, or on a file system that cannot tell.
-            continue
-        finally:
-            os.close(fd)
+            say(f"{path} is left from an interrupted run, unless one works there now; remove it by hand")
+            return
+        # It can have been made anew between the look at its time and the lock.
+        there = os.stat(path.name, dir_fd=above, follow_symlinks=False)
+        if not os.path.samestat(there, os.fstat(fd)) or abs(time.time() - there.st_mtime) < 60:
+            return
+        say(f"removing {path}, which an interrupted run left behind")
+        shutil.rmtree(path.name, ignore_errors=True, dir_fd=above)
+    except OSError as e:
+        say(f"warning: {path}, left by an interrupted run, cannot be removed: {e.strerror}")
+    finally:
+        os.close(fd)
 
 
 def scratch_parent(workdir):
@@ -1380,7 +1427,6 @@ def scratch_parent(workdir):
     parent = Path(workdir or os.environ.get("TMPDIR") or "/var/tmp").resolve()
     if not parent.is_dir():
         raise Failure(f"{parent}: not a directory; name one with --workdir")
-    remove_leftovers(parent, "nerofs-drill-*")
     return parent
 
 
@@ -1444,6 +1490,7 @@ def run_drill(source, args):
     workdir = scratch_parent(args.workdir)
     owner = owner_ids(args.owner)
     check_workdir(workdir, owner)
+    remove_leftovers(workdir, "nerofs-drill-*")
     checksum = getattr(args, "manifest_sha256", None) or manifest_checksum(source)
     manifest = verify(source, checksum)
     left_out = manifest.get("left_out", [])
