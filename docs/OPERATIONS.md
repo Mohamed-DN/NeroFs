@@ -89,7 +89,11 @@ sudo install -m 0644 usr/lib/systemd/system/nerofs.service /etc/systemd/system/
 sudo install -D -m 0644 etc/nerofs/nerofs.toml /etc/nerofs/nerofs.toml
 sudo systemd-sysusers usr/lib/sysusers.d/nerofs.conf
 sudo systemctl daemon-reload
+sync
 ```
+
+Do not leave out `sync`, here and after an upgrade: if the power fails within the next half minute, the new files can
+otherwise be there with nothing in them.
 
 ## 4. First share
 
@@ -164,14 +168,17 @@ on another disk (section 6.2). Without that it saves the others and then fails, 
 
 A restart is a clean stop: the server finishes open requests (up to 30 seconds), syncs the journal
 and exits. Clients with a normal (`hard`) mount wait and carry on. After a crash, systemd starts the
-server again after 5 seconds and the journal is replayed; after five starts in one minute
-it stops trying, and `systemctl reset-failed nerofs` lets you start again.
+server again after 5 seconds and the journal is replayed. If it does not start, systemd goes on trying, with
+pauses that grow to a minute, until it works or you run `sudo systemctl stop nerofs`: after a power cut the network
+often comes back later than the server.
 
 ### 5.2 Datasets on their own disks
 
 List the disks in `/etc/fstab`, mounted at `/var/lib/nerofs/journal`, `/var/lib/nerofs/metadata` and `/var/lib/nerofs/data`
 (ext4 or XFS), and keep the datasets one level below, as in section 4. The service waits for mounts
-that are in `/etc/fstab` and does not start without them. **It cannot know about a disk you mount by
+that are in `/etc/fstab` and does not start without them. If a disk can take longer than 90 seconds to show up, for
+example in a USB case after a power cut, add `nofail,x-systemd.device-timeout=infinity` to its options there: the machine
+then starts without it, and the service follows as soon as the disk is there. **It cannot know about a disk you mount by
 hand.** If one or two of the three directories are on missing disks, the server does not open the dataset and writes
 nothing in their place. If all three directories are on missing disks it
 notices nothing and creates new, empty datasets on the directories below. If a disk is missing, mount
@@ -332,7 +339,7 @@ may still be whole.
 
 To start empty on purpose, stop the service, move all three directories away together, and start it again; it
 creates new ones. With separate disks, move the dataset directory of each (`.../journal/main` and so on), never the
-mount point. If the service was refused several times, run `sudo systemctl reset-failed nerofs` before the start.
+mount point.
 
 ### 5.7 The command `nerofs`
 
@@ -820,7 +827,8 @@ sudo systemctl enable --now nerofs-backup.timer nerofs-backup-check.timer
 `nerofs-backup.timer` makes a backup at 02:00 and runs its drill. **The share is unavailable during the copy.** A machine that
 was off at 02:00 makes the backup when it starts again. The drill needs room for all your data in
 `NEROFS_BACKUP_WORKDIR`, a directory that only root can change or one like `/var/tmp`. A backup that takes longer than 12 hours is
-cut off; raise `TimeoutStartSec` with `systemctl edit nerofs-backup.service`. `nerofs-backup-check.timer` runs `status`
+cut off; raise `TimeoutStartSec` with `systemctl edit nerofs-backup.service`. If the power
+fails during a backup or a drill, the next one removes what it left unfinished. `nerofs-backup-check.timer` runs `status`
 at 08:00, at 20:00 and an hour after a start (raise
 `NEROFS_BACKUP_MAX_AGE_HOURS` if a backup with its drill takes longer than six hours), so it also notices a backup that never started. A problem shows as a failed unit in `systemctl --failed` and in
 `journalctl -u nerofs-backup -u nerofs-backup-check`, and `sudo nerofs status` says for each dataset when its backup is late or could not save it. To hear of it on a phone, see "Alerts on your phone through NeroNet" above. For Prometheus, `status --metrics FILE`

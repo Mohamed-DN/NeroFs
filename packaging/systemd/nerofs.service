@@ -12,10 +12,9 @@ Wants=network-online.target
 After=network-online.target
 # With journal, metadata or data on their own disks: never start on the empty mount point.
 RequiresMountsFor=/var/lib/nerofs/journal /var/lib/nerofs/metadata /var/lib/nerofs/data
-# Give up after five starts in a minute (RestartSec is 5 s) instead of retrying a bad configuration
-# forever. systemd counts manual starts too, so the window is short.
-StartLimitIntervalSec=60
-StartLimitBurst=5
+# Never give up. After a power cut the network or a disk can come back long after this machine, and nobody
+# may be there to start the service by hand.
+StartLimitIntervalSec=0
 
 [Service]
 # "exec", not "notify": the server does not send READY=1 yet. The log line "nerofs-server ready"
@@ -25,7 +24,11 @@ User=nerofs
 Group=nerofs
 ExecStart=/usr/bin/nerofs-server serve --config /etc/nerofs/nerofs.toml
 Restart=on-failure
+# The pauses grow to a minute, so that a wrong configuration does not fill the log. systemd before 254
+# warns about the last two lines and keeps to 5 s.
 RestartSec=5s
+RestartSteps=6
+RestartMaxDelaySec=1min
 # The server drains requests for up to 30 s, then syncs the journal and checkpoints.
 TimeoutStopSec=120s
 # Files written since the last sync stay open (up to 512 per dataset), next to client connections.

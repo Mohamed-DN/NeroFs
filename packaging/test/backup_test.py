@@ -8,6 +8,7 @@ Run: python3 packaging/test/backup_test.py
 As root the restore runs as user nobody, as it runs as user nerofs on a real machine.
 """
 
+import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -362,6 +363,53 @@ class BackupTest(unittest.TestCase):
                 for part in PARTS:
                     self.assertNotEqual(self.directory("main", part, "restored").stat().st_uid, 0)
                 self.assertEqual((base / "main").stat().st_uid == 0, not theirs)
+
+    @unittest.skipUnless(os.geteuid() == 0, "only root acts for another user")
+    def test_what_a_power_cut_left_behind_is_removed_and_nothing_else(self):
+        backups = self.work / "backups"
+        cut_off = backups / ".nerofs-20200101T000000Z.partial"
+        old = [self.work / "nerofs-drill-old", cut_off]
+        kept = [self.work / name for name in ("nerofs-drill-in-use", "nerofs-drill-new", "nerofs-drill-of-another")]
+        for place in (*old, *kept):
+            place.mkdir(mode=0o700)
+            (place / "data").write_text("x")
+            if place.name != "nerofs-drill-new":
+                os.utime(place, (1_500_000_000, 1_500_000_000))
+        os.chown(kept[2], 65534, 65534)
+        elsewhere = self.work / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "data").write_text("x")
+        os.utime(elsewhere, (1_500_000_000, 1_500_000_000))
+        (self.work / "nerofs-drill-link").symlink_to(elsewhere)
+        other_run = os.open(kept[0], os.O_RDONLY)
+        self.addCleanup(os.close, other_run)
+        fcntl.flock(other_run, fcntl.LOCK_EX)
+        self.create("--drill", "--owner", "nobody", "--workdir", self.work, "--server", self.server)
+        self.assertEqual([place for place in old if place.exists()], [])
+        for place in (*kept, elsewhere):
+            self.assertTrue((place / "data").exists(), place)
+        self.assertEqual(len(list(self.work.glob("nerofs-drill-*"))), 4)
+
+    def test_a_run_marks_its_unfinished_copy_as_in_use(self):
+        self.server.write_text("#!/bin/sh\nsleep 3\n")
+        backup = self.create()
+        drill = subprocess.Popen(
+            [sys.executable, str(TOOL), "drill", "--from", str(backup), "--owner", "nobody", "--workdir", str(self.work),
+             "--server", str(self.server)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        marked = False
+        while drill.poll() is None and not marked:
+            time.sleep(0.05)
+            for scratch in self.work.glob("nerofs-drill-*/0"):
+                fd = os.open(scratch.parent, os.O_RDONLY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    marked = True
+                finally:
+                    os.close(fd)
+        self.assertEqual(drill.wait(60), 0)
+        self.assertTrue(marked)
 
     @unittest.skipUnless(os.geteuid() == 0, "only root acts for another user")
     def test_a_drill_refuses_a_workdir_of_the_user_and_says_so(self):

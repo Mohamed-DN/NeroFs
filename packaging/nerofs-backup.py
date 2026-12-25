@@ -557,6 +557,7 @@ def create(args):
                 )
     if args.other_disk and same_disk(parent, "/"):
         raise Failure(f"{parent} is on the system disk; is the backup disk mounted?")
+    remove_leftovers(parent, ".nerofs-*.partial")
     # All of this before the service is stopped: a mistake must not cost an outage.
     need_space(parent, size, "this backup")
     owner = owner_ids(args.owner) if args.drill or any(map(is_encrypted, datasets)) else None
@@ -576,6 +577,7 @@ def create(args):
     if final.exists():
         raise Failure(f"{final} already exists")
     partial.mkdir(mode=0o700)
+    mark = in_use(partial)
     try:
         manifest = {
             "format": FORMAT,
@@ -614,6 +616,8 @@ def create(args):
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
         raise
+    finally:
+        os.close(mark)
     say("done; the backup is in:")
     show(final)
     say(f"SHA-256 of its manifest, to keep in another place: {manifest_checksum(final)}")
@@ -798,7 +802,7 @@ def status(args):
         result = f"passed its drill on {passed:%Y-%m-%d %H:%M} UTC" if passed else "never passed a drill"
         say(f"{path.name}: {result}" + (f"; WITHOUT {', '.join(left_out)}" if left_out else ""))
     for path in sorted(args.directory.glob(".nerofs-*.partial")):
-        say(f"{path.name}: a backup that is being made now or was cut off; remove it if none is running")
+        say(f"{path.name}: a backup that is being made now or was cut off; the next one removes it")
     limit = datetime.timedelta(hours=args.max_age)
     for what, moment in (("backup", newest), ("backup that passed its drill", newest_proven)):
         if moment is None:
@@ -1338,11 +1342,45 @@ def find_server(name):
     return os.path.abspath(server)
 
 
+def in_use(directory):
+    """Marks a directory as one that this run works in, until it ends. See remove_leftovers."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with contextlib.suppress(OSError):
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+def remove_leftovers(parent, pattern):
+    """Removes the unfinished copies of runs that a power cut or a kill ended: each is as large as the data."""
+    for path in sorted(parent.glob(pattern)):
+        # Others may write in the parent: never through a link, and only what this user made.
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            status = os.fstat(fd)
+            if status.st_uid != os.geteuid():
+                continue
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Another run marks its directory right after it has made it.
+            if abs(time.time() - status.st_mtime) < 60:
+                continue
+            say(f"removing {path}, which an interrupted run left behind")
+            shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            # In use, or on a file system that cannot tell.
+            continue
+        finally:
+            os.close(fd)
+
+
 def scratch_parent(workdir):
     """Where a drill unpacks its copy. /tmp is often in memory, so it is not the default."""
     parent = Path(workdir or os.environ.get("TMPDIR") or "/var/tmp").resolve()
     if not parent.is_dir():
         raise Failure(f"{parent}: not a directory; name one with --workdir")
+    remove_leftovers(parent, "nerofs-drill-*")
     return parent
 
 
@@ -1432,6 +1470,7 @@ def run_drill(source, args):
     )
     with contextlib.ExitStack() as directories:
         scratch = directories.enter_context(tempfile.TemporaryDirectory(prefix="nerofs-drill-", dir=workdir))
+        directories.callback(os.close, in_use(scratch))
         # What a disk held can be found on it later, and the workdir may be on the backup disk.
         key_directory = directories.enter_context(
             tempfile.TemporaryDirectory(prefix="nerofs-drill-", dir=memory_directory())

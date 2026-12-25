@@ -653,3 +653,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   metadata file after the first, could refuse a sound dataset as damaged. Nothing was lost, but no restart helped. Now it opens.
 - 2026-12-25 — Fix (`nerofs-console`): with `[login]` set, a missing or unreadable file with the secret of the shared sign-in stopped the whole
   page, also for an owner with a password here. Now it starts and says what is wrong; who had to come in through the shared sign-in still has to.
+- 2026-12-25 — Power cuts around the storage engine (`packaging`, new trial `packaging/test/blackout.py`): the machine loses whatever was not
+  synced while NeroFS is installed, upgraded, configured, started, backed up and restored. **Fixed:** the service gave up for good after five
+  failed starts, for example when the network came back later than the server; it now goes on trying, with pauses up to a minute. `nerofs-backup`
+  left its unfinished copy, as large as the data, on the disk for ever; the next run now removes it. The installation from the archive could
+  leave empty files; the guide now ends it with `sync`.
