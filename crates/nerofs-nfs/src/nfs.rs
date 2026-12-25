@@ -392,7 +392,7 @@ impl NfsProgram {
                 program: NFS_PROGRAM,
                 version: ctx.version,
                 procedure,
-                args: self.drc.hash_args(args),
+                args: self.drc.hash_args(args, who.groups()),
                 uid: who.uid(),
                 gid: who.gid(),
             };

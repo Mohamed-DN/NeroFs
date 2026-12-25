@@ -685,3 +685,4 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   until the code was used. Now password, app and the way through NeroID end when an owner makes the code, and stay closed if it is cancelled or never used.
 - 2026-12-25 — **Security** (NFS): large requests, above all writes, have one memory bound for all connections (256 MiB, and 64 MiB for one client
   address), as the replies have. Over it the server reads more slowly and refuses nothing; each connection can always have one large request running.
+- 2026-12-25 — **Security** (NFS): a repeated request gets the remembered answer only if its groups are the same too, not only user, main group and content.
