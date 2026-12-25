@@ -233,8 +233,8 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
             );
             let next = if files {
                 w.t(
-                    "Cancella dalle cartelle quello che non serve, oppure metti un disco più grande. La pagina Spazio dice chi ne usa di più.",
-                    "Remove files nobody needs, or put in a larger disk. The page Space says who uses most.",
+                    "Cancella dalle cartelle quello che non serve, oppure metti un disco più grande. La pagina Dischi dice chi ne usa di più.",
+                    "Remove files nobody needs, or put in a larger disk. The page Disks says who uses most.",
                 )
             } else {
                 w.t(
@@ -265,7 +265,7 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
         }
         "backup-late" => {
             let (title, _, next) = texts(
-                ("La copia è in ritardo", "The backup is late"),
+                ("La copia di sicurezza è in ritardo", "The backup is late"),
                 ("", ""),
                 (
                     "Controlla che il disco delle copie sia collegato e acceso. Non cancellare le copie che hai, anche se serve spazio.",
@@ -312,7 +312,10 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
             ),
         ),
         "backup-unknown" => texts(
-            ("Non risulta nessuna copia", "No backup is known"),
+            (
+                "Non risulta nessuna copia di sicurezza",
+                "No backup is known",
+            ),
             (
                 "Se non ne hai fatta una tu altrove, un disco rotto porta via tutto.",
                 "Unless you made one elsewhere, a broken disk takes everything with it.",
@@ -1020,12 +1023,12 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
         h1 {
             @match (behind, v.datasets.len()) {
                 (_, 0) => { (w.t("Niente da copiare", "Nothing to back up")) }
-                (0, n) if unknown == n => { (w.t("Nessuna copia controllata", "No proven backup")) }
-                (0, _) if unknown > 0 => { (w.t("Manca una copia controllata", "A proven backup is missing")) }
-                (0, _) => { (w.t("Le copie sono in orario", "The backups are on time")) }
-                (1, 1) => { (w.t("La copia è in ritardo", "The backup is late")) }
-                (1, _) => { (w.t("Una copia è in ritardo", "One backup is late")) }
-                (n, _) => { (n) " " (w.t("copie sono in ritardo", "backups are late")) }
+                (0, n) if unknown == n => { (w.t("Nessuna copia di sicurezza controllata", "No proven backup")) }
+                (0, _) if unknown > 0 => { (w.t("Manca una copia di sicurezza controllata", "A proven backup is missing")) }
+                (0, _) => { (w.t("Le copie di sicurezza sono in orario", "The backups are on time")) }
+                (1, 1) => { (w.t("La copia di sicurezza è in ritardo", "The backup is late")) }
+                (1, _) => { (w.t("Una copia di sicurezza è in ritardo", "One backup is late")) }
+                (n, _) => { (n) " " (w.t("copie di sicurezza sono in ritardo", "backups are late")) }
             }
         }
         p { (w.t("Conta solo una copia che il server ha riaperto e controllato.", "Only a backup that the server opened again and checked counts.")) }
@@ -1060,7 +1063,7 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
             }
         }
         section {
-            h2 { (w.t("Tornare a una copia", "Going back to a backup")) }
+            h2 { (w.t("Tornare a una copia di sicurezza", "Going back to a backup")) }
             p.lead { (w.t(
                 "Una copia riporta indietro tutto l'archivio, non un file solo, e quello che è arrivato dopo la copia non c'è. Si fa dal terminale del server.",
                 "A backup brings a whole dataset back, not a single file, and what came after the backup is not in it. It is done in the terminal of the server.",
@@ -1380,12 +1383,12 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: Option<&str>) 
                         p { (w.size(p.space)) " " (w.t("usati su", "used of")) " " (w.size(l)) ". " (if p.space >= l { w.t("Il limite è raggiunto: i file nuovi vengono rifiutati, quelli che hai restano.", "The limit is reached: new files are refused, those you have stay.") } else { w.t("Se arrivi al limite, i file nuovi vengono rifiutati e quelli che hai restano.", "If you reach the limit, new files are refused and those you have stay.") }) }
                     } @else { p { (w.size(p.space)) ", " (w.t("senza limite", "no limit")) } }
                     p { (w.count(p.files)) " " (w.t("file e cartelle", "files and folders")) }
-                    p.state { @if let Some(at) = d.backup.proven { (sign("good")) span { (w.t("Ultima copia controllata:", "Last checked backup:")) " " (w.moment(at, v.now)) } } @else { (sign("unknown")) span { (w.t("Non c'è ancora una copia controllata", "There is no proven backup yet")) } } }
+                    p.state { @if let Some(at) = d.backup.proven { (sign("good")) span { (w.t("Ultima copia di sicurezza controllata:", "Last checked backup:")) " " (w.moment(at, v.now)) } } @else { (sign("unknown")) span { (w.t("Non c'è ancora una copia di sicurezza controllata", "There is no proven backup yet")) } } }
                 }
             }
             @if let Some(address) = files.filter(|_| uid.is_some()) { (open_files(w, address)) }
             @if unsure { p.note { (w.t("Una parte dell'archivio non dice chi usa quanto: qui può mancare qualcosa.", "Part of the storage does not say who uses how much: something may be missing here.")) } }
-            p.note { (w.t("La copia serve se il disco si rompe: riporta tutto insieme, non un file solo. Se hai cancellato un file per sbaglio, dillo subito a chi gestisce il server.", "The backup is for a broken disk: it brings everything back together, not a single file. If you deleted a file by mistake, tell whoever runs the server at once.")) }
+            p.note { (w.t("La copia di sicurezza serve se il disco si rompe: riporta tutto insieme, non un file solo. Se hai cancellato un file per sbaglio, dillo subito a chi gestisce il server.", "The backup is for a broken disk: it brings everything back together, not a single file. If you deleted a file by mistake, tell whoever runs the server at once.")) }
         } }
     };
     document(w, w.t("Il tuo spazio", "Your space"), "own", body)
