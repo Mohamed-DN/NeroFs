@@ -59,7 +59,7 @@ name, what was deleted; with a part of a name, also what is still there.
 | A row carries inode and change counter; both are compared under the lock of the rename | A second request, or another file with that name, moves nothing |
 | From the bin a file is moved, never copied, to where it was. Missing folders are made for the person alone, and removed if the move fails | It needs no room, so it works when the limit is full |
 | Nothing is replaced: a taken name gets the date in brackets | As for copies |
-| A search ends after 3 seconds or 5,000 rows and says `partial`; folders deeper than 100 are not followed | One large folder must not hold the server |
+| A search ends after 3 seconds, 5,000 rows or 4 MiB of paths, and says `partial`; folders deeper than 100 are not followed | One large folder must not hold the server |
 | One search at a time for each share, 20 a minute, and 2 in the whole server; days and folders have their own turns | Nobody keeps the others from their files |
 | 60 things an hour from the bin for each share, also right after a start; from a day as in section 3 | A move writes almost nothing |
 

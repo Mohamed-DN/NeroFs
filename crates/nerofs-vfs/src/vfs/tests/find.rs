@@ -318,6 +318,18 @@ fn a_search_that_is_stopped_says_so() {
     let list = v.find_for(&anna(), BIN, "", &stop).unwrap();
     assert!(!list.complete);
     assert_eq!(list.found.len(), 5);
+    // Long names far down: the paths together have a limit too.
+    let mut at = mine;
+    for n in 0..90 {
+        at = folder(&v, at, &format!("{n:0>250}"), ANNA, 0o700);
+    }
+    for n in 0..200 {
+        file(&v, at, &format!("long{n:0>240}"), ANNA, 0o600);
+    }
+    let list = search(&v, BIN, "long");
+    let bytes: usize = list.found.iter().flat_map(|f| &f.path).map(Vec::len).sum();
+    assert!(!list.complete && bytes < 5 << 20, "{bytes}");
+    assert!(list.found.len() > 100);
     // Nested deeper than anybody looks.
     let mut at = mine;
     for _ in 0..105 {

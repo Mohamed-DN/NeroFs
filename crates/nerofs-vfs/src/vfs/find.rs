@@ -9,6 +9,7 @@
 //! snapshots the rules of [`super::my_versions`] hold.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::rc::Rc;
 
 use nerofs_core::id::InodeId;
@@ -28,6 +29,8 @@ use crate::data::DataStore;
 
 /// Rows that are kept in memory for one search.
 const MOST_FOUND: usize = 5_000;
+/// Bytes of their paths. A path can be thousands of times longer than a usual one.
+const MOST_BYTES: usize = 4 << 20;
 /// Folders inside each other that a search follows. A person can nest them thousands deep.
 const MOST_DEEP: usize = 100;
 /// Entries read from a folder at a time.
@@ -92,6 +95,8 @@ struct Search<'a> {
     wanted: Vec<u8>,
     stop: &'a dyn Fn() -> bool,
     rows: BTreeMap<Names, Found>,
+    /// Of the paths in `rows`.
+    bytes: usize,
     nameless: u64,
     complete: bool,
 }
@@ -108,7 +113,7 @@ impl Search<'_> {
 
     /// Whether the search has to end now, incomplete.
     fn is_over(&mut self) -> bool {
-        if self.rows.len() >= MOST_FOUND || (self.stop)() {
+        if self.rows.len() >= MOST_FOUND || self.bytes >= MOST_BYTES || (self.stop)() {
             self.complete = false;
         }
         !self.complete
@@ -116,7 +121,11 @@ impl Search<'_> {
 
     /// Keeps the first one that was found with a path: it is the newest.
     fn add(&mut self, found: Found) {
-        self.rows.entry(found.path.clone()).or_insert(found);
+        let length = found.path.iter().map(|name| name.len() + 1).sum::<usize>();
+        if let Entry::Vacant(row) = self.rows.entry(found.path.clone()) {
+            row.insert(found);
+            self.bytes += length;
+        }
     }
 }
 
@@ -165,6 +174,7 @@ where
             wanted: fold_name_key(name),
             stop,
             rows: BTreeMap::new(),
+            bytes: 0,
             nameless: 0,
             complete: true,
         };
