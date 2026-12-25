@@ -790,7 +790,7 @@ impl Spaces {
         if work.exports.offers(&export) {
             return Ok(());
         }
-        let export = Export::new(
+        let mut export = Export::new(
             export,
             Arc::clone(&work.dataset),
             vec![OPEN.to_owned(), space.name.clone()],
@@ -803,6 +803,9 @@ impl Spaces {
             },
         )
         .with_reserved_port(true);
+        if let (Some(uid), Some(gid)) = (self.config.shown_uid, self.config.shown_gid) {
+            export = export.shown_as(uid, gid);
+        }
         work.exports.add(vec![export])?;
         Ok(())
     }

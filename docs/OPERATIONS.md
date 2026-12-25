@@ -603,8 +603,8 @@ disk answers again.
 
 ### 5.11 Spaces for single persons
 
-**Status: Experimental.** A space is a folder for one person with a limit. It is made with one command, without a restart. The program that shows spaces to phones and PCs over
-SMB is not ready: until then they can only be mounted with NFS on the server itself.
+**Status: Experimental.** A space is a folder for one person with a limit. It is made with one command, without a restart. Phones, PCs and Macs open it through
+the SMB bridge ([`SMB_BRIDGE.md`](SMB_BRIDGE.md#10-a-space-for-each-person)); without the bridge it can only be mounted with NFS on the server itself.
 
 1. Add a dataset that is used for nothing else, and the table. The numbers are the most that anybody can ever ask for:
 
@@ -627,6 +627,8 @@ SMB is not ready: until then they can only be mounted with NFS on the server its
    max_space_gib = 100
    max_total_gib = 1000
    ```
+
+   With the SMB bridge, add `shown_uid` and `shown_gid` as `nerofs-smb-bridge install` prints them.
 
    An NFS listener must have the zone `bridge` in its `zones`. All keys: [`CONFIGURATION.md`](CONFIGURATION.md).
 2. `sudo systemctl restart nerofs`, then `sudo nerofs space list`.
@@ -668,7 +670,31 @@ Nothing is lost, and the next `nerofs space` command looks again.
 
 **The socket for spaces.** With `socket = "/run/nerofs-spaces/spaces.sock"` in `[spaces]`, whoever is in the group `nerofs-spaces` can list, make and close spaces and set their
 limits. It cannot read or delete a file, open a closed space, or give its name away, and it cannot set a limit below what is in use. Closings and lowered limits together
-are at most 5 in an hour. It is for a program that brings orders from elsewhere. Leave it out if you have none.
+are at most 5 in an hour. It is for a program that brings orders from elsewhere, such as the next one. Leave it out if you have none.
+
+### 5.12 Spaces that people ask for in NeroNet
+
+**Status: Experimental.** In NeroNet somebody asks for a space, and an administrator says yes. `nerofs-spaces` on this server asks NeroNet every three seconds for what waits, does it,
+and tells the result. NeroNet never connects to this server.
+
+1. Spaces work (section 5.11), with the SMB bridge ([`SMB_BRIDGE.md`](SMB_BRIDGE.md#10-a-space-for-each-person)).
+2. Add `socket = "/run/nerofs-spaces/spaces.sock"` to `[spaces]`, then `sudo systemctl restart nerofs`.
+3. In NeroNet add this file server. It shows a token once.
+4. `sudo nerofs-spaces connect https://neronet.example.org`, with the address of your NeroNet, and paste the token. It is tried before anything is saved.
+
+`systemctl status nerofs-spaces` shows whether it works, and `journalctl -u nerofs-spaces` what it did. `sudo nerofs-spaces disconnect` stops it and forgets the token; the spaces stay.
+
+- **The ceilings are yours.** Whatever NeroNet orders, `max_spaces`, `max_space_gib` and `max_total_gib` hold.
+- It changes and reports only spaces that it made. One that you made by hand is refused as `not_ours`, and NeroNet does not hear of it.
+- It gives one first password for each new, empty space. A later password, and opening a closed space, need you on this server: `nerofs-smb-bridge space-password anna`,
+  `nerofs space open anna`.
+- **If somebody took over NeroNet,** they could make and close spaces within your ceilings and see the first passwords given meanwhile. Those stay good until you replace them:
+  `sudo nerofs-spaces disconnect`, then `sudo nerofs-smb-bridge replace-space-passwords --since "2026-12-24 18:00"`. They could not read a file or get a later password.
+- `/var/lib/nerofs-orders/orders.json` says which orders were done and which spaces are NeroNet's. An order that comes a second time, as from a restored NeroNet, gets its old answer.
+  Without this file the spaces go on, but NeroNet can no longer change them.
+- **Another NeroNet.** With spaces already here, `connect` to another address stops and asks which it is: `--moved` for the same NeroNet at a new address, which keeps its spaces, or
+  `--another`, which gets none of them. Add `--another` also when a new, empty NeroNet has the old address.
+- While an order waits because `nerofs` does not answer, do not make a space of the same name by hand: the order would take yours as its own work.
 
 ### 5.12 The web console with a shared sign-in
 Off without `[login]`. It lets people come in with the sign-in that they use for other programs too, such as NeroID. Any server for OpenID Connect works if it signs with `ES256`, gives
@@ -706,6 +732,7 @@ one owner with a password here: that is the way in when the shared sign-in is do
   remove an owner here too.
 - **"It signs with a key that nobody accepted"**: if somebody renewed the key there, compare and accept the new one under *People*, *NeroID*. If nobody did, do not.
 - **"It refuses this page"**: the secret is wrong or was changed. Repeat step 2 and restart the page.
+- **"The file with its secret ... is missing or cannot be read"**: the page works, but only owners and people who are not connected come in, with their password here. Repeat step 2 and restart the page.
 - **"Too many wrong codes"**: an owner typed 10 wrong codes of the app after the shared sign-in, or somebody who uses theirs did. Their password here still works and opens this way again.
 - **Turn it off** in the page, or remove `[login]`. Whoever came in from there is signed out, and connected people can use their password here again, also those who are blocked there.
 - **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of

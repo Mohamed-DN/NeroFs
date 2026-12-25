@@ -369,6 +369,7 @@ impl Visit {
         match t {
             Trouble::NewKey => w.t("Firma con una chiave che nessuno ha accettato. Leggi le chiavi di adesso e confrontale.", "It signs with a key that nobody accepted. Read the keys of now and compare them."),
             Trouble::Secret => w.t("Rifiuta questa pagina. Controlla il file con il segreto: il motivo è nel registro del server.", "It refuses this page. Check the file with the secret: the log of the server says why."),
+            Trouble::Files => w.t("Non si può usare: il file con il suo segreto o quello dei certificati manca o non si legge. Il motivo è nel registro del server. Sistemalo e riavvia la console.", "It cannot be used: the file with its secret or the one with the certificates is missing or cannot be read. The log of the server says why. Repair it and restart the console."),
             Trouble::Silent => w.t("L'ultima volta non ha risposto. Chi è entrato da lì esce dopo 15 minuti.", "It did not answer the last time. Whoever came in from there is signed out after 15 minutes."),
         }
     }
@@ -377,6 +378,7 @@ impl Visit {
     fn state(&self, iam: &Iam) -> &'static str {
         let w = &self.words;
         match (iam.connection(), iam.trouble()) {
+            (_, Some(t @ Trouble::Files)) => self.trouble(t),
             (None, _) => w.t("È spento.", "It is off."),
             (Some(_), None) => w.t("È acceso.", "It is on."),
             (Some(_), Some(t)) => self.trouble(t),
@@ -980,7 +982,10 @@ impl Site {
             name: &iam.login.name,
             on: on.as_deref(),
             found: found.as_ref(),
-            trouble: iam.trouble().filter(|_| on.is_some()).map(|t| v.trouble(t)),
+            trouble: iam
+                .trouble()
+                .filter(|t| on.is_some() || *t == Trouble::Files)
+                .map(|t| v.trouble(t)),
         };
         page(
             status,

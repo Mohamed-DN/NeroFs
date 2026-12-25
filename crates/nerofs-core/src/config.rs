@@ -255,6 +255,13 @@ pub struct SpacesConfig {
     /// The user id of the first space; each new one gets a higher id, and none is used twice.
     #[serde(default = "default_first_space_id")]
     pub first_id: u32,
+    /// Whom the clients of a space are told as the owner of its files, in place of the id of the space. Samba compares
+    /// the owner with the user it runs as. Together with [`SpacesConfig::shown_gid`] or not at all; it gives no right.
+    #[serde(default)]
+    pub shown_uid: Option<u32>,
+    /// The same for the group.
+    #[serde(default)]
+    pub shown_gid: Option<u32>,
     /// A Unix socket for the program that brings the orders. It can list, make and close spaces and set their
     /// limits, and nothing else. None by default.
     #[serde(default)]
@@ -1919,6 +1926,16 @@ fn validate_spaces(config: &Config) -> Result<(), ConfigError> {
             "first_id must be {MIN_SPACE_ID} to {MAX_FIRST_SPACE_ID}"
         ));
     }
+    match (spaces.shown_uid, spaces.shown_gid) {
+        (None, None) => {}
+        (Some(uid), Some(gid)) if ![uid, gid].iter().any(|id| *id == 0 || *id == u32::MAX) => {}
+        _ => {
+            return refuse(
+                "shown_uid and shown_gid belong together, and neither may be 0 or 4294967295"
+                    .to_owned(),
+            );
+        }
+    }
     let Some(socket) = &spaces.socket else {
         return Ok(());
     };
@@ -2095,6 +2112,13 @@ mod tests {
         refused("max_space_gib = 100", "max_space_gib = 501", "larger");
         refused("max_total_gib = 500", "max_total_gib = 0", "max_total_gib");
         refused("max_spaces", "first_id = 65534\nmax_spaces", "first_id");
+        for shown in [
+            "shown_uid = 7",
+            "shown_gid = 7",
+            "shown_uid = 0\nshown_gid = 7",
+        ] {
+            refused("max_spaces", &format!("{shown}\nmax_spaces"), "shown_uid");
+        }
         refused("/run/s/", "/run/a/", "another directory");
         refused("/run/s/", "/run/v/", "another directory");
         refused("/run/s/", "run/s/", "absolute");

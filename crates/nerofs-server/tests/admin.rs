@@ -140,12 +140,24 @@ impl Server {
         serde_json::from_str(&self.run(&format!("{line} --output json"), exit)).unwrap()
     }
 
-    fn audit(&self, needle: &str) -> Vec<String> {
-        let log = self.log.lock().unwrap();
-        log.iter()
-            .filter(|l| l.contains(" audit") && l.contains(needle))
-            .cloned()
-            .collect()
+    /// The audit lines with `needle`. The answer to a command can be here before the last line
+    /// of the log, so it waits a while for as many as there should be; more than that are returned too.
+    fn audit(&self, needle: &str, expected: usize) -> Vec<String> {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let found: Vec<String> = self
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains(" audit") && l.contains(needle))
+                .cloned()
+                .collect();
+            if found.len() >= expected || Instant::now() > end {
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn stop(mut self) -> i32 {
@@ -265,7 +277,7 @@ fn quotas_from_the_command_line_survive_a_restart() {
     assert!(status.contains("correcting the quota numbers"), "{status}");
 
     // Two lines for each change, with the caller, what and the values.
-    let started = server.audit("quota_set");
+    let started = server.audit("quota_set", 4);
     assert_eq!(started.len(), 4, "{started:?}");
     let first = &started[0];
     let uid = format!("uid={}", rustix_uid());
@@ -406,7 +418,7 @@ fn alerts_go_to_neronet_when_somebody_turns_it_on() {
     assert!(list["open"].is_array() && list["at"].as_i64() > Some(0));
     let root = dir.path().to_str().unwrap();
     assert!(!line.contains("main") && !line.contains(root), "{line}");
-    assert_eq!(server.audit("alerts_neronet").len(), 6);
+    assert_eq!(server.audit("alerts_neronet", 6).len(), 6);
 
     let text = server.run("alerts neronet off", 0);
     assert!(text.contains("was told that no more come"), "{text}");
@@ -496,7 +508,7 @@ fn another_user_gets_nothing() {
         server.json("status", 0)["datasets"][0]["quota_accounting"],
         false
     );
-    assert!(server.audit("admin_refused")[0].contains("uid=65534"));
+    assert!(server.audit("admin_refused", 1)[0].contains("uid=65534"));
 }
 
 /// A caller that keeps breaking the rules changes nothing for the shares: an NFS listener goes on
@@ -637,7 +649,7 @@ fn the_stored_data_is_checked_on_request_and_the_result_stays() {
         // A file system without direct reads leaves it open whether the disk itself was read.
         assert!(result == "intact" || result == "unclear", "{part}: {done}");
     }
-    assert_eq!(server.audit("scrub_start").len(), 2);
+    assert_eq!(server.audit("scrub_start", 2).len(), 2);
 
     let text = server.run("scrub stop main", 0);
     assert!(text.contains("in a day"), "{text}");
@@ -1532,7 +1544,7 @@ fn the_view_shows_everything_and_changes_nothing() {
     assert_eq!(call(&view, "GET", "/v1/datasets/main/snapshots", "").0, 409);
     // Where the alerts go is not for the page.
     assert_eq!(call(&view, "GET", "/v1/alerts/neronet", "").0, 404);
-    assert!(server.audit("admin_started").is_empty());
+    assert!(server.audit("admin_started", 0).is_empty());
 
     let taken: Vec<_> = (0..64)
         .map(|_| UnixStream::connect(&view).unwrap())
@@ -1598,7 +1610,7 @@ fn spaces_from_the_command_line_survive_a_kill() {
         ("action=\"space_limit\"", 2),
         ("event=\"space_made\"", 2),
     ] {
-        let found = server.audit(needle);
+        let found = server.audit(needle, lines);
         assert_eq!(found.len(), lines, "{needle}: {found:?}");
     }
 

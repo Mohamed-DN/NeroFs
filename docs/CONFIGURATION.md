@@ -623,6 +623,7 @@ File spaces of single persons, made while the server runs (ADR-0023; how to use 
 | `max_space_gib` | 1 to 1048576 | required | Largest limit of one space |
 | `max_total_gib` | 1 to 1048576 | required | What the limits of all spaces may add up to, closed ones included |
 | `first_id` | 100000 to 2000000000 | `1900000000` | The user id of the first space. Each new one gets a higher id, and none is ever used twice. The default is far from the ids that Linux and systemd give to accounts and containers |
+| `shown_uid`, `shown_gid` | 1 to 4294967294, both or none | none | Whom the clients of a space are told as owner and group of its files, in place of the id of the space. Samba compares them with the user it runs as and refuses by itself what they may not do, so the SMB bridge needs its own ids here (`nerofs-smb-bridge install` prints them). They change only what is shown, not who may do what |
 | `socket` | absolute path, at most 107 bytes | none | A Unix socket that can list, make and close spaces and set their limits, and nothing else. It needs `[admin]` and a directory other than those of its sockets |
 
 **Whoever can mount a space is the person of that space, without a password.** That is why the server refuses to start when a zone holds any other address.
