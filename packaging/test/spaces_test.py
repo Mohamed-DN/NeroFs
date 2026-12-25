@@ -58,6 +58,7 @@ class World:
         self.waiting, self.answers, self.reports = [], [], []
         self.spaces, self.words, self.taken, self.down = [], [], set(), False
         self.lose_answers = 0
+        self.closings_left, self.known = 5, True
         self.neronet = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.neronet.answer = self.on_neronet
         program.SERVER_SOCKET, program.BRIDGE_SOCKET = folder + "/fs", folder + "/smb"
@@ -93,6 +94,8 @@ class World:
         if self.lose_answers:
             self.lose_answers -= 1
             return 502, {}
+        if not self.known:
+            return 404, {}
         order = path.rpartition("/")[2]
         self.answers.append((order, body))
         self.waiting = [o for o in self.waiting if o["id"] != order]
@@ -119,7 +122,10 @@ class World:
         space = next(s for s in self.spaces if (s["name"], s["id"]) == (name, body["id"]))
         if method == "PATCH":
             space["space_limit"] = body["space_limit"]
+        elif not self.closings_left:
+            return 409, {"error": {"code": "too_many_closings", "message": "five in an hour"}}
         else:
+            self.closings_left -= 1
             space["open"] = False
         return 200, {"space": space, "changed": True}
 
@@ -222,6 +228,37 @@ class Orders(unittest.TestCase):
         w.taken.add("family")
         self.assertEqual(w.turn(order("make", "family", size=5)), {"done": False, "refusal": "name_taken"})
         self.assertFalse(w.spaces[0]["open"])
+
+    def test_no_open_space_is_left_behind_when_closing_has_to_wait(self):
+        w = self.world
+        w.taken.add("family")
+        w.closings_left = 0
+        w.turn(order("make", "family", size=5))
+        self.assertEqual((w.answers, w.spaces[0]["open"]), ([], True))
+        w.closings_left = 1
+        self.assertEqual(w.turn(), {"done": False, "refusal": "name_taken"})
+        self.assertFalse(w.spaces[0]["open"])
+
+    def test_a_space_is_told_also_when_its_order_is_over(self):
+        w = self.world
+        w.lose_answers = 9
+        w.turn(order("make", "anna", size=5))
+        w.waiting.clear()
+        w.turn()
+        w.lose_answers = 0
+        w.record = program.Record(w.path)
+        self.assertEqual(w.turn(), {"done": True, "number": 1900000000})
+        w.turn()
+        self.assertEqual(len(w.answers), 1)
+        # A NeroNet that does not know the order is not told for ever.
+        w.lose_answers = 2
+        w.turn(order("make", "ben", size=5))
+        w.waiting.clear()
+        w.lose_answers, w.known = 0, False
+        w.turn()
+        w.known = True
+        w.turn()
+        self.assertEqual(len(w.answers), 1)
 
     def test_nerofs_is_down(self):
         w = self.world

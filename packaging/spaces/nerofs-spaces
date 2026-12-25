@@ -54,6 +54,10 @@ class Refused(Exception):
     """NeroFS or the bridge said no. The text is a code."""
 
 
+class Unwanted(OSError):
+    """NeroNet understood and does not take it. The same again would not help."""
+
+
 def log(text):
     print(text, file=sys.stderr, flush=True)
 
@@ -148,6 +152,8 @@ class NeroNet:
             raise OSError("NeroNet's answer is too long")
         if reply.status == 401:
             raise PermissionError("NeroNet does not know this token; make a new one there and connect again")
+        if reply.status in (400, 404, 409):
+            raise Unwanted(f"NeroNet answers {reply.status}")
         if reply.status not in (200, 204):
             raise OSError(f"NeroNet answers {reply.status}")
         return json.loads(answer) if answer else None
@@ -194,7 +200,14 @@ class Record:
 
     def finish(self, order, answer):
         self.orders[order]["answer"] = answer
+        # NeroNet has to hear of a space that exists, also when it does not wait for this order any more.
+        if "number" in answer:
+            self.orders[order]["untold"] = True
         self.save()
+
+    def told(self, order):
+        if self.orders[order].pop("untold", None):
+            self.save()
 
     def owns(self, name, number):
         return self.spaces.get(str(number)) == name
@@ -223,7 +236,11 @@ def make(record, order, new):
     record.save()
     if tell_bridge(number) == "name_taken":
         # Something else on this machine has the name, so nobody could ever open the space.
-        nerofs("POST", f"/{name}/close", {"id": number})
+        try:
+            nerofs("POST", f"/{name}/close", {"id": number})
+        except Refused as refusal:
+            # Too many closings in this hour. The order stays and comes again, so that no open space is left behind.
+            raise OSError(f"{name} cannot be closed yet: {refusal}") from None
         raise Refused("name_taken")
     log(f"made the space {name} ({number}) with {size} GiB")
     return {"done": True, "number": number}
@@ -287,6 +304,7 @@ def handle(record, neronet, order):
     path = f"/orders/{order['id']}"
     if "password" not in answer:
         neronet.request("POST", path, answer)
+        record.told(order["id"])
         return
     # It exists only here now, and somebody waits for it.
     for attempt in range(5):
@@ -318,6 +336,17 @@ def turn(record, neronet, state):
             raise
         except (OSError, http.client.HTTPException, ValueError, KeyError) as error:
             log(f"later: {order['kind']} {order['name']}: {error}")
+    # NeroNet stopped waiting for these before they were told.
+    listed = [order.get("id") for order in orders if isinstance(order, dict)]
+    for order in [key for key, o in record.orders.items() if o.get("untold") and key not in listed]:
+        try:
+            neronet.request("POST", f"/orders/{order}", record.orders[order]["answer"])
+        except Unwanted as error:
+            log(f"NeroNet does not take the answer to {order}: {error}")
+        except (OSError, http.client.HTTPException) as error:
+            log(f"later: the answer to {order}: {error}")
+            continue
+        record.told(order)
     if orders or time.monotonic() >= state.get("report", 0):
         report(record, neronet)
         state["report"] = time.monotonic() + REPORT_EVERY
