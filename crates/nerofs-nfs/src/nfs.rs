@@ -42,6 +42,7 @@ use crate::nfs3::{
     put_post_op, put_post_op_fh, put_wcc, read_name, read_sattr, stat, status_of, write_verifier,
 };
 use crate::program::{CallCtx, ProcOutcome, Program, ProgramFuture};
+use crate::replies::Held;
 use crate::rpc;
 use crate::xdr::{XdrReader, XdrWriter, pad_len};
 
@@ -98,6 +99,8 @@ const DEFAULT_FILE_MODE: u32 = 0o644;
 const DEFAULT_DIR_MODE: u32 = 0o755;
 /// Most entries asked of the VFS for one READDIR page.
 const MAX_PAGE: u32 = 1024;
+/// More than a READDIRPLUS reply can have: a page of names of 255 bytes, with attributes and handles.
+const MAX_DIR_REPLY: usize = MAX_PAGE as usize * 512;
 /// Fixed part of a READDIR/READDIRPLUS reply: status, `post_op_attr`, verifier, end of list, eof.
 const DIR_REPLY_FIXED: usize = 4 + 4 + 84 + VERF_LEN + 4 + 4;
 /// `FSF3_LINK | FSF3_SYMLINK | FSF3_HOMOGENEOUS | FSF3_CANSETTIME`.
@@ -115,17 +118,55 @@ macro_rules! args {
     };
 }
 
-/// Runs a closure on the blocking gate with the connection's share of the dataset. A dataset that is
-/// full of calls that do not end is `Busy`, a failed gate is `SYSTEM_ERR`. At most one per procedure:
-/// `Busy` promises that nothing was done.
-macro_rules! blocking {
-    ($self:expr, $req:expr, $f:expr) => {
-        match $self.gate.run_for(&$req.ctx.conn, &$req.ds, $f).await {
+/// Waits for what the blocking gate gives. A dataset that is full of calls that do not end is `Busy`, a
+/// failed gate is `SYSTEM_ERR`.
+macro_rules! ran {
+    ($run:expr) => {
+        match $run.await {
             Ok(v) => v,
             Err(e) if e.kind() == ErrorKind::Unavailable => return ProcOutcome::Busy,
             Err(_) => return ProcOutcome::SystemErr,
         }
     };
+}
+
+/// Runs a closure on the blocking gate with the connection's share of the dataset. At most one per
+/// procedure: `Busy` promises that nothing was done.
+macro_rules! blocking {
+    ($self:expr, $req:expr, $f:expr) => {
+        ran!($self.gate.run_for(&$req.ctx.conn, &$req.ds, $f))
+    };
+}
+
+/// The same for a call that returns data, whose size `$size` tells. It does not run while too many
+/// replies wait. The second value counts it from here on, and goes with the reply to the writer.
+macro_rules! blocking_data {
+    ($self:expr, $req:expr, $f:expr, $size:expr) => {{
+        let replies = $req.ctx.conn.replies();
+        if replies.is_some_and(|r| !r.have_room()) {
+            return ProcOutcome::Later;
+        }
+        let call = replies.map(|r| r.data_call());
+        let started = call.clone();
+        let run = move || {
+            // Again: many may have waited for the dataset together.
+            if started.as_ref().is_some_and(|c| !c.start()) {
+                return None;
+            }
+            let out = $f();
+            let held = started.map(|c| c.end($size(&out)));
+            Some((out, held))
+        };
+        let run = $self.gate.run_for(&$req.ctx.conn, &$req.ds, run);
+        let done = match call {
+            Some(call) => ran!(call.watch(run)),
+            None => ran!(run),
+        };
+        match done {
+            Some(done) => done,
+            None => return ProcOutcome::Later,
+        }
+    }};
 }
 
 /// The NFS v3 program.
@@ -158,6 +199,14 @@ struct Req<'a> {
 fn done(w: XdrWriter) -> ProcOutcome {
     w.finish()
         .map_or(ProcOutcome::SystemErr, ProcOutcome::Results)
+}
+
+/// As [`done`], for a call that returned data.
+fn done_with_data(w: XdrWriter, held: Option<Held>) -> ProcOutcome {
+    match (done(w), held) {
+        (ProcOutcome::Results(results), Some(held)) => ProcOutcome::Data(results, held),
+        (out, _) => out,
+    }
 }
 
 fn status_only(code: u32) -> ProcOutcome {
@@ -575,7 +624,7 @@ impl NfsProgram {
         let count = args!(r.u32()).min(MAX_XFER);
         args!(r.finish());
         let (ds, node, who) = (Arc::clone(&req.ds), req.node, req.who.clone());
-        let (attr, out) = blocking!(self, req, move || {
+        let read = move || {
             let pre = match node_attr(&*ds, node) {
                 Ok(a) => a,
                 Err(e) => return (None, Err(st(&e))),
@@ -589,7 +638,9 @@ impl NfsProgram {
                 }
                 Err(e) => (Some(pre), Err(st(&e))),
             }
-        });
+        };
+        let size = |(_, data): &(_, Result<Vec<u8>, u32>)| data.as_ref().map_or(0, Vec::len);
+        let ((attr, out), held) = blocking_data!(self, req, read, size);
         let mut w = XdrWriter::new();
         match out {
             Ok(data) => {
@@ -605,7 +656,7 @@ impl NfsProgram {
                 put_post_op(&mut w, attr.as_ref(), req.shown);
             }
         }
-        done(w)
+        done_with_data(w, held)
     }
 
     async fn write(&self, req: &Req<'_>, mut r: XdrReader<'_>) -> ProcOutcome {
@@ -928,7 +979,7 @@ impl NfsProgram {
         args!(r.finish());
         let (ds, node, who) = (Arc::clone(&req.ds), req.node, req.who.clone());
         let components = req.export.components.clone();
-        let out = blocking!(self, req, move || {
+        let read = move || {
             read_dir(
                 &*ds,
                 &who,
@@ -942,7 +993,9 @@ impl NfsProgram {
                     plus,
                 },
             )
-        });
+        };
+        let size = move |_: &_| maxcount.min(MAX_DIR_REPLY);
+        let (out, held) = blocking_data!(self, req, read, size);
         let mut w = XdrWriter::new();
         match out {
             Ok(page) => {
@@ -965,7 +1018,7 @@ impl NfsProgram {
                 put_post_op(&mut w, dir.as_ref(), req.shown);
             }
         }
-        done(w)
+        done_with_data(w, held)
     }
 
     async fn fsstat(&self, req: &Req<'_>, r: XdrReader<'_>) -> ProcOutcome {

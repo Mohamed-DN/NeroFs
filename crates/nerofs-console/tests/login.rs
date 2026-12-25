@@ -641,7 +641,7 @@ async fn somebody_new_gets_the_role_of_their_group_and_no_space() {
     );
     assert_eq!(h.get(&mut b, "/people").await.status, 403);
     let page = h.get(&mut ada, "/people").await;
-    assert!(page.body.contains("anna") && page.body.contains("the shared sign-in"));
+    assert!(page.body.contains("anna") && page.body.contains("NeroID"));
 
     // The highest group counts. The same person keeps the same account, whatever they are called now.
     h.iam.is("s-anna", "anna2", &[PERSON, VIEWER]);
@@ -816,9 +816,8 @@ async fn an_account_is_connected_only_by_whoever_is_signed_in_to_it() {
     h.through(&mut again).await;
     assert!(h.get(&mut again, "/me").await.body.contains("Vera"));
     // As an owner she needs the code of the app, which this session never gave.
-    let r = h
-        .post(&mut ada, "/people/role", "name=Vera&role=owner&uid=")
-        .await;
+    let form = format!("name=Vera&role=owner&uid=&{}", proof(&ada, 1));
+    let r = h.post(&mut ada, "/people/role", &form).await;
     assert_eq!(r.status, 303, "{}", r.body);
     assert_eq!(h.get(&mut again, "/people").await.location, "/sign-in");
 
@@ -870,7 +869,7 @@ async fn without_the_secret_owners_still_come_in_and_nobody_gets_around_it() {
     }
     let r = again.post(&mut b, "/people/shared/look", "").await;
     assert!(
-        r.status == 502 && r.body.contains("the file with its secret"),
+        r.status == 502 && r.body.contains("The file with the secret of NeroID"),
         "{}",
         r.body
     );
@@ -884,6 +883,27 @@ async fn without_the_secret_owners_still_come_in_and_nobody_gets_around_it() {
     );
     let r = again.get(&mut Browser::default(), "/oidc/start").await;
     assert_ne!(r.status, 500);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_out_everywhere_ends_it_there_too() {
+    let h = Home::new(CALM).await;
+    let _ada = h.on(false).await;
+    h.iam.is("s-1", "carl", &[VIEWER]);
+    let (mut b, mut c) = (Browser::default(), Browser::default());
+    h.through(&mut b).await;
+    h.through(&mut c).await;
+    assert_eq!(h.iam.theirs.lock().unwrap().refresh.len(), 2);
+    let r = h.post(&mut b, "/me/sessions", "").await;
+    assert_eq!(r.location, "/sign-in");
+    assert_eq!(h.get(&mut c, "/me").await.location, "/sign-in");
+    for _ in 0..100 {
+        if h.iam.theirs.lock().unwrap().refresh.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(h.iam.theirs.lock().unwrap().refresh.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -951,7 +971,7 @@ async fn an_owner_needs_the_code_of_the_app_too_and_nothing_there_changes_that()
     let r = h.post(&mut b, "/people/shared/look", "").await;
     assert_eq!(r.status, 403);
     assert!(
-        r.body.contains("sign in with your password here"),
+        r.body.contains("sign in with your NeroFS password"),
         "{}",
         r.body
     );

@@ -651,8 +651,16 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   becomes an owner from there, and an owner's password here always works.
 - 2026-12-24 — Fix (`nerofs-metadata`): a server that was stopped hard twice, the second time in the short moment in which it repaired the
   metadata file after the first, could refuse a sound dataset as damaged. Nothing was lost, but no restart helped. Now it opens.
+- 2026-12-25 — One bound for NFS replies that wait to be written (`nerofs-nfs`): when 256 MiB wait in all, or 64 MiB for one client address, further reads
+  wait until some are written. Each connection can always have one, so nobody stops for what others do not read. Before, only each connection had a bound, so clients that ask for a lot and do not read could fill the memory of the server.
+- 2026-12-25 — **Fixed** (SMB bridge): a power cut during or shortly after `nerofs-smb-bridge install` could damage the files that it writes. Now each
+  one is written whole or stays as it was, `install` replaces damaged ones, and `start` refuses them. The bridge also waits for a NeroFS that
+  needs minutes until it answers, instead of staying down until somebody starts it.
 - 2026-12-25 — Fix (`nerofs-console`): with `[login]` set, a missing or unreadable file with the secret of the shared sign-in stopped the whole
   page, also for an owner with a password here. Now it starts and says what is wrong; who had to come in through the shared sign-in still has to.
+- 2026-12-25 — Web console (`nerofs-console`): deciding about people needs the password and a new code each time; everybody can change their
+  password under their name; passwords that people try first are refused; an owner gives a new access to somebody who lost phone or password; a
+  space is chosen by its name; whoever sees only their own space is told how to open their files (`files` in `console.toml`). Texts are in plain words and the same as in NeroNet and NeroID.
 - 2026-12-25 — Power cuts around the storage engine (`packaging`, new trial `packaging/test/blackout.py`): the machine loses whatever was not
   synced while NeroFS is installed, upgraded, configured, started, backed up and restored. **Fixed:** the service gave up for good after five
   failed starts, for example when the network came back later than the server; it now goes on trying, with pauses up to a minute. `nerofs-backup`

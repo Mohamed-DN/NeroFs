@@ -1,7 +1,7 @@
 # NeroFS — Management Plane
 
-> Document status: **Proposed** (Phase 0, 2026-11-29). Nothing here is implemented; every feature is
-> **Planned**. Closes the spec §13 gap found in the consistency review (T15 §5). Inputs:
+> Document status: **Proposed** (Phase 0, 2026-11-29). This is the plan. Of it exist today
+> the admin socket with the command `nerofs`, and a web console that only shows (`OPERATIONS.md`, section 5.8); the rest is **Planned**. Closes the spec §13 gap found in the consistency review (T15 §5). Inputs:
 > `MASTER_SPECIFICATION.md` §13, `ARCHITECTURE.md` (control plane, `nerofs-api`), `SECURITY_ARCHITECTURE.md`
 > (RBAC roles, audit), `ROADMAP.md` (Phase 4 management, Phase 6 CSI/Operator), `BACKLOG.md` I-24.
 > Details that need measurement or an ADR are marked `UNVERIFIED` or listed in section 8.

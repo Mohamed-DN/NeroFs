@@ -658,7 +658,7 @@ example is `config/console.example.toml`.
 | `networks` | address prefixes | required, at least one | From where a browser may connect; anybody else is closed before a byte is read. Only loopback, private, link-local and `100.64.0.0/10` (NeroNet) prefixes are accepted |
 | `[public]` `host` | a name such as `nerofs.example.org` | none | Opens a second door for this name, behind a Cloudflare tunnel ([OPERATIONS.md](OPERATIONS.md#59-the-web-console-on-a-public-name)). It must not be in `hosts` too |
 | `[public]` `socket` | absolute path | `/run/nerofs-public/console.sock` | Where the tunnel connects. The directory belongs to the user that runs the page, and only its group may enter |
-| `[login]` `issuer` | `https://` address | none | A shared sign-in such as NeroID, letter by letter as it names itself. It counts once an owner has accepted its keys in the page ([OPERATIONS.md](OPERATIONS.md#512-the-web-console-with-a-shared-sign-in)) |
+| `[login]` `issuer` | `https://` address | none | A shared sign-in such as NeroID, letter by letter as it names itself. It counts once an owner has accepted its keys in the page ([OPERATIONS.md](OPERATIONS.md#513-the-web-console-with-a-shared-sign-in)) |
 | `[login]` `page` | `https://name:port` | required in `[login]` | The address of this page to which the browser comes back; its name must be in `hosts`. The shared sign-in has to know it as `page` followed by `/oidc/callback` |
 | `[login]` `client_id` | name | `nerofs` | The name of this page there |
 | `[login]` `secret_file` | absolute path | `/etc/nerofs/console-login.secret` | The secret that it gave us. Refused if everybody on the machine can read it |
