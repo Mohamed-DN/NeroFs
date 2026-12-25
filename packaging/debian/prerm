@@ -17,7 +17,7 @@ if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
         # Not there in an older bridge.
         systemctl --no-reload disable --now nerosmb-spaces.socket nerosmb-spaces-sync.timer 2>/dev/null || true
         systemctl stop 'nerosmb-space@*.service' nerosmb-spaces-sync.service 2>/dev/null || true
-        systemctl stop nerosmb-files.service var-lib-nerosmb-share.mount || true
+        systemctl stop nerosmb-files.service var-lib-nerosmb-share.mount nerosmb-wait.service || true
     fi
     systemctl --no-reload disable --now nerofs-console.service nerofs.service
 fi

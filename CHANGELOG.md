@@ -646,6 +646,9 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   metadata file after the first, could refuse a sound dataset as damaged. Nothing was lost, but no restart helped. Now it opens.
 - 2026-12-25 — One bound for NFS replies that wait to be written (`nerofs-nfs`): when 256 MiB wait in all, or 64 MiB for one client address, further reads
   wait until some are written. Each connection can always have one, so nobody stops for what others do not read. Before, only each connection had a bound, so clients that ask for a lot and do not read could fill the memory of the server.
+- 2026-12-25 — **Fixed** (SMB bridge): a power cut during or shortly after `nerofs-smb-bridge install` could damage the files that it writes. Now each
+  one is written whole or stays as it was, `install` replaces damaged ones, and `start` refuses them. The bridge also waits for a NeroFS that
+  needs minutes until it answers, instead of staying down until somebody starts it.
 - 2026-12-25 — Fix (`nerofs-console`): with `[login]` set, a missing or unreadable file with the secret of the shared sign-in stopped the whole
   page, also for an owner with a password here. Now it starts and says what is wrong; who had to come in through the shared sign-in still has to.
 - 2026-12-25 — Web console (`nerofs-console`): deciding about people needs the password and a new code each time; everybody can change their

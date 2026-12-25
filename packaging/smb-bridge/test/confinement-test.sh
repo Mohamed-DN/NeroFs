@@ -238,6 +238,20 @@ deleted_files_expire() {
     [[ -z "$(client "$user" list "$name-deleted")" && "$(find "$streams" -type f | wc -l)" == "$before" ]] || return 1
     systemctl start nerosmb-deleted.service && systemctl --quiet is-active nerosmb-deleted.timer
 }
+damaged_rules_are_refused() { # as after a power cut during an old install
+    local rules=/etc/nerosmb/firewall.nft again=() net address
+    cp "$rules" /tmp/rules.keep
+    : > "$rules"
+    ! systemctl restart nerosmb-firewall && ! systemctl --quiet is-active nerosmb || return 1
+    ! "$bridge" start || return 1
+    while read -r net; do again+=(--allow "$net"); done \
+        < <(sed -n 's/^IPAddressAllow=\(.*\/.*\)/\1/p' /etc/systemd/system/nerosmb.service.d/10-allow.conf)
+    address="$(sed -n 's/^interfaces = //p' /etc/nerosmb/allow.conf)"
+    [[ -z "$address" ]] || again+=(--address "$address")
+    head -c 500 /dev/zero > /etc/nerosmb/share.conf
+    "$bridge" install "${again[@]}" > /dev/null || return 1
+    cmp "$rules" /tmp/rules.keep && cmp "$here/../share.conf" /etc/nerosmb/share.conf && "$bridge" start
+}
 cleanup_needs_the_mount() {
     local result
     systemctl stop nerosmb nerosmb-files var-lib-nerosmb-share.mount
@@ -362,6 +376,7 @@ check 'deleted files go when they are old, and the oldest first when the disk is
 check 'keeping deleted files can be changed and switched off' deleted_files_setting
 check 'nobody inherits the deleted files of a removed user' deleted_files_of_a_removed_user
 check 'damaged folders of deleted files stop neither the bridge nor the expiry' damaged_bin
+check 'the bridge does not run with damaged rules, and install replaces them' damaged_rules_are_refused
 check 'the clean-up of deleted files does nothing without the mount' cleanup_needs_the_mount
 check 'status tells that an updated Samba is not in use yet' old_samba_is_noticed
 check 'one address cannot take every session' crowd

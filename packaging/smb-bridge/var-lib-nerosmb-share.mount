@@ -11,8 +11,8 @@
 Description=NeroFS export for the SMB bridge
 Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/SMB_BRIDGE.md
 Wants=nerofs.service
-Requires=nerosmb-firewall.service
-After=nerofs.service nerosmb-firewall.service network.target
+Requires=nerosmb-firewall.service nerosmb-wait.service
+After=nerofs.service nerosmb-firewall.service nerosmb-wait.service network.target
 
 [Mount]
 What=127.0.0.1:/bridge
