@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use nerofs_core::config::ExportConfig;
@@ -23,6 +23,7 @@ use tokio::time::Instant;
 use crate::audit::LogLimiter;
 use crate::handle::{FileHandle, HandleError, HandleRegistry, export_id};
 use crate::nfs3::ShownOwner;
+use crate::replies::{ConnReplies, Replies};
 use crate::rpc::{AuthSys, Credential, SquashPolicy};
 
 /// An inode and its generation: what a handle names.
@@ -1041,6 +1042,7 @@ pub struct ConnContext {
     authenticated: AtomicBool,
     auth_wake: Notify,
     lanes: Lanes,
+    replies: OnceLock<Arc<ConnReplies>>,
     on_authenticated: AuthHook,
     identity: Option<Credential>,
     withdrawn: Notify,
@@ -1076,6 +1078,7 @@ impl ConnContext {
             authenticated: AtomicBool::new(false),
             auth_wake: Notify::new(),
             lanes: Lanes::default(),
+            replies: OnceLock::new(),
             on_authenticated: Box::new(on_authenticated),
             identity: None,
             withdrawn: Notify::new(),
@@ -1116,6 +1119,19 @@ impl ConnContext {
     #[must_use]
     pub fn peer_ip(&self) -> IpAddr {
         nerofs_core::net::canonical(self.peer.ip())
+    }
+
+    /// The replies of this connection that wait to be written, among those of `all`. A call
+    /// runs for long after `long`. The first call here decides (the driver makes it before any request
+    /// runs).
+    pub(crate) fn count_replies(&self, all: &Arc<Replies>, long: Duration) -> &Arc<ConnReplies> {
+        self.replies
+            .get_or_init(|| all.of_connection(self.peer_ip(), long))
+    }
+
+    /// The same for a program; `None` without a driver.
+    pub(crate) fn replies(&self) -> Option<&Arc<ConnReplies>> {
+        self.replies.get()
     }
 
     /// Marks the connection authenticated (R-MB2-9). Idempotent.
