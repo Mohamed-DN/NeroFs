@@ -121,6 +121,22 @@ impl Source {
         &self.server
     }
 
+    /// The people whom this page can name, and those who have files: by their number.
+    pub async fn known(&self) -> BTreeMap<u32, String> {
+        let mut all = self.names.clone();
+        if let Ok(v) = self.view().await {
+            for p in v
+                .datasets
+                .iter()
+                .filter_map(|d| d.people.as_ref())
+                .flatten()
+            {
+                all.entry(p.uid).or_insert_with(|| p.name.clone());
+            }
+        }
+        all
+    }
+
     /// The server now, or why it does not answer.
     ///
     /// # Errors

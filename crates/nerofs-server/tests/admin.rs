@@ -35,8 +35,8 @@ use nerofs_server::{
     SnapshotsNow,
 };
 use nerofs_vfs::vfs::{
-    PathVersion, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered, SnapshotOrigin,
-    SnapshotRecord, SnapshotSchedule, SnapshotState,
+    FoundList, InBin, PathVersion, Person, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered,
+    SnapshotOrigin, SnapshotRecord, SnapshotSchedule, SnapshotState,
 };
 use nerofs_vfs::{FailureCause, StatFs};
 use serde_json::{Value, json};
@@ -898,6 +898,38 @@ impl AdminDataset for SlowDataset {
             std::thread::sleep(Duration::from_millis(5));
         }
         Err(Error::new(ErrorKind::Unavailable, "told to stop"))
+    }
+    fn keeps_snapshots(&self) -> Result<bool> {
+        Ok(true)
+    }
+    fn days_for(&self, _: &Person) -> Result<Vec<SnapshotRecord>> {
+        panic!("not asked here")
+    }
+    fn folder_for(&self, _: &Person, _: u64, _: &[Vec<u8>], _: u64, _: u32) -> Result<FolderNow> {
+        panic!("not asked here")
+    }
+    fn versions_for(&self, _: &Person, _: &[Vec<u8>]) -> Result<Vec<PathVersion>> {
+        panic!("not asked here")
+    }
+    fn recover_for(
+        &self,
+        _: &Person,
+        _: RecoverRequest<'_>,
+        _: &dyn Fn() -> bool,
+    ) -> Result<Recovered> {
+        panic!("not asked here")
+    }
+    fn find_for(
+        &self,
+        _: &Person,
+        _: Option<&[u8]>,
+        _: &str,
+        _: &dyn Fn() -> bool,
+    ) -> Result<FoundList> {
+        panic!("not asked here")
+    }
+    fn take_from_bin(&self, _: &Person, _: &[u8], _: &InBin, _: &str) -> Result<Vec<Vec<u8>>> {
+        panic!("not asked here")
     }
     fn scrub(&self) -> Result<ScrubView> {
         panic!("not asked here")

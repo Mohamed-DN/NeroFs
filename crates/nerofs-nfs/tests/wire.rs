@@ -30,6 +30,7 @@ use nerofs_nfs::export::{
 use nerofs_nfs::handle::{FileHandle, HandleKeys, HandleRegistry, export_id};
 use nerofs_nfs::program::{CallCtx, ProcOutcome, Program, ProgramFuture, RpcService};
 use nerofs_nfs::record::{MAX_RECORD_BYTES, RecordError, frame};
+use nerofs_nfs::replies::Replies;
 use nerofs_nfs::rpc::{SquashPolicy, encode_auth_sys, encode_call};
 use nerofs_nfs::xdr::XdrWriter;
 use nerofs_nfs::{MountProgram, NfsProgram, RpcbindProgram};
@@ -159,8 +160,8 @@ impl Dataset for FakeDataset {
         no()
     }
 
-    fn read(&self, _: &Principal, _: InodeId, _: u64, _: u32, _: AccessFlags) -> Result<Vec<u8>> {
-        no()
+    fn read(&self, _: &Principal, _: InodeId, _: u64, n: u32, _: AccessFlags) -> Result<Vec<u8>> {
+        Ok(vec![7; n as usize])
     }
 
     fn write(
@@ -341,9 +342,19 @@ struct Conn {
 }
 
 fn connect(service: &Arc<RpcService>, zone: &str, opts: ConnOptions, pipe: usize) -> Conn {
+    connect_from(5, service, zone, opts, pipe)
+}
+
+fn connect_from(
+    last_octet: u8,
+    service: &Arc<RpcService>,
+    zone: &str,
+    opts: ConnOptions,
+    pipe: usize,
+) -> Conn {
     let (client, server) = tokio::io::duplex(pipe);
     let auth_calls = Arc::new(AtomicUsize::new(0));
-    let ctx = context(zone, 5, Arc::clone(&auth_calls));
+    let ctx = context(zone, last_octet, Arc::clone(&auth_calls));
     let (tx, rx) = oneshot::channel::<()>();
     let service = Arc::clone(service);
     let done = tokio::spawn(async move {
@@ -1808,7 +1819,7 @@ impl Disks {
         connect(&self.service, "lan", opts, 64 * 1024)
     }
 
-    /// GETATTR (1) or REMOVE of `x` (12) on inode 9 through export `name`.
+    /// GETATTR (1), READ of 1 MiB (6), REMOVE of `x` (12) or READDIR (16) on inode 9 through export `name`.
     fn request(&self, name: &str, procedure: u32, xid: u32) -> Vec<u8> {
         let table = self.exports.load();
         let export = table.find_visible("lan", name).unwrap();
@@ -1818,8 +1829,11 @@ impl Disks {
         };
         let mut w = XdrWriter::new();
         w.opaque(&table.encode_handle(export, node).unwrap());
-        if procedure == 12 {
-            w.opaque(b"x");
+        match procedure {
+            6 => drop(w.u64(0).u32(1 << 20)),
+            12 => drop(w.opaque(b"x")),
+            16 => drop(w.u64(0).fixed_opaque(&[0; 8]).u32(4096)),
+            _ => {}
         }
         call(xid, NFS, 3, procedure, &w.finish().unwrap())
     }
@@ -1833,7 +1847,11 @@ impl Disks {
 
     /// Asks for the healthy dataset and reads replies until its answer comes.
     async fn assert_healthy(&self, c: &mut Conn) {
-        let request = self.request("healthy", 1, 9_999);
+        self.assert_answers(c, 1).await;
+    }
+
+    async fn assert_answers(&self, c: &mut Conn, procedure: u32) {
+        let request = self.request("healthy", procedure, 9_999);
         let answer = async {
             c.client.write_all(&request).await.unwrap();
             loop {
@@ -1935,4 +1953,186 @@ async fn a_call_refused_for_a_hung_dataset_is_run_when_the_client_tries_again() 
         (100, 10004),
         "now it ran"
     );
+}
+
+/// A client with 16 connections (`nconnect`), all full of large reads from a disk that hangs. They have
+/// no reply yet, so they do not count for the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_reads_of_a_hung_dataset_do_not_stop_a_healthy_one() {
+    let d = Disks::new();
+    let replies = Arc::new(Replies::new(4 << 20, 1 << 20));
+    let from = |octet| {
+        let opts = ConnOptions {
+            replies: Arc::clone(&replies),
+            ..ConnOptions::default()
+        };
+        connect_from(octet, &d.service, "lan", opts, 64 * 1024)
+    };
+    let mut same: Vec<Conn> = (0..16).map(|_| from(5)).collect();
+    for c in &mut same {
+        d.send(c, "hung0", 6, 0..8).await;
+    }
+    assert_eq!(settled(&d.hung[0].entered, 64).await, 64);
+    for c in [&mut same[0], &mut from(6)] {
+        d.assert_answers(c, 6).await;
+        d.assert_answers(c, 1).await;
+    }
+}
+
+/// Peers that ask for a lot and do not read fill the memory of one address up to its limit, also when
+/// their calls had to wait for the dataset, and somebody else reads on.
+#[tokio::test(flavor = "multi_thread")]
+async fn replies_that_nobody_reads_have_one_limit_for_all_connections() {
+    const SIZE: usize = 100_000;
+    const PERMITS: usize = 2;
+    let f = fixture();
+    let service = Arc::new(RpcService::new(vec![Arc::new(NfsProgram::new(
+        Arc::clone(&f.exports),
+        BlockingGate::new(PERMITS),
+        1,
+    ))]));
+    let read = |xid: u32| {
+        let table = f.exports.load();
+        let export = table.find_visible("lan", "proj").unwrap();
+        let node = NodeRef {
+            ino: InodeId::new(9).unwrap(),
+            generation: Generation::new(0),
+        };
+        let mut w = XdrWriter::new();
+        w.opaque(&table.encode_handle(export, node).unwrap());
+        w.u64(0).u32(u32::try_from(SIZE).unwrap());
+        call(xid, NFS, 3, 6, &w.finish().unwrap())
+    };
+    let replies = Arc::new(Replies::new(4 * SIZE, 4 * SIZE));
+    let from = |octet| {
+        let opts = ConnOptions {
+            replies: Arc::clone(&replies),
+            write_timeout: Duration::from_secs(2),
+            ..ConnOptions::default()
+        };
+        connect_from(octet, &service, "lan", opts, 4096)
+    };
+    let mut greedy: Vec<Conn> = (0..8).map(|_| from(5)).collect();
+    for c in &mut greedy {
+        for xid in 0..10 {
+            c.client.write_all(&read(xid)).await.unwrap();
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // What was running when the limit was reached comes on top, and one for each connection.
+    let most = (4 + PERMITS + greedy.len()) * (SIZE + 200);
+    let waiting = replies.waiting();
+    assert!((4 * SIZE..=most).contains(&waiting), "{waiting} bytes wait");
+
+    let mut others = [from(6), from(5)];
+    let request = read(1);
+    for other in &mut others {
+        for _ in 0..5 {
+            let reply = tokio::time::timeout(Duration::from_millis(300), ask(other, &request));
+            assert!(reply.await.expect("whoever reads goes on").len() > SIZE);
+        }
+    }
+    for c in greedy {
+        assert_eq!(c.done.await.unwrap(), CloseReason::WriteTimeout);
+    }
+    for other in others {
+        drop(other.client);
+        other.done.await.unwrap();
+    }
+    assert_eq!(replies.waiting(), 0);
+}
+
+/// Over the limit a connection has one reply with data at a time, of READ (6) and of READDIR (16).
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_and_lists_wait_and_small_calls_do_not() {
+    let d = Disks::new();
+    for (procedure, wait) in [(6, true), (16, true), (1, false)] {
+        let replies = Arc::new(Replies::new(1, 1));
+        let opts = ConnOptions {
+            replies: Arc::clone(&replies),
+            ..ConnOptions::default()
+        };
+        // Not one reply fits into the stream.
+        let mut c = connect(&d.service, "lan", opts, 16);
+        let send = d.send(&mut c, "healthy", procedure, 0..1);
+        tokio::time::timeout(SOON, send).await.unwrap();
+        let one = settled_bytes(&replies).await;
+        assert!(one > 0);
+        d.send(&mut c, "healthy", procedure, 1..5).await;
+        let all = settled_bytes(&replies).await;
+        assert_eq!(all, if wait { one } else { 5 * one }, "{procedure}");
+    }
+}
+
+/// A call that gave its slot back has its reply while every slot is taken by calls that wait for just that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_reply_does_not_wait_for_a_slot() {
+    let d = Disks::new();
+    let opts = ConnOptions {
+        replies: Arc::new(Replies::new(1, 1)),
+        slot_timeout: Duration::from_millis(100),
+        max_inflight: 2,
+        ..ConnOptions::default()
+    };
+    let mut c = connect(&d.service, "lan", opts.clone(), 64 * 1024);
+    d.send(&mut c, "hung0", 6, 0..1).await;
+    // Somebody who does not read uses up the limit.
+    let mut full = connect_from(9, &d.service, "lan", opts, 16);
+    d.send(&mut full, "healthy", 6, 0..1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.send(&mut c, "healthy", 6, 1..4).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.release.store(true, Ordering::SeqCst);
+    for _ in 0..4 {
+        let reply = tokio::time::timeout(SOON, read_record(&mut c.client)).await;
+        assert_eq!(status_in(&reply.expect("every read is answered")), 0);
+    }
+}
+
+/// The limit is used up by somebody who does not read, and this connection has a read on a disk that hangs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_hangs_does_not_stop_healthy_ones_over_the_limit() {
+    let d = Disks::new();
+    let opts = ConnOptions {
+        replies: Arc::new(Replies::new(1, 1)),
+        slot_timeout: Duration::from_millis(100),
+        ..ConnOptions::default()
+    };
+    let mut full = connect_from(9, &d.service, "lan", opts.clone(), 16);
+    d.send(&mut full, "healthy", 6, 0..1).await;
+    let mut c = connect(&d.service, "lan", opts, 64 * 1024);
+    d.send(&mut c, "hung0", 6, 0..2).await;
+    for procedure in [6, 1, 6] {
+        d.assert_answers(&mut c, procedure).await;
+    }
+}
+
+/// What waits once nothing changes any more.
+async fn settled_bytes(replies: &Replies) -> usize {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    replies.waiting()
+}
+
+/// Whoever reads slowly gets everything: what has to wait is not refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_that_wait_for_room_are_answered_in_the_end() {
+    let d = Disks::new();
+    let opts = ConnOptions {
+        replies: Arc::new(Replies::new(1000, 1000)),
+        slot_timeout: Duration::from_millis(50),
+        ..ConnOptions::default()
+    };
+    let mut c = connect(&d.service, "lan", opts, 4096);
+    d.send(&mut c, "healthy", 6, 0..12).await;
+    let mut answered = Vec::new();
+    while answered.len() < 12 {
+        // Longer in all than any waiting time of the gate and of the slot.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let reply = tokio::time::timeout(SOON, read_record(&mut c.client)).await;
+        let reply = reply.expect("every read is answered");
+        assert_eq!(status_in(&reply), 0);
+        answered.push(xid_of(&reply));
+    }
+    answered.sort_unstable();
+    assert_eq!(answered, (0..12).collect::<Vec<_>>());
 }

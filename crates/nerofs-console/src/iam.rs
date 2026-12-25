@@ -77,8 +77,43 @@ pub enum Trouble {
     Secret,
     /// It did not answer the last time.
     Silent,
-    /// Our file with the secret, or the one with the authorities, could not be used at the start.
+    /// Our file with the secret, or the one with the authorities, cannot be used.
     Files,
+}
+
+/// Why an owner cannot read its keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoKeys {
+    /// Nothing is there, or nothing lets us through.
+    Unreachable,
+    /// Something is there, but no authority that we trust says that it is the right one.
+    Certificate,
+    /// It answered something else.
+    Answer,
+    /// Our file with the secret, or the one with the authorities, cannot be used.
+    Files,
+}
+
+/// A question without a useful answer.
+struct Silence {
+    why: NoKeys,
+    /// For the log.
+    text: String,
+}
+
+impl From<String> for Silence {
+    fn from(text: String) -> Self {
+        Self {
+            why: NoKeys::Answer,
+            text,
+        }
+    }
+}
+
+impl std::fmt::Display for Silence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 /// Why an attempt begins.
@@ -203,14 +238,27 @@ impl Iam {
         }
     }
 
+    fn client(&self) -> Result<&Client, Silence> {
+        self.client.as_ref().ok_or_else(|| Silence {
+            why: NoKeys::Files,
+            text: "its files could not be read at the start".to_owned(),
+        })
+    }
+
     /// Asks the shared sign-in who it is, for an owner to look at. Nothing counts yet.
     ///
     /// # Errors
     ///
-    /// A sentence for the log.
-    pub async fn look(&self) -> Result<Connection, String> {
-        let client = self.client.as_ref();
-        let client = client.ok_or("its files could not be used at the start")?;
+    /// What to tell the owner. The log has the details.
+    pub async fn look(&self) -> Result<Connection, NoKeys> {
+        self.read_keys().await.map_err(|e| {
+            tracing::warn!("the keys of the shared sign-in cannot be read: {e}");
+            e.why
+        })
+    }
+
+    async fn read_keys(&self) -> Result<Connection, Silence> {
+        let client = self.client()?;
         let url = format!("{}/.well-known/openid-configuration", self.login.issuer);
         let d = oidc::discovered(
             &self.login.issuer,
@@ -563,6 +611,18 @@ struct Client {
     basic: String,
 }
 
+fn no_keys(e: &(dyn std::error::Error + Send + Sync + 'static)) -> NoKeys {
+    let Some(e) = e.downcast_ref::<io::Error>() else {
+        return NoKeys::Answer;
+    };
+    let tls = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
+    match tls {
+        Some(rustls::Error::InvalidCertificate(_)) => NoKeys::Certificate,
+        Some(_) => NoKeys::Answer,
+        None => NoKeys::Unreachable,
+    }
+}
+
 fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
@@ -622,12 +682,12 @@ impl Client {
         })
     }
 
-    async fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+    async fn get(&self, url: &str) -> Result<Vec<u8>, Silence> {
         let (status, body) = self.send(url, None).await?;
         if status == StatusCode::OK {
             Ok(body)
         } else {
-            Err(format!("{url} answers {status}"))
+            Err(format!("{url} answers {status}").into())
         }
     }
 
@@ -635,15 +695,19 @@ impl Client {
         &self,
         url: &str,
         fields: &[(&str, &str)],
-    ) -> Result<(StatusCode, Vec<u8>), String> {
+    ) -> Result<(StatusCode, Vec<u8>), Silence> {
         self.send(url, Some(oidc::form(fields))).await
     }
 
-    async fn send(&self, url: &str, form: Option<String>) -> Result<(StatusCode, Vec<u8>), String> {
+    async fn send(
+        &self,
+        url: &str,
+        form: Option<String>,
+    ) -> Result<(StatusCode, Vec<u8>), Silence> {
         let path = url
             .strip_prefix(&self.home)
             .filter(|p| p.starts_with('/'))
-            .ok_or("this address is not at the shared sign-in")?;
+            .ok_or_else(|| "this address is not at the shared sign-in".to_owned())?;
         let mut request = Request::get(path)
             .header(header::HOST, &self.host)
             .header(header::ACCEPT, "application/json");
@@ -658,8 +722,14 @@ impl Client {
             .map_err(|e| e.to_string())?;
         tokio::time::timeout(PATIENCE, self.exchange(request))
             .await
-            .map_err(|_| "no answer in time".to_owned())?
-            .map_err(|e| e.to_string())
+            .map_err(|_| Silence {
+                why: NoKeys::Unreachable,
+                text: format!("{} did not answer in time", self.to),
+            })?
+            .map_err(|e| Silence {
+                why: no_keys(&*e),
+                text: format!("{}: {e}", self.to),
+            })
     }
 
     async fn exchange(

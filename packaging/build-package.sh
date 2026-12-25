@@ -65,7 +65,7 @@ install -D -m 0644 "$root/config/nerofs.example.toml" "$tree/etc/nerofs/nerofs.t
 install -D -m 0644 "$root/packaging/needrestart.conf" "$tree/etc/needrestart/conf.d/nerofs.conf"
 # The SMB bridge (docs/SMB_BRIDGE.md) is only copied here; nerofs-smb-bridge installs it on request.
 install -D -m 0755 -t "$tree/usr/lib/nerofs/smb-bridge" "$root"/packaging/smb-bridge/{nerofs-smb-bridge,nerosmb-deleted,nerosmb-share,nerosmb-spaces}
-install -m 0644 -t "$tree/usr/lib/nerofs/smb-bridge" "$root"/packaging/smb-bridge/{smb.conf,share.conf,admin.conf,firewall.nft,nerosmb.service,nerosmb-files.service,nerosmb-firewall.service,nerosmb-firewall-again.service,nerosmb-deleted.service,nerosmb-deleted.timer,nerosmb-space@.service,nerosmb-spaces.socket,nerosmb-spaces@.service,nerosmb-spaces-sync.service,nerosmb-spaces-sync.timer,var-lib-nerosmb-share.mount}
+install -m 0644 -t "$tree/usr/lib/nerofs/smb-bridge" "$root"/packaging/smb-bridge/{smb.conf,share.conf,admin.conf,firewall.nft,nerosmb.service,nerosmb-files.service,nerosmb-firewall.service,nerosmb-firewall-again.service,nerosmb-wait.service,nerosmb-deleted.service,nerosmb-deleted.timer,nerosmb-space@.service,nerosmb-spaces.socket,nerosmb-spaces@.service,nerosmb-spaces-sync.service,nerosmb-spaces-sync.timer,var-lib-nerosmb-share.mount}
 ln -s ../lib/nerofs/smb-bridge/nerofs-smb-bridge "$tree/usr/sbin/nerofs-smb-bridge"
 doc="$tree/usr/share/doc/nerofs"
 install -d "$doc"

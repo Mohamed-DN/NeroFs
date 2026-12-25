@@ -80,4 +80,24 @@ echo "$background" > /proc/sys/vm/dirty_background_ratio
 wait "$copy" || failed=1
 [[ "$(timeout 60 stat -c %s "$large")" == $((256 << 20)) ]] || { echo "FAIL: the copy is not complete"; failed=1; }
 rm -f "$large"
+
+# As after a power cut that leaves a long journal: the program runs, its port opens later. Longer than TimeoutSec=
+# of the mount, which systemd does not try again.
+echo "NeroFS needs 75 s until it answers"
+systemctl stop nerosmb nerosmb-files var-lib-nerosmb-share.mount nerofs
+late=/run/systemd/system/nerofs.service.d
+command="$(sed -n 's/^ExecStart=//p' "$(systemctl show -p FragmentPath --value nerofs)")"
+mkdir -p "$late"
+printf '[Service]\nExecStart=\nExecStart=/bin/sh -c "sleep 75; exec %s"\n' "$command" > "$late/late.conf"
+systemctl daemon-reload
+systemctl start --no-block nerosmb
+sleep 70
+[[ "$(systemctl is-active nerosmb)" != active ]] || { echo "FAIL: this test does not test anything"; failed=1; }
+for _ in $(seq 60); do
+    sleep 1
+    systemctl --quiet is-active nerosmb && break
+done
+systemctl --quiet is-active nerosmb || { echo "FAIL: the bridge did not wait for NeroFS"; failed=1; }
+rm "$late/late.conf"
+systemctl daemon-reload
 exit "$failed"

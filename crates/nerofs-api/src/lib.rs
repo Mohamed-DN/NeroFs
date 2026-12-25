@@ -15,6 +15,7 @@
 
 pub mod backup;
 pub mod disks;
+pub mod my;
 pub mod path;
 
 use std::fmt;

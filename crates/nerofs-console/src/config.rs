@@ -43,6 +43,8 @@ pub struct Config {
     pub language: Lang,
     /// Names of the people by uid.
     pub names: BTreeMap<u32, String>,
+    /// Where people open their files, `smb://host/share`; the page then says how.
+    pub files: Option<String>,
 }
 
 /// The door behind a Cloudflare tunnel. It is a Unix socket, because on a port of this machine every program
@@ -160,6 +162,20 @@ struct File {
     language: Option<String>,
     #[serde(default)]
     names: BTreeMap<String, String>,
+    files: Option<String>,
+}
+
+/// `smb://host/share`, with nothing in it that a person would have to encode or that hides another server.
+fn shares_files(address: &str) -> bool {
+    let plain = |t: &str| {
+        !t.is_empty()
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    let parts = address
+        .strip_prefix("smb://")
+        .and_then(|a| a.split_once('/'));
+    parts.is_some_and(|(host, share)| plain(host) && plain(share))
 }
 
 fn server() -> PathBuf {
@@ -353,6 +369,9 @@ impl Config {
                 .map_err(|_| format!("names: \"{uid}\" is not the number of a user"))?;
             names.insert(uid, name);
         }
+        if f.files.as_deref().is_some_and(|a| !shares_files(a)) {
+            return Err("files: write it as smb://host/share".to_owned());
+        }
         Ok(Self {
             listen: f.listen,
             hosts: f.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
@@ -365,6 +384,7 @@ impl Config {
             zone,
             language,
             names,
+            files: f.files,
         })
     }
 
@@ -386,6 +406,22 @@ mod tests {
         let c = Config::parse(include_str!("../../../config/console.example.toml")).unwrap();
         assert_eq!(c.server, server());
         assert_eq!(c.state_dir, state_dir());
+    }
+
+    #[test]
+    fn the_address_of_the_files_is_one_that_can_be_typed() {
+        for (address, good) in [
+            ("smb://fs.example.org/NeroFS", true),
+            ("smb://192.168.1.10/family", true),
+            ("https://fs.example.org/NeroFS", false),
+            ("smb://fs.example.org", false),
+            ("smb://user@fs.example.org/x", false),
+            ("smb://fs.example.org/a b", false),
+            ("smb://fs.example.org/", false),
+        ] {
+            let c = Config::parse(&format!("{GOOD}files = \"{address}\"\n"));
+            assert_eq!(c.is_ok(), good, "{address}");
+        }
     }
 
     #[test]

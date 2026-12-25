@@ -89,6 +89,8 @@ pub struct Words {
     pub zone: TimeZone,
     /// The colours.
     pub theme: Theme,
+    /// How the shared sign-in is called.
+    pub login: String,
 }
 
 const fn rounded(n: u128, by: u128) -> u128 {

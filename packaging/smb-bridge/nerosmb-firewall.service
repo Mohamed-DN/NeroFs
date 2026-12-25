@@ -18,5 +18,8 @@ Before=var-lib-nerosmb-share.mount nerosmb.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f /etc/nerosmb/firewall.nft
+# nft takes an empty file without an error. Samba must not run without the rules.
+ExecStart=/usr/sbin/nft list chain inet nerosmb output
 ExecReload=/usr/sbin/nft -f /etc/nerosmb/firewall.nft
+ExecReload=/usr/sbin/nft list chain inet nerosmb output
 ExecStop=/usr/sbin/nft delete table inet nerosmb
