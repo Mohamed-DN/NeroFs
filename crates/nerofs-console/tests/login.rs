@@ -1072,6 +1072,9 @@ async fn signing_out_gives_the_token_back_and_turning_off_ends_everything() {
 
     h.through(&mut b).await;
     assert_eq!(h.get(&mut b, "/me").await.status, 200);
+    // What this does to a block at the shared sign-in stands before the button, not behind an "i".
+    let page = h.get(&mut ada, "/people/shared").await.body;
+    assert!(page.contains("<p>Whoever came in from there is signed out at once. Whoever has a NeroFS password can use it again, even if they are blocked there.</p>"));
     let form = proof(&ada, 1);
     let r = h.post(&mut ada, "/people/shared/off", &form).await;
     assert_eq!(r.status, 303, "{}", r.body);

@@ -102,6 +102,7 @@ A person can bring back a file of theirs without anybody's help (`versions` in `
 - **The page decides who may ask about which share:** a person with a space of their own, and a share whose number is theirs. It is checked at every request, also for a job.
 - **Not for owners and viewers.** The names of somebody's files are not shown to them. An owner could still make an access for that space for themselves; that is in the log.
 - **Not at the public door.** The names would pass through Cloudflare.
+- **The log of the page says who brought something back,** not what: the server knows only the share, and owners read the log. The entry comes after the server's yes, so its limit is also one for the log.
 - **Nothing is replaced and nothing is deleted,** so no second code is asked for. The server limits how often it can be done, and the copy counts against the person's limit.
 - **Names are shown, never trusted.** They can hold any byte. Signs that turn or hide text are replaced, and addresses carry them as the server writes them.
 

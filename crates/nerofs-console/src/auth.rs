@@ -491,6 +491,21 @@ impl Door {
         Ok(ended)
     }
 
+    /// Writes down that somebody brings back an earlier version. The server knows only the share, not who sat here;
+    /// which file it is stays out of the log, because owners read it.
+    ///
+    /// # Errors
+    ///
+    /// `Refused` if the disk does not take it.
+    pub fn brings_back(&self, who: &str, m: &Moment) -> Result<(), Denied> {
+        let entry = m.entry(who, Event::BroughtBack);
+        lock(&self.inside)
+            .store
+            .note(entry)
+            .map_err(Refusal::Disk)?;
+        Ok(())
+    }
+
     /// The name of the account whose password and code these are. Still locked, so that nothing about it changes
     /// before the session begins.
     fn check(

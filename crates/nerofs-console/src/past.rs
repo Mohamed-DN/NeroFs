@@ -110,8 +110,8 @@ impl Past<'_> {
         let earlier = w.t("Com'era in un altro momento", "As it was at another moment");
         let bin = self.files.bin(w);
         let how = w.t(
-            "Apri i tuoi file com'erano allora e ne riporti indietro uno. Niente viene sostituito. I momenti più vecchi se ne vanno con il tempo, e un disco rotto li porta via: non sono una copia di sicurezza.",
-            "You open your files as they were then and bring one back. Nothing is replaced. The oldest moments go away with time, and a broken disk takes them with it: they are not a backup.",
+            "Apri i tuoi file com'erano allora e ne riporti indietro uno. Niente viene sostituito. I momenti più vecchi se ne vanno con il tempo.",
+            "You open your files as they were then and bring one back. Nothing is replaced. The oldest moments go away with time.",
         );
         let body = html! {
             @if let Some(bin) = &bin { (bin) }
@@ -125,7 +125,7 @@ impl Past<'_> {
                             p.lead { (w.t("Questi file sono in un archivio che non tiene le versioni di prima.", "These files are in a storage that keeps no earlier versions.")) @if bin.is_none() { " " (w.t("Se ne hai cancellato uno per sbaglio, dillo subito a chi gestisce il server.", "If you deleted one by mistake, tell whoever runs the server at once.")) } }
                         },
                         Some(days) if days.is_empty() => { (heading) p.lead { (w.t("Non c'è ancora nessuna versione di prima.", "There is no earlier version yet.")) } },
-                        Some(days) => { (beside(heading, info(w, &format!("days-{id}"), earlier, how))) (self.calendar(&kept.share, days)) },
+                        Some(days) => { (beside(heading, info(w, &format!("days-{id}"), earlier, how))) p.lead { (w.t("Non sono una copia di sicurezza: se il disco si rompe, se ne vanno con lui.", "They are not a backup: if the disk breaks, they go with it.")) } (self.calendar(&kept.share, days)) },
                     }
                 }
             }

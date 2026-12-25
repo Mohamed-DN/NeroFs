@@ -285,6 +285,8 @@ pub enum Event {
     ClosedOutside,
     /// Password and code were right once more, before something that matters.
     Proved,
+    /// Somebody began to bring back an earlier version of a file or folder of theirs.
+    BroughtBack,
     /// Somebody chose a new password. Their other sessions ended.
     NewPassword,
     /// The shared sign-in sent somebody for the first time.

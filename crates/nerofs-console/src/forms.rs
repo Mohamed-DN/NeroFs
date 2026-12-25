@@ -172,7 +172,8 @@ pub fn shared(w: &Words, me: &Me, server: &str, now: Time, s: &Shared<'_>, t: Tr
         @if s.on.is_some() {
             form method="post" action="/people/shared/off" {
                 @let off = w.t("Spegni", "Turn off");
-                (beside(html! { h2 { (off) } }, info(w, "off", off, w.t("Chi è entrato da lì esce subito. Chi ha una password di NeroFS può usarla di nuovo, anche se lì è bloccato.", "Whoever came in from there is signed out at once. Whoever has a NeroFS password can use it again, even if they are blocked there."))))
+                h2 { (off) }
+                p { (w.t("Chi è entrato da lì esce subito. Chi ha una password di NeroFS può usarla di nuovo, anche se lì è bloccato.", "Whoever came in from there is signed out at once. Whoever has a NeroFS password can use it again, even if they are blocked there.")) }
                 (proof(w))
                 button.danger type="submit" { (w.t("Spegni", "Turn off")) }
             }
@@ -270,13 +271,9 @@ fn advice(w: &Words) -> Html {
 
 fn roles(w: &Words, now: Role) -> Html {
     let title = w.t("Che cosa può vedere", "What they may see");
-    let all: Vec<String> = OFFERED
-        .iter()
-        .map(|r| format!("{}: {}.", role(w, *r), what(w, *r)))
-        .collect();
-    html! { fieldset aria-label=(title) { (beside(html! { p { strong { (title) } } }, info(w, "roles", title, &all.join("\n")))) @for r in OFFERED { label.choice {
+    html! { fieldset { legend { (title) } @for r in OFFERED { label.choice {
         input type="radio" name="role" value=(role_value(r)) checked[r == now] required;
-        span { (role(w, r)) }
+        span { strong { (role(w, r)) } ": " (what(w, r)) }
     } } } }
 }
 
@@ -303,8 +300,8 @@ fn what(w: &Words, r: Role) -> &'static str {
             "sees everything, does not decide who comes in",
         ),
         Role::Person => w.t(
-            "vede solo quanto spazio usa",
-            "sees only how much space they use",
+            "vede il suo spazio e riporta indietro i suoi file di prima",
+            "sees their own space and brings back their own earlier files",
         ),
     }
 }
@@ -317,6 +314,7 @@ fn space(w: &Words, known: &BTreeMap<u32, String>, now: Option<u32>) -> Html {
             option value="" { (w.t("Non ancora scelto", "Not chosen yet")) }
             @for (uid, name) in known { option value=(uid) selected[now == Some(*uid)] { (name) @if *name != uid.to_string() { " (" (uid) ")" } } }
         } }
+        p { (w.t("Scegli bene: vede anche i nomi dei file vecchi e cancellati di questo spazio, e li può riportare indietro.", "Choose with care: they also see the names of old and deleted files in this space, and can bring them back.")) }
         details open[other.is_some()] { summary { (w.t("Non è nella lista?", "Not in the list?")) }
             label { (w.t("Scrivi il suo numero sul server (uid)", "Type their number on the server (uid)")) input name="other" inputmode="numeric" autocomplete="off" maxlength="10" value=[other]; }
             p.hint { (w.t("La lista mostra chi ha già dei file o un nome nella configurazione. Il numero lo dice il server con", "The list shows whoever has files or a name in the configuration. The server tells the number with")) " " code { "id -u " (w.t("NOME", "NAME")) } }
@@ -500,8 +498,8 @@ pub fn account(w: &Words, me: &Me, server: &str, mine: &Mine<'_>, t: Trouble<'_>
                 p { (w.t("Entri con", "You sign in with")) " " (name) "." }
             } @else if mine.linked {
                 form method="post" action="/me/disconnect" {
-                    @let title = html! { h2 { (w.t("Collegato con", "Connected with")) " " (name) } };
-                    @if me.role == Role::Owner { (beside(title, info(w, "linked", name, w.t("Puoi entrare anche con la password di NeroFS. Un blocco lì non chiude questa strada.", "You can also sign in with your NeroFS password. A block there does not close this way.")))) } @else { (title) }
+                    h2 { (w.t("Collegato con", "Connected with")) " " (name) }
+                    @if me.role == Role::Owner { p { (w.t("Puoi entrare anche con la password di NeroFS. Un blocco lì non chiude questa strada.", "You can also sign in with your NeroFS password. A block there does not close this way.")) } }
                     @if mine.local {
                         (proof(w))
                         button type="submit" { (called(w, w.t("Scollega NeroID", "Disconnect NeroID"))) }

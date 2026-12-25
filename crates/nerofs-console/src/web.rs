@@ -1416,6 +1416,14 @@ impl Site {
             Some(asked) => past_page(versions, past, uid, path, &asked).await,
             None => Err(versions::Trouble::NotThere),
         };
+        // After the server's yes: it allows a few in an hour, so nobody can fill the log with this.
+        if path == "/past/recover" && answer.is_ok() {
+            let (door, name, m) = (Arc::clone(&self.door), who.name.clone(), v.moment);
+            // It has begun by now, so the person sees it even if the log cannot take it.
+            if apart(move || door.brings_back(&name, &m)).await.is_err() {
+                tracing::error!("not in the log: {} brings back a file of theirs", who.name);
+            }
+        }
         answer.unwrap_or_else(|t| match t {
             versions::Trouble::NotThere => v.not_theirs(),
             versions::Trouble::Said(e) => page(StatusCode::CONFLICT, past.refused(&e)),

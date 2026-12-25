@@ -1125,7 +1125,7 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
                         span { (w.day(d.backup.nights.last().map_or(v.now, |n| n.0), v.now)) }
                     }
                     (beside(html! { p { (match missed {
-                        0 => w.t("Nessuna notte saltata.", "No night missed.").to_owned(),
+                        0 => w.t("Nessuna notte saltata, tra quelle che il server conosce.", "No night missed, among those the server knows.").to_owned(),
                         1 => w.t("Una notte saltata.", "One night missed.").to_owned(),
                         n => format!("{n} {}", w.t("notti saltate.", "nights missed.")),
                     }) } }, info(w, &format!("nights-{id}"), w.t("Le notti", "The nights"), w.t("Ogni quadrato è una notte con una copia controllata, ogni punto arancione una notte senza. Le notti di cui il server non sa niente qui mancano.", "Each square is a night with a checked backup, each orange dot a night without. Nights of which the server knows nothing are missing here."))))
@@ -1197,7 +1197,7 @@ pub fn people(
         "Here you decide who opens this page. Who opens files is decided by the shares.",
     );
     let head = beside(title, info(w, "people", w.t("Persone", "People"), about));
-    let rights: [(&str, [bool; 3]); 4] = [
+    let rights: [(&str, [bool; 3]); 5] = [
         (
             w.t(
                 "Vede il suo spazio e l'ultima copia",
@@ -1211,6 +1211,13 @@ pub fn people(
                 "Sees alerts, disks, shares and everybody's space",
             ),
             [true, true, false],
+        ),
+        (
+            w.t(
+                "Vede i nomi dei suoi file di prima e li riporta indietro",
+                "Sees the names of their own earlier files and brings them back",
+            ),
+            [false, false, true],
         ),
         (
             w.t(
@@ -1329,6 +1336,12 @@ fn event(w: &Words, e: &Event) -> String {
             .t(
                 "ha confermato con password e codice",
                 "confirmed with password and code",
+            )
+            .to_owned(),
+        Event::BroughtBack => w
+            .t(
+                "ha riportato indietro un suo file di prima",
+                "brought back an earlier file of theirs",
             )
             .to_owned(),
         Event::NewPassword => w

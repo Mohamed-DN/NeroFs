@@ -7,6 +7,7 @@
 
 use jiff::tz::TimeZone;
 use nerofs_api::DatasetState;
+use nerofs_console::forms::{self, Typed};
 use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
 use nerofs_console::past::Past;
@@ -306,4 +307,30 @@ fn the_bin_is_promised_only_if_somebody_said_that_it_is_there() {
     let with = find(Some(7));
     assert!(with.contains("For 7 days") && with.contains("smb://nero.local/NAME-deleted"));
     assert!(!find(None).contains("-deleted"));
+}
+
+/// A page without what stands behind an "i".
+fn in_sight(page: &str) -> String {
+    let mut parts = page.split("<span class=\"bubble\"");
+    let first = parts.next().unwrap_or_default().to_owned();
+    parts.fold(first, |seen, p| {
+        seen + p.split_once("</span>").map_or("", |(_, rest)| rest)
+    })
+}
+
+#[test]
+fn what_a_choice_gives_or_takes_is_in_sight() {
+    let page = forms::invite(&words(), &me(Role::Owner), "nero", &Typed::default(), None);
+    let page = page.into_string();
+    assert!(page.contains("class=\"bubble\""));
+    let seen = in_sight(&page);
+    for text in [
+        "sees everything and decides who comes in",
+        "sees everything, does not decide who comes in",
+        "brings back their own earlier files",
+        "also see the names of old and deleted files",
+    ] {
+        assert!(seen.contains(text), "{text}");
+    }
+    assert!(!seen.contains("must not decide who comes in"));
 }

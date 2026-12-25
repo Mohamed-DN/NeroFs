@@ -1120,6 +1120,13 @@ async fn a_person_brings_an_old_version_back() {
         posts,
         [r#"POST /v1/my/space-1/days/3/recover {"path":"/citt%C3%A0/%FF.txt"}"#]
     );
+    // The log says who, not which file: owners read it.
+    let brought = || {
+        let log = std::fs::read_to_string(h.dir.path().join("log.jsonl")).unwrap();
+        assert!(!log.contains("txt"), "{log}");
+        log.matches("brought_back").count()
+    };
+    assert_eq!(brought(), 1);
 
     let done = h.get(&went.location, &anna).await;
     assert!(
@@ -1142,6 +1149,7 @@ async fn a_person_brings_an_old_version_back() {
     let full = h.post("/past/recover", &anna, way).await;
     assert_eq!(full.status, 409);
     assert!(full.body.contains("Again in 12 minutes."), "{}", full.body);
+    assert_eq!(brought(), 1, "what the server refused is no entry");
 }
 
 #[tokio::test(flavor = "multi_thread")]
