@@ -1170,6 +1170,7 @@ impl State {
                 }),
                 snapshots: f.live_snapshots.and_then(|n| u64::try_from(n).ok()),
                 collects: f.collects,
+                disks: f.disks,
             }
         });
         Overview {
@@ -2232,6 +2233,7 @@ mod tests {
             collects,
             snapshots: snapshots.cloned(),
             key_copy: None,
+            disks: None,
         };
         let stopped = |s: Option<&SnapshotSample>| {
             let about = about(3, Some(true), s);

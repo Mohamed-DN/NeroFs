@@ -14,6 +14,7 @@
 //! strings of digits ([`Bytes`]), because browsers round large JSON numbers.
 
 pub mod backup;
+pub mod disks;
 pub mod path;
 
 use std::fmt;
@@ -184,6 +185,23 @@ pub struct Places {
     /// Whether room of deleted files comes back (`gc_interval_secs` is not 0); `None` if the server does not say.
     #[serde(default)]
     pub collects: Option<bool>,
+    /// What its disks say about themselves; `None` if nobody has asked them lately.
+    #[serde(default)]
+    pub disks: Option<DiskHealth>,
+}
+
+/// How many disks under a dataset said what about themselves. None of them says that a disk is good: many fail
+/// without a word before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskHealth {
+    /// When they were asked, in seconds since 1970.
+    pub checked_at: u64,
+    /// Those that expect to fail, or count new errors.
+    pub warns: u32,
+    /// Those that say nothing bad.
+    pub quiet: u32,
+    /// Those that say nothing at all, for example in a virtual machine.
+    pub unknown: u32,
 }
 
 /// The backup of a dataset, as the last check of the backups found it.

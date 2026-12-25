@@ -30,6 +30,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "disk_note"
+path = "fuzz_targets/disk_note.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "config_decode"
 path = "fuzz_targets/config_decode.rs"
 test = false

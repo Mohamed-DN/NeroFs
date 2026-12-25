@@ -6,7 +6,7 @@ Section: net
 Priority: optional
 Homepage: https://github.com/Mohamed-DN/NeroFs
 Depends: libc6 (>= @GLIBC@), libgcc-s1, systemd, python3 (>= 3.11), tar
-Suggests: nfs-common, samba, samba-vfs-modules, nftables
+Suggests: smartmontools, nfs-common, samba, samba-vfs-modules, nftables
 Installed-Size: @SIZE@
 Description: self-hosted storage server (NFSv3 beta)
  NeroFS exports datasets over NFSv3 with a crash-tested journal, network zones

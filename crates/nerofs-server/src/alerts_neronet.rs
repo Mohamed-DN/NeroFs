@@ -1384,6 +1384,7 @@ mod tests {
             AlertCode::BackupUnknown,
             AlertCode::SnapshotsStopped,
             AlertCode::KeyCopyFailed,
+            AlertCode::DiskWorn,
         ];
         let names: Vec<_> = (0..60).map(|n| format!("set-{n}")).collect();
         let mut setting = Setting {

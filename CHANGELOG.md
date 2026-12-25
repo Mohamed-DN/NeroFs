@@ -658,3 +658,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   failed starts, for example when the network came back later than the server; it now goes on trying, with pauses up to a minute. `nerofs-backup`
   left its unfinished copy, as large as the data, on the disk for ever; the next run now removes it. The installation from the archive could
   leave empty files; the guide now ends it with `sync`.
+- 2026-12-25 — The disks say when they expect to fail (`packaging/nerofs-disks.py`, `nerofs-server`), off until its timer is turned on: a small program asks the disks under the
+  datasets four times a day and the server raises the alert `disk-worn`. A disk that does not answer, for example in a virtual machine, is "unknown" and never good. Not tried with a real disk yet.

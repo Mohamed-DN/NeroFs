@@ -745,6 +745,26 @@ one owner with a password here: that is the way in when the shared sign-in is do
 - **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of
   `/var/lib/nerofs-console` that you made before.
 
+### 5.15 Ask the disks how they are
+Disks count their own errors, and some say so before they fail. The server is not allowed to ask them, on purpose. A small program of its own can, and tells the server:
+
+```bash
+sudo apt install --no-install-recommends smartmontools
+sudo systemctl enable --now nerofs-disks.timer
+sudo nerofs-disks
+```
+
+The last line shows the answer now: each disk under your datasets, also below RAID, LVM and encryption. The timer asks four times a day. If a disk warns, the alert `disk-worn` comes up in `sudo nerofs status` and
+wherever you get your alerts. Then check your backup, and plan a new disk.
+
+- **"says nothing bad" is no promise.** In a [study of 67,814 disks](https://www.backblaze.com/blog/what-smart-stats-indicate-hard-drive-failures/) about a quarter of those that failed had said nothing before. Only a backup helps against that.
+- **"unknown"** means that the disk says nothing. Inside a virtual machine that is normal: the disks there are not real, and some always claim to be well, which is not believed. Run the program where the real disks are; in Proxmox, look at
+  *Disks* of the node. Many USB cases, RAID controllers and ZFS also say nothing here.
+- Errors that were counted warn for 30 days after the last new one. At the first look nobody knows how old they are, so they count as new.
+- A disk that sleeps is not woken, unless it has slept for a week.
+- The program runs as root, because only root may ask a disk. It has no network, listens to nobody, takes nothing from the server, and opens the disks for reading only. Turn it off with `sudo systemctl disable --now nerofs-disks.timer`, and remove
+  `/var/lib/nerofs-disks` to end an open alert.
+
 ## 6. Backup
 
 A dataset is its journal, metadata and data **together**. File names, folders and permissions exist

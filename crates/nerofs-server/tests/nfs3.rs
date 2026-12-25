@@ -1213,6 +1213,7 @@ fn a_closed_dataset_is_an_alert_until_it_opens() {
     let files = nerofs_server::AlertFiles {
         state_dir: Some(dir.path().to_owned()),
         backup_note: None,
+        disk_note: None,
     };
     let look = |begun: Option<i64>| {
         let stack = NfsStack::open(&config).expect("open");

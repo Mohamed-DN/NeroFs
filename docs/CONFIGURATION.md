@@ -230,9 +230,10 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 | `backup-unknown` | A notice: the check of the backups was never set up ([how](OPERATIONS.md)), so the server knows of none |
 | `snapshots-stopped` | The snapshot schedule has not done its work for a day, or the dataset has 256 snapshots and none of them may go, which is told at once. Also when new ones are taken and only the removal of old ones is stuck. `sudo nerofs status` names the reason: full list, wrong date, no room, an unfinished erase, or the log. It ends when the schedule has done all it had to |
 | `key-copy-failed` | An encrypted dataset has no copy of its keys in `copy_dir` that is sure to open: the disk is away, full or another one, the place was not prepared, or the dataset was restored. `sudo nerofs status` has the reason. The server tries again after a minute, then after longer and longer pauses up to a day. Old wrapping keys are kept meanwhile. Not raised without a `copy_dir` |
+| `disk-worn` | A disk under the dataset says that it is failing, cannot read some of its sectors, is an SSD at the end of its life or spare memory, or has counted new errors in the last 30 days. Everything still works. `sudo nerofs-disks` says which disk and why. It ends when the disk is replaced, or after 30 days without a new error if that was all. Only if `nerofs-disks.timer` runs ([how](OPERATIONS.md)) |
 
 The backup codes need the note that the backup units of the package write to `/var/lib/nerofs-backup/status.json`. The unit of the server names that
-file in the environment variable `NEROFS_BACKUP_NOTE`. Without the variable these codes do not exist.
+file in the environment variable `NEROFS_BACKUP_NOTE`. Without the variable these codes do not exist. `disk-worn` needs the note of `nerofs-disks` in the same way, with `NEROFS_DISK_NOTE`.
 
 The list is looked at every 15 seconds, so when a disk fills very quickly the first refused write can come before the alert. The space alerts, `disk-hangs` and `disk-errors` stay for 5 minutes after the trouble is over, so that a disk
 around the limit does not report again and again. Under systemd the open alerts are kept in `/var/lib/nerofs/state/alerts.json`
