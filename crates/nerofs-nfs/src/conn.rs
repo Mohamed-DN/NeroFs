@@ -294,7 +294,7 @@ where
     let mut partial_since: Option<Instant> = None;
     let mut seen_records = 0u64;
     let hold = Arc::new(Hold::new(Arc::clone(&opts.pre_auth_budget)));
-    let waiting = ctx.count_replies(&opts.replies).clone();
+    let waiting = ctx.count_replies(&opts.replies, opts.slot_timeout).clone();
     tokio::pin!(shutdown);
 
     let reason = 'conn: loop {

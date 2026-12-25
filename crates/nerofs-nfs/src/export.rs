@@ -1106,11 +1106,12 @@ impl ConnContext {
         nerofs_core::net::canonical(self.peer.ip())
     }
 
-    /// The replies of this connection that wait to be written, among those of `all`. The first call
-    /// decides (the driver makes it before any request runs).
-    pub(crate) fn count_replies(&self, all: &Arc<Replies>) -> &Arc<ConnReplies> {
+    /// The replies of this connection that wait to be written, among those of `all`. A call
+    /// runs for long after `long`. The first call here decides (the driver makes it before any request
+    /// runs).
+    pub(crate) fn count_replies(&self, all: &Arc<Replies>, long: Duration) -> &Arc<ConnReplies> {
         self.replies
-            .get_or_init(|| all.of_connection(self.peer_ip()))
+            .get_or_init(|| all.of_connection(self.peer_ip(), long))
     }
 
     /// The same for a program; `None` without a driver.

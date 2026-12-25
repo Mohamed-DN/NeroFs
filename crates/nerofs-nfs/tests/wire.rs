@@ -2089,6 +2089,24 @@ async fn a_late_reply_does_not_wait_for_a_slot() {
     }
 }
 
+/// The limit is used up by somebody who does not read, and this connection has a read on a disk that hangs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_hangs_does_not_stop_healthy_ones_over_the_limit() {
+    let d = Disks::new();
+    let opts = ConnOptions {
+        replies: Arc::new(Replies::new(1, 1)),
+        slot_timeout: Duration::from_millis(100),
+        ..ConnOptions::default()
+    };
+    let mut full = connect_from(9, &d.service, "lan", opts.clone(), 16);
+    d.send(&mut full, "healthy", 6, 0..1).await;
+    let mut c = connect(&d.service, "lan", opts, 64 * 1024);
+    d.send(&mut c, "hung0", 6, 0..2).await;
+    for procedure in [6, 1, 6] {
+        d.assert_answers(&mut c, procedure).await;
+    }
+}
+
 /// What waits once nothing changes any more.
 async fn settled_bytes(replies: &Replies) -> usize {
     tokio::time::sleep(Duration::from_millis(300)).await;

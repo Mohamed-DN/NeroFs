@@ -118,12 +118,11 @@ macro_rules! args {
     };
 }
 
-/// Runs a closure on the blocking gate with the connection's share of the dataset. A dataset that is
-/// full of calls that do not end is `Busy`, a failed gate is `SYSTEM_ERR`. At most one per procedure:
-/// `Busy` promises that nothing was done.
-macro_rules! blocking {
-    ($self:expr, $req:expr, $f:expr) => {
-        match $self.gate.run_for(&$req.ctx.conn, &$req.ds, $f).await {
+/// Waits for what the blocking gate gives. A dataset that is full of calls that do not end is `Busy`, a
+/// failed gate is `SYSTEM_ERR`.
+macro_rules! ran {
+    ($run:expr) => {
+        match $run.await {
             Ok(v) => v,
             Err(e) if e.kind() == ErrorKind::Unavailable => return ProcOutcome::Busy,
             Err(_) => return ProcOutcome::SystemErr,
@@ -131,27 +130,39 @@ macro_rules! blocking {
     };
 }
 
+/// Runs a closure on the blocking gate with the connection's share of the dataset. At most one per
+/// procedure: `Busy` promises that nothing was done.
+macro_rules! blocking {
+    ($self:expr, $req:expr, $f:expr) => {
+        ran!($self.gate.run_for(&$req.ctx.conn, &$req.ds, $f))
+    };
+}
+
 /// The same for a call that returns data, whose size `$size` tells. It does not run while too many
 /// replies wait. The second value counts it from here on, and goes with the reply to the writer.
 macro_rules! blocking_data {
     ($self:expr, $req:expr, $f:expr, $size:expr) => {{
-        let replies = $req.ctx.conn.replies().cloned();
-        if replies.as_ref().is_some_and(|r| !r.have_room()) {
+        let replies = $req.ctx.conn.replies();
+        if replies.is_some_and(|r| !r.have_room()) {
             return ProcOutcome::Later;
         }
+        let call = replies.map(|r| r.data_call());
+        let started = call.clone();
         let run = move || {
             // Again: many may have waited for the dataset together.
-            let mut held = match replies {
-                Some(r) => Some(r.start()?),
-                None => None,
-            };
-            let out = $f();
-            if let Some(held) = &mut held {
-                held.count($size(&out));
+            if started.as_ref().is_some_and(|c| !c.start()) {
+                return None;
             }
+            let out = $f();
+            let held = started.map(|c| c.end($size(&out)));
             Some((out, held))
         };
-        match blocking!($self, $req, run) {
+        let run = $self.gate.run_for(&$req.ctx.conn, &$req.ds, run);
+        let done = match call {
+            Some(call) => ran!(call.watch(run)),
+            None => ran!(run),
+        };
+        match done {
             Some(done) => done,
             None => return ProcOutcome::Later,
         }

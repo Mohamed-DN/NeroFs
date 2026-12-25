@@ -313,7 +313,6 @@ Source: `research/raw/T20-round3-ideas.md` (ideas), `research/raw/T21-round3-pri
 | Item | Why |
 |---|---|
 | One memory bound for requests that wait, above all large writes | The bound today is per connection; replies have one for all since 2026-12-25 |
-| Reserve of free space, checked before a write is accepted | A full disk fails the dataset until a restart |
 | Checksums for the native data plane | Damage by the disk is not detected |
 | Audit trail of file operations, hash-chained | Only connections, mounts and refused handles are recorded |
 | Fuzz target for the duplicate request cache and the connection loop | Not covered by fuzzing |
