@@ -667,6 +667,7 @@ example is `config/console.example.toml`.
 | `[login]` `name` | text | `NeroID` | How the page calls it |
 | `server` | absolute path | `/run/nerofs-view/view.sock` | The `view_socket` of the server |
 | `files` | `smb://host/share` | none | Where people open their files over SMB. Whoever sees only their own space is told how |
+| `deleted_days` | days, at least 1 | none | Set it, with `files`, if the SMB bridge keeps deleted files ([SMB_BRIDGE.md](SMB_BRIDGE.md#files-you-deleted)): 30, or what you gave to `keep-deleted`. People are then told where to find what they deleted. The page cannot know it by itself |
 | `versions` | absolute path | none | The `versions_socket` of the server. Whoever sees only their own space can then look at earlier versions of their files and bring them back ([OPERATIONS.md](OPERATIONS.md#58-the-web-console)) |
 | `state_dir` | absolute path | `/var/lib/nerofs-console` | Accounts, the log, the certificate and 400 days of history. It must belong to the user that runs the page, mode 0700 |
 | `certificate`, `key` | paths to PEM files | none | A certificate that browsers trust already. Without them the page makes its own |

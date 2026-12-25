@@ -272,6 +272,10 @@ impl Source {
         View {
             server: self.server.clone(),
             now,
+            started_at: Time::try_from(o.status.uptime_seconds)
+                .ok()
+                .and_then(|up| now.checked_sub(up))
+                .filter(|t| *t > 0),
             alerts_checked_at: o.status.alerts_checked_at.filter(|t| *t > 0),
             datasets: datasets.collect(),
             shares: o

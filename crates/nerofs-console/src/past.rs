@@ -10,7 +10,7 @@ use nerofs_api::my::{MyDay, MyJob, MyVersion};
 use nerofs_api::{ApiError, FileKind, JobState};
 
 use crate::model::Time;
-use crate::pages::{Me, document, encoded, leading, sign, top};
+use crate::pages::{Files, Me, document, encoded, leading, sign, top};
 use crate::text::Words;
 use crate::versions::{Folder, Way};
 
@@ -30,6 +30,8 @@ pub struct Past<'a> {
     pub server: &'a str,
     /// The clock.
     pub now: Time,
+    /// Where else a file may be.
+    pub files: Files<'a>,
 }
 
 /// A share on the first page.
@@ -118,7 +120,10 @@ impl Past<'_> {
                 section {
                     @if all.len() > 1 { h2 { bdi { (shown(kept.share.as_bytes())) } } }
                     @match &kept.days {
-                        None => p { (w.t("Questi file sono in un archivio che non tiene le versioni di prima. Se ne hai cancellato uno per sbaglio, dillo subito a chi gestisce il server.", "These files are in a storage that keeps no earlier versions. If you deleted one by mistake, tell whoever runs the server at once.")) },
+                        None => {
+                            p { (w.t("Questi file sono in un archivio che non tiene le versioni di prima.", "These files are in a storage that keeps no earlier versions.")) }
+                            @if let Some(bin) = self.files.bin(w) { (bin) } @else { p { (w.t("Se ne hai cancellato uno per sbaglio, dillo subito a chi gestisce il server.", "If you deleted one by mistake, tell whoever runs the server at once.")) } }
+                        },
                         Some(days) if days.is_empty() => p { (w.t("Non c'è ancora nessuna versione di prima: si comincia dal prossimo momento che NeroFS conserva.", "There is no earlier version yet: they begin with the next moment that NeroFS keeps.")) },
                         Some(days) => (self.calendar(&kept.share, days)),
                     }

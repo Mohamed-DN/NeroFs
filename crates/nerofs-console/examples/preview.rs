@@ -86,6 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         server: "nero-casa".into(),
         now: NOW,
         alerts_checked_at: Some(NOW - 9),
+        started_at: Some(NOW - 50_520),
         datasets: vec![
             Dataset {
                 name: "famiglia".into(),
@@ -295,7 +296,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             changing: false,
         };
         let own = &family.people.as_ref().ok_or("no people")?[0];
+        let files = pages::Files {
+            address: Some("smb://nerofs.example.org/family"),
+            deleted_days: Some(30),
+            past: true,
+        };
         let past = Past {
+            files,
             w: &w,
             me: &anna,
             server: &v.server,
@@ -391,17 +398,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Some(("NeroID", w.t("È acceso.", "It is on."))),
                 ),
             ),
-            (
-                "own",
-                pages::own(
-                    &w,
-                    &anna,
-                    &v,
-                    Some(own.uid),
-                    Some("smb://nerofs.example.org/family"),
-                    true,
-                ),
-            ),
+            ("own", pages::own(&w, &anna, &v, Some(own.uid), &files)),
             (
                 "invite",
                 forms::invite(&w, &me, &v.server, &typed(None), None),

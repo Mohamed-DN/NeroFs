@@ -20,6 +20,8 @@ pub struct View {
     pub now: Time,
     /// When the server last looked for alerts; `None` if it does not look.
     pub alerts_checked_at: Option<Time>,
+    /// When it was last ready after a start.
+    pub started_at: Option<Time>,
     /// Its datasets, in the order of the configuration.
     pub datasets: Vec<Dataset>,
     /// What it offers on the network.

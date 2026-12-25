@@ -73,6 +73,7 @@ fn view(datasets: Vec<Dataset>) -> View {
         server: "nero".into(),
         now: NOW,
         alerts_checked_at: Some(NOW - 5),
+        started_at: Some(NOW - 3600),
         datasets,
         shares: vec![],
     }
@@ -166,7 +167,14 @@ fn not_counted_not_read_and_empty_are_three_things() {
         f(&mut d);
         let v = view(vec![d]);
         let space = pages::space(&words(), &me(Role::Owner), &v).into_string();
-        let own = pages::own(&words(), &me(Role::Person), &v, Some(7), None, false).into_string();
+        let own = pages::own(
+            &words(),
+            &me(Role::Person),
+            &v,
+            Some(7),
+            &pages::Files::default(),
+        )
+        .into_string();
         (space, own)
     };
     let (space, own) = page(&|_| {});
@@ -261,4 +269,22 @@ fn the_disk_that_is_nearly_full_is_named() {
         page.contains("gc_interval_secs = 0") && !page.contains("Deleting the oldest"),
         "{page}"
     );
+}
+
+#[test]
+fn the_bin_is_promised_only_if_somebody_said_that_it_is_there() {
+    let v = view(vec![good("a")]);
+    let own = |deleted_days| {
+        let files = pages::Files {
+            address: Some("smb://nero.local/family"),
+            deleted_days,
+            past: false,
+        };
+        pages::own(&words(), &me(Role::Person), &v, Some(7), &files).into_string()
+    };
+    let (with, without) = (own(Some(7)), own(None));
+    assert!(with.contains("for 7 days") && with.contains("smb://nero.local/NAME-deleted"));
+    assert!(!with.contains("tell whoever runs the server at once"));
+    assert!(!without.contains("-deleted"));
+    assert!(without.contains("tell whoever runs the server at once"));
 }

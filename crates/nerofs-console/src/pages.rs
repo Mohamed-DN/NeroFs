@@ -50,6 +50,31 @@ pub struct Me {
     pub role: Role,
 }
 
+/// Where a person finds their files, and those that are gone.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Files<'a> {
+    /// `smb://host/share`.
+    pub address: Option<&'a str>,
+    /// For how many days that server keeps what they delete there.
+    pub deleted_days: Option<u16>,
+    /// Whether they may look at earlier versions here.
+    pub past: bool,
+}
+
+impl Files<'_> {
+    /// The bin of the SMB server, `NAME-deleted` (`docs/SMB_BRIDGE.md`), where that is known to exist. The name is
+    /// the one for the files, which this page does not know.
+    pub(crate) fn bin(&self, w: &Words) -> Option<Html> {
+        let (host, _) = self.address?.strip_prefix("smb://")?.split_once('/')?;
+        let days = self.deleted_days?;
+        Some(html! {
+            p.lead { (w.t("Cancellato dall'app File, dal Mac o da Windows? Lo ritrovi per", "Deleted in the app Files, on a Mac or on Windows? You find it for")) " " (days) " " @if days == 1 { (w.t("giorno", "day")) } @else { (w.t("giorni", "days")) } (w.t(", o meno se il disco si riempie, a questo indirizzo:", ", or less if the disk fills up, at this address:")) }
+            p { code { "smb://" (host) "/" (w.t("NOME", "NAME")) "-deleted" } }
+            p.note { (w.t("Al posto di NOME scrivi il nome con cui apri i file; la password è la stessa. Ti colleghi come ai tuoi file, poi copi il file dove ti serve.", "Instead of NAME, write the name with which you open your files; the password is the same. Connect as you do to your files, then copy the file to where you need it.")) }
+        })
+    }
+}
+
 pub(crate) const MARK: Html = Html::from_already_escaped_const(
     r##"<svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><mask id="cut"><rect width="48" height="48" fill="#fff"/><circle cx="24" cy="24" r="9.4"/></mask><path mask="url(#cut)" fill="currentColor" d="M4 45V3h9.4L35 32.6V3h9v42h-9.4L13 15.4V45z"/><circle class="dot" cx="24" cy="24" r="6.6"/></svg>"##,
 );
@@ -667,7 +692,10 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
                 }
             }
         }
-        p.looked { (looked(w, v)) }
+        div.looked {
+            p { (looked(w, v)) }
+            @if let Some(at) = v.started_at { p { (w.t("NeroFS è partito l'ultima volta", "NeroFS last started")) " " (w.moment(at, v.now)) } }
+        }
     };
     let colours = cloth::colours(v);
     let body = html! {
@@ -1373,14 +1401,8 @@ fn event(w: &Words, e: &Event) -> String {
 
 /// What somebody without a role in the storage sees: their own space, in every dataset that has some.
 #[must_use]
-pub fn own(
-    w: &Words,
-    me: &Me,
-    v: &View,
-    uid: Option<u32>,
-    files: Option<&str>,
-    past: bool,
-) -> Html {
+pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: &Files<'_>) -> Html {
+    let (past, bin) = (files.past, files.bin(w));
     let theirs = |d: &Dataset| {
         let people = d.people.as_ref()?;
         people.iter().find(|p| Some(p.uid) == uid).cloned()
@@ -1410,14 +1432,17 @@ pub fn own(
                     p.state { @if let Some(at) = d.backup.proven { (sign("good")) span { (w.t("Ultima copia di sicurezza controllata:", "Last checked backup:")) " " (w.moment(at, v.now)) } } @else { (sign("unknown")) span { (w.t("Non c'è ancora una copia di sicurezza controllata", "There is no proven backup yet")) } } }
                 }
             }
-            @if let Some(address) = files.filter(|_| uid.is_some()) { (open_files(w, address)) }
+            @if let Some(address) = files.address.filter(|_| uid.is_some()) { (open_files(w, address)) }
             @if unsure { p.note { (w.t("Una parte dell'archivio non dice chi usa quanto: qui può mancare qualcosa.", "Part of the storage does not say who uses how much: something may be missing here.")) } }
-            @if past && uid.is_some() { section {
+            @if (past || bin.is_some()) && uid.is_some() { section {
                 h2 { (w.t("Hai cancellato o rovinato un file?", "Deleted or spoiled a file?")) }
+                @if let Some(bin) = &bin { (bin) }
+                @if past {
                 p.lead { (w.t("Se NeroFS ne ha conservato una versione di prima, la riporti indietro da te. Il file di oggi resta com'è.", "If NeroFS kept an earlier version of it, you can bring it back by yourself. The file of today stays as it is.")) }
                 p.connect { a.button href="/past" { (w.t("Versioni di prima", "Earlier versions")) } }
+                }
             } }
-            p.note { (w.t("La copia di sicurezza serve se il disco si rompe: riporta tutto insieme, non un file solo.", "The backup is for a broken disk: it brings everything back together, not a single file.")) @if !past { " " (w.t("Se hai cancellato un file per sbaglio, dillo subito a chi gestisce il server.", "If you deleted a file by mistake, tell whoever runs the server at once.")) } }
+            p.note { (w.t("La copia di sicurezza serve se il disco si rompe: riporta tutto insieme, non un file solo.", "The backup is for a broken disk: it brings everything back together, not a single file.")) @if !past && bin.is_none() { " " (w.t("Se hai cancellato un file per sbaglio, dillo subito a chi gestisce il server.", "If you deleted a file by mistake, tell whoever runs the server at once.")) } }
         } }
     };
     document(w, w.t("Il tuo spazio", "Your space"), "own", body)

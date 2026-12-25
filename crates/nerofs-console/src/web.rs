@@ -33,7 +33,7 @@ use crate::forms::{self, Typed};
 use crate::iam::{self, Attempt, CODES, Iam, NoKeys, Purpose, Refused, Trouble};
 use crate::model::{Reason, Role, View};
 use crate::oidc::{self, Secrets};
-use crate::pages::{self, Me, called};
+use crate::pages::{self, Files, Me, called};
 use crate::past::{self, Past};
 use crate::secret;
 use crate::source::Source;
@@ -1304,7 +1304,7 @@ impl Site {
                 v.refused(&Denied::NotAllowed)
             }
             "/" | "/space" | "/shares" | "/copies" | "/pulse" => {
-                let old = self.versions.is_some() && !v.moment.public;
+                let files = self.files(v);
                 let view = self.source.view().await;
                 if path == "/pulse" {
                     return pulse(view.ok().map(|v| {
@@ -1312,8 +1312,7 @@ impl Site {
                             news(&v)
                         } else {
                             // Not a word about others, not even that something changed.
-                            pages::own(w, &me, &v, who.uid, self.config.files.as_deref(), old)
-                                .into_string()
+                            pages::own(w, &me, &v, who.uid, &files).into_string()
                         }
                     }));
                 }
@@ -1330,10 +1329,7 @@ impl Site {
                 if !seen(true) {
                     // Only ever their own numbers, whatever they ask for.
                     return if path == "/" {
-                        page(
-                            StatusCode::OK,
-                            pages::own(w, &me, &view, who.uid, self.config.files.as_deref(), old),
-                        )
+                        page(StatusCode::OK, pages::own(w, &me, &view, who.uid, &files))
                     } else {
                         v.refused(&Denied::NotAllowed)
                     };
@@ -1384,6 +1380,14 @@ impl Site {
         }
     }
 
+    fn files(&self, v: &Visit) -> Files<'_> {
+        Files {
+            address: self.config.files.as_deref(),
+            deleted_days: self.config.deleted_days,
+            past: self.versions.is_some() && !v.moment.public,
+        }
+    }
+
     /// Old versions, for a person and their own files. Nobody else is asked for here: not an owner either, who has
     /// the command on the server, and nobody from the internet.
     async fn past(&self, v: &Visit, who: &Who, me: &Me, path: &str, asked: Option<Form>) -> Reply {
@@ -1398,6 +1402,7 @@ impl Site {
             me,
             server: self.server(),
             now: v.moment.now,
+            files: self.files(v),
         };
         let answer = match asked {
             Some(asked) => past_page(versions, past, uid, path, &asked).await,
@@ -1689,6 +1694,8 @@ fn news(v: &View) -> String {
     let mut v = v.clone();
     let looks = v.alerts_checked_at.is_some_and(|at| v.now - at < 120);
     v.alerts_checked_at = looks.then_some(0);
+    // It moves by a second between two looks.
+    v.started_at = None;
     v.now = 0;
     for d in &mut v.datasets {
         if let Some(last) = d.history.last_mut() {

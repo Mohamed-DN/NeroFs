@@ -575,6 +575,7 @@ mod tests {
             server: String::new(),
             now: NOW,
             alerts_checked_at: None,
+            started_at: None,
             datasets: vec![d],
             shares: vec![],
         }
