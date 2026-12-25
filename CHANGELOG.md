@@ -639,3 +639,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-24 — Web console with a shared sign-in (`nerofs-console`, `[login]` in `console.toml`): people can come in through NeroID, or another
   server for OpenID Connect with the same rules. Off unless asked for and accepted by an owner. Without a group there nobody comes in, nobody
   becomes an owner from there, and an owner's password here always works.
+- 2026-12-24 — Fix (`nerofs-metadata`): a server that was stopped hard twice, the second time in the short moment in which it repaired the
+  metadata file after the first, could refuse a sound dataset as damaged. Nothing was lost, but no restart helped. Now it opens.
