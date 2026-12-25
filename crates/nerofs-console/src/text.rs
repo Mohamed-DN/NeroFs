@@ -230,11 +230,20 @@ impl Words {
         }
     }
 
-    /// `oggi alle 02:14`, `ieri alle 23:10`, `18 dicembre alle 09:00`.
+    /// `oggi 02:14`, `ieri 23:10`, `18 dic, 09:00`, with the year if it is another one than `now`'s.
     #[must_use]
     pub fn moment(&self, at: Time, now: Time) -> String {
-        let day = self.date(at, now);
-        format!("{day} {} {}", self.t("alle", "at"), self.clock(at))
+        let (d, n) = (self.zoned(at), self.zoned(now));
+        let clock = self.clock(at);
+        if d.date() == n.date() || n.date().yesterday().is_ok_and(|y| y == d.date()) {
+            return format!("{} {clock}", self.date(at, now));
+        }
+        let month: String = self.month(d.month()).chars().take(3).collect();
+        if d.year() == n.year() {
+            format!("{} {month}, {clock}", d.day())
+        } else {
+            format!("{} {month} {}, {clock}", d.day(), d.year())
+        }
     }
 
     /// `da 3 giorni`: how long something has lasted, in its largest unit.

@@ -112,7 +112,8 @@ together. A night without one leaves them loose. Orange dots mean "look here", w
 on purpose; those of the threads, with the orange, were checked in pairs for colour-blind readers, and a name always stands beside them. Dark and light theme.
 
 A page says little by itself. What explains something stands in a bubble behind a small "i", one for a group: a tap, the mouse or the keyboard opens it, Escape or a tap elsewhere closes it, and it
-works without the script (the popover of HTML). Errors, warnings that are true now, the next step, and what an action takes away stay in sight.
+works without the script (the popover of HTML). A state is its value alone, such as a date, with an "i" that says what it is; whoever cannot see it hears
+the whole words. What is wrong is named in two or three words, such as "3 nights missed", and all well needs none. Errors, warnings that are true now, the next step, and what an action gives or takes away stay in sight.
 
 ## Consequences
 - Two processes and two configuration files instead of one. A guided setup is a later step.

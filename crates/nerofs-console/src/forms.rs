@@ -314,7 +314,7 @@ fn space(w: &Words, known: &BTreeMap<u32, String>, now: Option<u32>) -> Html {
             option value="" { (w.t("Non ancora scelto", "Not chosen yet")) }
             @for (uid, name) in known { option value=(uid) selected[now == Some(*uid)] { (name) @if *name != uid.to_string() { " (" (uid) ")" } } }
         } }
-        p { (w.t("Scegli bene: vede anche i nomi dei file vecchi e cancellati di questo spazio, e li può riportare indietro.", "Choose with care: they also see the names of old and deleted files in this space, and can bring them back.")) }
+        p { (w.t("Vedrà anche i nomi dei file vecchi e cancellati di questo spazio, e potrà riportarli indietro.", "They will also see the names of old and deleted files in this space, and can bring them back.")) }
         details open[other.is_some()] { summary { (w.t("Non è nella lista?", "Not in the list?")) }
             label { (w.t("Scrivi il suo numero sul server (uid)", "Type their number on the server (uid)")) input name="other" inputmode="numeric" autocomplete="off" maxlength="10" value=[other]; }
             p.hint { (w.t("La lista mostra chi ha già dei file o un nome nella configurazione. Il numero lo dice il server con", "The list shows whoever has files or a name in the configuration. The server tells the number with")) " " code { "id -u " (w.t("NOME", "NAME")) } }
@@ -426,7 +426,7 @@ pub fn person(
     let name = || html! { input type="hidden" name="name" value=(a.name); };
     let body = html! {
         (trouble(t))
-        p { @if let Some(at) = a.last_seen { (w.t("Ultimo accesso", "Last sign-in")) ": " (w.moment(at, now)) } }
+        p { @if let Some(at) = a.last_seen { (w.t("Ultimo accesso", "Last sign-in")) " " (w.moment(at, now)) } }
         form method="post" action="/people/role" {
             (name())
             @if a.ways.contains(&Way::Shared) { p { (called(w, w.t("Il ruolo arriva da NeroID: se lo cambi qui, dura solo finché NeroID lo conferma di nuovo, pochi minuti. Lo spazio resta.", "The role comes from NeroID: a change here lasts only until NeroID confirms it again, a few minutes. Their space stays."))) } }

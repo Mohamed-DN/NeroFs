@@ -152,13 +152,13 @@ fn how_long_the_disk_lasts_is_said_only_if_it_is_known() {
     };
     let few = space(days(4, 100 * GB));
     assert!(
-        few.contains("some more days")
+        few.contains("known in some days")
             && !few.contains("two years")
             && !few.contains("a month")
             && !few.contains("class=\"ahead\""),
         "{few}"
     );
-    assert!(space(days(20, GB)).contains("At this pace it is full around"));
+    assert!(space(days(20, GB)).contains("Full around"));
     assert!(space(days(20, 0)).contains("over two years"));
 }
 
@@ -305,8 +305,59 @@ fn the_bin_is_promised_only_if_somebody_said_that_it_is_there() {
         past.days(&[]).into_string()
     };
     let with = find(Some(7));
-    assert!(with.contains("For 7 days") && with.contains("smb://nero.local/NAME-deleted"));
+    assert!(
+        with.contains("7 days, with your name") && with.contains("smb://nero.local/NAME-deleted")
+    );
     assert!(!find(None).contains("-deleted"));
+}
+
+#[test]
+fn a_late_backup_is_called_late_and_missed_nights_are_counted_in_sight() {
+    let mut late = good("a");
+    late.backup.max_age = Some(DAY);
+    late.backup.proven = Some(NOW - 3 * DAY);
+    late.backup.nights = vec![
+        (NOW - 3 * DAY, true),
+        (NOW - 2 * DAY, false),
+        (NOW - DAY, false),
+    ];
+    let mut fine = late.clone();
+    fine.backup.proven = Some(NOW - 3600);
+    fine.backup.nights = vec![(NOW - DAY, true)];
+    late.people = Some(vec![PersonUse {
+        uid: 7,
+        name: "Anna".into(),
+        space: GB,
+        limit: None,
+        files: 1,
+    }]);
+    let copies = |d: &Dataset| {
+        in_sight(&pages::copies(&words(), &me(Role::Owner), &view(vec![d.clone()])).into_string())
+    };
+    let seen = copies(&late);
+    assert!(
+        seen.contains(">late<") && seen.contains("2 nights missed"),
+        "{seen}"
+    );
+    // Nights that nobody knows about may be missing, so nothing is promised.
+    let seen = copies(&fine);
+    assert!(
+        !seen.contains(">late<") && !seen.contains("missed"),
+        "{seen}"
+    );
+    let files = pages::Files::default();
+    let own = pages::own(
+        &words(),
+        &me(Role::Person),
+        &view(vec![late]),
+        Some(7),
+        &files,
+    );
+    let own = own.into_string();
+    assert!(
+        own.contains(">late<") && !own.contains("sign good"),
+        "{own}"
+    );
 }
 
 /// A page without what stands behind an "i".
@@ -328,7 +379,7 @@ fn what_a_choice_gives_or_takes_is_in_sight() {
         "sees everything and decides who comes in",
         "sees everything, does not decide who comes in",
         "brings back their own earlier files",
-        "also see the names of old and deleted files",
+        "will also see the names of old and deleted files",
     ] {
         assert!(seen.contains(text), "{text}");
     }

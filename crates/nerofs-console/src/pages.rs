@@ -71,12 +71,12 @@ impl Files<'_> {
         let days = self.deleted_days?;
         let title = w.t("Cancellato da poco", "Deleted lately");
         let how = w.t(
-            "Quello che cancelli dall'app File, dal Mac o da Windows resta qui, o meno se il disco si riempie. Ti colleghi come ai tuoi file, con la stessa password, e copi il file dove ti serve.",
-            "What you delete in the app Files, on a Mac or on Windows stays here, or less long if the disk fills up. Connect as you do to your files, with the same password, and copy the file to where you need it.",
+            "Quello che cancelli dall'app File, dal Mac o da Windows resta qui per questi giorni, o meno se il disco si riempie. Ti colleghi come ai tuoi file, con la stessa password, e copi il file dove ti serve.",
+            "What you delete in the app Files, on a Mac or on Windows stays here for these days, or less long if the disk fills up. Connect as you do to your files, with the same password, and copy the file to where you need it.",
         );
         Some(html! { section {
             (beside(html! { h2 { (title) } }, info(w, "bin", title, how)))
-            p.lead { (w.t("Per", "For")) " " (days) " " @if days == 1 { (w.t("giorno", "day")) } @else { (w.t("giorni", "days")) } (w.t(" lo ritrovi a questo indirizzo, con il tuo nome al posto di NOME:", " you find it at this address, with your name in place of NAME:")) }
+            p.lead { (days) " " @if days == 1 { (w.t("giorno", "day")) } @else { (w.t("giorni", "days")) } (w.t(", con il tuo nome al posto di NOME:", ", with your name in place of NAME:")) }
             p { code { "smb://" (host) "/" (w.t("NOME", "NAME")) "-deleted" } }
         } })
     }
@@ -182,6 +182,11 @@ pub(crate) fn info(w: &Words, id: &str, about: &str, text: &str) -> Html {
     }
 }
 
+/// A value alone. What it is stands in the "i" beside it, and here for whoever cannot see that.
+pub(crate) fn value(what: &str, shown: &str) -> Html {
+    html! { span.hidden { (what) ": " } (shown) }
+}
+
 /// A heading or a line with its "i" beside it.
 pub(crate) fn beside(what: Html, i: Html) -> Html {
     html! { div.beside { (what) (i) } }
@@ -274,16 +279,16 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                     format!(
                         "{} {}. ",
                         w.t(
-                            "Al ritmo dell'ultimo mese il disco è pieno verso il",
-                            "At last month's pace it runs out around"
+                            "Di questo passo è pieno verso il",
+                            "At this pace it is full around"
                         ),
                         w.day(at, a.since)
                     )
                 });
             let next = if files {
                 w.t(
-                    "Cancella dalle cartelle quello che non serve, oppure metti un disco più grande. La pagina Dischi dice chi ne usa di più.",
-                    "Remove files nobody needs, or put in a larger disk. The page Disks says who uses most.",
+                    "Cancella dalle cartelle quello che non serve, o metti un disco più grande.",
+                    "Remove files nobody needs, or put in a larger disk.",
                 )
             } else {
                 w.t(
@@ -317,8 +322,8 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 ("La copia di sicurezza è in ritardo", "The backup is late"),
                 ("", ""),
                 (
-                    "Controlla che il disco delle copie sia collegato e acceso. Non cancellare le copie che hai, anche se serve spazio.",
-                    "Check that the backup disk is connected and switched on. Do not delete the backups you have, also when you need room.",
+                    "Controlla che il disco delle copie sia collegato e acceso. Non cancellare le copie che hai.",
+                    "Check that the backup disk is connected and switched on. Do not delete the backups you have.",
                 ),
             );
             let last = d.backup.proven.map_or_else(
@@ -332,10 +337,7 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 |at| {
                     format!(
                         "{} {}. ",
-                        w.t(
-                            "L'ultima copia controllata è del",
-                            "The last proven backup is of"
-                        ),
+                        w.t("Ultima copia controllata:", "Last proven backup:"),
                         w.day(at, a.since)
                     )
                 },
@@ -600,12 +602,22 @@ fn worst(v: &View) -> Vec<(&Dataset, &Alert)> {
 }
 
 fn looked(w: &Words, v: &View) -> Html {
+    let started = v.started_at.map(|at| {
+        let text = w.t("NeroFS è partito l'ultima volta:", "NeroFS last started:");
+        format!("{text} {}.", w.moment(at, v.now))
+    });
     match v.alerts_checked_at {
-        Some(at) if v.now - at < 120 => html! {
-            (w.t("Ultimo controllo del server alle", "The server last checked at")) " " time datetime=(Words::iso(at)) { (w.clock(at)) }
-        },
+        Some(at) if v.now - at < 120 => {
+            let what = w.t("Ultimo controllo del server", "Last check by the server");
+            let more = started.map_or_else(String::new, |s| format!("\n{s}"));
+            beside(
+                html! { p { (w.t("Controllato", "Checked")) " " time datetime=(Words::iso(at)) { (w.clock(at)) } } },
+                info(w, "looked", what, &format!("{what}.{more}")),
+            )
+        }
         _ => html! {
-            strong { (w.t("Il server non sta controllando: qui può mancare un avviso.", "The server is not checking: an alert may be missing here.")) }
+            p { strong { (w.t("Il server non sta controllando: qui può mancare un avviso.", "The server is not checking: an alert may be missing here.")) } }
+            @if let Some(started) = started { p { (started) } }
         },
     }
 }
@@ -706,7 +718,7 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
                         span.number { (i + 1) }
                         div {
                             @let heading = html! { h2 { @if a.severity == Severity::Urgent { strong { (w.t("Subito:", "At once:")) } " " } (title) } };
-                            @if a.code == "disk-low" { (beside(heading, info(w, &format!("low-{i}"), &title, w.t("Quando il disco è pieno NeroFS rifiuta i file nuovi e tiene quelli che ci sono.", "On a full disk NeroFS refuses new files and keeps those it has.")))) } @else { (heading) }
+                            @if a.code == "disk-low" { (beside(heading, info(w, &format!("low-{i}"), &title, w.t("Quando il disco è pieno NeroFS rifiuta i file nuovi e tiene quelli che ci sono. La pagina Dischi dice chi ne usa di più.", "On a full disk NeroFS refuses new files and keeps those it has. The page Disks says who uses most.")))) } @else { (heading) }
                             @if one.is_empty() && v.datasets.len() > 1 { p.where { (d.name) } }
                             @if a.code != REFUSED && let Some(first) = &first { p { strong { (first) } } }
                             p { (meaning) @if !meaning.is_empty() { " " } (next) }
@@ -717,10 +729,7 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
                 }
             }
         }
-        div.looked {
-            p { (looked(w, v)) }
-            @if let Some(at) = v.started_at { p { (w.t("NeroFS è partito l'ultima volta", "NeroFS last started")) " " (w.moment(at, v.now)) } }
-        }
+        div.looked { (looked(w, v)) }
     };
     let colours = cloth::colours(v);
     let body = html! {
@@ -732,7 +741,7 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
             }
         }
         @if !v.datasets.is_empty() {
-            @let how = w.t("Come si legge il disegno", "How to read the drawing");
+            @let how = w.t("Il disegno", "The drawing");
             (beside(html! { p.key { (how) } }, info(w, "cloth", how, w.t("Ogni colore è lo spazio di una persona negli ultimi 30 giorni, e il disegno è alto quanto il disco. Ogni notte la copia tesse i fili insieme: dove sono sciolti, quella notte non risulta una copia.", "Each colour is the space of one person over the last 30 days, and the drawing is as high as the disk. Every night the backup weaves the threads together: where they hang loose, no backup is known of that night."))))
         }
     };
@@ -782,13 +791,10 @@ fn state(w: &Words, v: &View, d: &Dataset) -> String {
         DatasetState::Unknown => Some(w.t("stato sconosciuto", "state not known").to_owned()),
         _ => None,
     };
-    let copy = d.backup.proven.map(|at| {
-        format!(
-            "{} {}",
-            w.t("ultima copia", "last backup"),
-            w.moment(at, v.now)
-        )
-    });
+    let copy = d
+        .backup
+        .proven
+        .map(|at| format!("{} {}", w.t("copia", "backup"), w.moment(at, v.now)));
     [works, room, copy]
         .into_iter()
         .flatten()
@@ -819,7 +825,7 @@ pub fn space(w: &Words, me: &Me, v: &View) -> Html {
             @match d.data {
                 Some(r) => {
                     h1 { (w.size(r.free)) " " (w.t("liberi", "free")) }
-                    p { (w.t("su", "of")) " " (w.size(r.total)) }
+                    p { (w.t("di", "of")) " " (w.size(r.total)) }
                 }
                 None => h1 { (w.t("Non so quanto spazio resta", "I cannot tell how much room is left")) },
             }
@@ -863,9 +869,9 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset, id: usize, colours: &[u32]) -
                 table {
                     thead { tr {
                         th { (w.t("Persona", "Person")) }
-                        th.n { (w.t("Spazio usato", "Space used")) }
-                        th.meter { (w.t("Quanto del suo limite", "How much of their limit")) }
-                        th.n { (w.t("File e cartelle", "Files and folders")) }
+                        th.n { (w.t("Usato", "Used")) }
+                        th.meter { (w.t("Limite", "Limit")) }
+                        th.n { (w.t("File", "Files")) }
                     } }
                     tbody {
                         @for p in &people {
@@ -890,9 +896,8 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset, id: usize, colours: &[u32]) -
             }
             @let what = w.t("Parti interne", "Inner parts");
             (beside(html! { p.rooms {
-                (w.t("Diario delle modifiche:", "Journal of changes:")) " " (room(w, d.journal)) ". "
-                (w.t("Catalogo dei nomi:", "Catalogue of names:")) " " (room(w, d.metadata)) "."
-            } }, info(w, &format!("inner-{id}"), what, w.t("Sono due parti interne di NeroFS e non devono riempirsi. Per persona si conta la grandezza dei file: sul disco possono occupare un po' di più o di meno.", "These are two inner parts of NeroFS and must not fill up. For each person the size of the files counts: on the disk they may take a little more or less."))))
+                (w.t("Diario:", "Journal:")) " " (room(w, d.journal)) ", " (w.t("catalogo:", "catalogue:")) " " (room(w, d.metadata))
+            } }, info(w, &format!("inner-{id}"), what, w.t("Il diario delle modifiche e il catalogo dei nomi sono parti interne di NeroFS, e non devono riempirsi. Il disco pieno si calcola dal ritmo dell'ultimo mese. Per persona si conta la grandezza dei file: sul disco possono occupare un po' di più o di meno.", "The journal of changes and the catalogue of names are inner parts of NeroFS and must not fill up. When the disk is full is worked out from the last month. For each person the size of the files counts: on the disk they may take a little more or less."))))
         }
     }
 }
@@ -938,30 +943,24 @@ fn growth(w: &Words, now: Time, d: &Dataset, r: Room) -> Html {
     let sentence = match full {
         Some(at) => format!(
             "{} {}",
-            w.t(
-                "Di questo passo il disco è pieno verso il",
-                "At this pace it is full around"
-            ),
+            w.t("Pieno verso il", "Full around"),
             w.day(at, now)
         ),
         None if known.is_none() => w
             .t(
-                "Per dire quanto dura servono ancora alcuni giorni",
-                "It takes some more days to tell how long it lasts",
+                "Quanto dura si saprà tra qualche giorno",
+                "How long it lasts is known in some days",
             )
             .to_owned(),
         None => w
-            .t(
-                "Di questo passo lo spazio basta per più di due anni",
-                "At this pace it lasts for over two years",
-            )
+            .t("Basta per più di due anni", "Enough for over two years")
             .to_owned(),
     };
     html! {
         figure.growth {
             figcaption {
                 strong { (sentence) }
-                @if known.is_some() { span { (w.t("cresce di circa", "grows by about")) " " (w.size(monthly)) " " (w.t("al mese", "a month")) } }
+                @if known.is_some() { span { (w.t("circa", "about")) " " (w.size(monthly)) " " (w.t("in più al mese", "more a month")) } }
             }
             svg.chart role="img" aria-label=(sentence) {
                 svg viewBox="0 0 1000 100" preserveAspectRatio="none" width="100%" height="140" {
@@ -991,13 +990,13 @@ pub fn shares(w: &Words, me: &Me, v: &View) -> Html {
     let title = html! {
         h1 { @if v.shares.len() == 1 { (w.t("Una cartella condivisa", "One shared folder")) } @else { (v.shares.len()) " " (w.t("cartelle condivise", "shared folders")) } }
     };
-    let head = beside(title, info(w, "shares", w.t("Cartelle", "Shares"), w.t("Qui vedi da dove si aprono le cartelle con Linux e Mac (NFS), e chi può farlo. iPhone e Windows passano dal ponte SMB, se l'hai acceso: chi entra da lì lo decide il ponte, e qui non si vede.", "Here you see from where the folders open with Linux and Mac (NFS), and who may do it. iPhone and Windows go through the SMB bridge, if you turned it on: it decides who comes in that way, and this page does not show it.")));
+    let head = beside(title, info(w, "shares", w.t("Cartelle", "Shares"), w.t("Qui vedi da dove si aprono le cartelle con Linux e Mac (NFS), e chi può farlo. Con NFS ogni dispositivo dichiara da solo chi è, tranne quelli riconosciuti da NeroNet. iPhone e Windows passano dal ponte SMB, se l'hai acceso: chi entra da lì lo decide il ponte, e qui non si vede.", "Here you see from where the folders open with Linux and Mac (NFS), and who may do it. Over NFS each device says by itself who it is, except those that NeroNet recognises. iPhone and Windows go through the SMB bridge, if you turned it on: it decides who comes in that way, and this page does not show it.")));
     let body = html! {
     @for s in &v.shares { (share(w, v, s)) }
     section { ul.arrivals { li.stop {
-                       div.from { strong { (w.t("Tutto il resto, con NFS", "Everything else, over NFS")) } span { (w.t("Internet compreso", "the internet too")) } }
+                       div.from { strong { (w.t("Tutto il resto, con NFS", "Everything else, over NFS")) } }
                        (rail(false))
-                       div.to { strong { (w.t("Non entra", "Kept out")) } span { (w.t("la connessione viene chiusa subito", "the connection is closed at once")) } }
+                       div.to { strong { (w.t("Non entra", "Kept out")) } }
                    }
                 } }
     };
@@ -1017,7 +1016,7 @@ fn share(w: &Words, v: &View, s: &Share) -> Html {
         section {
             div.top {
                 h2 { (s.name) }
-                p { (w.t("nell'archivio", "in the dataset")) " " (s.dataset) ", " (s.path) }
+                p { (value(w.t("Archivio e percorso", "Dataset and path"), &format!("{}, {}", s.dataset, s.path))) }
             }
             ul.arrivals {
                 @for z in &s.from {
@@ -1030,13 +1029,13 @@ fn share(w: &Words, v: &View, s: &Share) -> Html {
                         div.to {
                             @if z.port.is_none() {
                                 strong { (w.t("Non risponde", "Not served")) }
-                                span { (w.t("il server non ascolta su questa rete", "the server does not listen on this network")) }
+
                             } @else if let Some(people) = &z.people {
                                 strong { @if people.is_empty() { (w.t("Nessuno", "Nobody")) } @else { (people.join(", ")) } }
-                                span { (w.t("riconosciuti da NeroNet, dispositivo per dispositivo", "recognised by NeroNet, device by device")) }
+                                span { (w.t("riconosciuti da NeroNet", "recognised by NeroNet")) }
                             } @else {
                                 strong { (w.t("Chiunque sia su questa rete", "Anybody on this network")) }
-                                span { (w.t("ogni dispositivo dichiara da solo chi è: non c'è una password", "each device says by itself who it is: there is no password")) }
+                                span { (w.t("senza password", "without a password")) }
                             }
                         }
                     }
@@ -1101,15 +1100,17 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
         }
     };
     let head = html! {
-        (beside(title, info(w, "copies", w.t("Copie", "Backups"), w.t("Conta solo una copia che il server ha riaperto e controllato.", "Only a backup that the server opened again and checked counts."))))
-        @if behind > 0 { p { (w.t("Controlla che il disco delle copie sia collegato e acceso, e non cancellare le copie che hai.", "Check that the backup disk is connected and switched on, and do not delete the backups you have.")) } }
+        (title)
+        @if behind > 0 { p { (w.t("Controlla che il disco delle copie sia collegato e acceso. Non cancellare le copie che hai.", "Check that the backup disk is connected and switched on. Do not delete the backups you have.")) } }
     };
     let body = html! {
         @for (id, d) in v.datasets.iter().enumerate() {
             section {
                 div.top {
                     h2 { (d.name) }
-                    p { @if let Some(at) = d.backup.proven { (w.t("ultima copia controllata:", "last checked backup:")) " " (w.moment(at, v.now)) } @else { (w.t("nessuna copia controllata", "no checked backup")) } }
+                    @let last = w.t("Ultima copia controllata", "Last checked backup");
+                    @let about = w.t("La data è quella dell'ultima copia che il server ha riaperto e controllato. Ogni quadrato è una notte con una copia, ogni punto arancione una notte senza. Le notti di cui il server non sa niente qui mancano.", "The date is that of the last backup that the server opened again and checked. Each square is a night with a backup, each orange dot a night without. Nights of which the server knows nothing are missing here.");
+                    (beside(html! { p { @if let Some(at) = d.backup.proven { (value(last, &w.moment(at, v.now))) @if is_behind(d, v.now) { ", " strong { (w.t("in ritardo", "late")) } } } @else { strong { (w.t("nessuna copia controllata", "no checked backup")) } } } }, info(w, &format!("last-{id}"), last, about)))
                 }
                 @if !d.backup.nights.is_empty() {
                     @let missed = d.backup.nights.iter().filter(|n| !n.1).count();
@@ -1124,11 +1125,8 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
                         span { (w.day(d.backup.nights.first().map_or(v.now, |n| n.0), v.now)) }
                         span { (w.day(d.backup.nights.last().map_or(v.now, |n| n.0), v.now)) }
                     }
-                    (beside(html! { p { (match missed {
-                        0 => w.t("Nessuna notte saltata, tra quelle che il server conosce.", "No night missed, among those the server knows.").to_owned(),
-                        1 => w.t("Una notte saltata.", "One night missed.").to_owned(),
-                        n => format!("{n} {}", w.t("notti saltate.", "nights missed.")),
-                    }) } }, info(w, &format!("nights-{id}"), w.t("Le notti", "The nights"), w.t("Ogni quadrato è una notte con una copia controllata, ogni punto arancione una notte senza. Le notti di cui il server non sa niente qui mancano.", "Each square is a night with a checked backup, each orange dot a night without. Nights of which the server knows nothing are missing here."))))
+                    @if missed == 1 { p.missing { (w.t("Una notte saltata", "One night missed")) } }
+                    @else if missed > 1 { p.missing { (missed) " " (w.t("notti saltate", "nights missed")) } }
                 }
             }
         }
@@ -1193,8 +1191,8 @@ pub fn people(
         h1 { @if accounts.len() == 1 { (w.t("Una persona può entrare", "One person can sign in")) } @else { (accounts.len()) " " (w.t("persone possono entrare", "people can sign in")) } }
     };
     let about = w.t(
-        "Qui decidi chi apre questa pagina. Chi apre i file lo decidono le cartelle.",
-        "Here you decide who opens this page. Who opens files is decided by the shares.",
+        "Qui decidi chi apre questa pagina. Chi apre i file lo decidono le cartelle. La data è quella dell'ultimo accesso, il numero dice in quanti browser una persona è dentro adesso.",
+        "Here you decide who opens this page. Who opens files is decided by the shares. The date is that of the last sign-in, the number says in how many browsers a person is signed in now.",
     );
     let head = beside(title, info(w, "people", w.t("Persone", "People"), about));
     let rights: [(&str, [bool; 3]); 5] = [
@@ -1242,11 +1240,11 @@ pub fn people(
                     li {
                         div { strong { (a.name) } span { (role(w, a.role)) } }
                         div.ways { span { (a.ways.iter().map(|x| way_in(w, *x)).collect::<Vec<_>>().join(w.t(" o ", " or "))) } span {
-                            @if let Some(at) = a.last_seen { (w.t("entrato", "last in")) " " (w.moment(at, now)) } @else { (w.t("mai entrato", "never signed in")) }
+                            @if let Some(at) = a.last_seen { (value(w.t("Ultimo accesso", "Last sign-in"), &w.moment(at, now))) } @else { (w.t("mai entrato", "never signed in")) }
                         } }
                         div.act {
                             @if a.sessions > 0 { a href={ "/person?name=" (encoded(&a.name)) } {
-                                (a.sessions) " " (if a.sessions == 1 { w.t("browser aperto", "open browser") } else { w.t("browser aperti", "open browsers") })
+                                (a.sessions) " " (if a.sessions == 1 { w.t("browser", "browser") } else { w.t("browser", "browsers") })
                             } } @else { a href={ "/person?name=" (encoded(&a.name)) } { (w.t("Gestisci", "Manage")) } }
                         }
                     }
@@ -1254,8 +1252,8 @@ pub fn people(
                 @for i in open {
                     li.waiting {
                         div { strong { (i.name) } span { (role(w, i.role)) } }
-                        div.ways { span { (if i.again { w.t("nuovo accesso, non ancora usato", "new access, not used yet") } else { w.t("invito non ancora usato", "invitation not used yet") }) } span { (w.t("vale fino a", "valid until")) " " (w.moment(i.until, now)) } }
-                        div.act { form method="post" action="/people/cancel" { input type="hidden" name="name" value=(i.name); button type="submit" { (if i.again { w.t("Annullalo", "Cancel it") } else { w.t("Annulla l'invito", "Cancel it") }) } } }
+                        div.ways { span { (if i.again { w.t("nuovo accesso non usato", "new access not used") } else { w.t("invito non usato", "invitation not used") }) } span { (w.t("fino a", "until")) " " (w.moment(i.until, now)) } }
+                        div.act { form method="post" action="/people/cancel" { input type="hidden" name="name" value=(i.name); button type="submit" { (w.t("Annulla", "Cancel")) } } }
                     }
                 }
             }
@@ -1460,7 +1458,7 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: &Files<'_>) ->
         (top(w, me, &v.server, None, &[]))
         main #main { div.head {
             h1 { @if uid.is_none() { (w.t("Il tuo spazio non è ancora scelto", "Your space is not chosen yet")) } @else if mine.is_empty() && unsure { (w.t("Non so quanto spazio usi", "I cannot tell how much you use")) } @else if mine.is_empty() { (w.t("Non hai ancora file qui", "You have no files here yet")) } @else { (w.t("Usi", "You use")) " " (w.size(used)) } }
-            @if uid.is_none() { p { (w.t("Chiedi a un proprietario di sceglierlo: tocca il tuo nome nella pagina Persone.", "Ask an owner to choose it: under your name on the page People.")) } } @else { p { @if mine.len() > 1 { (w.t("in tutto, su", "in all, on")) } @else { (w.t("su", "on")) } " " (v.server) } }
+            @if uid.is_none() { p { (w.t("Chiedi a un proprietario di sceglierlo: tocca il tuo nome nella pagina Persone.", "Ask an owner to choose it: under your name on the page People.")) } } @else { p { (w.t("su", "on")) " " (v.server) } }
         } div.body {
             @for (id, (d, p)) in mine.iter().enumerate() {
                 section {
@@ -1468,18 +1466,17 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: &Files<'_>) ->
                     @if let Some(l) = p.limit {
                         @let s = percent(p.space, l);
                         svg.gauge.big class=[(s >= 90.0).then_some("near")] aria-hidden="true" { rect.rail width="100%" height="100%" {} rect.used width=(at(s)) height="100%" {} }
-                        @let used = html! { p { (w.size(p.space)) " " (w.t("usati su", "used of")) " " (w.size(l)) } };
+                        @let used = html! { p { (w.size(p.space)) " " (w.t("di", "of")) " " (w.size(l)) ", " (w.count(p.files)) " " (w.t("file", "files")) } };
                         @if p.space >= l { (used) p { strong { (w.t("Il limite è raggiunto: i file nuovi vengono rifiutati, quelli che hai restano.", "The limit is reached: new files are refused, those you have stay.")) } } }
                         @else { (beside(used, info(w, &format!("limit-{id}"), w.t("Il limite", "The limit"), w.t("Se arrivi al limite, i file nuovi vengono rifiutati e quelli che hai restano.", "If you reach the limit, new files are refused and those you have stay.")))) }
-                    } @else { p { (w.size(p.space)) ", " (w.t("senza limite", "no limit")) } }
-                    p { (w.count(p.files)) " " (w.t("file e cartelle", "files and folders")) }
-                    (beside(html! { p.state { @if let Some(at) = d.backup.proven { (sign("good")) span { (w.t("Ultima copia di sicurezza controllata:", "Last checked backup:")) " " (w.moment(at, v.now)) } } @else { (sign("unknown")) span { (w.t("Non c'è ancora una copia di sicurezza controllata", "There is no proven backup yet")) } } } }, info(w, &format!("backup-{id}"), w.t("La copia di sicurezza", "The backup"), w.t("La copia di sicurezza serve se il disco si rompe: riporta tutto insieme, non un file solo.", "The backup is for a broken disk: it brings everything back together, not a single file."))))
+                    } @else { p { (w.size(p.space)) ", " (w.count(p.files)) " " (w.t("file", "files")) } }
+                    (beside(html! { p.state { @if let Some(at) = d.backup.proven { @let late = is_behind(d, v.now); (sign(if late { "warning" } else { "good" })) span { (w.t("Copia", "Backup")) " " (w.moment(at, v.now)) @if late { ", " strong { (w.t("in ritardo", "late")) } } } } @else { (sign("unknown")) span { (w.t("Ancora nessuna copia controllata", "No proven backup yet")) } } } }, info(w, &format!("backup-{id}"), w.t("La copia di sicurezza", "The backup"), w.t("L'ultima copia di sicurezza che il server ha controllato. Serve se il disco si rompe: riporta tutto insieme, non un file solo.", "The last backup that the server checked. It is for a broken disk: it brings everything back together, not a single file."))))
                 }
             }
             @if let Some(address) = files.address.filter(|_| uid.is_some()) { (open_files(w, address)) }
             @if unsure { p.note { (w.t("Una parte dell'archivio non dice chi usa quanto: qui può mancare qualcosa.", "Part of the storage does not say who uses how much: something may be missing here.")) } }
             @if uid.is_some() { section {
-                h2 { (w.t("Hai cancellato o rovinato un file?", "Deleted or spoiled a file?")) }
+                h2 { (w.t("Un file cancellato o rovinato?", "A file deleted or spoiled?")) }
                 @if finds && files.home { p.connect { a.button href="/past" { (w.t("Ritrova un file", "Find a file again")) } } }
                 @else if finds { p.lead { (w.t("Si ritrova da casa o con NeroNet, non da internet.", "You can find it again at home or through NeroNet, not from the internet.")) } }
                 @else { p.lead { (w.t("Dillo subito a chi gestisce il server.", "Tell whoever runs the server at once.")) } }
@@ -1496,7 +1493,7 @@ fn open_files(w: &Words, address: &str) -> Html {
         .unwrap_or(address)
         .replace('/', "\\");
     html! { section {
-        h2 { (w.t("Come apri i tuoi file", "How to open your files")) }
+        h2 { (w.t("Apri i tuoi file", "Open your files")) }
         p { code { (address) } }
         details { summary { (w.t("Come si fa", "How to do it")) }
         ul.how {

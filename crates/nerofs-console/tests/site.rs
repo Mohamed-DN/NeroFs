@@ -482,7 +482,7 @@ async fn a_new_access_replaces_password_and_app_and_nothing_else() {
     // Whoever has the lost phone is out at once.
     assert_eq!(h.get("/", &anna).await.location, "/sign-in");
     let page = h.get("/people", &ada).await.body;
-    assert!(page.contains("new access, not used yet"), "{page}");
+    assert!(page.contains("new access not used"), "{page}");
     let again = h.come(&code).await;
     let page = h.get("/", &again).await.body;
     assert!(page.contains("5\u{a0}GB"), "still their space: {page}");
