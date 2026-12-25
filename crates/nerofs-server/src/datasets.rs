@@ -55,7 +55,7 @@ use nerofs_vfs::data::DataStore;
 use nerofs_vfs::data_native::NativeData;
 use nerofs_vfs::data_object::{DEFAULT_OBJECT_MAX_FILE_SIZE, ObjectData};
 use nerofs_vfs::vfs::{
-    PathVersion, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered, SnapshotRecord,
+    PathVersion, Person, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered, SnapshotRecord,
     SnapshotSchedule, SnapshotState,
 };
 use nerofs_vfs::{
@@ -1445,6 +1445,48 @@ pub trait AdminDataset: Send + Sync + 'static {
     ///
     /// As there.
     fn recover(&self, request: RecoverRequest<'_>, stop: &dyn Fn() -> bool) -> Result<Recovered>;
+    /// Whether it can have snapshots at all.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable`; engine errors.
+    fn keeps_snapshots(&self) -> Result<bool>;
+    /// See [`Vfs::days_for`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn days_for(&self, person: &Person) -> Result<Vec<SnapshotRecord>>;
+    /// As [`Self::snapshot_folder`], for a person: see [`SnapshotView::folder_for`].
+    ///
+    /// # Errors
+    ///
+    /// As there and as [`Vfs::snapshot_view`].
+    fn folder_for(
+        &self,
+        person: &Person,
+        id: u64,
+        path: &[Vec<u8>],
+        after: u64,
+        limit: u32,
+    ) -> Result<FolderNow>;
+    /// See [`Vfs::versions_for`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn versions_for(&self, person: &Person, path: &[Vec<u8>]) -> Result<Vec<PathVersion>>;
+    /// See [`Vfs::recover_for`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn recover_for(
+        &self,
+        person: &Person,
+        request: RecoverRequest<'_>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Recovered>;
 }
 
 /// The answer of [`AdminDataset::snapshot_folder`]: names with what they name, and where the next page begins.
@@ -1611,6 +1653,44 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
 
     fn recover(&self, request: RecoverRequest<'_>, stop: &dyn Fn() -> bool) -> Result<Recovered> {
         self.with(|vfs| vfs.recover_path(request, stop))
+    }
+
+    fn keeps_snapshots(&self) -> Result<bool> {
+        self.with(|vfs| match vfs.list_snapshots() {
+            Err(e) if e.kind() == ErrorKind::Unsupported => Ok(false),
+            found => found.map(|_| true),
+        })
+    }
+
+    fn days_for(&self, person: &Person) -> Result<Vec<SnapshotRecord>> {
+        self.with(|vfs| vfs.days_for(person))
+    }
+
+    fn folder_for(
+        &self,
+        person: &Person,
+        id: u64,
+        path: &[Vec<u8>],
+        after: u64,
+        limit: u32,
+    ) -> Result<FolderNow> {
+        self.with(|vfs| {
+            vfs.snapshot_view(id)?
+                .folder_for(person, path, after, limit)
+        })
+    }
+
+    fn versions_for(&self, person: &Person, path: &[Vec<u8>]) -> Result<Vec<PathVersion>> {
+        self.with(|vfs| vfs.versions_for(person, path))
+    }
+
+    fn recover_for(
+        &self,
+        person: &Person,
+        request: RecoverRequest<'_>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Recovered> {
+        self.with(|vfs| vfs.recover_for(person, request, stop))
     }
 
     fn scrub(&self) -> Result<ScrubView> {

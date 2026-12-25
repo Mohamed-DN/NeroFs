@@ -745,6 +745,29 @@ one owner with a password here: that is the way in when the shared sign-in is do
 - **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of
   `/var/lib/nerofs-console` that you made before.
 
+### 5.13 Old versions for everybody, without commands
+Experimental, off by default. The server can let the web console show people their own files as they were on a day, and bring one back. This section sets up the server; the pages come with a later version of the
+console.
+
+It works for shares with one person behind them, in a dataset in object mode that has snapshots (section 5.7):
+
+- every space (section 5.11), and
+- an `[[export]]` with `all_squash = true` and an `anon_uid` that no other export has.
+
+Under `[admin]` in `/etc/nerofs/nerofs.toml`, then restart the server at a quiet time:
+
+```toml
+versions_socket = "/run/nerofs-versions/versions.sock"
+versions_shares = ["spaces"]        # all spaces; or the names of exports, such as ["anna"]
+```
+
+- **What a person gets** is what was theirs in the snapshot, is still theirs, and is open to them today. If you closed a file or a folder since, or gave it to somebody else, they do not find it, also not under its old name. What
+  was deleted, they find.
+- The old version lies beside the file of today, which is never replaced. It counts against their limit.
+- 6 things an hour for each share, and none in the first hour after the server started. With `nerofs snapshot recover` you can always do it for them.
+- **Whoever is in the group `nerofs-versions` sees the names of files in these shares**, also of deleted ones. The user of the web console is, and nobody else should be. List only the shares that need it.
+- Who brought back what is in the log: `journalctl -u nerofs --grep my_recover`.
+
 ## 6. Backup
 
 A dataset is its journal, metadata and data **together**. File names, folders and permissions exist

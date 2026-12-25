@@ -11,6 +11,7 @@
 //!   a caller that leaves changes nothing.
 //! - Work that may take long is a job: the answer comes at once, and the caller asks again.
 
+mod my;
 mod recover;
 
 use std::collections::VecDeque;
@@ -20,7 +21,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, Limited};
@@ -29,6 +30,7 @@ use hyper::header::{self, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use nerofs_api::my::MyRecover;
 use nerofs_api::{
     ApiError, BackupState, Bytes, DatasetState, DatasetStatus, Difference, ErrorReply, Job,
     JobAction, JobResult, JobState, LimitsPatch, MAX_PAGE, NeroNetSetting, NeroNetSubject,
@@ -41,6 +43,7 @@ use nerofs_core::config::{Config, ExportConfig, Protocol};
 use nerofs_core::rand::{OsRng, Rng};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::{QuotaLimits, QuotaSubject, QuotaUsage};
+use nerofs_nfs::SharedExports;
 use nerofs_nfs::audit::LogLimiter;
 use nerofs_vfs::FailureCause;
 use nerofs_vfs::vfs::scrub::ScrubOutcome;
@@ -105,7 +108,7 @@ struct Slot {
     busy: Arc<Semaphore>,
     /// One reading at a time for each socket. A disk that hangs keeps its thread for ever, also after whoever
     /// asked has gone, and the files are served from the same threads.
-    reading: [Arc<Semaphore>; 3],
+    reading: [Arc<Semaphore>; 4],
     /// One question about free space at a time, because a disk that hangs never answers. Everybody
     /// who asks meanwhile gets the same answer.
     asking_space: Arc<Semaphore>,
@@ -120,7 +123,7 @@ impl Slot {
         Self {
             dataset,
             busy: Arc::new(Semaphore::new(1)),
-            reading: [(); 3].map(|()| Arc::new(Semaphore::new(1))),
+            reading: [(); 4].map(|()| Arc::new(Semaphore::new(1))),
             asking_space: Arc::new(Semaphore::new(1)),
             asked_space_at: Mutex::new(tokio::time::Instant::now()),
             space: watch::channel(None).0,
@@ -173,6 +176,8 @@ struct State {
     spaces: OnceLock<Arc<Spaces>>,
     /// The dataset of `[spaces]`. Set if the configuration has them.
     spaces_dataset: OnceLock<String>,
+    /// Set with the socket for old versions.
+    my: OnceLock<my::My>,
 }
 
 /// Which socket a request came through.
@@ -184,6 +189,8 @@ enum Door {
     View,
     /// For the program that brings the orders (ADR-0023): it lists, makes and closes spaces and sets their limits.
     Spaces,
+    /// For the page on which people get back their own old versions: `/v1/my` and nothing else.
+    Versions,
 }
 
 /// Who asked, for the log.
@@ -420,6 +427,7 @@ impl AdminChannel {
             shares: OnceLock::new(),
             spaces: OnceLock::new(),
             spaces_dataset: OnceLock::new(),
+            my: OnceLock::new(),
         });
         tracing::info!(socket = %socket.path().display(), "admin channel open for root");
         let (stop, stopping) = watch::channel(false);
@@ -481,6 +489,34 @@ impl AdminChannel {
         self.tasks.push(tokio::spawn(accept_loop(
             Arc::clone(&self.state),
             Door::Spaces,
+            socket,
+            listener,
+            self.stop.subscribe(),
+        )));
+        Ok(())
+    }
+
+    /// Opens a socket at `path` for the page on which people get back their own old versions, for those of `exports`
+    /// that `shares` lists. Whoever may open the file sees the names in them, also of what was deleted, and can
+    /// have copies made in them, each with the rights of the one person behind the share. It has connections of
+    /// its own. Only the first call counts.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub fn open_versions(
+        &mut self,
+        path: &Path,
+        shares: Vec<String>,
+        exports: Weak<SharedExports>,
+    ) -> Result<()> {
+        let (socket, listener) = AdminSocket::bind_for_group(path)?;
+        let listener = in_runtime(listener)?;
+        let _ = self.state.my.set(my::My::new(shares, exports));
+        tracing::info!(socket = %socket.path().display(), "socket for old versions open");
+        self.tasks.push(tokio::spawn(accept_loop(
+            Arc::clone(&self.state),
+            Door::Versions,
             socket,
             listener,
             self.stop.subscribe(),
@@ -693,6 +729,14 @@ impl State {
                 "Everything else is done with the command `nerofs`, as root.",
             ));
         }
+        if door == Door::Versions && !matches!(path.as_slice(), ["v1", "my", ..]) {
+            return Err(caller.refuse(
+                StatusCode::FORBIDDEN,
+                "versions_only",
+                "this socket is for old versions only",
+                "Everything else is done with the command `nerofs`, as root.",
+            ));
+        }
         let query = head.uri.query();
         let method = &head.method;
         let only = |allowed: Method| {
@@ -711,6 +755,8 @@ impl State {
             path.as_slice(),
             ["v1", "datasets", _, "quotas" | "versions"]
                 | ["v1", "datasets", _, "snapshots", _, "folder"]
+                | ["v1", "my", _, "versions"]
+                | ["v1", "my", _, "days", _, "folder"]
         );
         if query.is_some() && !takes_query {
             return Err(caller.bad_request("this path takes no query parameters"));
@@ -810,6 +856,45 @@ impl State {
                     Ok(json(StatusCode::OK, &done.await?))
                 }
                 _ => Err(not_found(caller)),
+            },
+            ["v1", "my", rest @ ..] if door == Door::Versions => match rest {
+                [] => {
+                    only(Method::GET)?;
+                    Ok(json(StatusCode::OK, &self.my_shares(caller).await?))
+                }
+                [share, "days"] => {
+                    only(Method::GET)?;
+                    Ok(json(StatusCode::OK, &self.my_days(caller, share).await?))
+                }
+                [share, "days", id, "folder"] => {
+                    only(Method::GET)?;
+                    let asked = recover::question(caller, query, true)?;
+                    let page = self.my_folder(caller, share, id, asked).await?;
+                    Ok(json(StatusCode::OK, &page))
+                }
+                [share, "versions"] => {
+                    only(Method::GET)?;
+                    let asked = recover::question(caller, query, false)?;
+                    let list = self.my_versions(caller, share, asked).await?;
+                    Ok(json(StatusCode::OK, &list))
+                }
+                [share, "days", id, "recover"] => {
+                    only(Method::POST)?;
+                    let wanted: MyRecover = read_body(caller, body).await?;
+                    let job = self.my_recover(caller, share, id, wanted).await?;
+                    Ok(json(StatusCode::ACCEPTED, &job))
+                }
+                [share, "jobs", id] => {
+                    only(Method::GET)?;
+                    let job = self.my_job(caller, share, id)?;
+                    let status = if job.state == JobState::Running {
+                        StatusCode::ACCEPTED
+                    } else {
+                        StatusCode::OK
+                    };
+                    Ok(json(status, &job))
+                }
+                _ => Err(my::not_there(caller)),
             },
             ["v1", "overview"] => {
                 only(Method::GET)?;
@@ -1121,11 +1206,12 @@ impl State {
         slot: &Arc<Slot>,
         f: impl FnOnce(&dyn AdminDataset) -> Result<T> + Send + 'static,
     ) -> Answer<T> {
-        let [admin, view, spaces] = &slot.reading;
+        let [admin, view, spaces, versions] = &slot.reading;
         let reading = match caller.door {
             Door::Admin => admin,
             Door::View => view,
             Door::Spaces => spaces,
+            Door::Versions => versions,
         };
         let turn = tokio::time::timeout(READ_TURN, Arc::clone(reading).acquire_owned()).await;
         let Ok(Ok(turn)) = turn else {

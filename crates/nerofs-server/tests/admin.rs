@@ -35,7 +35,7 @@ use nerofs_server::{
     SnapshotsNow,
 };
 use nerofs_vfs::vfs::{
-    PathVersion, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered, SnapshotOrigin,
+    PathVersion, Person, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered, SnapshotOrigin,
     SnapshotRecord, SnapshotSchedule, SnapshotState,
 };
 use nerofs_vfs::{FailureCause, StatFs};
@@ -898,6 +898,26 @@ impl AdminDataset for SlowDataset {
             std::thread::sleep(Duration::from_millis(5));
         }
         Err(Error::new(ErrorKind::Unavailable, "told to stop"))
+    }
+    fn keeps_snapshots(&self) -> Result<bool> {
+        Ok(true)
+    }
+    fn days_for(&self, _: &Person) -> Result<Vec<SnapshotRecord>> {
+        panic!("not asked here")
+    }
+    fn folder_for(&self, _: &Person, _: u64, _: &[Vec<u8>], _: u64, _: u32) -> Result<FolderNow> {
+        panic!("not asked here")
+    }
+    fn versions_for(&self, _: &Person, _: &[Vec<u8>]) -> Result<Vec<PathVersion>> {
+        panic!("not asked here")
+    }
+    fn recover_for(
+        &self,
+        _: &Person,
+        _: RecoverRequest<'_>,
+        _: &dyn Fn() -> bool,
+    ) -> Result<Recovered> {
+        panic!("not asked here")
     }
     fn scrub(&self) -> Result<ScrubView> {
         panic!("not asked here")

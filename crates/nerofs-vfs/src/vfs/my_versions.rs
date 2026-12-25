@@ -50,6 +50,9 @@ impl Person {
     }
 }
 
+/// Names with what they name, and the cookie for more; none at the end.
+pub type Shown = (Vec<(Vec<u8>, Attr)>, Option<u64>);
+
 /// The one answer for what does not exist and for what the person may not see.
 pub(super) fn nothing_there() -> Error {
     Error::new(ErrorKind::NotFound, "there is no such file or folder")
@@ -157,7 +160,7 @@ where
         path: &[Vec<u8>],
         after: u64,
         limit: u32,
-    ) -> Result<(Vec<(Vec<u8>, Attr)>, Option<u64>)> {
+    ) -> Result<Shown> {
         let folder = self.walk_for(person, path)?;
         let is_folder = folder.file_type == FileType::Directory;
         if !is_folder || !self.is_shown(person, folder.ino, FileType::Directory)? {
@@ -249,8 +252,8 @@ where
     /// `Unsupported` for a dataset without snapshots; engine errors.
     pub fn versions_for(&self, person: &Person, path: &[Vec<u8>]) -> Result<Vec<PathVersion>> {
         self.versions(
-            &|| self.walk_live_for(person, path),
-            &|view: &SnapshotView<'_, E, D, S>| {
+            || self.walk_live_for(person, path),
+            |view: &SnapshotView<'_, E, D, S>| {
                 let at = view.walk_for(person, path)?;
                 if view.is_shown(person, at.ino, at.file_type)? {
                     Ok(at)

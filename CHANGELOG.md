@@ -658,3 +658,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   failed starts, for example when the network came back later than the server; it now goes on trying, with pauses up to a minute. `nerofs-backup`
   left its unfinished copy, as large as the data, on the disk for ever; the next run now removes it. The installation from the archive could
   leave empty files; the guide now ends it with `sync`.
+- 2026-12-25 — Old versions for each person (`nerofs-server`, `nerofs-vfs`, `nerofs-api`, `nerofs-core`), Experimental and off by default: with `[admin] versions_socket` the
+  web console can let people see and bring back their own files as they were, for spaces and other shares with one person behind them. They get only what was
+  theirs and open to them then, and still is (`plan/phase-3/WP-3-MY-VERSIONS.md`). The pages come later.

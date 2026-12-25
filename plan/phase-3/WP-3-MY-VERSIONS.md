@@ -1,0 +1,51 @@
+# Old versions for each person, without commands
+
+Step 3 of `plan/phase-3/WP-3-RECOVER.md`: a person sees their own folder as it was on a day, and brings a file or folder back with the mouse. This is the
+server's part. The pages are in the web console (ADR-0022), which checks who is signed in.
+
+## 1. Whose rights count
+
+A request names a **share**, never a person or a number. The server acts as the one that the share makes of everybody who opens it over the network:
+`all_squash`, `anon_uid`, `anon_gid`. A space (ADR-0023) is such a share.
+
+| Rule | Why |
+|---|---|
+| Only shares with `all_squash`, an `anon_uid` that no other share has, and no 0 | Exactly one person is behind them, and it is never root |
+| Paths begin at the top of the share; `.` and `..` lead nowhere. For a space the top is `files` | Nothing beside the share can be named |
+| The top must be the same folder in the snapshot as today, by inode | The path of a closed space may belong to somebody else now |
+| Which person may use which share is for the console to check, at each request | It knows who is signed in; the server does not |
+
+## 2. What is shown, and what comes back
+
+All of this must hold. A thing is looked up today by its inode, wherever it is now, so closing it counts also after it was moved or replaced.
+
+| | In the snapshot | Today |
+|---|---|---|
+| Each folder on the way | They could enter it | The same; if it no longer exists, it was theirs |
+| A folder in a list | They could look into it | The same; if it no longer exists, it was theirs |
+| A file in a list, a version, and everything that comes back | It was theirs and they could read it | It is theirs and they can read it, or it no longer exists |
+
+- What comes back was theirs and is theirs: otherwise it would use up the limit of somebody else, or return what was taken from them.
+- In a folder, what is not theirs is left out and counted.
+- The copy goes into the folder where the original was, if they may add to it today. If that folder is gone, they bring back the folder instead.
+- All rules are checked again while the copy is made, up to the moment before it gets its name.
+- The rest is as in `WP-3-RECOVER.md`: nothing is replaced, the copy is never more open than the original, one recovery at a time.
+- What does not exist, what is not for them and what the socket does not answer for get the same answer. Nothing is claimed about how long it takes.
+
+## 3. The channel
+
+`[admin] versions_socket`, off by default, with a directory and group of its own. `versions_shares` lists the shares, or `"spaces"` for all of them. The requests are
+in `nerofs-api/src/my.rs`. The socket answers nothing else: no status, no snapshots to take or delete, no content of files.
+
+- 6 recoveries an hour for each share. After a start of the server they count as used, because it does not know how many there were.
+- The number of a job is random and good for its share only.
+- Each recovery is in the audit log with its share, as `my_recover`.
+
+**What a console that somebody took over could do:** see names, sizes and dates in the listed shares, also of what was deleted while snapshots have it, and have copies
+made there that count against the limit of that person. It could not read or delete a file, replace one, reach another share or open anything to anybody.
+
+## 4. Tests
+
+`vfs/tests/my_versions.rs`: closed, moved, given away, replaced and deleted since; folders of others on the way; rights taken at every step of a recovery; another person's space
+under the same path. `nerofs-server/src/admin/my.rs`: the socket, with a space, a listed share, one that is not listed and a dataset without snapshots. `nerofs-core/src/config.rs`: the
+configurations that are refused.

@@ -259,16 +259,14 @@ where
     /// `Unsupported` for a dataset without snapshots; engine errors.
     pub fn path_versions(&self, path: &[Vec<u8>]) -> Result<Vec<PathVersion>> {
         let root = Principal::root();
-        self.versions(&|| self.resolve_live(path), &|view| {
-            view.resolve(&root, path)
-        })
+        self.versions(|| self.resolve_live(path), |view| view.resolve(&root, path))
     }
 
     /// The versions of what `today` finds in the dataset and `then` in a snapshot, the newest first.
     pub(super) fn versions(
         &self,
-        today: &dyn Fn() -> Result<Attr>,
-        then: &dyn Fn(&SnapshotView<'_, E, D, S>) -> Result<Attr>,
+        today: impl FnOnce() -> Result<Attr>,
+        then: impl Fn(&SnapshotView<'_, E, D, S>) -> Result<Attr>,
     ) -> Result<Vec<PathVersion>> {
         self.require_snapshots()?;
         let today = match today() {
