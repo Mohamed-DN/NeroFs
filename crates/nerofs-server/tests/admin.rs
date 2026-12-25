@@ -1632,6 +1632,37 @@ fn spaces_from_the_command_line_survive_a_kill() {
     assert_eq!(server.stop(), 0);
 }
 
+/// Anything else beside the spaces would make every later order for them fail.
+#[test]
+fn a_recovery_puts_nothing_among_the_spaces() {
+    let dir = private_dir();
+    let door_dir = private_dir();
+    let text = config_with_spaces(dir.path(), &door_dir.path().join("spaces.sock"));
+    let native = "[[dataset]]\nname = \"people\"\n";
+    let object =
+        format!("{native}mode = \"object\"\nencryption = false\nlocal_capacity_gib = 200\n");
+    let server = Server::start_text(dir.path(), "unlimited", &text.replace(native, &object));
+    server.run("space create anna --size 10GiB", 0);
+    server.run("snapshot create people monday", 0);
+    for asked in [
+        "/open/anna",
+        "/open",
+        "/open/anna --to /",
+        "/open/anna --to /closed",
+    ] {
+        let said = server.run(&format!("snapshot recover people monday {asked}"), 1);
+        assert!(said.contains("among the spaces"), "{asked}: {said}");
+    }
+    // Inside a space it is as everywhere.
+    server.run(
+        "snapshot recover people monday /open/anna --to /open/anna",
+        0,
+    );
+    assert!(server.run("space list", 0).contains("anna"));
+    server.run("space create bruno --size 1GiB", 0);
+    assert_eq!(server.stop(), 0);
+}
+
 #[test]
 fn the_socket_for_spaces_does_nothing_else() {
     let dir = private_dir();

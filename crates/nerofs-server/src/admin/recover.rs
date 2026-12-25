@@ -193,6 +193,25 @@ impl State {
     ) -> Answer<Job> {
         let from = names(caller, &wanted.path)?;
         let to = wanted.to.as_deref().map(|t| names(caller, t)).transpose()?;
+        let into = to
+            .as_deref()
+            .unwrap_or(&from[..from.len().saturating_sub(1)]);
+        let dataset = slot.dataset.name();
+        // The engine explains why the top itself cannot come back.
+        if self.spaces_dataset.get().is_some_and(|d| d == dataset)
+            && !from.is_empty()
+            && crate::spaces::is_ours(into)
+        {
+            return Err(caller.refuse(
+                StatusCode::CONFLICT,
+                "holds_spaces",
+                "the copy would lie among the spaces, where only the server makes folders; nothing was recovered",
+                format!(
+                    "Bring back what is in the space, one file or folder at a time: \
+                     nerofs snapshot recover {dataset} SNAPSHOT /open/NAME/FILE"
+                ),
+            ));
+        }
         let busy = Self::busy_permit(caller, slot)?;
         let now = self.snapshots(caller, slot).await?;
         let Some(found) = now.records.into_iter().find(|s| s.snapshot_id == id) else {

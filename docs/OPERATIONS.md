@@ -380,6 +380,7 @@ sudo nerofs scrub status            # was the stored data checked, and is it int
   - A name with control characters, or that is not UTF-8, cannot be typed. Recover the folder around it.
   - If the server stops in between, begin again. A folder `.nerofs-recovering-...` that is left over is removed by the next `recover` into the same place.
   - A folder is copied file by file, so a large one takes time and as much space as it has files. Other changes with `nerofs` wait until then.
+  - In the dataset of the spaces (section 5.11), what is in a space comes back, not a whole space at once: only the server makes folders there.
   - One that you take stays until you delete it. It keeps the space of everything that is deleted or changed after it. A name has up to 64
     letters without accents, digits, `-`, `_` and `.`, and does not begin with `auto-`, as those of the schedule do.
   - `delete` removes any of them for good, also one of the schedule, and asks you to type its name; in a script, add `--confirm NAME`. `--yes` does not
