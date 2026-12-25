@@ -308,7 +308,7 @@ pub fn check_closed(dir: &Path, options: &RedbOptions) -> Result<OpenReport> {
     let checked = check_on_view(&file, &health, options);
     file.release();
     let (mut report, state) = checked?;
-    report.rolled_back |= state.is_some() && RollbackNote::new(dir).read()? == state;
+    report.rolled_back |= state.is_some() && RollbackNote::new(dir).read() == state;
     Ok(report)
 }
 
@@ -424,6 +424,9 @@ fn sync_dir(dir: &Path) -> Result<()> {
 }
 
 /// The file [`ROLLBACK_NOTE`]. Only for a process that has the database locked.
+///
+/// Nothing that goes wrong here stops an open: a dataset that does not start would be worse than a
+/// rollback that only this open reports.
 struct RollbackNote {
     dir: PathBuf,
 }
@@ -442,21 +445,20 @@ impl RollbackNote {
         self.dir.join(ROLLBACK_NOTE)
     }
 
-    fn failed(&self, what: &str, e: &io::Error) -> Error {
-        io(format!("cannot {what} {}: {e}", self.path().display()))
-    }
-
     fn text(applied: Lsn) -> String {
         format!("applied_lsn {}\n", applied.get())
     }
 
     /// The state that the database went back to. A note that is not whole was never synced, so redb
     /// has not changed the database since: the open finds the rollback again by itself.
-    fn read(&self) -> Result<Option<Lsn>> {
+    fn read(&self) -> Option<Lsn> {
         let bytes = match std::fs::read(self.path()) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(self.failed("read", &e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                tracing::warn!(file = %self.path().display(), error = %e, "cannot read a note about a lost commit");
+                return None;
+            }
         };
         let applied = std::str::from_utf8(&bytes)
             .ok()
@@ -467,44 +469,44 @@ impl RollbackNote {
         if applied.is_none() {
             tracing::warn!(file = %self.path().display(), "ignoring an unfinished note");
         }
-        Ok(applied)
+        applied
     }
 
-    /// Durable when this returns. On a full disk there is none: a dataset that does not start would be
-    /// worse, and this open still reports the rollback.
-    fn write(&self, applied: Lsn) -> Result<()> {
-        use std::io::Write as _;
-
-        self.remove()?;
-        let written = std::fs::File::create_new(self.path()).and_then(|mut f| {
-            f.write_all(Self::text(applied).as_bytes())?;
-            f.sync_all()
-        });
-        match written {
-            Ok(()) => sync_dir(&self.dir),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-                ) =>
-            {
-                tracing::warn!(
-                    error = %e,
-                    "no room to note that the newest commit is lost: if this process ends before the \
-                     file is repaired, the next start does not tell of it"
-                );
-                self.remove()
-            }
-            Err(e) => Err(self.failed("write", &e)),
+    /// Makes a note of `applied` durable. `noted` is what [`Self::read`] found.
+    fn keep(&self, noted: Option<Lsn>, applied: Lsn) {
+        let kept = if noted == Some(applied) {
+            // Whole, but maybe not synced: its process can have ended in between. It is not written
+            // again, because a full disk would then take it away.
+            std::fs::File::open(self.path()).and_then(|f| f.sync_all())
+        } else {
+            self.write(applied)
+        };
+        if let Err(e) = kept.map_err(io).and_then(|()| sync_dir(&self.dir)) {
+            tracing::warn!(
+                error = %e,
+                "cannot note that the newest commit is lost: if this process ends before the file is \
+                 repaired, the next start does not tell of it"
+            );
         }
     }
 
+    fn write(&self, applied: Lsn) -> io::Result<()> {
+        use std::io::Write as _;
+
+        self.remove();
+        let mut file = std::fs::File::create_new(self.path())?;
+        file.write_all(Self::text(applied).as_bytes())?;
+        file.sync_all()
+    }
+
     /// Durable when this returns: a note that came back would tell of an old rollback again.
-    fn remove(&self) -> Result<()> {
-        match std::fs::remove_file(self.path()) {
-            Ok(()) => sync_dir(&self.dir),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(self.failed("remove", &e)),
+    fn remove(&self) {
+        let removed = match std::fs::remove_file(self.path()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            removed => removed.map_err(io),
+        };
+        if let Err(e) = removed.and_then(|()| sync_dir(&self.dir)) {
+            tracing::warn!(file = %self.path().display(), error = %e, "cannot remove a note about a lost commit");
         }
     }
 }
@@ -599,11 +601,11 @@ fn open_locked<M: Medium>(
     report.rolled_back &= state.is_some() && (compacted.is_none() || compacted != state);
     let mut noted = None;
     if let Some(note) = note {
-        noted = note.read()?;
-        if report.rolled_back && noted != state {
+        noted = note.read();
+        if report.rolled_back {
             // Before redb changes the file: its repair takes several writes, and after some of them
             // the file no longer names the commit that was lost.
-            note.write(state.unwrap_or(Lsn::ZERO))?;
+            note.keep(noted, state.unwrap_or(Lsn::ZERO));
         }
     }
     // redb recovers the real file as it did the view: every block it reads is the one it read
@@ -621,7 +623,7 @@ fn open_locked<M: Medium>(
         Ok((db, stamp))
     })?;
     if let Some(note) = note {
-        note.remove()?;
+        note.remove();
     }
     Ok((db, stamp, report))
 }
@@ -2103,6 +2105,30 @@ mod tests {
         assert!(only_noted > 0);
         open(d.path()).unwrap().protect_checkpoint().unwrap();
         assert!(!open(d.path()).unwrap().open_report().rolled_back);
+    }
+
+    /// Without the note, an open that finds the rollback still goes on and reports it.
+    #[test]
+    fn a_note_that_cannot_be_kept_stops_no_open() {
+        let d = tempfile::tempdir().unwrap();
+        fill(d.path(), 10);
+        // Neither readable as a file, nor to be removed as one.
+        std::fs::create_dir(d.path().join(super::ROLLBACK_NOTE)).unwrap();
+        assert!(!open(d.path()).unwrap().open_report().rolled_back);
+        let path = d.path().join(super::FILE_NAME);
+        let mut bytes = {
+            let e = open(d.path()).unwrap();
+            let mut w = e.write().unwrap();
+            w.set_applied_lsn(Lsn::new(2)).unwrap();
+            w.commit(Commit::Checkpoint).unwrap();
+            std::fs::read(&path).unwrap()
+        };
+        let slot = usize::from(bytes[Header::FLAGS] & Header::PRIMARY);
+        bytes[Header::SLOTS + slot * Header::SLOT_LEN + 120] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        for _ in 0..2 {
+            assert!(open(d.path()).unwrap().open_report().rolled_back);
+        }
     }
 
     /// A note counts only for the state it names, and an unfinished one not at all.
