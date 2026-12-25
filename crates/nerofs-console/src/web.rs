@@ -1014,17 +1014,17 @@ impl Site {
             Ok(ended) => {
                 self.give_back(ended);
                 page(
-                StatusCode::OK,
-                forms::message(
-                    w,
-                    w.t("Password cambiata", "Password changed"),
-                    w.t(
-                        "Da adesso vale quella nuova. Dagli altri browser sei uscito.",
-                        "From now on the new one counts. You are signed out of your other browsers.",
+                    StatusCode::OK,
+                    forms::message(
+                        w,
+                        w.t("Password cambiata", "Password changed"),
+                        w.t(
+                            "Da adesso vale quella nuova. Dagli altri browser sei uscito.",
+                            "From now on the new one counts. You are signed out of your other browsers.",
+                        ),
+                        Some(("/", w.t("Torna all'inizio", "Back to the start"))),
                     ),
-                    Some(("/", w.t("Torna all'inizio", "Back to the start"))),
-                ),
-            )
+                )
             }
             Err(d) => {
                 let (status, text) = v.why(&d);
