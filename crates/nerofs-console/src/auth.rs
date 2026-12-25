@@ -433,7 +433,7 @@ impl Door {
         let token = secret::token()?;
         let wrong = inside.wrong_codes.remove(&name);
         inside.wrong_shared.remove(&name);
-        inside.begin(&name, &token, None, m);
+        inside.begin(&name, &token, None, m)?;
         Ok(Came {
             token,
             known: wrong.is_some_and(|n| n >= WORTH_TELLING),
@@ -707,14 +707,13 @@ impl Door {
         let mut inside = lock(&self.inside);
         inside.still(&stay.mark)?;
         let account = inside.store.account(name);
-        // Somebody may have become an owner since they were let in, or got a new access.
-        let fits = |a: &Account| {
-            a.link.as_ref() == Some(&stay.link) && !a.closed && (code || a.role != Role::Owner)
-        };
+        // Somebody may have become an owner since they were let in.
+        let fits =
+            |a: &Account| a.link.as_ref() == Some(&stay.link) && (code || a.role != Role::Owner);
         if !account.is_some_and(fits) {
             return Err(Denied::NotValid);
         }
-        inside.begin(name, &token, Some(Arc::new(stay)), m);
+        inside.begin(name, &token, Some(Arc::new(stay)), m)?;
         Ok(token)
     }
 
@@ -843,7 +842,7 @@ impl Door {
             session.seen = m.tick;
         }
         let (name, stay) = (session.name.clone(), session.stay.clone());
-        let a = inside.store.account(&name).filter(|a| !a.closed)?;
+        let a = inside.store.open_account(&name)?;
         if stay
             .as_ref()
             .is_some_and(|s| a.link.as_ref() != Some(&s.link))
@@ -1130,17 +1129,19 @@ impl Door {
         {
             return Err(Denied::OnlyShared);
         }
-        inside.store.join(
-            &invitation,
-            account,
-            m.entry(&invitation.name, Event::Joined(invitation.role)),
-        )?;
+        let event = if invitation.again {
+            Event::NewAccessUsed
+        } else {
+            Event::Joined(invitation.role)
+        };
+        let entry = m.entry(&invitation.name, event);
+        inside.store.join(&invitation, account, entry)?;
         self.new.store(false, Ordering::Relaxed);
         inside.joining.remove(&invitation.code);
         // Whoever was signed in under this name before is not the one who has the new password.
         inside.end(&invitation.name);
         inside.wrong_codes.remove(&invitation.name);
-        inside.begin(&invitation.name, &token, None, m);
+        inside.begin(&invitation.name, &token, None, m)?;
         Ok(token)
     }
 
@@ -1287,7 +1288,7 @@ impl Inside {
     fn owner(&self, by: &Who) -> Result<(), Denied> {
         let owner = self
             .store
-            .account(&by.name)
+            .open_account(&by.name)
             .is_some_and(|a| a.role == Role::Owner);
         if owner {
             Ok(())
@@ -1356,7 +1357,15 @@ impl Inside {
         Ok(self.store.set_role(name, role, uid, entry)?)
     }
 
-    fn begin(&mut self, name: &str, token: &str, stay: Option<Arc<Stay>>, m: &Moment) {
+    /// Every way in ends here, so that no door can forget somebody whose account is closed.
+    fn begin(
+        &mut self,
+        name: &str,
+        token: &str,
+        stay: Option<Arc<Stay>>,
+        m: &Moment,
+    ) -> Result<(), Denied> {
+        self.store.open_account(name).ok_or(Denied::Closed)?;
         self.sessions.retain(|_, s| s.lives(m.tick));
         let mut theirs: Vec<_> = self
             .sessions
@@ -1379,6 +1388,7 @@ impl Inside {
                 seen: m.tick,
             },
         );
+        Ok(())
     }
 
     fn end(&mut self, name: &str) {
@@ -1926,6 +1936,120 @@ mod tests {
             h.door.owner_code(&link, &h.code("Bea", &m), &m).unwrap(),
             "Bea"
         );
+    }
+
+    /// Whoever has the lost phone of Bea, with everything that ever let her in.
+    #[test]
+    fn a_new_access_closes_every_door_at_once() {
+        let (h, c) = (Home::new(), connection(&pair()));
+        let (ada, claims, link) = connected(&h, &c);
+        let m = h.at(120, "192.168.1.5");
+        let app = lock(&h.door.inside)
+            .store
+            .account("Bea")
+            .unwrap()
+            .app
+            .clone();
+        let app = app.unwrap();
+        let came = h
+            .door
+            .sign_in("Bea", PASSWORD, &digits(&app, m.now), &m)
+            .unwrap();
+        let shared = h
+            .door
+            .begin_shared("Bea", stay(&link, &c), true, &m)
+            .unwrap();
+        let bea = h.door.who(&came.token, true, &m).unwrap();
+        assert!(h.door.who(&shared, true, &m).is_some());
+        // She was asked there already, and has yet to type the code of the app.
+        let half = h.door.arrive(&claims, &c.issuer, &c.mark(), &m);
+        assert!(matches!(half, Ok(Arrived::Code(_))));
+
+        let (older, _) = h.door.renew(&ada, "bea", &m).unwrap();
+        let (newer, _) = h.door.renew(&ada, "Bea", &m).unwrap();
+        let mut outside = h.at(180, "2001:db8::1");
+        outside.public = true;
+        for (i, m) in [h.at(180, "192.168.1.6"), outside].iter().enumerate() {
+            for token in [&came.token, &shared] {
+                assert!(h.door.who(token, true, m).is_none(), "a session, {i}");
+            }
+            let six = digits(&app, m.now);
+            let got = h.door.sign_in("Bea", PASSWORD, &six, m);
+            assert!(matches!(got, Err(Denied::Wrong)), "the password, {i}");
+            let got = h.door.arrive(&claims, &c.issuer, &c.mark(), m);
+            assert!(matches!(got, Err(Denied::Closed)), "a new answer, {i}");
+            let got = h.door.owner_code(&link, &six, m);
+            assert!(matches!(got, Err(Denied::NotValid)), "half way, {i}");
+            let got = h.door.begin_shared("Bea", stay(&link, &c), true, m);
+            assert!(matches!(got, Err(Denied::Closed)), "nearly in, {i}");
+            let got = h.door.welcome(&older, m);
+            assert!(matches!(got, Err(Denied::NoInvitation)), "older, {i}");
+        }
+        // Also what a request of hers was about to do.
+        let m = h.at(240, "192.168.1.6");
+        let got = h.door.invite(&bea, "Eve", Role::Viewer, None, &m);
+        assert!(matches!(got, Err(Denied::NotAllowed)));
+        let new = "quite another long one";
+        let six = digits(&app, m.now);
+        let got = h
+            .door
+            .change_password(&bea, &came.token, [PASSWORD, &six, new], &m);
+        assert!(got.is_err());
+
+        let again = h.come(&newer, &m);
+        assert!(again.role == Role::Owner && !again.linked);
+        let inside = lock(&h.door.inside);
+        let count = |what: &Event| inside.store.recent().filter(|e| e.what == *what).count();
+        assert_eq!(count(&Event::NewAccess("Bea".into())), 2);
+        assert_eq!(count(&Event::NewAccessUsed), 1);
+    }
+
+    #[test]
+    fn a_new_access_that_the_disk_did_not_take_changes_nothing() {
+        let h = Home::new();
+        let ada = h.ada();
+        let m = h.at(0, "::1");
+        let code = h.door.invite(&ada, "Bob", Role::Viewer, None, &m).unwrap();
+        h.come(&code, &m);
+        let m = h.at(60, "::1");
+        let came = h.door.sign_in("Bob", PASSWORD, &h.code("Bob", &m), &m);
+        let token = came.unwrap().token;
+        // Where the next state would be written.
+        let new = h.dir.path().join("accounts.new");
+        std::fs::create_dir(&new).unwrap();
+        let got = h.door.renew(&ada, "Bob", &m);
+        assert!(matches!(got, Err(Denied::Refused(Refusal::Disk(_)))));
+        std::fs::remove_dir(&new).unwrap();
+        assert!(h.door.who(&token, true, &m).is_some());
+        let m = h.at(120, "::1");
+        let six = h.code("Bob", &m);
+        h.door.sign_in("Bob", PASSWORD, &six, &m).unwrap();
+        assert!(h.door.people(&ada, &m).unwrap().open.is_empty());
+    }
+
+    #[test]
+    fn two_owners_who_close_each_other_at_once_leave_one() {
+        let h = Home::new();
+        let ada = h.ada();
+        let m = h.at(0, "::1");
+        let code = h.door.invite(&ada, "Bob", Role::Owner, None, &m).unwrap();
+        let bob = h.come(&code, &m);
+        for _ in 0..8 {
+            let start = std::sync::Barrier::new(2);
+            let close = |by: &Who, name| {
+                start.wait();
+                h.door.renew(by, name, &m)
+            };
+            let (a, b) = std::thread::scope(|s| {
+                let a = s.spawn(|| close(&ada, "Bob"));
+                let b = close(&bob, "Ada");
+                (a.join().unwrap(), b)
+            });
+            let (won, lost) = if a.is_ok() { (a, b) } else { (b, a) };
+            assert!(matches!(lost, Err(Denied::NotAllowed)));
+            let (code, _) = won.unwrap();
+            h.come(&code, &m);
+        }
     }
 
     #[test]

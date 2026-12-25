@@ -1414,8 +1414,14 @@ fn event(w: &Words, e: &Event) -> String {
         }
         Event::NewAccess(who) => format!(
             "{} {who}",
-            w.t("ha preparato un nuovo accesso per", "made a new access for")
+            w.t(
+                "ha chiuso il vecchio accesso e ne ha preparato uno nuovo per",
+                "closed the old access and made a new one for"
+            )
         ),
+        Event::NewAccessUsed => w
+            .t("ha usato il nuovo accesso", "used the new access")
+            .to_owned(),
         Event::RoleChanged(who, r) => format!(
             "{} {who}: {}",
             w.t("ha cambiato il ruolo di", "changed the role of"),

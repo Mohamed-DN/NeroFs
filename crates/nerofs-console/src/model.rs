@@ -315,6 +315,8 @@ pub enum Event {
     Invited(String, Role),
     /// Somebody who is here already gets a new password and app.
     NewAccess(String),
+    /// Somebody used one.
+    NewAccessUsed,
     /// A role was changed.
     RoleChanged(String, Role),
     /// All sessions of somebody were ended.

@@ -243,6 +243,12 @@ impl Store {
         self.all.accounts.iter().find(|a| same(&a.name, name))
     }
 
+    /// The same, if they may come in: the one check for every sign-in and every request, whatever the door.
+    #[must_use]
+    pub fn open_account(&self, name: &str) -> Option<&Account> {
+        self.account(name).filter(|a| !a.closed)
+    }
+
     /// Invitations that still work at `now`.
     pub fn invitations(&self, now: Time) -> impl Iterator<Item = &Invitation> {
         self.all.invitations.iter().filter(move |i| i.until > now)

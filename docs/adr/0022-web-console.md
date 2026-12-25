@@ -45,6 +45,7 @@ Option 3, with HTML made on the server.
    the shared sign-in, and leaves role and space. Making it closes the account at once: in the same write as the invitation the stored password and the secret of the app are erased,
    the sessions end, and the shared sign-in no longer lets that person in. A lost phone is worth nothing from then on, and a code that is cancelled or never used opens nothing again; there
    is no softer choice, because whoever needs a new access cannot use the old one. The connection stays on record until the code is used, or the phone could arrive from there as somebody new.
+   One check, where every session begins and at every request, refuses a closed account, whatever the door. The code is shown only once the change is on the disk.
    A closed owner does not count as an owner, so there is always one who can come in. While somebody is closed the file has version 3, which older versions refuse. Nobody makes one for themselves; for another owner it takes an owner with a password session
    and works for one hour. It ends when the role changes or the account is removed, so nobody can
    keep one for the day on which that person becomes an owner. Whoever has to come in through the shared sign-in gets none.
