@@ -673,11 +673,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-25 — Old versions for each person (`nerofs-server`, `nerofs-vfs`, `nerofs-api`, `nerofs-core`), Experimental and off by default: with `[admin] versions_socket` the
   web console can let people see and bring back their own files as they were, for spaces and other shares with one person behind them. They get only what was
   theirs and open to them then, and still is (`plan/phase-3/WP-3-MY-VERSIONS.md`). One search covers the snapshots and, for a space, the deleted files of the
-  SMB bridge, which are moved back without needing room. The pages come later.
-- 2026-12-25 — Web console (`nerofs-console`, `versions` in `console.toml`): whoever sees only their own space can look at their files as they were at an earlier
-  moment and bring a file or a folder back. Off by default, for datasets in object mode, at home or through NeroNet only.
-  The page of a person says where the SMB bridge keeps what they deleted (`deleted_days`), and the first page says when NeroFS last started.
-  Explanations stand behind a small "i" instead of in the pages. `nerofs-console.service` never gives up starting: after a power cut its address can come back late.
   SMB bridge, which are moved back without needing room.
 - 2026-12-25 — Web console (`nerofs-console`): a new access closes the old one at once. Before, a lost phone that knew the password could sign in again
   until the code was used. Now password, app and the way through NeroID end when an owner makes the code, and stay closed if it is cancelled or never used.

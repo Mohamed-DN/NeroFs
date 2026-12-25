@@ -483,6 +483,7 @@ Invite others from the page, under *People*. An **owner** sees everything and de
 - **Somebody lost their password or phone:** *People*, their name, *Did they lose their phone or password?* From that moment the old password, app and connection
   with NeroID no longer open this page, so whoever has the lost phone is out at once. You get a code for them, for 24 hours, or one hour if they are an owner. Role and space stay. If the code
   ends unused or you cancel it, they stay out until you make another. An older version of `nerofs-console` does not start while somebody is out like this.
+  If the page says that it was not saved, make the new access again before you trust that the old one is closed.
   The password for opening files is another one: if the lost phone had it, change it on the server with `sudo nerofs-smb-bridge add-user NAME`, or `space-password NAME` for a space of
   their own. The log of the page keeps when the old access was closed and when the new one was used.
 - **You remove an owner, or give them another role:** the open codes that they made in the page end with it.
