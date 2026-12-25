@@ -135,10 +135,7 @@ jobs:
           name: test-newer-amd64
           path: dist-newer
       - run: docker build --tag nerofs-blackout - < packaging/test/blackout.Dockerfile
-      # Without "bridge", which has a trial of its own to come.
-      - run: >-
-          sudo ROUNDS=3 packaging/test/blackout.py dist/*.deb dist-newer/*.deb dist/*.tar.gz
-          install upgrade archive first_start configuration key backup restore console boot late_network
+      - run: sudo ROUNDS=3 packaging/test/blackout.py dist/*.deb dist-newer/*.deb dist/*.tar.gz
 
   release:
     name: draft release
