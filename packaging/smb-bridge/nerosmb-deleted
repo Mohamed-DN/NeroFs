@@ -16,6 +16,9 @@ each user has a share of their own, USER-deleted, that shows only their part of 
   nerosmb-deleted names USER        user nerosmb, from Samba when USER opens their share: makes hidden files visible
   nerosmb-deleted report            user nerosmb: who has how much
 
+With --space NUMBER before the command, it works in the space of a single person (nerosmb-spaces) instead. Such a
+space needs no "mount". "expire --timer" goes through all of them after the shared folder.
+
 NFS clients of the dataset can do anything to these folders. So one that cannot be read or removed is reported
 and skipped: it must not keep the bridge from starting, or the files of the others from being removed.
 """
@@ -40,6 +43,7 @@ FILES = SHARE + "/files"
 BIN = ".nerosmb-deleted"
 STREAMS = SHARE + "/.nerosmb-streams"
 VIEWS = BASE + "/deleted"
+SPACES = BASE + "/spaces"
 SETTING = "/etc/nerosmb/keep-deleted"
 # Users created since their folder was last mounted. What is in it belongs to somebody else of that name.
 NEW_USERS = "/etc/nerosmb/new-users"
@@ -59,6 +63,19 @@ def problem(error):
     problems += 1
     if problems <= 20:
         print(f"skipped: {str(error)[-300:]}", file=sys.stderr)
+
+
+def use_space(number):
+    global SHARE, FILES, STREAMS
+    SHARE = f"{SPACES}/{number}"
+    FILES = SHARE + "/files"
+    STREAMS = SHARE + "/streams"
+
+
+def mounted_spaces():
+    with open("/proc/self/mountinfo") as f:
+        points = [line.split()[4] for line in f]
+    return [p.rpartition("/")[2] for p in points if re.fullmatch(re.escape(SPACES) + "/[0-9]+", p)]
 
 
 def days_kept():
@@ -280,6 +297,12 @@ def free_space():
 
 
 def cmd_expire(args):
+    if args.timer and args.space is None:
+        # Each in a process of its own: a damaged one must not keep the others from being looked at.
+        for number in mounted_spaces():
+            done = subprocess.run([sys.executable, os.path.abspath(__file__), "--space", number, "expire", "--timer"])
+            if done.returncode:
+                problem(f"space {number}")
     free, reserve = free_space()
     if args.reserve is not None:
         reserve = args.reserve
@@ -374,6 +397,7 @@ def user_name(text):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--space", type=int, metavar="NUMBER")
     commands = parser.add_subparsers(required=True, metavar="COMMAND")
     for name in ("mount", "umount", "expire", "empty", "retire", "names", "report"):
         command = commands.add_parser(name)
@@ -386,6 +410,8 @@ def main():
             command.add_argument("--reserve", type=int, help="bytes to keep free, instead of a tenth of the disk")
             command.add_argument("--user", type=user_name, help="only the files that this user deleted")
     args = parser.parse_args()
+    if args.space is not None:
+        use_space(args.space)
     if args.run not in (cmd_mount, cmd_umount):
         if os.geteuid() == 0:
             sys.exit("run it as nerosmb")

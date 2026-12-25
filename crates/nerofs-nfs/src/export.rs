@@ -22,6 +22,7 @@ use tokio::time::Instant;
 
 use crate::audit::LogLimiter;
 use crate::handle::{FileHandle, HandleError, HandleRegistry, export_id};
+use crate::nfs3::ShownOwner;
 use crate::replies::{ConnReplies, Replies};
 use crate::rpc::{AuthSys, Credential, SquashPolicy};
 
@@ -270,6 +271,8 @@ pub struct Export {
     pub policy: SquashPolicy,
     /// Serve only callers whose source port is below 1024 ([`Export::with_reserved_port`]).
     pub require_reserved_port: bool,
+    /// Whom clients are told as the owner of what belongs to the export's own user ([`Export::shown_as`]).
+    pub shown_owner: Option<ShownOwner>,
 }
 
 /// First port an unprivileged process may bind on common client systems.
@@ -293,6 +296,7 @@ impl Export {
             zones,
             policy,
             require_reserved_port: false,
+            shown_owner: None,
         }
     }
 
@@ -303,6 +307,17 @@ impl Export {
     #[must_use]
     pub fn with_reserved_port(mut self, required: bool) -> Self {
         self.require_reserved_port = required;
+        self
+    }
+
+    /// Tells clients that the files of the anonymous user and group of the export belong to `uid` and `gid`. For a
+    /// program on the client that compares the owner with its own user before it asks the server.
+    #[must_use]
+    pub const fn shown_as(mut self, uid: u32, gid: u32) -> Self {
+        self.shown_owner = Some(ShownOwner {
+            real: (self.policy.anon_uid, self.policy.anon_gid),
+            shown: (uid, gid),
+        });
         self
     }
 

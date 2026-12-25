@@ -77,6 +77,8 @@ pub enum Trouble {
     Secret,
     /// It did not answer the last time.
     Silent,
+    /// Our file with the secret, or the one with the authorities, could not be used at the start.
+    Files,
 }
 
 /// Why an attempt begins.
@@ -125,7 +127,9 @@ pub struct Iam {
     /// The configuration.
     pub login: Login,
     pace: Pace,
-    client: Client,
+    /// `None` if one of its files cannot be used. What an owner accepted counts all the same: whoever has to come
+    /// in there does not get in with a password only because a file is missing.
+    client: Option<Client>,
     file: PathBuf,
     connection: Mutex<Option<Arc<Connection>>>,
     /// What an owner is looking at before they accept it.
@@ -152,25 +156,29 @@ enum Answer {
 }
 
 impl Iam {
-    /// Reads the secret, the authorities, and what an owner accepted.
+    /// Reads the secret, the authorities, and what an owner accepted. Without the first two nobody comes in there,
+    /// but the page opens, because the password of an owner is the way in when the shared sign-in fails.
     ///
     /// # Errors
     ///
-    /// If one of the files cannot be used.
+    /// If what an owner accepted cannot be read.
     pub fn open(login: Login, dir: &Path, pace: Pace) -> io::Result<Self> {
         let file = dir.join("login.json");
         let connection = store::read::<Connection>(&file)?
             // Another server in the configuration is another shared sign-in.
             .filter(|c| c.issuer == login.issuer && c.client == login.client_id);
+        let client = Client::new(&login)
+            .inspect_err(|e| tracing::error!("nobody can sign in through {}: {e}", login.name))
+            .ok();
         Ok(Self {
-            client: Client::new(&login)?,
+            trouble: Mutex::new(client.is_none().then_some(Trouble::Files)),
+            client,
             login,
             pace,
             file,
             connection: Mutex::new(connection.map(Arc::new)),
             found: Mutex::new(None),
             attempts: Mutex::new(HashMap::new()),
-            trouble: Mutex::new(None),
             exchanges: Semaphore::new(MAX_EXCHANGES),
         })
     }
@@ -201,14 +209,16 @@ impl Iam {
     ///
     /// A sentence for the log.
     pub async fn look(&self) -> Result<Connection, String> {
+        let client = self.client.as_ref();
+        let client = client.ok_or("its files could not be used at the start")?;
         let url = format!("{}/.well-known/openid-configuration", self.login.issuer);
         let d = oidc::discovered(
             &self.login.issuer,
             &self.login.client_id,
-            &self.client.get(&url).await?,
+            &client.get(&url).await?,
         )?;
         let mut c = d.connection;
-        c.keys = oidc::keys(&self.client.get(&d.keys).await?)?;
+        c.keys = oidc::keys(&client.get(&d.keys).await?)?;
         *lock(&self.found) = Some(c.clone());
         Ok(c)
     }
@@ -254,7 +264,7 @@ impl Iam {
             _ => {}
         }
         *lock(&self.connection) = None;
-        *lock(&self.trouble) = None;
+        *lock(&self.trouble) = self.client.is_none().then_some(Trouble::Files);
         lock(&self.attempts).clear();
         Ok(())
     }
@@ -351,7 +361,10 @@ impl Iam {
         struct Error {
             error: String,
         }
-        let (status, body) = match self.client.post(&c.token, fields).await {
+        let Some(client) = &self.client else {
+            return Answer::Silent;
+        };
+        let (status, body) = match client.post(&c.token, fields).await {
             Ok(answer) => answer,
             Err(e) => {
                 tracing::warn!("the shared sign-in does not answer: {e}");
@@ -397,7 +410,9 @@ impl Iam {
         let Some(url) = self.connection().and_then(|c| c.revoke.clone()) else {
             return;
         };
-        let client = self.client.clone();
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         tokio::spawn(async move {
             let fields = [
                 ("token", refresh.as_str()),
