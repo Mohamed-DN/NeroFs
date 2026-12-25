@@ -435,6 +435,27 @@ where
         Ok(steps)
     }
 
+    /// Makes sure that a copy of the key store is where the server keeps one: looks at what is there, and
+    /// saves a new one if it is not exactly the store in use. Without a place for copies this does nothing.
+    ///
+    /// It waits for that place, and an erase waits meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` as for [`Self::advance_erases`]; errors while saving.
+    pub fn renew_key_copy(&self) -> Result<()> {
+        self.domain_keys()?.1.lock_for_change()?.renew_copy()
+    }
+
+    /// Whether a copy of the key store was saved since the server started and since it last changed.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` as for [`Self::advance_erases`].
+    pub fn key_copy_saved(&self) -> Result<bool> {
+        Ok(self.domain_keys()?.1.lock()?.copy_saved())
+    }
+
     /// Counts a failure that ended just now, and plans the next try.
     fn back_off(&self, backoff: &mut Backoff, progress: &mut EraseProgress) {
         let mono = self.inner.clock.monotonic();

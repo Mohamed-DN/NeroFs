@@ -114,3 +114,4 @@ inside it are sealed again under `K_d`. "Attributes" below means inode images (r
 | `NFKS` | Key store record | Erased (row 5) | A wrapped key opens only with its `WEK`; tombstones and the numbers of old epochs stay |
 | `NFKB` | Key store file | Erased (row 5) | As `NFKS`; old copies are useless after the roll |
 | `NFKH` | Local sealed key holder | Residual (row 10) | Old copies of this file still hold the old `WEK`: the reason why its receipts stop at `KeysDeleted` |
+| `NFKC` | Copy of the key store with its `WEK`, in `copy_dir` | Residual (row 10) | Replaced by a new one before the old `WEK` is destroyed. One that somebody kept opens, with the root key and an old backup, what was erased since |

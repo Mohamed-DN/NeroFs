@@ -264,6 +264,22 @@ pub struct DatasetStatus {
     /// What needs the owner now.
     #[serde(default)]
     pub alerts: Vec<Alert>,
+    /// The copy of its keys; `None` if it has no keys that the server could copy, or if it is not open.
+    #[serde(default)]
+    pub key_copy: Option<KeyCopy>,
+}
+
+/// The copy of the keys of an encrypted dataset. Without it a backup does not open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyCopy {
+    /// `none`, `given-up`, `waiting`, `good` or `failing`. A newer server may send others.
+    pub state: String,
+    /// What that means.
+    pub message: String,
+    /// What to do about it; empty if there is nothing to do.
+    pub next_step: String,
+    /// When a root key that is kept elsewhere last opened it, in seconds since 1970.
+    pub root_key_checked_at: Option<i64>,
 }
 
 /// Something about a dataset that needs its owner.

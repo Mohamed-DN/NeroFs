@@ -660,6 +660,51 @@ where
         result
     }
 
+    /// [`Self::verify_snapshot`] for every live snapshot, with the content of each old version of a file read
+    /// only once, however many snapshots share it. Versions that are also those of today are not read: a
+    /// caller that reads the live files too has then read everything. For a dataset that nothing changes.
+    ///
+    /// A version that cannot be read is listed with the newest snapshot that has it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::verify_snapshot`].
+    pub fn verify_snapshots(&self) -> Result<Vec<(SnapshotRecord, SnapshotVerifyReport)>> {
+        self.require_snapshots()?;
+        let mut found = Vec::new();
+        for snapshot in self.list_snapshots()? {
+            if snapshot.state == SnapshotState::Live {
+                let report = self.verify_snapshot(snapshot.snapshot_id, false)?;
+                found.push((snapshot, report));
+            }
+        }
+        let crypto = self.inner.crypto.as_deref();
+        let r = self.inner.engine.read()?;
+        let set = load_snapshot_set(&r, crypto)?;
+        for_each_preserved_manifest(&r, |id, ino, manifest| {
+            let of_id = found.iter_mut().find(|(s, _)| s.snapshot_id == id);
+            // The rest of one that is being deleted.
+            let Some((_, report)) = of_id else {
+                return Ok(());
+            };
+            let Some(manifest) = manifest? else {
+                return Ok(());
+            };
+            let ino = ino.ok_or_else(|| corrupt("a preserved manifest without its file"))?;
+            let view = SnapRead::new(&r, &set, id)?;
+            let domain = get_inode_row(&view, ino, crypto)?.map(|i| i.domain_id);
+            if !self.file_reads_back(ino, manifest, domain)? {
+                report.damaged_files.push(ino);
+            }
+            Ok(())
+        })?;
+        for (_, report) in &mut found {
+            report.damaged_files.sort_unstable();
+            report.damaged_files.dedup();
+        }
+        Ok(found)
+    }
+
     fn verify_snapshot_inner(&self, id: u64, deep: bool) -> Result<SnapshotVerifyReport> {
         let crypto = self.inner.crypto.as_deref();
         let data = &*self.inner.data;

@@ -390,7 +390,16 @@ impl FlatKeyStore {
         holder: &dyn KeyHolder,
     ) -> Result<(StoreState, SecretKey)> {
         let bytes = read_regular_private(&dir.path.join(STORE_FILE))?;
-        let store = Self::decode_snapshot(&bytes)?;
+        Self::authenticate(dataset_id, &bytes, holder)
+    }
+
+    /// Decodes the contents of a store file and checks its MAC; returns it with the key of the MAC.
+    fn authenticate(
+        dataset_id: DatasetId,
+        bytes: &[u8],
+        holder: &dyn KeyHolder,
+    ) -> Result<(StoreState, SecretKey)> {
+        let store = Self::decode_snapshot(bytes)?;
         if store.state.dataset_id != dataset_id {
             return Err(Error::new(
                 ErrorKind::Corrupt,
@@ -407,6 +416,40 @@ impl FlatKeyStore {
             ));
         }
         Ok((store.state, mac_key))
+    }
+
+    /// As [`Self::decode_snapshot`], with the MAC, and with the key of every live domain unwrapped.
+    pub(crate) fn prove_snapshot(
+        dataset_id: DatasetId,
+        bytes: &[u8],
+        holder: &dyn KeyHolder,
+    ) -> Result<Self> {
+        let (state, _) = Self::authenticate(dataset_id, bytes, holder)?;
+        let store = Self {
+            state,
+            access: None,
+            unknown_commit: None,
+        };
+        for domain in store.state.domains.keys() {
+            drop(store.unwrap_domain_key(*domain, holder)?);
+        }
+        Ok(store)
+    }
+
+    /// Writes the contents of a store file into `dir`, which must be private and hold none.
+    pub(crate) fn write_snapshot(dir: &Path, bytes: &[u8]) -> Result<()> {
+        let dir = LockedDir::acquire(dir.to_owned())?;
+        match std::fs::symlink_metadata(dir.path.join(STORE_FILE)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::from(e)),
+            Ok(_) => {
+                return Err(Error::new(
+                    ErrorKind::AlreadyExists,
+                    "the directory already holds a key store",
+                ));
+            }
+        }
+        atomic_write_private(&dir.path, STORE_FILE, STORE_TMP, bytes)
     }
 
     /// Dataset id owning this store.

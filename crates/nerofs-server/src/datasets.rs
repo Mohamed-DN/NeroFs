@@ -63,6 +63,7 @@ use nerofs_vfs::{
     WriteReply,
 };
 
+use crate::key_copies::{self, KeyCopyShown};
 use crate::maintenance::{Maintenance, Schedule};
 use crate::metrics::{DatasetSample, HealthSource};
 use crate::scrub::{self, Scrub, ScrubThread, ScrubView};
@@ -103,10 +104,23 @@ pub struct OpenDataset {
     keys: Arc<HandleKeys>,
     plane: Plane,
     maintenance: Option<Maintenance>,
+    /// `None` if it has no keys that could be copied.
+    key_copy: Option<KeyCopyShown>,
     /// `None` for offline commands.
     scrub: Option<ScrubThread>,
     /// Keeps other processes out of the directories while anything uses the dataset.
     locks: Arc<DirLocks>,
+}
+
+/// What a dataset is opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// To serve it, with its background work.
+    Serve,
+    /// For a command.
+    Offline,
+    /// Once, right after it came back from a backup.
+    Restore,
 }
 
 impl std::fmt::Debug for OpenDataset {
@@ -403,7 +417,7 @@ fn record_data_owner(cfg: &DatasetConfig, id: DatasetId) {
 
 /// Reads the dataset id at `path`, if there is one. The same checks as for the handle key file apply
 /// (owner, mode, not a symlink, directory not writable by others).
-fn read_dataset_id(path: &Path) -> Result<Option<DatasetId>> {
+pub(crate) fn read_dataset_id(path: &Path) -> Result<Option<DatasetId>> {
     if !exists(path)? {
         return Ok(None);
     }
@@ -612,6 +626,7 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
                 nerofs_vfs::vfs::MAX_LIVE_SNAPSHOTS
             ));
         }
+        notes.extend(key_copies::note(config, d));
         if !d.encrypted() && d.s3.is_some() {
             notes.push(format!(
                 "dataset \"{}\": not encrypted; the S3 store will hold readable data",
@@ -778,7 +793,7 @@ impl OpenDataset {
         services: &StorageServices,
         max_dirty_files: usize,
     ) -> Result<Self> {
-        Self::open_inner(cfg, backend, services, max_dirty_files, true)
+        Self::open_inner(cfg, backend, services, max_dirty_files, Purpose::Serve)
             .map_err(|e| with_dataset(&cfg.name, e))
     }
 
@@ -795,7 +810,20 @@ impl OpenDataset {
         max_dirty_files: usize,
     ) -> Result<Self> {
         crate::verify_copy::require_existing(cfg)?;
-        Self::open_inner(cfg, backend, services, max_dirty_files, false)
+        Self::open_inner(cfg, backend, services, max_dirty_files, Purpose::Offline)
+            .map_err(|e| with_dataset(&cfg.name, e))
+    }
+
+    /// As [`OpenDataset::open_offline`] for a dataset from a backup, whose keys may be newer: what they show as
+    /// erased is erased again.
+    pub(crate) fn open_restored(
+        cfg: &DatasetConfig,
+        backend: &Arc<dyn IoBackend>,
+        services: &StorageServices,
+        max_dirty_files: usize,
+    ) -> Result<Self> {
+        crate::verify_copy::require_existing(cfg)?;
+        Self::open_inner(cfg, backend, services, max_dirty_files, Purpose::Restore)
             .map_err(|e| with_dataset(&cfg.name, e))
     }
 
@@ -804,8 +832,12 @@ impl OpenDataset {
         backend: &Arc<dyn IoBackend>,
         services: &StorageServices,
         max_dirty_files: usize,
-        background: bool,
+        purpose: Purpose,
     ) -> Result<Self> {
+        let background = purpose == Purpose::Serve;
+        if purpose != Purpose::Restore {
+            key_copies::refuse_unfinished_restore(cfg)?;
+        }
         let dirs = [&cfg.journal_dir, &cfg.metadata_dir, &cfg.data_dir];
         for dir in dirs {
             if exists(dir)? {
@@ -881,14 +913,16 @@ impl OpenDataset {
             // A refused start leaves an empty metadata file behind, so the files that exist do not
             // tell whether this dataset is new. Only the recovery knows.
             allow_create: !data_dir_in_use(cfg)?,
+            accept_restored_backup: purpose == Purpose::Restore,
             ..VfsOptions::default()
         };
         let mut maintenance = None;
+        let mut key_copy = None;
         // What the open finds is logged with the name.
         let opening = tracing::error_span!("open", dataset = %cfg.name).entered();
         let plane = if object {
             let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
-            let (vfs, stopping) = Self::open_object(
+            let (vfs, stopping, shown) = Self::open_object(
                 cfg,
                 id,
                 engine,
@@ -897,6 +931,7 @@ impl OpenDataset {
                 options,
                 fresh,
             )?;
+            key_copy = shown;
             if background {
                 let secs = |n: u32| Duration::from_secs(u64::from(n));
                 maintenance = Some(Maintenance::start(
@@ -907,6 +942,7 @@ impl OpenDataset {
                         gc: (cfg.gc_interval() > 0).then(|| secs(cfg.gc_interval())),
                         gc_grace: secs(cfg.gc_grace()),
                         low_space: low_space(capacity(cfg)),
+                        key_copy: key_copy.as_ref().is_some_and(KeyCopyShown::wanted),
                         snapshots: cfg
                             .snapshots
                             .as_ref()
@@ -950,6 +986,13 @@ impl OpenDataset {
                 "object mode is experimental; keep another copy of the data"
             );
         }
+        let copies = key_copy.as_ref().map(|k| k.get().state);
+        if background && copies == Some(key_copies::KeyCopyState::NoPlace) {
+            tracing::warn!(
+                dataset = %cfg.name,
+                "no copy_dir for a copy of its keys: nerofs-backup cannot save it (docs/OPERATIONS.md, section 6.2)"
+            );
+        }
         if let Some(s3) = cfg.s3.as_deref().filter(|_| !cfg.encrypted()) {
             tracing::warn!(
                 dataset = %cfg.name,
@@ -973,6 +1016,7 @@ impl OpenDataset {
             keys,
             plane,
             maintenance,
+            key_copy,
             scrub,
             locks,
         })
@@ -986,14 +1030,15 @@ impl OpenDataset {
         clock: Arc<dyn Clock>,
         options: VfsOptions,
         fresh: bool,
-    ) -> Result<(Arc<ObjectVfs>, Arc<AtomicBool>)> {
-        let (crypto, key_store) = if cfg.encrypted() {
+    ) -> Result<(Arc<ObjectVfs>, Arc<AtomicBool>, Option<KeyCopyShown>)> {
+        let (crypto, key_store, shown) = if cfg.encrypted() {
             let holder = services.holder(cfg)?;
-            let (crypto, store) = storage::open_crypto(&cfg.metadata_dir, id, &holder, fresh)?;
-            (Some(crypto), Some(store))
+            let (crypto, store, shown) =
+                storage::open_crypto(&cfg.metadata_dir, id, &holder, fresh)?;
+            (Some(crypto), Some(store), shown)
         } else {
             storage::refuse_lost_encryption(&cfg.metadata_dir)?;
-            (None, None)
+            (None, None, None)
         };
         let tier = LocalTier::open(
             FsPackBackend::open(cfg.data_dir.clone())?,
@@ -1049,7 +1094,7 @@ impl OpenDataset {
             clock,
             options,
         )?;
-        Ok((Arc::new(vfs), stopping))
+        Ok((Arc::new(vfs), stopping, shown))
     }
 
     /// The configured name.
@@ -1140,6 +1185,7 @@ impl OpenDataset {
                 vfs: Arc::downgrade(vfs),
                 scrub,
                 snapshots: None,
+                key_copy: None,
                 collects: None,
             }),
             Plane::Object(vfs) => Arc::new(RealHealth {
@@ -1148,6 +1194,7 @@ impl OpenDataset {
                 scrub,
                 snapshots: self.maintenance.as_ref().and_then(Maintenance::snapshots),
                 collects: self.maintenance.as_ref().map(Maintenance::collects),
+                key_copy: self.key_copy.clone(),
             }),
         }
     }
@@ -1251,6 +1298,7 @@ struct RealHealth<S: DataStore + 'static> {
     scrub: Option<Arc<Scrub>>,
     snapshots: Option<Shown>,
     collects: Option<bool>,
+    key_copy: Option<KeyCopyShown>,
 }
 
 impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
@@ -1276,6 +1324,7 @@ impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
             collects: self.collects,
             scrub: self.scrub.as_ref().and_then(|s| s.sample()),
             snapshots: self.snapshots.as_ref().map(Shown::get),
+            key_copy: self.key_copy.as_ref().map(KeyCopyShown::get),
         })
     }
 }
