@@ -1061,6 +1061,51 @@ impl fmt::Debug for PendingKeyCopy {
 }
 
 impl PendingKeyCopy {
+    /// The directory it goes to.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.place.dir
+    }
+
+    /// The marker that the place must have.
+    #[must_use]
+    pub fn marker(&self) -> &str {
+        &self.marker
+    }
+
+    /// The root key and the sealed copy, for [`Self::from_secret`] in another process. **Whoever has this has
+    /// the keys**: it is for a pipe to a process of ours, never for a file.
+    ///
+    /// # Errors
+    ///
+    /// Those of sealing.
+    pub fn to_secret(&self, rng: &mut dyn Rng) -> Result<Zeroizing<Vec<u8>>> {
+        let sealed = self.wanted.seal(&self.kek, rng)?;
+        let mut out = Zeroizing::new(Vec::with_capacity(32 + sealed.len()));
+        out.extend_from_slice(self.kek.as_bytes());
+        out.extend_from_slice(&sealed);
+        Ok(out)
+    }
+
+    /// What [`Self::to_secret`] gave, for the place in `dir` with this marker.
+    ///
+    /// # Errors
+    ///
+    /// `Corrupt` if it is anything else.
+    pub fn from_secret(dir: &Path, marker: String, secret: &[u8], fit: Fit) -> Result<Self> {
+        let (kek, sealed) = secret
+            .split_first_chunk::<32>()
+            .ok_or_else(|| corrupt("the keys to copy are cut off"))?;
+        let kek = SecretKey::from_bytes(*kek);
+        Ok(Self {
+            place: KeyCopyPlace::new(dir),
+            marker,
+            fit,
+            wanted: KeyCopy::open(sealed, &kek)?,
+            kek,
+        })
+    }
+
     /// Writes the copy. Returns when the root key, brought from elsewhere, last opened the copies there.
     ///
     /// # Errors

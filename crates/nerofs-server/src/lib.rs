@@ -52,6 +52,7 @@ pub use datasets::{
     RealVfs, ScheduleNow, SnapshotsNow, check_datasets, semantic_profile,
 };
 pub use hardening::harden_process;
+pub use key_copies::worker::{WORKER, run_worker, stop_waiting_for_workers, use_worker_processes};
 pub use key_copies::{
     KeyCopyReport, KeyCopySample, KeyCopyState, KeysPrint, RootKeySource, check_root_key,
     give_up_key_copies, prepare_key_copies, restore_keys, save_key_copy,
