@@ -58,8 +58,14 @@ pub(crate) fn document(w: &Words, title: &str, class: &str, body: Html) -> Html 
     leading(w, title, class, None, body)
 }
 
-/// The same, for a page that goes on `to` another address by itself.
-pub(crate) fn leading(w: &Words, title: &str, class: &str, to: Option<&str>, body: Html) -> Html {
+/// The same, for a page that goes on by itself: after so many seconds, to an address.
+pub(crate) fn leading(
+    w: &Words,
+    title: &str,
+    class: &str,
+    to: Option<(u8, &str)>,
+    body: Html,
+) -> Html {
     html! {
         (DOCTYPE)
         html lang=(w.code()) data-theme=(w.theme.name()) {
@@ -67,7 +73,7 @@ pub(crate) fn leading(w: &Words, title: &str, class: &str, to: Option<&str>, bod
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 meta name="color-scheme" content="light dark";
-                @if let Some(to) = to { meta http-equiv="refresh" content={ "0;url=" (to) }; }
+                @if let Some((after, to)) = to { meta http-equiv="refresh" content={ (after) ";url=" (to) }; }
                 title { (title) " · NeroFS" }
                 link rel="icon" href="/assets/icon.svg" type="image/svg+xml";
                 link rel="preload" href="/assets/familjen.woff2" as="font" type="font/woff2" crossorigin;
@@ -112,7 +118,7 @@ pub(crate) fn shell(
     document(w, title, class, body)
 }
 
-fn top(
+pub(crate) fn top(
     w: &Words,
     me: &Me,
     server: &str,
@@ -135,7 +141,7 @@ fn top(
 }
 
 /// The sign for a state: a shape for each, so that nobody has to tell colours apart.
-fn sign(kind: &str) -> Html {
+pub(crate) fn sign(kind: &str) -> Html {
     let inside = match kind {
         "good" => {
             r#"<circle cx="12" cy="12" r="8.5"/><circle class="in" cx="12" cy="12" r="3.5"/>"#
@@ -1367,7 +1373,14 @@ fn event(w: &Words, e: &Event) -> String {
 
 /// What somebody without a role in the storage sees: their own space, in every dataset that has some.
 #[must_use]
-pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: Option<&str>) -> Html {
+pub fn own(
+    w: &Words,
+    me: &Me,
+    v: &View,
+    uid: Option<u32>,
+    files: Option<&str>,
+    past: bool,
+) -> Html {
     let theirs = |d: &Dataset| {
         let people = d.people.as_ref()?;
         people.iter().find(|p| Some(p.uid) == uid).cloned()
@@ -1399,7 +1412,12 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: Option<&str>) 
             }
             @if let Some(address) = files.filter(|_| uid.is_some()) { (open_files(w, address)) }
             @if unsure { p.note { (w.t("Una parte dell'archivio non dice chi usa quanto: qui può mancare qualcosa.", "Part of the storage does not say who uses how much: something may be missing here.")) } }
-            p.note { (w.t("La copia di sicurezza serve se il disco si rompe: riporta tutto insieme, non un file solo. Se hai cancellato un file per sbaglio, dillo subito a chi gestisce il server.", "The backup is for a broken disk: it brings everything back together, not a single file. If you deleted a file by mistake, tell whoever runs the server at once.")) }
+            @if past && uid.is_some() { section {
+                h2 { (w.t("Hai cancellato o rovinato un file?", "Deleted or spoiled a file?")) }
+                p.lead { (w.t("Se NeroFS ne ha conservato una versione di prima, la riporti indietro da te. Il file di oggi resta com'è.", "If NeroFS kept an earlier version of it, you can bring it back by yourself. The file of today stays as it is.")) }
+                p.connect { a.button href="/past" { (w.t("Versioni di prima", "Earlier versions")) } }
+            } }
+            p.note { (w.t("La copia di sicurezza serve se il disco si rompe: riporta tutto insieme, non un file solo.", "The backup is for a broken disk: it brings everything back together, not a single file.")) @if !past { " " (w.t("Se hai cancellato un file per sbaglio, dillo subito a chi gestisce il server.", "If you deleted a file by mistake, tell whoever runs the server at once.")) } }
         } }
     };
     document(w, w.t("Il tuo spazio", "Your space"), "own", body)
@@ -1451,7 +1469,7 @@ pub fn silent(w: &Words, me: &Me, server: &str) -> Html {
 }
 
 /// A text as a value in an address.
-fn encoded(text: &str) -> String {
+pub(crate) fn encoded(text: &str) -> String {
     text.bytes()
         .map(|b| {
             if b.is_ascii_alphanumeric() {

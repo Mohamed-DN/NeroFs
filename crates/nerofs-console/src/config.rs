@@ -45,6 +45,8 @@ pub struct Config {
     pub names: BTreeMap<u32, String>,
     /// Where people open their files, `smb://host/share`; the page then says how.
     pub files: Option<String>,
+    /// The socket of the server for old versions (`[admin] versions_socket`). Without it nobody is offered any.
+    pub versions: Option<PathBuf>,
 }
 
 /// The door behind a Cloudflare tunnel. It is a Unix socket, because on a port of this machine every program
@@ -163,6 +165,7 @@ struct File {
     #[serde(default)]
     names: BTreeMap<String, String>,
     files: Option<String>,
+    versions: Option<PathBuf>,
 }
 
 /// `smb://host/share`, with nothing in it that a person would have to encode or that hides another server.
@@ -344,6 +347,9 @@ impl Config {
                 return Err(format!("{key} must be an absolute path"));
             }
         }
+        if f.versions.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err("versions must be an absolute path".to_owned());
+        }
         let tls = match (f.certificate, f.key) {
             (Some(c), Some(k)) => Some((c, k)),
             (None, None) => None,
@@ -385,6 +391,7 @@ impl Config {
             language,
             names,
             files: f.files,
+            versions: f.versions,
         })
     }
 

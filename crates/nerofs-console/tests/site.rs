@@ -137,6 +137,11 @@ struct Got {
 
 impl Home {
     fn new(with_server: bool) -> Self {
+        Self::with(with_server, false)
+    }
+
+    /// `past`: the console knows the socket for old versions.
+    fn with(with_server: bool, past: bool) -> Self {
         let dir = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -146,8 +151,13 @@ impl Home {
         if with_server {
             server(&socket, &marco);
         }
+        let versions = if past {
+            format!("versions = {:?}\n", dir.path().join("versions.sock"))
+        } else {
+            String::new()
+        };
         let text = format!(
-            "listen = \"127.0.0.1:0\"\nhosts = [\"nero.local\"]\nnetworks = [\"127.0.0.0/8\"]\ntime_zone = \"UTC\"\nserver = {socket:?}\nstate_dir = {:?}\n[public]\nhost = \"nerofs.example.org\"\n[names]\n1000 = \"Anna\"\n1001 = \"Marco\"\n",
+            "listen = \"127.0.0.1:0\"\nhosts = [\"nero.local\"]\nnetworks = [\"127.0.0.0/8\"]\ntime_zone = \"UTC\"\nserver = {socket:?}\nstate_dir = {:?}\n{versions}[public]\nhost = \"nerofs.example.org\"\n[names]\n1000 = \"Anna\"\n1001 = \"Marco\"\n",
             dir.path()
         );
         let config = Config::parse(&text).unwrap();
@@ -977,4 +987,269 @@ async fn the_socket_of_the_tunnel_is_closed_to_others() {
     assert!(other.starts_with("HTTP/1.1 200"), "{other}");
     assert!(other.contains("strict-transport-security: max-age="));
     drop(slow);
+}
+
+/// What came to the socket for old versions: method, address, body.
+type Asked = Arc<Mutex<Vec<String>>>;
+
+const DAYS: &str =
+    r#"{"days":[{"id":"3","taken_at":1700000000},{"id":"4","taken_at":1700003600}]}"#;
+
+/// A server that keeps old versions for Anna (1000), and for Marco (1001) in one place of two.
+fn past_answer(address: &str) -> (u16, String) {
+    let error = |status, code: &str, message: &str| {
+        let e = format!(
+            r#"{{"error":{{"code":"{code}","message":"{message}","next_step":"Wait.","request_id":"r"}}}}"#
+        );
+        (status, e)
+    };
+    let file = |name: &str, kind: &str| {
+        format!(r#"{{"name":"{name}","kind":"{kind}","size":"1500","changed_at":1690000000}}"#)
+    };
+    let text = match address {
+        "GET /v1/my" => r#"{"shares":[{"name":"space-1","identity":1000,"keeps_versions":true},{"name":"space-2","identity":1001,"keeps_versions":true},{"name":"old disk","identity":1001,"keeps_versions":false}]}"#.to_owned(),
+        "GET /v1/my/space-1/days" | "GET /v1/my/space-2/days" => DAYS.to_owned(),
+        // Empty, and still not the end.
+        "GET /v1/my/space-1/days/4/folder?path=/&limit=1000" => r#"{"entries":[],"next":"77"}"#.to_owned(),
+        "GET /v1/my/space-1/days/4/folder?path=/&limit=1000&after=77" => format!(
+            r#"{{"entries":[{},{},{},{}],"next":null}}"#,
+            file("%3Cscript%3E%FF.txt", "file"),
+            file("citt%C3%A0", "folder"),
+            file("..", "folder"),
+            file("a%2Fb", "file"),
+        ),
+        "GET /v1/my/space-1/versions?path=/citt%C3%A0/%FF.txt" => r#"{"versions":[{"kind":"file","size":"2000","changed_at":1690000500,"newest":{"id":"4","taken_at":1700003600},"oldest":{"id":"4","taken_at":1700003600},"current":true},{"kind":"file","size":"1500","changed_at":1690000000,"newest":{"id":"3","taken_at":1700000000},"oldest":{"id":"3","taken_at":1700000000},"current":false}]}"#.to_owned(),
+        "POST /v1/my/space-1/days/3/recover" => r#"{"id":"j0b","state":"running","result":null,"error":null}"#.to_owned(),
+        "POST /v1/my/space-1/days/4/recover" => return error(429, "too_many_recoveries", "Again in 12 minutes."),
+        "GET /v1/my/space-1/jobs/j0b" => r#"{"id":"j0b","state":"done","result":{"path":"/citt%C3%A0/%FF%20(2023).txt","files":1,"folders":0,"bytes":"1500","left_out":0,"owner_only":0},"error":null}"#.to_owned(),
+        "GET /v1/my/space-1/jobs/more" => r#"{"id":"more","state":"running","result":null,"error":null}"#.to_owned(),
+        _ => return error(404, "not_there", "It is not there."),
+    };
+    (200, text)
+}
+
+fn past_server(h: &Home) -> Asked {
+    let asked = Asked::default();
+    let all = Arc::clone(&asked);
+    let listener = UnixListener::bind(h.dir.path().join("versions.sock")).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let all = Arc::clone(&all);
+            let service = service_fn(move |r: Request<hyper::body::Incoming>| {
+                let all = Arc::clone(&all);
+                async move {
+                    let address = format!("{} {}", r.method(), r.uri());
+                    let body = r.into_body().collect().await.unwrap().to_bytes();
+                    let line = format!("{address} {}", String::from_utf8_lossy(&body));
+                    all.lock().unwrap().push(line.trim_end().to_owned());
+                    let (status, text) = past_answer(&address);
+                    let r = Response::builder().status(status);
+                    Ok::<_, Infallible>(r.body(Full::new(Bytes::from(text))).unwrap())
+                }
+            });
+            tokio::spawn(
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service),
+            );
+        }
+    });
+    asked
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_brings_an_old_version_back() {
+    let h = Home::with(true, true);
+    let asked = past_server(&h);
+    let anna = h.invited("Anna", Role::Person, Some(1000)).await;
+    assert!(h.get("/", &anna).await.body.contains("href=\"/past\""));
+
+    let days = h.get("/past", &anna).await;
+    assert_eq!(days.status, 200);
+    let newest = "/past/folder?share=space%2D1&amp;day=4&amp;path=%2F";
+    let older = "/past/folder?share=space%2D1&amp;day=3&amp;path=%2F";
+    let (a, b) = (
+        days.body.find(newest).unwrap(),
+        days.body.find(older).unwrap(),
+    );
+    assert!(a < b, "the newest comes first");
+    assert!(!days.body.contains("space-2"), "{}", days.body);
+
+    let top = h
+        .get("/past/folder?share=space-1&day=4&path=%2F", &anna)
+        .await;
+    assert_eq!(top.status, 200);
+    let (folder, file) = (
+        top.body.find("città").unwrap(),
+        top.body.find("&lt;script&gt;\u{fffd}.txt").unwrap(),
+    );
+    assert!(folder < file, "folders come first");
+    assert!(top.body.contains("path=%2Fcitt%25C3%25A0"), "{}", top.body);
+    // The names that are none are left out.
+    assert!(!top.body.contains("a/b") && !top.body.contains(">..<"));
+
+    let way = "share=space-1&day=4&path=%2Fcitt%25C3%25A0%2F%25FF.txt";
+    let file = h.get(&format!("/past/file?{way}"), &anna).await;
+    assert_eq!(file.status, 200);
+    // Only the version that is not the one of today can be brought back, from its own day.
+    assert_eq!(file.body.matches("action=\"/past/recover\"").count(), 1);
+    assert!(file.body.contains("name=\"day\" value=\"3\""));
+    assert!(file.body.contains("value=\"/citt%C3%A0/%FF.txt\""));
+
+    // A link brings nothing back.
+    let old = way.replace("day=4", "day=3");
+    assert_eq!(
+        h.get(&format!("/past/recover?{old}"), &anna).await.status,
+        404
+    );
+    assert!(!asked.lock().unwrap().iter().any(|a| a.starts_with("POST")));
+    let went = h.post("/past/recover", &anna, &old).await;
+    assert_eq!(
+        (went.status, went.location.as_str()),
+        (303, "/past/job?share=space%2D1&job=j0b")
+    );
+    let posts: Vec<String> = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| a.starts_with("POST"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        posts,
+        [r#"POST /v1/my/space-1/days/3/recover {"path":"/citt%C3%A0/%FF.txt"}"#]
+    );
+
+    let done = h.get(&went.location, &anna).await;
+    assert!(
+        done.body.contains("\u{fffd} (2023).txt") && done.body.contains("città"),
+        "{}",
+        done.body
+    );
+    assert!(!done.body.contains("http-equiv"));
+    let more = h.get("/past/job?share=space-1&job=more", &anna).await;
+    assert!(
+        more.body
+            .contains("content=\"3;url=/past/job?share=space%2D1&amp;job=more\""),
+        "{}",
+        more.body
+    );
+
+    let full = h.post("/past/recover", &anna, way).await;
+    assert_eq!(full.status, 409);
+    assert!(full.body.contains("Again in 12 minutes."), "{}", full.body);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_reaches_the_old_versions_of_somebody_else() {
+    let h = Home::with(true, true);
+    let asked = past_server(&h);
+    let ada = h.invited("Ada", Role::Owner, Some(1000)).await;
+    let vera = h.invited("Vera", Role::Viewer, Some(1000)).await;
+    let marco = h.invited("Marco", Role::Person, Some(1001)).await;
+    // Neither an owner nor a viewer, even with the number of the person.
+    for token in [&ada, &vera] {
+        assert_eq!(h.get("/past", token).await.status, 404);
+        let r = h
+            .get("/past/folder?share=space-1&day=4&path=%2F", token)
+            .await;
+        assert_eq!(r.status, 404);
+        assert_eq!(
+            h.post("/past/recover", token, "share=space-1&day=3&path=a")
+                .await
+                .status,
+            404
+        );
+    }
+    assert_eq!(h.get("/past", "").await.location, "/sign-in");
+    assert!(asked.lock().unwrap().is_empty(), "the server was asked");
+
+    let days = h.get("/past", &marco).await;
+    assert_eq!(days.status, 200);
+    assert!(days.body.contains("space-2") && !days.body.contains("space-1"));
+    assert!(
+        days.body.contains("keeps no earlier versions"),
+        "{}",
+        days.body
+    );
+    for path in [
+        "/past/folder?share=space-1&day=4&path=%2F",
+        "/past/file?share=space-1&day=4&path=a",
+        "/past/job?share=space-1&job=j0b",
+        "/past/folder?share=space-2/../space-1&day=4&path=%2F",
+        "/past/folder?share=space-2&day=4/../3&path=%2F",
+        "/past/folder?share=space-2&day=4&path=..%2Fx",
+        "/past/folder?share=space-2&day=4&path=%2F&after=1%26path%3D%2F",
+        "/past/job?share=space-2&job=..%2F..%2Fspace-1%2Fjobs%2Fj0b",
+        "/past/folder?share=space-2",
+        "/past/folder?x",
+    ] {
+        assert_eq!(h.get(path, &marco).await.status, 404, "{path}");
+    }
+    assert_eq!(
+        h.post("/past/recover", &marco, "share=space-1&day=3&path=a")
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        h.post("/past/recover", &marco, "share=space-2&day=3&path=%2F")
+            .await
+            .status,
+        404
+    );
+    let asked = asked.lock().unwrap();
+    assert!(
+        !asked
+            .iter()
+            .any(|a| a.contains("space-1") || a.starts_with("POST")),
+        "{asked:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_versions_are_off_until_somebody_turns_them_on() {
+    let h = Home::new(true);
+    let anna = h.invited("Anna", Role::Person, Some(1000)).await;
+    assert!(!h.get("/", &anna).await.body.contains("/past"));
+    assert_eq!(h.get("/past", &anna).await.status, 404);
+    // On, but the server is not there.
+    let h = Home::with(true, true);
+    let anna = h.invited("Anna", Role::Person, Some(1000)).await;
+    assert_eq!(h.get("/past", &anna).await.status, 502);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_versions_are_not_shown_to_the_internet() {
+    let h = Home::with(true, true);
+    let asked = past_server(&h);
+    h.invited("Anna", Role::Person, Some(1000)).await;
+    let ask = async |method: &str, path: &str, token: &str, form: String| {
+        let r = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", NAME)
+            .header("cf-connecting-ip", "203.0.113.7")
+            .header("cf-access-jwt-assertion", "x")
+            .header("cookie", format!("__Host-nerofs={token}"))
+            .header("sec-fetch-site", "same-origin")
+            .header("content-type", "application/x-www-form-urlencoded");
+        h.arrive(Arrival::Public, r.body(Full::from(form)).unwrap())
+            .await
+    };
+    let form = format!("name=Anna&{}", h.proof(0));
+    let anna = token(&ask("POST", "/sign-in", "", form).await);
+    let own = ask("GET", "/", &anna, String::new()).await;
+    assert!(own.status == 200 && !own.body.contains("/past"));
+    let way = "share=space-1&day=3&path=a".to_owned();
+    for (method, path) in [
+        ("GET", "/past"),
+        ("GET", "/past/folder?share=space-1&day=4&path=%2F"),
+        ("GET", "/past/job?share=space-1&job=j0b"),
+        ("POST", "/past/recover"),
+    ] {
+        let got = ask(method, path, &anna, way.clone()).await;
+        assert_eq!(got.status, 403, "{method} {path}");
+    }
+    assert!(asked.lock().unwrap().is_empty());
 }

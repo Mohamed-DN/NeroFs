@@ -670,3 +670,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   web console can let people see and bring back their own files as they were, for spaces and other shares with one person behind them. They get only what was
   theirs and open to them then, and still is (`plan/phase-3/WP-3-MY-VERSIONS.md`). One search covers the snapshots and, for a space, the deleted files of the
   SMB bridge, which are moved back without needing room. The pages come later.
+- 2026-12-25 — Web console (`nerofs-console`, `versions` in `console.toml`): whoever sees only their own space can look at their files as they were at an earlier
+  moment and bring a file or a folder back. Off by default, for datasets in object mode, at home or through NeroNet only.

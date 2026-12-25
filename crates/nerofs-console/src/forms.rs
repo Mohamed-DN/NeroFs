@@ -63,7 +63,7 @@ pub fn onward(w: &Words, to: &str, title: &str) -> Html {
     let body = html! {
         main #main.door { p.word { (MARK) "NeroFS" } h1 { (title) } p { a href=(to) { (w.t("Continua", "Continue")) } } }
     };
-    leading(w, title, "out", Some(to), body)
+    leading(w, title, "out", Some((0, to)), body)
 }
 
 /// After an account was connected: with whom. It does not go on by itself, so that a mistake is seen.

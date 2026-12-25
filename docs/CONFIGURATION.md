@@ -666,6 +666,8 @@ example is `config/console.example.toml`.
 | `[login]` `server` | address and port | from the name | Where to connect, without asking a name server. The certificate must still be for the name |
 | `[login]` `name` | text | `NeroID` | How the page calls it |
 | `server` | absolute path | `/run/nerofs-view/view.sock` | The `view_socket` of the server |
+| `files` | `smb://host/share` | none | Where people open their files over SMB. Whoever sees only their own space is told how |
+| `versions` | absolute path | none | The `versions_socket` of the server. Whoever sees only their own space can then look at earlier versions of their files and bring them back ([OPERATIONS.md](OPERATIONS.md#58-the-web-console)) |
 | `state_dir` | absolute path | `/var/lib/nerofs-console` | Accounts, the log, the certificate and 400 days of history. It must belong to the user that runs the page, mode 0700 |
 | `certificate`, `key` | paths to PEM files | none | A certificate that browsers trust already. Without them the page makes its own |
 | `time_zone` | name such as `Europe/Rome` | that of the system | The clock of the page |

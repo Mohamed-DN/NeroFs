@@ -486,6 +486,10 @@ Invite others from the page, under *People*. An **owner** sees everything and de
 - **You lost yours, and there is no other owner:** run step 3 again with the same name, on the server. A second owner spares you this.
 - **Somebody lost a device:** *People*, their name, *Sign them out everywhere*.
 - **Never forward this port from the internet.** From outside, use NeroNet or another VPN, or a public name as in section 5.9.
+- **Somebody deleted or spoiled a file:** if `versions` is set in `console.toml` and `versions_socket` and `versions_shares` in `nerofs.toml`, a person with *own space only*
+  finds *Earlier versions* on their page: they choose a moment, open the folder as it was, and bring a file or a folder back. Nothing is replaced; if the name is taken, the
+  copy has the date in its name. It works only at home or through NeroNet, for a share that opens with their own number, and only in object mode, which is experimental.
+  Owners and viewers do not see these names; use `nerofs snapshot recover` (section 5.7).
 - *"The server does not answer"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
 - *Nights* are known while the console runs and the backups are checked. Of other nights the page shows nothing rather than a guess.
 - Its own log: `journalctl -u nerofs-console`. Who signed in and what they changed is on the page, under *People*.

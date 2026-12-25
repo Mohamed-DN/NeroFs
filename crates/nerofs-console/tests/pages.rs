@@ -166,7 +166,7 @@ fn not_counted_not_read_and_empty_are_three_things() {
         f(&mut d);
         let v = view(vec![d]);
         let space = pages::space(&words(), &me(Role::Owner), &v).into_string();
-        let own = pages::own(&words(), &me(Role::Person), &v, Some(7), None).into_string();
+        let own = pages::own(&words(), &me(Role::Person), &v, Some(7), None, false).into_string();
         (space, own)
     };
     let (space, own) = page(&|_| {});

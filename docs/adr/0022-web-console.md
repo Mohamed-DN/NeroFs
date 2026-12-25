@@ -95,6 +95,16 @@ nothing changes. It is OpenID Connect with a code and PKCE, and needs a client w
   `Strict`, so the page answers with a page that goes on by itself.
 - **Not at the public door**, which has a sign-in of its own in front and no way to change who comes in.
 
+### Earlier versions of one's own files
+A person can bring back a file of theirs without anybody's help (`versions` in `console.toml`, off without it). It is the first thing that the page does in the storage.
+
+- **A socket of its own.** The view socket still changes nothing. The new one names shares, not persons, and the server uses the identity that the share gives to everybody who opens it.
+- **The page decides who may ask about which share:** a person with a space of their own, and a share whose number is theirs. It is checked at every request, also for a job.
+- **Not for owners and viewers.** The names of somebody's files are not shown to them. An owner could still make an access for that space for themselves; that is in the log.
+- **Not at the public door.** The names would pass through Cloudflare.
+- **Nothing is replaced and nothing is deleted,** so no second code is asked for. The server limits how often it can be done, and the copy counts against the person's limit.
+- **Names are shown, never trusted.** They can hold any byte. Signs that turn or hide text are replaced, and addresses carry them as the server writes them.
+
 ### Look
 The first page shows each dataset as a cloth. Its height is the disk, a coloured thread is a piece of somebody's space, time runs to the right, and the nightly backup weaves the threads
 together. A night without one leaves them loose. Orange dots mean "look here", with numbers that stand both in the text and on the cloth, and are used for nothing else. The colours are calm

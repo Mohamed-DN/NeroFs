@@ -217,17 +217,23 @@ impl Words {
         format!("{:02}:{:02}", d.hour(), d.minute())
     }
 
-    /// `oggi alle 02:14`, `ieri alle 23:10`, `18 dicembre alle 09:00`.
+    /// `oggi`, `ieri`, `18 dicembre`.
     #[must_use]
-    pub fn moment(&self, at: Time, now: Time) -> String {
+    pub fn date(&self, at: Time, now: Time) -> String {
         let (d, n) = (self.zoned(at), self.zoned(now));
-        let day = if d.date() == n.date() {
+        if d.date() == n.date() {
             self.t("oggi", "today").to_owned()
         } else if n.date().yesterday().is_ok_and(|y| y == d.date()) {
             self.t("ieri", "yesterday").to_owned()
         } else {
             self.day(at, now)
-        };
+        }
+    }
+
+    /// `oggi alle 02:14`, `ieri alle 23:10`, `18 dicembre alle 09:00`.
+    #[must_use]
+    pub fn moment(&self, at: Time, now: Time) -> String {
+        let day = self.date(at, now);
         format!("{day} {} {}", self.t("alle", "at"), self.clock(at))
     }
 
