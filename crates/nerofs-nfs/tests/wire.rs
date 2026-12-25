@@ -22,7 +22,6 @@ use nerofs_core::id::{DatasetId, Generation, InodeId};
 use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
-use nerofs_nfs::budget::RequestBudget;
 use nerofs_nfs::conn::{CloseReason, ConnOptions, PreAuthBudget, serve_connection};
 use nerofs_nfs::export::{
     BlockingGate, ConnContext, Dataset, Export, ExportTable, MountTable, NfsEndpoint, NodeRef,
@@ -31,8 +30,9 @@ use nerofs_nfs::export::{
 use nerofs_nfs::handle::{FileHandle, HandleKeys, HandleRegistry, export_id};
 use nerofs_nfs::program::{CallCtx, ProcOutcome, Program, ProgramFuture, RpcService};
 use nerofs_nfs::record::{MAX_RECORD_BYTES, RecordError, frame};
+use nerofs_nfs::replies::Replies;
 use nerofs_nfs::rpc::{SquashPolicy, encode_auth_sys, encode_call};
-use nerofs_nfs::xdr::{XdrReader, XdrWriter};
+use nerofs_nfs::xdr::XdrWriter;
 use nerofs_nfs::{MountProgram, NfsProgram, RpcbindProgram};
 use nerofs_vfs::{Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, WriteReply};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -160,8 +160,8 @@ impl Dataset for FakeDataset {
         no()
     }
 
-    fn read(&self, _: &Principal, _: InodeId, _: u64, _: u32, _: AccessFlags) -> Result<Vec<u8>> {
-        no()
+    fn read(&self, _: &Principal, _: InodeId, _: u64, n: u32, _: AccessFlags) -> Result<Vec<u8>> {
+        Ok(vec![7; n as usize])
     }
 
     fn write(
@@ -987,70 +987,6 @@ async fn many_records_in_one_write_and_fragmented_records_are_all_answered() {
     let mut want: Vec<u32> = (1..=40).collect();
     want.push(100);
     assert_eq!(xids, want);
-}
-
-/// Answers at once with as many bytes as the argument says.
-struct Large;
-
-impl Program for Large {
-    fn number(&self) -> u32 {
-        400_002
-    }
-
-    fn versions(&self) -> (u32, u32) {
-        (1, 1)
-    }
-
-    fn largest_results(&self, _proc: u32, args: &[u8]) -> usize {
-        XdrReader::new(args).u32().unwrap_or(0) as usize
-    }
-
-    fn call<'a>(&'a self, _ctx: &'a CallCtx, _proc: u32, args: &'a [u8]) -> ProgramFuture<'a> {
-        Box::pin(async move { ProcOutcome::Results(vec![7; self.largest_results(0, args)]) })
-    }
-}
-
-/// Peers that ask for a lot and do not read hold the memory of one client, not that of the server.
-#[tokio::test]
-async fn replies_that_nobody_reads_stay_inside_the_budget_and_do_not_stop_others() {
-    const REPLY: usize = 100_000;
-    let service = Arc::new(RpcService::new(vec![Arc::new(Large)]));
-    let budget = Arc::new(RequestBudget::new(20 * REPLY, 5 * REPLY));
-    let options = || ConnOptions {
-        request_budget: Arc::clone(&budget),
-        write_timeout: Duration::from_millis(500),
-        ..ConnOptions::default()
-    };
-    let ask_for = |xid: u32, n: usize| {
-        let mut w = XdrWriter::new();
-        w.u32(u32::try_from(n).unwrap());
-        call(xid, 400_002, 1, 0, &w.finish().unwrap())
-    };
-    let mut greedy = Vec::new();
-    for _ in 0..4 {
-        let mut c = connect(&service, "lan", options(), 64 * 1024);
-        for xid in 1..=10 {
-            c.client.write_all(&ask_for(xid, REPLY)).await.unwrap();
-        }
-        greedy.push(c);
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let free = budget.available();
-    assert!(
-        (15 * REPLY..17 * REPLY).contains(&free),
-        "40 replies wait for one client, {free} bytes are free"
-    );
-    // Somebody else does not notice.
-    let mut other = connect_from(99, &service, "lan", options(), 64 * 1024);
-    let request = ask_for(1, REPLY);
-    let reply = tokio::time::timeout(Duration::from_millis(200), ask(&mut other, &request));
-    assert_eq!(success_results(&reply.await.unwrap(), 1).len(), REPLY);
-    for c in greedy {
-        assert_eq!(c.done.await.unwrap(), CloseReason::WriteTimeout);
-    }
-    drop(other.client);
-    other.done.await.unwrap();
-    assert_eq!(budget.available(), 20 * REPLY, "everything comes back");
 }
 
 /// A program that blocks until released, to observe the in-flight bound.
@@ -1883,7 +1819,7 @@ impl Disks {
         connect(&self.service, "lan", opts, 64 * 1024)
     }
 
-    /// GETATTR (1) or REMOVE of `x` (12) on inode 9 through export `name`.
+    /// GETATTR (1), READ of 1 MiB (6) or REMOVE of `x` (12) on inode 9 through export `name`.
     fn request(&self, name: &str, procedure: u32, xid: u32) -> Vec<u8> {
         let table = self.exports.load();
         let export = table.find_visible("lan", name).unwrap();
@@ -1893,8 +1829,10 @@ impl Disks {
         };
         let mut w = XdrWriter::new();
         w.opaque(&table.encode_handle(export, node).unwrap());
-        if procedure == 12 {
-            w.opaque(b"x");
+        match procedure {
+            6 => drop(w.u64(0).u32(1 << 20)),
+            12 => drop(w.opaque(b"x")),
+            _ => {}
         }
         call(xid, NFS, 3, procedure, &w.finish().unwrap())
     }
@@ -1908,7 +1846,11 @@ impl Disks {
 
     /// Asks for the healthy dataset and reads replies until its answer comes.
     async fn assert_healthy(&self, c: &mut Conn) {
-        let request = self.request("healthy", 1, 9_999);
+        self.assert_answers(c, 1).await;
+    }
+
+    async fn assert_answers(&self, c: &mut Conn, procedure: u32) {
+        let request = self.request("healthy", procedure, 9_999);
         let answer = async {
             c.client.write_all(&request).await.unwrap();
             loop {
@@ -2010,4 +1952,111 @@ async fn a_call_refused_for_a_hung_dataset_is_run_when_the_client_tries_again() 
         (100, 10004),
         "now it ran"
     );
+}
+
+/// A client with 16 connections (`nconnect`), all full of large reads from a disk that hangs. They count
+/// for nothing, because they have no reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_reads_of_a_hung_dataset_do_not_stop_a_healthy_one() {
+    let d = Disks::new();
+    let replies = Arc::new(Replies::new(4 << 20, 1 << 20, 1 << 20));
+    let from = |octet| {
+        let opts = ConnOptions {
+            replies: Arc::clone(&replies),
+            ..ConnOptions::default()
+        };
+        connect_from(octet, &d.service, "lan", opts, 64 * 1024)
+    };
+    let mut same: Vec<Conn> = (0..16).map(|_| from(5)).collect();
+    for c in &mut same {
+        d.send(c, "hung0", 6, 0..8).await;
+    }
+    assert_eq!(settled(&d.hung[0].entered, 64).await, 64);
+    for c in [&mut same[0], &mut from(6)] {
+        d.assert_answers(c, 6).await;
+        d.assert_answers(c, 1).await;
+    }
+}
+
+/// Peers that ask for a lot and do not read fill the memory of one address up to its limit, also when
+/// their calls had to wait for the dataset, and somebody else reads on.
+#[tokio::test(flavor = "multi_thread")]
+async fn replies_that_nobody_reads_have_one_limit_for_all_connections() {
+    const SIZE: usize = 100_000;
+    const PERMITS: usize = 2;
+    let f = fixture();
+    let service = Arc::new(RpcService::new(vec![Arc::new(NfsProgram::new(
+        Arc::clone(&f.exports),
+        BlockingGate::new(PERMITS),
+        1,
+    ))]));
+    let read = |xid: u32| {
+        let table = f.exports.load();
+        let export = table.find_visible("lan", "proj").unwrap();
+        let node = NodeRef {
+            ino: InodeId::new(9).unwrap(),
+            generation: Generation::new(0),
+        };
+        let mut w = XdrWriter::new();
+        w.opaque(&table.encode_handle(export, node).unwrap());
+        w.u64(0).u32(u32::try_from(SIZE).unwrap());
+        call(xid, NFS, 3, 6, &w.finish().unwrap())
+    };
+    let replies = Arc::new(Replies::new(4 * SIZE, 4 * SIZE, SIZE));
+    let from = |octet| {
+        let opts = ConnOptions {
+            replies: Arc::clone(&replies),
+            write_timeout: Duration::from_secs(2),
+            ..ConnOptions::default()
+        };
+        connect_from(octet, &service, "lan", opts, 4096)
+    };
+    let mut greedy: Vec<Conn> = (0..8).map(|_| from(5)).collect();
+    for c in &mut greedy {
+        for xid in 0..10 {
+            c.client.write_all(&read(xid)).await.unwrap();
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // What was running when the limit was reached comes on top.
+    let most = (4 + PERMITS) * (SIZE + 200);
+    let waiting = replies.waiting();
+    assert!((4 * SIZE..=most).contains(&waiting), "{waiting} bytes wait");
+
+    let mut other = from(6);
+    let request = read(1);
+    for _ in 0..5 {
+        let reply = tokio::time::timeout(Duration::from_millis(300), ask(&mut other, &request));
+        assert!(reply.await.expect("somebody else reads on").len() > SIZE);
+    }
+    for c in greedy {
+        assert_eq!(c.done.await.unwrap(), CloseReason::WriteTimeout);
+    }
+    drop(other.client);
+    other.done.await.unwrap();
+    assert_eq!(replies.waiting(), 0);
+}
+
+/// Whoever reads slowly gets everything: what has to wait is not refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_that_wait_for_room_are_answered_in_the_end() {
+    let d = Disks::new();
+    let opts = ConnOptions {
+        replies: Arc::new(Replies::new(1000, 1000, 1)),
+        slot_timeout: Duration::from_millis(50),
+        ..ConnOptions::default()
+    };
+    let mut c = connect(&d.service, "lan", opts, 4096);
+    d.send(&mut c, "healthy", 6, 0..12).await;
+    let mut answered = Vec::new();
+    while answered.len() < 12 {
+        // Longer in all than any waiting time of the gate and of the slot.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let reply = tokio::time::timeout(SOON, read_record(&mut c.client)).await;
+        let reply = reply.expect("every read is answered");
+        assert_eq!(status_in(&reply), 0);
+        answered.push(xid_of(&reply));
+    }
+    answered.sort_unstable();
+    assert_eq!(answered, (0..12).collect::<Vec<_>>());
 }
