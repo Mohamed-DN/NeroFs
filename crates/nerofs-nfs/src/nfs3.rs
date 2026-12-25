@@ -149,6 +149,43 @@ pub fn fsid_of(id: DatasetId) -> u64 {
     u64::from_be_bytes(eight)
 }
 
+/// Owner and group in place of the real ones, for a client that works as somebody else (`all_squash`): it then sees
+/// what it works on as its own. Who may do what does not depend on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShownOwner {
+    /// The id of the files, as user and as group.
+    pub real: (u32, u32),
+    /// What the client is told instead.
+    pub shown: (u32, u32),
+}
+
+/// What an answer says about a file beyond its [`Attr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shown {
+    /// The file system ([`fsid_of`]).
+    pub fsid: u64,
+    /// Other names for owner and group, if any.
+    pub owner: Option<ShownOwner>,
+}
+
+impl From<u64> for Shown {
+    fn from(fsid: u64) -> Self {
+        Self { fsid, owner: None }
+    }
+}
+
+impl Shown {
+    fn owner_of(&self, a: &Attr) -> (u32, u32) {
+        let Some(o) = &self.owner else {
+            return (a.uid, a.gid);
+        };
+        (
+            if a.uid == o.real.0 { o.shown.0 } else { a.uid },
+            if a.gid == o.real.1 { o.shown.1 } else { a.gid },
+        )
+    }
+}
+
 fn secs32(t: Timestamp) -> u32 {
     u32::try_from(t.secs().clamp(0, i64::from(u32::MAX))).unwrap_or(0)
 }
@@ -159,17 +196,19 @@ pub fn put_time(w: &mut XdrWriter, t: Timestamp) {
 }
 
 /// Writes a `fattr3`.
-pub fn put_fattr(w: &mut XdrWriter, a: &Attr, fsid: u64) {
+pub fn put_fattr(w: &mut XdrWriter, a: &Attr, shown: impl Into<Shown>) {
+    let shown = shown.into();
+    let (uid, gid) = shown.owner_of(a);
     w.u32(ftype(a.file_type))
         .u32(a.mode & 0o7777)
         .u32(a.nlink)
-        .u32(a.uid)
-        .u32(a.gid)
+        .u32(uid)
+        .u32(gid)
         .u64(a.size)
         .u64(a.size)
         .u32(0)
         .u32(0)
-        .u64(fsid)
+        .u64(shown.fsid)
         .u64(a.ino.get());
     put_time(w, a.atime);
     put_time(w, a.mtime);
@@ -177,11 +216,11 @@ pub fn put_fattr(w: &mut XdrWriter, a: &Attr, fsid: u64) {
 }
 
 /// Writes a `post_op_attr`.
-pub fn put_post_op(w: &mut XdrWriter, a: Option<&Attr>, fsid: u64) {
+pub fn put_post_op(w: &mut XdrWriter, a: Option<&Attr>, shown: impl Into<Shown>) {
     match a {
         Some(a) => {
             w.bool(true);
-            put_fattr(w, a, fsid);
+            put_fattr(w, a, shown);
         }
         None => {
             w.bool(false);
@@ -203,7 +242,7 @@ pub struct Wcc {
 }
 
 /// Writes a `wcc_data`.
-pub fn put_wcc(w: &mut XdrWriter, wcc: &Wcc, fsid: u64) {
+pub fn put_wcc(w: &mut XdrWriter, wcc: &Wcc, shown: impl Into<Shown>) {
     match &wcc.pre {
         Some(a) => {
             w.bool(true).u64(a.size);
@@ -214,7 +253,7 @@ pub fn put_wcc(w: &mut XdrWriter, wcc: &Wcc, fsid: u64) {
             w.bool(false);
         }
     }
-    put_post_op(w, wcc.post.as_ref(), fsid);
+    put_post_op(w, wcc.post.as_ref(), shown);
 }
 
 /// Writes a `post_op_fh3`.
@@ -330,7 +369,8 @@ mod tests {
     use nerofs_vfs::{Attr, FileType};
 
     use super::{
-        Wcc, put_fattr, put_post_op, put_wcc, read_sattr, stat, status_of, write_verifier,
+        Shown, ShownOwner, Wcc, put_fattr, put_post_op, put_wcc, read_sattr, stat, status_of,
+        write_verifier,
     };
     use crate::xdr::{XdrReader, XdrWriter};
 
@@ -495,6 +535,24 @@ mod tests {
         let mut w = XdrWriter::new();
         put_fattr(&mut w, &attr(), fsid);
         assert_eq!(w.finish().unwrap(), GOLDEN_FATTR);
+
+        // Another owner is shown only in place of the ids it stands for, each on its own.
+        for (real, uid, gid) in [
+            ((1000, 100), 991, 92),
+            ((1000, 7), 991, 100),
+            ((7, 100), 1000, 92),
+        ] {
+            let owner = Some(ShownOwner {
+                real,
+                shown: (991, 92),
+            });
+            let mut w = XdrWriter::new();
+            put_fattr(&mut w, &attr(), Shown { fsid, owner });
+            let mut expect = GOLDEN_FATTR;
+            expect[12..16].copy_from_slice(&u32::to_be_bytes(uid));
+            expect[16..20].copy_from_slice(&u32::to_be_bytes(gid));
+            assert_eq!(w.finish().unwrap(), expect);
+        }
 
         // 2. post_op_attr (present and absent).
         let mut w = XdrWriter::new();

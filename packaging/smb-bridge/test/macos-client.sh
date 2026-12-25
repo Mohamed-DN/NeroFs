@@ -33,7 +33,12 @@ mounted() { mount | grep -F " on $(cd "$work" && pwd -P)/share (smbfs"; }
 # macOS mounts a share only once, so the two users take turns. A new mount also proves that the
 # answers come from the server and not from the cache of the client.
 mount_as() {
-    ! mounted || umount "$share" || return 1
+    # After a restart of the server macOS may take the share off by itself, between the look and the umount.
+    for _ in 1 2 3 4 5; do
+        ! mounted || umount "$share" || { sleep 2; continue; }
+        break
+    done
+    ! mounted || return 1
     mount_smbfs -N "//$(sed -n "$1p" "$users")@$server/NeroFS" "$share" && mounted
 }
 writable() { echo hello > "$share/hello.txt"; mount_as 2; [[ "$(cat "$share/hello.txt")" == hello ]]; mount_as 1; }

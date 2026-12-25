@@ -22,6 +22,7 @@ iPhone ── SMB 3.1.1, encrypted ──> Samba (user nerosmb) ── NFS insid
 7. [Security](#7-security)
 8. [Problems](#8-problems)
 9. [What was checked](#9-what-was-checked)
+10. [A space for each person](#10-a-space-for-each-person)
 
 ## 1. What you get, and what you do not
 
@@ -104,7 +105,8 @@ sudo nerofs-smb-bridge add-user anna
 It prints a random password once. Use one name for each device, so that a lost phone can be shut out
 alone: `remove-user anna` also ends its open connections. Running `add-user` again gives a new password.
 Both commands interrupt the other users for a moment; their devices connect again by themselves, but a
-copy that is running may stop. All users see the same files.
+copy that is running may stop. All users see the same files. For files that only one person sees, with a limit, read
+[section 10](#10-a-space-for-each-person).
 
 ## 5. On the iPhone
 
@@ -217,7 +219,8 @@ What remains:
   The random passwords are what makes that hopeless, so do not replace them with ones of your own.
 - A hostile device inside an `--allow` network that takes many addresses can use up the connections and
   keep the others out until it is gone. It does not get in.
-- All users share one set of files, and a taken-over Samba could read and change all of them.
+- All users share one set of files, and a taken-over Samba could read and change all of them. That includes the spaces
+  of section 10: between them stand only Samba's own rules.
 - `nft flush ruleset`, typed by hand or by another firewall program, removes the bridge's rules too.
   `sudo nft list table inet nerosmb` shows them; `sudo nerofs-smb-bridge start` loads them again.
 
@@ -303,3 +306,56 @@ after a restart of Samba, with the share open once or twice, it signed in once f
 
 Not checked: other Samba versions, loss of power of the physical machine, and a phone that changes network during a
 copy.
+
+## 10. A space for each person
+
+**Status: Experimental.** Besides the shared folder, the bridge serves the spaces that `nerofs space` makes
+([OPERATIONS.md](OPERATIONS.md#511-spaces-for-single-persons)): `smb://192.168.1.10/anna` for the space `anna`, with an account of the same name that opens
+nothing else. The limit of the space is the size of the disk that the device shows. A new space interrupts nobody.
+
+1. Set up `[spaces]` as in OPERATIONS.md, with the two lines `shown_uid` and `shown_gid` that `nerofs-smb-bridge install` prints. Then
+   `sudo systemctl restart nerofs` and `sudo nerofs-smb-bridge start`.
+2. `sudo nerofs space create anna --size 100GB`. The bridge sees it within a minute.
+3. `sudo nerofs-smb-bridge space-password anna` prints the password once. The same command later gives a new one and ends the sessions with the old one.
+
+| You want | Do |
+|---|---|
+| To end the access of a person | `sudo nerofs space close anna`. Their open connections end within a minute, those of the others go on. The files stay |
+| To let them in again | `sudo nerofs space open anna`, then `space-password anna`: the old password does not come back |
+| To know who has a password, since when and from whom | `sudo nerofs-smb-bridge status` |
+| New passwords for everybody who got one after a certain moment | `sudo nerofs-smb-bridge replace-space-passwords --since "2026-12-24 18:00"` |
+
+Deleted files work as in section 5, with the address `smb://192.168.1.10/anna-deleted`. They count for the limit of the space, and go earlier when less than a tenth of it is
+free. `empty-deleted anna` removes them now, and `keep-deleted` holds for all spaces and the shared folder together.
+
+What people save in their spaces and NeroFS does not have yet, waits in memory: at most two fifths of the kernel's limit for all spaces together, in equal parts. The more spaces are
+open, the sooner a device waits for the disk.
+
+A space is not served when its name already belongs to a user or group of the machine, a user of the bridge, or a share in `share.conf`; `status` says so. Close it and make one
+with another name.
+
+**When `[spaces]` gets another dataset, or an older copy of it comes back,** numbers can begin again. Before you make a space, run
+`sudo systemctl start nerosmb-spaces-sync`: it ends every account whose space is not there any more. Otherwise the next space with the same name and number would open with the old
+password.
+
+**For a program that brings the orders of others.** `/run/nerosmb-spaces.sock`, for the group `nerofs-spaces`, takes one line of JSON for each connection and answers with one:
+
+| Request | Answer |
+|---|---|
+| `{"word": "status"}` | `{"ok": true, "spaces": [{"name": "anna", "id": 1900000000, "ready": true, "reason": null, "password": "none"}]}` |
+| `{"word": "sync"}` | The same, after the bridge was made to fit the list of NeroFS |
+| `{"word": "first-password", "name": "anna", "id": 1900000000, "order": "any-id"}` | `{"ok": true, "password": "..."}`, or `{"ok": false, "reason": "used"}` |
+
+A password is always five groups of four characters out of `abcdefghjkmnpqrstuvwxyz23456789`, with `-` between them. Refuse anything else.
+
+`password` in the list is `none`, `first` (from an order) or `later` (from root). Reasons are `bad_request`, `busy`, `no_spaces`, `not_found`, `not_ready`, `name_taken`, `used`, `not_empty` and `failed`; the log
+says more about the last one: `journalctl -u 'nerosmb-spaces*'`.
+
+What that program can and cannot do:
+
+- It cannot say which spaces exist: the bridge asks NeroFS.
+- It gets **one** password for each space, and only while nothing is in it. That is written down by name and number before the password leaves, in `/etc/nerosmb/private/spaces.json`, with the time
+  and the order. It can never get into a space that somebody already uses by asking for a password.
+- **It does see the first password, and that one goes on working.** Whoever took that program over at that moment can read later what the person stores. Once it is safe again, use
+  `replace-space-passwords --since` with the moment before the takeover, and give each person the new password yourself.
+- An account belongs to the number of a space, not to its name. If `anna` is closed and another `anna` is made, or an old backup comes back, the old account ends.

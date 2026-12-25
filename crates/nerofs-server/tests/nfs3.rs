@@ -2551,7 +2551,8 @@ async fn a_space_is_a_disk_of_its_own() {
         "config_version = 2\n\
          [[zone]]\nname = \"bridge\"\ntrusted = true\ncidrs = [\"127.0.0.1/32\"]\n\
          [[dataset]]\nname = \"people\"\njournal_dir = \"{r}/j\"\nmetadata_dir = \"{r}/m\"\ndata_dir = \"{r}/d\"\n\
-         [spaces]\ndataset = \"people\"\nzones = [\"bridge\"]\nmax_spaces = 3\nmax_space_gib = 1\nmax_total_gib = 2\n"
+         [spaces]\ndataset = \"people\"\nzones = [\"bridge\"]\nmax_spaces = 3\nmax_space_gib = 1\nmax_total_gib = 2\n\
+         shown_uid = 991\nshown_gid = 992\n"
     ))
     .unwrap();
     let mut without = config.clone();
@@ -2584,7 +2585,10 @@ async fn a_space_is_a_disk_of_its_own() {
     assert_eq!(st, OK);
     assert_eq!(c.write(&f, 0, FILE_SYNC, b"for anna").await.0, OK);
     let attr = c.getattr(&f).await.1.unwrap();
-    assert_eq!((attr.uid, attr.gid), (anna.id, anna.id));
+    // The owner is shown as the configuration says; what root owns stays root's.
+    assert_eq!((attr.uid, attr.gid), (991, 992));
+    let attr = c.getattr(&root).await.1.unwrap();
+    assert_eq!((attr.uid, attr.gid), (0, 992));
 
     // The limit is the size of the disk, and it holds.
     let (st, rest) = c.nfs(FSSTAT, &finish(w_fh(&root))).await;
