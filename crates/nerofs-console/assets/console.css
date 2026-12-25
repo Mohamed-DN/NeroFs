@@ -144,7 +144,7 @@ details { width: 100%; } summary { cursor: pointer; padding: 6px 0; color: var(-
   .nights { gap: 2px; } .nights .missed::after { width: 6px; height: 6px; left: calc(50% - 3px); top: 11px; }
   .accounts li { grid-template-columns: 1fr; gap: 6px; } .accounts .act { justify-self: start; }
   .rights thead { display: none; } .rights tr { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 12px 0; border-top: 1px solid var(--rule); }
-  .rights tbody tr :is(th, td):is(th, td) { border: 0; padding: 0; width: auto; } .rights tbody th { flex: 0 0 100%; } .rights td:has(.no), .rights .yes { display: none; } .rights .as { display: inline; color: var(--soft); }
+  .rights tbody tr :is(th, td):is(th, td) { border: 0; padding: 0; width: auto; } .rights tbody th { flex: 0 0 100%; } .rights :is(td, th):not(:first-child) { width: auto; } .rights td:has(.no), .rights .yes { display: none; } .rights .as { display: inline; color: var(--soft); }
   .rights tr:not(:has(.as))::after { content: attr(data-none); color: var(--soft); }
   .log li { grid-template-columns: 1fr auto; gap: 0 12px; } .log li span:nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
 }
