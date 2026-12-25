@@ -22,8 +22,8 @@ use super::wp24c::{allow, inheritable};
 use super::wp25d_domains::{Setup, admin, kind, mkdir, put_file, root};
 use super::wp25d_erase::seal;
 use crate::vfs::{
-    FileType, RecoverRequest, Recovered, SetAttr, SetTime, SetXattrFlags, SnapshotOrigin,
-    SnapshotSchedule, SpecialFileKind, XattrNamespace,
+    FileType, RecoverRequest, Recovered, RestoreOptions, SetAttr, SetTime, SetXattrFlags,
+    SnapshotOrigin, SnapshotSchedule, SpecialFileKind, XattrNamespace,
 };
 
 const ROOT: InodeId = InodeId::ROOT;
@@ -257,7 +257,7 @@ fn a_folder_comes_back_whole() {
 
 /// An old version must not show anybody what is closed to them today, not even while it is made.
 #[test]
-fn rights_are_those_of_today() {
+fn rights_are_given_before_anybody_can_look() {
     let t = Setup::new(0x3EC_0003);
     let v = t.open();
     let user = Principal::new(1000, 1000, &[]).unwrap();
@@ -271,15 +271,16 @@ fn rights_are_those_of_today() {
     let dir = mkdir(&v, open, b"dir");
     v.setattr(&root(), dir, owned(1000, 1000, 0o2775)).unwrap();
     put_file(&v, dir, b"in", b"inside");
-    let id = snap(&v, "before");
-    // Closed since; and what is new in the folder is open to all.
-    let closed = find(&v, "open/closed");
-    v.setattr(&root(), closed, owned(0, 0, 0o600)).unwrap();
     let only_owner = Acl::new(vec![allow(AceWho::Owner, AceMask::READ_DATA)]).unwrap();
     v.setacl(&root(), dir, &only_owner).unwrap();
-    v.unlink(&root(), open, b"delete").unwrap();
+    // What is new in the folder is open to all.
     let all = Acl::new(vec![everybody(AceMask::ALL)]).unwrap();
     v.setacl(&root(), open, &all).unwrap();
+    let id = snap(&v, "before");
+    // Closed since.
+    let closed = find(&v, "open/closed");
+    v.setattr(&root(), closed, owned(0, 0, 0o600)).unwrap();
+    v.unlink(&root(), open, b"delete").unwrap();
 
     let looks = Cell::new(0);
     let nobody_sees = || {
@@ -568,18 +569,110 @@ fn what_was_deleted_is_for_its_owner_only() {
     mkdir(&v, ROOT, b"other");
     for to in [None, Some("other")] {
         let done = recover(&v, id, "proj", to).unwrap();
-        assert_eq!(done.owner_only, 1);
-        let copy = format!(
-            "{}/{}/pay",
+        assert_eq!(done.owner_only, 2);
+        let folder = format!(
+            "{}/{}",
             to.unwrap_or(""),
             String::from_utf8(done.name).unwrap()
         );
+        let copy = format!("{folder}/pay");
+        // It was Alice's and is Bob's: neither gets what the other had.
+        let folder = v.getattr(find(&v, &folder)).unwrap();
+        assert_eq!((folder.uid, folder.gid, folder.mode), (0, 0, 0o700));
         let copy = v.getattr(find(&v, &copy)).unwrap();
         assert_eq!((copy.uid, copy.mode), (1000, 0o600));
         assert_eq!(
             kind(v.read(&bob, copy.ino, 0, 9)),
             ErrorKind::PermissionDenied
         );
+    }
+}
+
+/// Rights that somebody gave since are meant for what the file holds today.
+#[test]
+fn what_was_opened_since_stays_closed_in_the_old_version() {
+    let t = Setup::new(0x3EC_000E);
+    let v = t.open();
+    let user = Principal::new(1001, 1001, &[]).unwrap();
+    // The rights of the folder and the file then, and today.
+    type Of = (u32, u32);
+    let cases: [(Of, Of, Of, Of); 5] = [
+        ((0o755, 1000), (0o600, 1000), (0o755, 1000), (0o644, 1000)),
+        ((0o700, 1000), (0o644, 1000), (0o755, 1000), (0o644, 1000)),
+        ((0o755, 1000), (0o600, 1000), (0o755, 1000), (0o600, 1001)),
+        ((0o700, 1000), (0o644, 1000), (0o755, 1001), (0o644, 1000)),
+        ((0o755, 1000), (0o600, 1000), (0o755, 1000), (0o600, 1000)),
+    ];
+    for (n, (dir_then, file_then, dir_now, file_now)) in cases.into_iter().enumerate() {
+        let top = format!("top{n}");
+        let above = mkdir(&v, ROOT, top.as_bytes());
+        v.setattr(&root(), above, owned(0, 0, 0o755)).unwrap();
+        let dir = mkdir(&v, above, b"dir");
+        let file = put_file(&v, dir, b"letter", b"SECRET");
+        let set = |ino, (mode, uid)| v.setattr(&root(), ino, owned(uid, uid, mode)).unwrap();
+        set(dir, dir_then);
+        set(file, file_then);
+        let id = snap(&v, &top);
+        v.write(&root(), file, 0, b"public", Durability::LocalDurable)
+            .unwrap();
+        // An ACL opens a file too, without a change of who owns it.
+        if n == 4 {
+            let all = Acl::new(vec![allow(AceWho::Everyone, AceMask::READ_DATA)]).unwrap();
+            v.setacl(&root(), file, &all).unwrap();
+        } else {
+            set(dir, dir_now);
+            set(file, file_now);
+        }
+        for asked in ["dir/letter", "dir"] {
+            let done = recover(&v, id, &format!("{top}/{asked}"), None).unwrap();
+            let name = String::from_utf8(done.name).unwrap();
+            let copy = match asked {
+                "dir" => format!("{top}/{name}/letter"),
+                _ => format!("{top}/dir/{name}"),
+            };
+            let read = v.read(&user, find(&v, &copy), 0, 6);
+            assert_eq!(kind(read), ErrorKind::PermissionDenied, "{n} {asked}");
+        }
+    }
+}
+
+/// A recovery knows the original by its inode, so no later file may get the number of an earlier one, also
+/// not after the whole dataset went back to before that one.
+#[test]
+fn a_restored_dataset_uses_no_inode_twice() {
+    let t = Setup::new(0x3EC_0010);
+    let v = t.open();
+    put_file(&v, ROOT, b"old", b"old");
+    let first = snap(&v, "first");
+    let later = put_file(&v, ROOT, b"later", b"later");
+    v.restore_snapshot(first, RestoreOptions::default())
+        .unwrap();
+    let v = t.open();
+    assert_eq!(names(&v, ROOT), ["old"]);
+    assert!(put_file(&v, ROOT, b"new", b"new") > later);
+}
+
+/// Another folder has the path today, and the file moved into it.
+#[test]
+fn a_file_in_another_folder_with_the_same_path_is_not_in_place() {
+    let t = Setup::new(0x3EC_000F);
+    let v = t.open();
+    let dir = mkdir(&v, ROOT, b"dir");
+    v.setattr(&root(), dir, owned(1000, 1000, 0o777)).unwrap();
+    let f = put_file(&v, dir, b"f", b"then");
+    v.setattr(&root(), f, owned(1002, 1002, 0o644)).unwrap();
+    let id = snap(&v, "before");
+    v.rename(&root(), ROOT, b"dir", ROOT, b"old").unwrap();
+    let new = mkdir(&v, ROOT, b"dir");
+    v.setattr(&root(), new, owned(1002, 1002, 0o777)).unwrap();
+    v.rename(&root(), dir, b"f", new, b"f").unwrap();
+    for (asked, copy) in [
+        ("dir", format!("dir ({LABEL})/f")),
+        ("dir/f", format!("dir/f ({LABEL})")),
+    ] {
+        recover(&v, id, asked, None).unwrap();
+        let copy = v.getattr(find(&v, &copy)).unwrap();
+        assert_eq!((copy.uid, copy.mode), (1002, 0o600), "{asked}");
     }
 }
 

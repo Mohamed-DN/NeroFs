@@ -128,8 +128,8 @@ fn labelled(name: &[u8], label: &str, is_folder: bool) -> Vec<u8> {
 struct Level {
     from: InodeId,
     to: InodeId,
-    /// What has the same path today.
-    today: Option<InodeId>,
+    /// Whether it and every folder above it are still where they were, with the same rights.
+    in_place: bool,
     cookie: u64,
 }
 
@@ -306,9 +306,10 @@ where
     /// name is taken, the copy is called `name (label).ending`. For an administrator: no permission is
     /// checked.
     ///
-    /// A file or folder that is still where it was gives its owner, group, mode and ACL of today to its copy.
-    /// In every other case only the owner can open the copy: if the original was moved, deleted or replaced,
-    /// or if the copy goes to another folder, nobody can say who else may. Files lose set-uid and set-gid. Times and extended
+    /// The copy has the owner, group, mode and ACL of the original, if that and every folder above it are still
+    /// where they were, with the same rights as in the snapshot. In every other case only the owner can open
+    /// the copy, or only root if the original has another owner today: rights that were given or taken since
+    /// say nothing about the old content. The same if the copy goes to another folder. Files lose set-uid and set-gid. Times and extended
     /// attributes come from the snapshot. The space counts for the owner.
     ///
     /// `stop` is asked often; once it says yes, the recovery ends with an error and leaves its work folder
@@ -599,8 +600,8 @@ where
     ) -> Result<Vec<u8>> {
         const INSIDE: &[u8] = b"copy";
         let is_folder = source.file_type == FileType::Directory;
-        let top = self.top(source.ino, source.ino)?;
-        let owner = self.rights(&top, Some(target))?.rights;
+        let top = self.top(source.ino, source.ino, target)?;
+        let owner = self.rights(&top)?.rights;
         let made = self.copy_entry(source.ino, source.file_type, work, INSIDE, &owner)?;
         let Some(copy) = made else {
             return Err(mistake(
@@ -608,13 +609,13 @@ where
             ));
         };
         if is_folder {
-            self.copy_folder(self.top(source.ino, copy)?)?;
+            self.copy_folder(self.top(source.ino, copy, target)?)?;
         }
         // Somebody may close a file while the rest is copied or gets its rights, so until nothing changes any
         // more. Complete on the disk before anybody can see it.
         for _ in 0..MOST_PASSES {
             let before = self.vfs.last_lsn();
-            let pass = self.give_rights(self.top(source.ino, copy)?, target, is_folder)?;
+            let pass = self.give_rights(self.top(source.ino, copy, target)?, is_folder)?;
             self.vfs.sync()?;
             let narrowed = pass.shared.values().filter(|(_, narrowed)| *narrowed);
             self.done.owner_only = pass.narrowed.saturating_add(narrowed.count() as u64);
@@ -644,67 +645,75 @@ where
         ))
     }
 
-    /// What was asked for, as it is at this moment.
-    fn top(&self, from: InodeId, to: InodeId) -> Result<Level> {
+    /// What was asked for, as it is at this moment. `target` is the folder for the copy.
+    fn top(&self, from: InodeId, to: InodeId, target: InodeId) -> Result<Level> {
+        let (mut folder, mut at) = (InodeId::ROOT, InodeId::ROOT);
+        let mut in_place = self.unchanged(at)?;
+        for name in self.path {
+            folder = at;
+            at = self.view.lookup(&self.root, folder, name)?.ino;
+            in_place = in_place && self.still_there(folder, name, at)?;
+        }
         Ok(Level {
             from,
             to,
-            today: self.live_at(self.path)?,
+            in_place: in_place && folder == target,
             cookie: 0,
         })
     }
 
-    /// What has `path` today.
-    fn live_at(&self, path: &[Vec<u8>]) -> Result<Option<InodeId>> {
-        match self.vfs.resolve_live(path) {
-            Ok(attr) => Ok(Some(attr.ino)),
-            Err(e) if is_missing(&e) || e.kind() == ErrorKind::Stale => Ok(None),
+    /// Whether `name` in `folder` is still `ino`, with the rights that it had in the snapshot. Another file
+    /// that has the name today says nothing: anybody who may write to the folder can put one there.
+    fn still_there(&self, folder: InodeId, name: &[u8], ino: InodeId) -> Result<bool> {
+        match self.vfs.lookup(&self.root, folder, name) {
+            Ok(attr) => Ok(attr.ino == ino && self.unchanged(ino)?),
+            Err(e) if is_missing(&e) || e.kind() == ErrorKind::Stale => Ok(false),
             Err(e) => Err(e),
         }
     }
 
-    /// What `name` is today in the folder that has the path of `level` today.
-    fn today(&self, level: &Level, name: &[u8]) -> Result<Option<InodeId>> {
-        let Some(dir) = level.today else {
-            return Ok(None);
+    /// Whether `ino` has the rights today that it had in the snapshot. Wider ones may have been given for
+    /// what it holds today, and narrower ones because of what it held.
+    fn unchanged(&self, ino: InodeId) -> Result<bool> {
+        let same = |(a, a_acl): &(InodeRecord, _), (b, b_acl): &(InodeRecord, _)| {
+            (a.uid, a.gid, a.mode, a_acl) == (b.uid, b.gid, b.mode, b_acl)
         };
-        match self.vfs.lookup(&self.root, dir, name) {
-            Ok(attr) => Ok(Some(attr.ino)),
-            Err(e) if is_missing(&e) || e.kind() == ErrorKind::Stale => Ok(None),
+        let then = self.view.inode_and_acl(ino)?;
+        Ok(self.live(ino)?.is_some_and(|today| same(&then, &today)))
+    }
+
+    /// Row and ACL of `ino` today; `None` if it is gone.
+    fn live(&self, ino: InodeId) -> Result<Option<(InodeRecord, Option<Acl>)>> {
+        match self.vfs.inode_and_acl(ino) {
+            Ok(row) => Ok(Some(row).filter(|(inode, _)| inode.nlink > 0)),
+            Err(e) if e.kind() == ErrorKind::Stale => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    /// The rights for the copy of `at.from`. `target` is the folder for the copy, given for what was asked
-    /// for.
-    ///
-    /// Another file that has the path today says nothing: anybody who may write to the folder can put one
-    /// there.
-    fn rights(&self, at: &Level, target: Option<InodeId>) -> Result<Given> {
-        let live = match self.vfs.inode_and_acl(at.from) {
-            Ok(row) => Some(row).filter(|(inode, _)| inode.nlink > 0),
-            Err(e) if e.kind() == ErrorKind::Stale => None,
-            Err(e) => return Err(e),
-        };
-        let folder = self.path.split_last().map_or(self.path, |(_, f)| f);
-        let (rights, in_place) = if let Some(row) = live {
-            let in_place =
-                at.today == Some(at.from) && (target.is_none() || self.live_at(folder)? == target);
-            (Rights::of(row), in_place)
-        } else {
-            (Rights::of(self.view.inode_and_acl(at.from)?), false)
-        };
-        if in_place {
+    /// The rights for the copy of `at.from`: those of the original, if nothing about it changed, and
+    /// otherwise its owner alone. If it has another owner today, neither of the two can be asked, so the
+    /// copy is for the administrator.
+    fn rights(&self, at: &Level) -> Result<Given> {
+        let then = self.view.inode_and_acl(at.from)?;
+        let before = then.0.uid;
+        let row = self.live(at.from)?.unwrap_or(then);
+        let mut rights = Rights::of(row);
+        if at.in_place {
             return Ok(Given {
                 rights,
                 narrowed: false,
             });
         }
+        let all = rights.clone();
+        if rights.uid != before {
+            (rights.uid, rights.gid) = (0, 0);
+        }
         // What protects it now, or would, is not here.
-        let only_owner = rights.clone().closed();
+        let rights = rights.closed();
         Ok(Given {
-            narrowed: only_owner != rights,
-            rights: only_owner,
+            narrowed: rights != all,
+            rights,
         })
     }
 
@@ -713,7 +722,7 @@ where
         Ok(Level {
             from,
             to,
-            today: self.today(level, name)?,
+            in_place: level.in_place && self.still_there(level.from, name, from)?,
             cookie: 0,
         })
     }
@@ -730,7 +739,7 @@ where
             for entry in &page.entries {
                 level.cookie = entry.cookie;
                 let mut next = self.below(level, entry.ino, &entry.name, entry.ino)?;
-                let given = self.rights(&next, None)?;
+                let given = self.rights(&next)?;
                 let owner = &given.rights;
                 let made =
                     self.copy_entry(entry.ino, entry.file_type, level.to, &entry.name, owner)?;
@@ -752,9 +761,9 @@ where
     }
 
     /// Gives the copy and everything in it the rights that are right now.
-    fn give_rights(&self, top: Level, target: InodeId, is_folder: bool) -> Result<Pass> {
+    fn give_rights(&self, top: Level, is_folder: bool) -> Result<Pass> {
         let mut pass = Pass::default();
-        self.give(&top, Some(target), &mut pass)?;
+        self.give(&top, &mut pass)?;
         let mut levels = Vec::from_iter(is_folder.then_some(top));
         while let Some(level) = levels.last_mut() {
             let page = self
@@ -770,7 +779,7 @@ where
                     to => to?.ino,
                 };
                 let next = self.below(level, entry.ino, &entry.name, to)?;
-                self.give(&next, None, &mut pass)?;
+                self.give(&next, &mut pass)?;
                 if entry.file_type == FileType::Directory {
                     inner = Some(next);
                     break;
@@ -787,11 +796,11 @@ where
 
     /// Gives the copy `at.to` its rights, if it does not have them. Where the names of a file disagree, only
     /// the owner may open it.
-    fn give(&self, at: &Level, target: Option<InodeId>, pass: &mut Pass) -> Result<()> {
+    fn give(&self, at: &Level, pass: &mut Pass) -> Result<()> {
         let Given {
             mut rights,
             narrowed,
-        } = self.rights(at, target)?;
+        } = self.rights(at)?;
         let (now, acl) = self.vfs.inode_and_acl(at.to)?;
         let is_link = now.file_type == FileType::Symlink;
         let narrowed = narrowed && !is_link;
