@@ -763,6 +763,7 @@ versions_shares = ["spaces"]        # all spaces; or the names of exports, such 
 
 - **What a person gets** is what was theirs in the snapshot, is still theirs, and is open to them today. If you closed a file or a folder since, or gave it to somebody else, they do not find it, also not under its old name. What
   was deleted, they find.
+- **To take a file away from somebody, change its owner or its rights.** Moving it into a folder that is closed to them is not enough: as long as the file is theirs, its old versions are too.
 - The old version lies beside the file of today, which is never replaced. It counts against their limit.
 - 6 things an hour for each share, and none in the first hour after the server started. With `nerofs snapshot recover` you can always do it for them.
 - **Whoever is in the group `nerofs-versions` sees the names of files in these shares**, also of deleted ones. The user of the web console is, and nobody else should be. List only the shares that need it.

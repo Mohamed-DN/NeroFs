@@ -114,7 +114,8 @@ impl My {
 }
 
 /// Whether there is exactly one person behind a share with this policy, among the policies of `all` shares:
-/// everybody who opens it is them, and nobody becomes them anywhere else.
+/// everybody who opens it is them, and no other share turns people into them. A share without `all_squash` in the same
+/// dataset still lets its clients say that they are this uid, as it does for every uid.
 fn one_person<'a>(policy: &SquashPolicy, all: impl Iterator<Item = &'a SquashPolicy>) -> bool {
     policy.all_squash
         && policy.anon_uid != 0
