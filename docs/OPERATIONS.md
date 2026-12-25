@@ -900,6 +900,16 @@ they are: the server can write only to the directory that belongs to it.
 The `-` lets the server start without the disk. Then it serves your files, says so with the alert `key-copy-failed`, and writes nothing to
 the empty directory: only the prepared place has the mark that it looks for. After you have connected the disk again, restart the server.
 
+**Before you take out, repair or move any disk of NeroFS**, also one with your files, stop the server and look for a process that it left behind:
+
+```sh
+pgrep -af key-copy-worker
+```
+
+It should print nothing. A process there waits for a disk of the key copies that hangs, and as long as it is there **all disks of NeroFS stay in
+use, even after `umount`**, which reports no error. Disconnect the disk that hangs and look again. If the process stays, shut the machine down
+before you touch the other disks. The log says so too when the server stops.
+
 **Show that you have the root key.** Bring the copy from where you keep it, for example on a stick, and try it. The server may run:
 
 ```sh

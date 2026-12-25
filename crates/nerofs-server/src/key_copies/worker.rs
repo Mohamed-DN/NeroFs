@@ -130,6 +130,19 @@ fn left() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Left)>> {
     LEFT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The processes that still wait for a disk. They outlive this program, and keep the disks that it had mounted in
+/// use until they end.
+pub fn workers_left() -> Vec<u32> {
+    let mut left = left();
+    left.retain_mut(|(_, l)| !l.has_ended());
+    left.iter()
+        .filter_map(|(_, l)| match l {
+            Left::Process(child) => Some(child.id()),
+            Left::Thread(_) => None,
+        })
+        .collect()
+}
+
 /// Refuses while something still waits for the disk of `dir`: they would only become more.
 fn nobody_waits(dir: &Path) -> Result<()> {
     let mut left = left();

@@ -28,6 +28,7 @@ use nerofs_server::{
     StorageServices, WORKER, check_datasets, check_root_key, generate_kek_file, give_up_key_copies,
     harden_process, log_filter, prepare_key_copies, restore_keys, run_worker, save_key_copy,
     semantic_profile, shares, stop_waiting_for_workers, use_worker_processes, verify_copies,
+    workers_left,
 };
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 use nerofs_vfs::data_native::MAX_DIRTY_FILES;
@@ -433,6 +434,12 @@ fn serve(path: &Path) -> ExitCode {
     // A count of a large dataset, or a disk that hangs, must not keep the process: what was
     // acknowledged is in the journal.
     runtime.shutdown_timeout(BLOCKING_GRACE);
+    for pid in workers_left() {
+        tracing::warn!(
+            pid,
+            "the disk of copy_dir hangs, and a process still waits for it. Until it ends, every disk of NeroFS stays in use, also after umount"
+        );
+    }
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
