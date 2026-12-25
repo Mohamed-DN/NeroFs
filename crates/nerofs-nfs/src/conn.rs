@@ -177,7 +177,8 @@ pub struct ConnOptions {
     /// The replies that wait to be written, of all connections that share this (TM-MP-02).
     pub replies: Arc<Waiting>,
     /// The same for requests larger than [`SMALL_REQUEST`], from their record until they are done or run
-    /// for long. After [`NEXT_AFTER`] on its dataset one no longer keeps the next of its connection waiting. While they wait nothing more is read from their connection.
+    /// for long. While one waits nothing more is read from its connection. One that has run on its
+    /// dataset for [`NEXT_AFTER`] no longer keeps the next of its connection waiting.
     pub requests: Arc<Waiting>,
 }
 
