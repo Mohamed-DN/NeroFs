@@ -834,6 +834,58 @@ async fn an_account_is_connected_only_by_whoever_is_signed_in_to_it() {
     assert!(!page.body.contains("Connected with"));
 }
 
+/// The password of an owner is the way in when the shared sign-in fails, so a missing file must not close that too.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_secret_owners_still_come_in_and_nobody_gets_around_it() {
+    let h = Home::new(CALM).await;
+    let ada = h.on(false).await;
+    let mut vera = h.local("Vera", Role::Viewer, None).await;
+    h.iam.is("s-vera", "vera", &[VIEWER]);
+    let form = proof(&vera, 0);
+    let r = h.post(&mut vera, "/me/connect", &form).await;
+    let to = r.body.split("content=\"0;url=").nth(1).unwrap();
+    let to = to.split('"').next().unwrap().replace("&amp;", "&");
+    let back = h.iam.signs_in(&to);
+    assert_eq!(h.get(&mut vera, &back).await.status, 200);
+
+    std::fs::remove_file(h.dir.path().join("secret")).unwrap();
+    let site = Home::site(h.dir.path(), h.address, CALM, "nerofs");
+    let again = Home {
+        site: Arc::new(site),
+        iam: Arc::clone(&h.iam),
+        address: h.address,
+        dir: tempfile::tempdir().unwrap(),
+    };
+    let mut b = Browser::default();
+    let form = format!("name=Ada&{}", proof(&ada, 1));
+    let r = again.post(&mut b, "/sign-in", &form).await;
+    assert_eq!(r.status, 303, "{}", r.body);
+    for path in ["/people", "/people/shared"] {
+        let page = again.get(&mut b, path).await;
+        assert!(
+            page.body.contains("the file with its secret"),
+            "{}",
+            page.body
+        );
+    }
+    let r = again.post(&mut b, "/people/shared/look", "").await;
+    assert!(
+        r.status == 502 && r.body.contains("the file with its secret"),
+        "{}",
+        r.body
+    );
+    // Whoever has to come in there still has to.
+    let form = format!("name=Vera&{}", proof(&vera, 1));
+    let r = again.post(&mut Browser::default(), "/sign-in", &form).await;
+    assert!(
+        r.status == 403 && r.body.contains("Your account is connected"),
+        "{}",
+        r.body
+    );
+    let r = again.get(&mut Browser::default(), "/oidc/start").await;
+    assert_ne!(r.status, 500);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_connects_a_session_that_somebody_else_left_open() {
     let h = Home::new(CALM).await;
