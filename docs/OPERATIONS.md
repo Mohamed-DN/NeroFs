@@ -763,7 +763,7 @@ wherever you get your alerts. Then check your backup, and plan a new disk.
 - Errors that were counted warn for 30 days after the last new one. At the first look nobody knows how old they are, so they count as new.
 - A disk that sleeps is not woken, unless it has slept for a week.
 - The program runs as root, because only root may ask a disk. It has no network, listens to nobody, takes nothing from the server, and opens the disks for reading only. Turn it off with `sudo systemctl disable --now nerofs-disks.timer`, and remove
-  `/var/lib/nerofs-disks` to end an open alert.
+  `/var/lib/nerofs-disks` to end an open alert. The same helps if the alert stays after the disk was replaced, because another disk is always "unknown".
 
 ## 6. Backup
 

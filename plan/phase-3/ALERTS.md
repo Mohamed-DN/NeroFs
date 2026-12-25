@@ -85,7 +85,9 @@ the times it knew before stay in the note, and so does an open `backup-incomplet
   its fifth number, are left out: they often come from cables, and some makers pack other numbers into it.
 - Unknown is never good: no answer, a virtual disk (some always say that all is well), a file system whose disks cannot be found. An unknown disk raises no alert, because in a virtual machine there is nothing to do about it; the
   command and `GET /v1/overview` show it.
-- A disk that warned and then says nothing still warns until the machine starts again or a week has passed. A note older than 3 days neither begins nor ends the alert.
+- Silence ends nothing: while a disk of the dataset is unknown, or the note is older than 3 days, the alert neither begins nor ends. A dying disk often just goes silent. Where another disk is always unknown, removing
+  `/var/lib/nerofs-disks` ends the alert after the repair.
+- If the clock is behind the age of the program, nothing is asked: errors with an old date would never warn.
 - The names of disks change at a start of the machine, so what was read belongs to the model and serial number.
 
 ## 5. Delivery

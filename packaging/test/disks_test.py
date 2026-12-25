@@ -180,7 +180,8 @@ class DisksTest(unittest.TestCase):
 
     def test_a_disk_is_known_by_its_number_and_not_by_its_place(self):
         history = {}
-        self.tool.look(self.fake(ata(a5=3, serial="old")), "sda", history, NOW - 60 * 86_400)
+        for days in (60, 40, 20):
+            self.tool.look(self.fake(ata(a5=3, serial="old")), "sda", history, NOW - days * 86_400)
         state, _, _ = self.tool.look(self.fake(ata(a5=3, serial="old")), "sdb", history, NOW)
         self.assertEqual(state, "quiet")
         state, _, _ = self.tool.look(self.fake(ata(a5=3, serial="new")), "sda", history, NOW)
@@ -285,6 +286,23 @@ class DisksTest(unittest.TestCase):
     def test_without_save_nothing_is_written(self):
         self.run_tool(disks=dict.fromkeys(("/j", "/m", "/d"), {"sda"}), tool=self.fake(ata()))
         self.assertFalse((self.work / "status.json").exists() or (self.work / "history.json").exists())
+
+    def test_a_first_look_with_an_old_date_counts_anew(self):
+        entry = self.judge(ata(a5=3), now=NOW - 40 * 86_400)
+        entry = self.judge(ata(a5=3), entry)
+        self.assertEqual(entry["state"], "warns")
+        for days in (20, 31):
+            entry = self.judge(ata(a5=3), entry, NOW + days * 86_400)
+        self.assertEqual(entry["state"], "quiet")
+        # What was told for a month is not told again after a long pause.
+        self.assertEqual(self.state(ata(a5=3), entry, NOW + 90 * 86_400), "quiet")
+
+    def test_a_clock_that_is_behind_dates_nothing(self):
+        with unittest.mock.patch.object(self.tool.time, "time", return_value=1_700_000_000.0):
+            code, text = self.run_tool("--save", disks=dict.fromkeys(("/j", "/m", "/d"), {"sda"}), tool=None)
+        self.assertEqual(code, 2)
+        self.assertIn("clock", text)
+        self.assertFalse((self.work / "history.json").exists())
 
     def test_a_damaged_history_starts_anew(self):
         disks = dict.fromkeys(("/j", "/m", "/d"), {"sda"})

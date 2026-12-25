@@ -8,6 +8,8 @@
 [Unit]
 Description=NeroFS look at the health of the disks
 Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/OPERATIONS.md
+# What is counted anew gets the date of today.
+After=time-sync.target
 
 [Service]
 Type=oneshot

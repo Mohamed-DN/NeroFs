@@ -420,6 +420,8 @@ impl Disks {
             (Self::NoNote, _) => Sign::Off,
             (_, None) => Sign::Between,
             (_, Some((_, count))) if count.warns > 0 => Sign::On,
+            // The silent one may be the one that warned.
+            (_, Some((_, count))) if count.unknown > 0 => Sign::Between,
             _ => Sign::Off,
         }
     }
@@ -1946,6 +1948,9 @@ mod tests {
         look(now - 3600, &[AlertCode::DiskWorn], None);
         std::fs::write(&path, "{}").unwrap();
         look(now, &[AlertCode::DiskWorn], None);
+        // A disk that warned does not even answer any more.
+        note([0, 1, 1]);
+        look(now, &[AlertCode::DiskWorn], Some([0, 1, 1]));
         // Replaced.
         note([0, 1, 0]);
         look(now, &[], Some([0, 1, 0]));

@@ -41,6 +41,8 @@ DAY = 86_400
 RECENT = 30 * DAY
 # A disk that sleeps is not woken, unless nobody has heard of it for so long.
 LET_SLEEP = 7 * DAY
+# No clock is right that shows an earlier time than this program is old, and what is dated by it never warns.
+EARLIEST = max(1_796_000_000, int(os.stat(__file__).st_mtime))
 # What a disk said that is gone since is forgotten.
 FORGET = 400 * DAY
 # smartctl's exit status for a sleeping disk. No other answer without data has it.
@@ -243,6 +245,10 @@ def judge(answer, before, now):
     old, rose = part(before, "counters"), dict(part(before, "rose"))
     if not is_answer:
         return {"state": UNKNOWN}
+    read = number(before.get("read"))
+    if read is not None and now - read >= RECENT:
+        # Nobody looked for a month, or the clock was behind: what was new then has not been told for long enough.
+        rose = {n: now if abs(read - (number(t) or 0)) < RECENT else t for n, t in rose.items()}
     for name, count in counters.items():
         if count > (number(old.get(name)) or 0):
             rose[name] = now
@@ -342,6 +348,8 @@ def count(names, found):
 
 
 def check(args, tool, now):
+    if now < EARLIEST:
+        raise Failure("the clock of this machine is behind; set it first (timedatectl shows it)")
     datasets = read_datasets(args.config)
     lies_on = {name: set().union(*map(disks_of, places)) for name, places in datasets.items()}
     names = sorted({n for disks in lies_on.values() for n in disks if n is not None})
