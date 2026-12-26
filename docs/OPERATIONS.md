@@ -411,6 +411,7 @@ sudo nerofs alerts neronet          # how it goes, and which id stands for which
 sudo nerofs alerts neronet off
 ```
 
+- No NeroNet node on this machine? Section 5.16 has another way.
 - Allow alerts from NeroFS in NeroNet: its node needs `-storage-socket /run/neronet/storage.sock` and `-whois-group nerofs`, and that group must
   be able to enter the directory of the socket. For another path add `--node-socket PATH`, not below `/tmp` or `/home`, which the server cannot see.
 - Only the node's account may write to that directory. Whoever puts a socket there gets the lists and can say "taken", so you would hear nothing.
@@ -480,12 +481,21 @@ Invite others from the page, under *People*. An **owner** sees everything and de
   Deciding about people needs your password and a new code of the app each time, so an open browser is not enough.
 
 - **You want another password:** choose your name, then *Change your password*, at home or through NeroNet. Your other browsers are signed out.
-- **Somebody lost their password or phone:** *People*, their name, *Did they lose their phone or password?* It signs them out everywhere at once and gives a code for them, for
-  24 hours, or one hour if they are an owner. Role and space stay; the old password, app and connection with NeroID end when the code is used.
+- **Somebody lost their password or phone:** *People*, their name, *Did they lose their phone or password?* From that moment the old password, app and connection
+  with NeroID no longer open this page, so whoever has the lost phone is out at once. You get a code for them, for 24 hours, or one hour if they are an owner. Role and space stay. If the code
+  ends unused or you cancel it, they stay out until you make another. An older version of `nerofs-console` does not start while somebody is out like this.
+  If the page says that it was not saved, make the new access again before you trust that the old one is closed.
+  The password for opening files is another one: if the lost phone had it, change it on the server with `sudo nerofs-smb-bridge add-user NAME`, or `space-password NAME` for a space of
+  their own. The log of the page keeps when the old access was closed and when the new one was used.
 - **You remove an owner, or give them another role:** the open codes that they made in the page end with it.
 - **You lost yours, and there is no other owner:** run step 3 again with the same name, on the server. A second owner spares you this.
-- **Somebody lost a device:** *People*, their name, *Sign them out everywhere*.
+- **Somebody left a browser open somewhere:** *People*, their name, *Sign them out everywhere*. Their password and app still work; for a lost phone make a new access.
 - **Never forward this port from the internet.** From outside, use NeroNet or another VPN, or a public name as in section 5.9.
+- **Somebody deleted or spoiled a file:** if `versions` is set in `console.toml` and `versions_socket` and `versions_shares` in `nerofs.toml`, a person with *own space only*
+  finds *Find a file again* on their page: what they deleted lately, a search by name, and every moment that was kept, with the folder as it was. One click brings a file or a folder back. Nothing is replaced; if the name is taken, the
+  copy has the date in its name. It works only at home or through NeroNet, for a share that opens with their own number, and only in object mode, which is experimental.
+  With `files` and `deleted_days` the same page says where the SMB bridge keeps what they deleted.
+  Owners and viewers do not see these names; use `nerofs snapshot recover` (section 5.7).
 - *"The server does not answer"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
 - *Nights* are known while the console runs and the backups are checked. Of other nights the page shows nothing rather than a guess.
 - Its own log: `journalctl -u nerofs-console`. Who signed in and what they changed is on the page, under *People*.
@@ -754,8 +764,8 @@ one owner with a password here: that is the way in when the shared sign-in is do
   `/var/lib/nerofs-console` that you made before.
 
 ### 5.14 Old versions for everybody, without commands
-Experimental, off by default. The server can let the web console show people their own files as they were on a day, and bring one back. This section sets up the server; the pages come with a later version of the
-console.
+Experimental, off by default. The server can let the web console show people their own files as they were on a day, and bring one back. This section sets up the server; the page needs
+`versions` in `console.toml` too (section 5.8).
 
 It works for shares with one person behind them, in a dataset in object mode that has snapshots (section 5.7):
 
@@ -799,6 +809,25 @@ wherever you get your alerts. Then check your backup, and plan a new disk.
 - A disk that sleeps is not woken, unless it has slept for a week.
 - The program runs as root, because only root may ask a disk. It has no network, listens to nobody, takes nothing from the server, and opens the disks for reading only. Turn it off with `sudo systemctl disable --now nerofs-disks.timer`, and remove
   `/var/lib/nerofs-disks` to end an open alert. The same helps if the alert stays after the disk was replaced, because another disk is always "unknown".
+
+### 5.16 Alerts through NeroNet without a node here
+
+**Status: Experimental.** `nerofs-spaces` can bring the alerts of `nerofs status` to NeroNet, which tells its administrators on their phones. Use it when no NeroNet node runs on this
+machine. If one does, use that (section 5, *Alerts on your phone through NeroNet*): NeroFS has one receiver only.
+
+- **This server is connected for spaces already** (section 5.12): `sudo nerofs-spaces alerts on`. `sudo nerofs-spaces alerts off` ends it, and the spaces go on.
+- **Without spaces:** in NeroNet add this file server, then `sudo nerofs-spaces connect https://neronet.example.org --alerts-only`, and paste the token. `[spaces]` and the SMB bridge are not
+  needed, and nobody can ask for a space here. `sudo nerofs-spaces disconnect` ends it.
+
+`sudo nerofs alerts neronet` shows how it goes. What NeroNet gets, and how often a phone rings, is as with a node: codes and times with made-up ids, never a name or a path.
+
+- NeroNet cannot turn it on or off from there.
+- *"this NeroNet does not take alerts from a file server yet"*: update NeroNet.
+- If NeroNet is away, the lists wait here and NeroFS says that they were taken. They are in memory only; after a restart NeroFS brings them again within a minute.
+- NeroNet says when it hears nothing from here for 15 minutes, or for 2 hours after an orderly stop. While the power is off at home and NeroNet runs there too, nobody can tell you.
+- Only the server and root can write to `/run/nerofs-alerts/neronet.sock`. `nerofs-spaces` cannot change anything in NeroFS through it.
+- **If somebody stole the token,** they could send NeroNet false alerts, or say that all is well here. `sudo nerofs status` and the web console go on telling the truth. A new token in NeroNet ends it;
+  `connect` again with that one.
 
 ## 6. Backup
 

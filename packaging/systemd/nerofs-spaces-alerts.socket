@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# Where NeroFS brings its alerts for NeroNet when no NeroNet node runs here (docs/OPERATIONS.md, section 5.16).
+# "nerofs-spaces alerts on" starts it. systemd makes the socket, so that nerofs-spaces needs no right for it.
+
+[Unit]
+Description=Alerts of NeroFS for NeroNet
+Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/OPERATIONS.md
+# Without it the service would not start, and each list would try again.
+ConditionPathExists=/etc/nerofs-spaces/token
+
+[Socket]
+ListenStream=/run/nerofs-alerts/neronet.sock
+# Whoever writes here can say that all is well: the server and root, nobody else.
+SocketUser=nerofs
+SocketGroup=nerofs
+SocketMode=0600
+DirectoryMode=0755
+RemoveOnStop=yes
+Service=nerofs-spaces.service
+
+[Install]
+WantedBy=sockets.target

@@ -597,13 +597,12 @@ where
     /// As [`Self::begin`], for calls that may hold the lock for minutes on a healthy disk because they
     /// apply and checkpoint everything or read the whole dataset.
     pub(super) fn begin_long(&self) -> Result<Change<'_>> {
-        let max = self.inner.options.max_pending_bytes;
         loop {
             self.inner.failures.check_mutable()?;
             let room = self.wait_for_room()?;
             let lock = self.lock_mutation()?;
             self.inner.failures.check_mutable()?;
-            if !room || self.inner.pending_bytes.load(Ordering::SeqCst) <= max {
+            if !room || !self.inner.is_backlog_full() {
                 return Ok(Change {
                     _work: None,
                     alloc: lock,
@@ -612,14 +611,14 @@ where
         }
     }
 
-    /// Waits while the overlay holds more than `max_pending_bytes` (§4.2 back-pressure).
+    /// Waits while the overlay holds more than `max_pending_bytes` or `max_pending_records` (§4.2
+    /// back-pressure).
     /// Returns `false` when no room can be made (hand-driven applier with nothing left to
     /// apply); every wake-up re-checks the failure state, so a failed dataset never leaves a
     /// mutator waiting (R-1.5-23).
     fn wait_for_room(&self) -> Result<bool> {
-        let max = self.inner.options.max_pending_bytes;
         loop {
-            if self.inner.pending_bytes.load(Ordering::SeqCst) <= max {
+            if !self.inner.is_backlog_full() {
                 return Ok(true);
             }
             self.inner.failures.check_mutable()?;
@@ -738,6 +737,7 @@ where
             return Err(e);
         }
         self.inner.pending_bytes.store(ov.bytes(), Ordering::SeqCst);
+        self.inner.pending_records.store(ov.len(), Ordering::SeqCst);
         Ok(lsn)
     }
 

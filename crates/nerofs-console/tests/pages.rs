@@ -7,8 +7,10 @@
 
 use jiff::tz::TimeZone;
 use nerofs_api::DatasetState;
+use nerofs_console::forms::{self, Typed};
 use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
+use nerofs_console::past::Past;
 use nerofs_console::text::{Lang, Theme, Words};
 
 const DAY: i64 = 86_400;
@@ -73,6 +75,7 @@ fn view(datasets: Vec<Dataset>) -> View {
         server: "nero".into(),
         now: NOW,
         alerts_checked_at: Some(NOW - 5),
+        started_at: Some(NOW - 3600),
         datasets,
         shares: vec![],
     }
@@ -149,13 +152,13 @@ fn how_long_the_disk_lasts_is_said_only_if_it_is_known() {
     };
     let few = space(days(4, 100 * GB));
     assert!(
-        few.contains("some more days")
+        few.contains("known in some days")
             && !few.contains("two years")
             && !few.contains("a month")
             && !few.contains("class=\"ahead\""),
         "{few}"
     );
-    assert!(space(days(20, GB)).contains("At this pace it is full around"));
+    assert!(space(days(20, GB)).contains("Full around"));
     assert!(space(days(20, 0)).contains("over two years"));
 }
 
@@ -166,7 +169,14 @@ fn not_counted_not_read_and_empty_are_three_things() {
         f(&mut d);
         let v = view(vec![d]);
         let space = pages::space(&words(), &me(Role::Owner), &v).into_string();
-        let own = pages::own(&words(), &me(Role::Person), &v, Some(7), None).into_string();
+        let own = pages::own(
+            &words(),
+            &me(Role::Person),
+            &v,
+            Some(7),
+            &pages::Files::default(),
+        )
+        .into_string();
         (space, own)
     };
     let (space, own) = page(&|_| {});
@@ -251,7 +261,7 @@ fn the_disk_that_is_nearly_full_is_named() {
         d.alerts = vec![alert(code, Severity::Warning)];
         let page = today(vec![d.clone()]);
         assert!(
-            page.contains("Snapshots now: 54. ") && page.contains("nerofs snapshot list a"),
+            page.contains("Snapshots now: 54.") && page.contains("nerofs snapshot list a"),
             "{page}"
         );
     }
@@ -261,4 +271,117 @@ fn the_disk_that_is_nearly_full_is_named() {
         page.contains("gc_interval_secs = 0") && !page.contains("Deleting the oldest"),
         "{page}"
     );
+}
+
+#[test]
+fn the_bin_is_promised_only_if_somebody_said_that_it_is_there() {
+    let v = view(vec![good("a")]);
+    let own = |deleted_days| {
+        let files = pages::Files {
+            address: Some("smb://nero.local/family"),
+            deleted_days,
+            past: false,
+            home: true,
+        };
+        pages::own(&words(), &me(Role::Person), &v, Some(7), &files).into_string()
+    };
+    let (with, without) = (own(Some(7)), own(None));
+    let tell = "Tell whoever runs the server at once";
+    assert!(with.contains("href=\"/past\"") && !with.contains(tell));
+    assert!(!without.contains("/past") && without.contains(tell));
+    let find = |deleted_days| {
+        let files = pages::Files {
+            address: Some("smb://nero.local/family"),
+            deleted_days,
+            ..pages::Files::default()
+        };
+        let past = Past {
+            w: &words(),
+            me: &me(Role::Person),
+            server: "nero",
+            now: NOW,
+            files,
+        };
+        past.days(&[]).into_string()
+    };
+    let with = find(Some(7));
+    assert!(
+        with.contains("7 days, with your name") && with.contains("smb://nero.local/NAME-deleted")
+    );
+    assert!(!find(None).contains("-deleted"));
+}
+
+#[test]
+fn a_late_backup_is_called_late_and_missed_nights_are_counted_in_sight() {
+    let mut late = good("a");
+    late.backup.max_age = Some(DAY);
+    late.backup.proven = Some(NOW - 3 * DAY);
+    late.backup.nights = vec![
+        (NOW - 3 * DAY, true),
+        (NOW - 2 * DAY, false),
+        (NOW - DAY, false),
+    ];
+    let mut fine = late.clone();
+    fine.backup.proven = Some(NOW - 3600);
+    fine.backup.nights = vec![(NOW - DAY, true)];
+    late.people = Some(vec![PersonUse {
+        uid: 7,
+        name: "Anna".into(),
+        space: GB,
+        limit: None,
+        files: 1,
+    }]);
+    let copies = |d: &Dataset| {
+        in_sight(&pages::copies(&words(), &me(Role::Owner), &view(vec![d.clone()])).into_string())
+    };
+    let seen = copies(&late);
+    assert!(
+        seen.contains(">late<") && seen.contains("2 nights missed"),
+        "{seen}"
+    );
+    // Nights that nobody knows about may be missing, so nothing is promised.
+    let seen = copies(&fine);
+    assert!(
+        !seen.contains(">late<") && !seen.contains("missed"),
+        "{seen}"
+    );
+    let files = pages::Files::default();
+    let own = pages::own(
+        &words(),
+        &me(Role::Person),
+        &view(vec![late]),
+        Some(7),
+        &files,
+    );
+    let own = own.into_string();
+    assert!(
+        own.contains(">late<") && !own.contains("sign good"),
+        "{own}"
+    );
+}
+
+/// A page without what stands behind an "i".
+fn in_sight(page: &str) -> String {
+    let mut parts = page.split("<span class=\"bubble\"");
+    let first = parts.next().unwrap_or_default().to_owned();
+    parts.fold(first, |seen, p| {
+        seen + p.split_once("</span>").map_or("", |(_, rest)| rest)
+    })
+}
+
+#[test]
+fn what_a_choice_gives_or_takes_is_in_sight() {
+    let page = forms::invite(&words(), &me(Role::Owner), "nero", &Typed::default(), None);
+    let page = page.into_string();
+    assert!(page.contains("class=\"bubble\""));
+    let seen = in_sight(&page);
+    for text in [
+        "sees everything and decides who comes in",
+        "sees everything, does not decide who comes in",
+        "brings back their own earlier files",
+        "will also see the names of old and deleted files",
+    ] {
+        assert!(seen.contains(text), "{text}");
+    }
+    assert!(!seen.contains("must not decide who comes in"));
 }

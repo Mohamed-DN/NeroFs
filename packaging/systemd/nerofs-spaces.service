@@ -2,13 +2,16 @@
 # Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 # Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 #
-# Brings the orders for spaces from NeroNet (docs/OPERATIONS.md, section 5.12). "nerofs-spaces connect" starts it.
+# Brings the orders for spaces from NeroNet, and the alerts of NeroFS there (docs/OPERATIONS.md, sections 5.12 and 5.16).
+# "nerofs-spaces connect" starts it.
 
 [Unit]
 Description=Orders for NeroFS spaces from NeroNet
 Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/OPERATIONS.md
-Wants=network-online.target
-After=network-online.target nerofs.service nerosmb-spaces.socket
+# It ends after nerofs, whose last word is that it stops in order, and before the network. So it also starts first and tries
+# until both are there. It does not wait for a network that is online, because nerofs would wait with it.
+After=network.target nerosmb-spaces.socket
+Before=nerofs.service
 ConditionPathExists=/etc/nerofs-spaces/token
 
 [Service]
