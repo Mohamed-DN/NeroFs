@@ -578,6 +578,7 @@ sudo nerofs scrub stop main         # stop for a day, for example while a disk i
 
 **If something is damaged**, `scrub status` says so and its exit status is 4. The log names each part:
 `journalctl -u nerofs --grep 'scrub finding'`.
+The alert `damage-found` comes up as well, on the page and on your phone if they are set up, and `check-late` when a complete check is overdue (`CONFIGURATION.md` has all alerts).
 
 Start with two things, whatever it is. Look at the disk: `sudo smartctl -a /dev/...`, `journalctl -k`, its cable; one damaged part is often the
 first of several. And check that you have a backup that passed its drill: `sudo nerofs-backup status`. Do not delete older ones now.

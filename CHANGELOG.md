@@ -705,3 +705,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-26 — Fix (`nerofs-server`): bringing a file back from a snapshot of an encrypted dataset wrote its path into the system log, where a secure erase does not reach it. The path is now left out there.
 - 2026-12-26 — The backup (`nerofs-backup`) also holds the record of the orders from NeroNet, so after a restore NeroNet still manages the spaces that it made.
   It comes back only where there is none. `docs/OPERATIONS.md`, section 6.3.
+- 2026-12-26 — Five new alerts: `damage-found` and `repair-stopped` (urgent), `check-late` and `store-unreachable` (warnings), `damage-repaired` (a notice). They tell of damage that the check
+  of the stored data finds, of a check that is overdue, and of an S3 store that does not answer or refuses for an hour. A disk that answers no read of that check now raises `disk-errors`. `docs/CONFIGURATION.md`.

@@ -30,10 +30,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use nerofs_core::config::Config;
 use nerofs_nfs::record::frame;
 use nerofs_nfs::rpc::{encode_auth_sys, encode_call};
 use nerofs_nfs::xdr::{XdrReader, XdrWriter};
 use nerofs_security::keyholder::openbao::{base64_decode, base64_encode};
+use nerofs_server::NfsStack;
 
 #[path = "modes/key_copies.rs"]
 mod key_copies;
@@ -1261,6 +1263,10 @@ fn damage_in_a_pack_is_found_by_a_check_on_request() {
         line.contains("tank") && line.contains("in pack 1"),
         "{line}"
     );
+    wait_until("the alert", || {
+        let (_, text) = nerofs("status");
+        text.contains("a part of its stored data is damaged")
+    });
     s.term();
 }
 
@@ -1474,6 +1480,37 @@ fn an_s3_copy_is_uploaded_catches_up_after_an_outage_and_is_garbage_collected() 
     let s = lab.start(&config);
     verify(&mut s.client(), &tree);
     s.term();
+}
+
+/// The alert `store-unreachable` lives on this: what the background work asks the store for tells how it is.
+#[test]
+fn the_health_of_a_dataset_says_whether_its_store_answers() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let s3 = S3::start();
+    let config = lab.config(
+        "",
+        &[
+            OBJECT,
+            SEALED,
+            "s3 = \"far\"\ngc_interval_secs = 1\ngc_grace_secs = 1\n",
+        ]
+        .concat(),
+        &[DISK, &s3.table(&lab, "vault")].concat(),
+    );
+    let config = Config::from_toml_str(&std::fs::read_to_string(config).unwrap()).unwrap();
+    let stack = NfsStack::open(&config).unwrap();
+    let source = stack.health_sources().remove(0);
+    let store = || source.sample().unwrap().store.unwrap();
+    wait_until("an answer", || store().asked);
+    assert_eq!(store().failing, None);
+    s3.bucket.set_down(true);
+    wait_until("two failures", || {
+        store().failing.is_some_and(|d| d > Duration::ZERO)
+    });
+    s3.bucket.set_down(false);
+    wait_until("another answer", || store().failing.is_none());
+    stack.close().unwrap();
 }
 
 #[test]
