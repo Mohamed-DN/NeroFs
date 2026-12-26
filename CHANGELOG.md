@@ -661,6 +661,9 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-25 — Web console (`nerofs-console`): deciding about people needs the password and a new code each time; everybody can change their
   password under their name; passwords that people try first are refused; an owner gives a new access to somebody who lost phone or password; a
   space is chosen by its name; whoever sees only their own space is told how to open their files (`files` in `console.toml`). Texts are in plain words and the same as in NeroNet and NeroID.
+- 2026-12-25 — **Fixed** (metadata engine): when the newest finished commit of the metadata file is damaged, the engine goes back to the one before,
+  replays the journal and says so. If the process was killed or the power went during that step back, the next start could say nothing about it. The
+  engine now leaves a synced note, `metadata.redb.rolled-back`, beside the file before anything is changed, and removes it when the file itself holds the mark.
 - 2026-12-25 — Power cuts around the storage engine (`packaging`, new trial `packaging/test/blackout.py`): the machine loses whatever was not
   synced while NeroFS is installed, upgraded, configured, started, backed up and restored. **Fixed:** the service gave up for good after five
   failed starts, for example when the network came back later than the server; it now goes on trying, with pauses up to a minute. `nerofs-backup`
