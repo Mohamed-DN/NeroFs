@@ -2682,6 +2682,13 @@ fn audit_fault(f: &AuditFault) -> String {
     }
 }
 
+/// Whether nothing is wrong but what a power cut leaves.
+fn audit_whole(c: &AuditCheck) -> bool {
+    let told = u64::try_from(c.faults.len()).unwrap_or(u64::MAX);
+    let harmless = |f: &AuditFault| f.kind == AuditFaultKind::CutShort;
+    c.faults_total <= told && c.faults.iter().all(harmless)
+}
+
 /// The text, and whether something is wrong.
 fn audit_check_text(dataset: &str, checks: &[AuditCheck]) -> (String, bool) {
     let mut out = String::new();
@@ -2692,9 +2699,7 @@ fn audit_check_text(dataset: &str, checks: &[AuditCheck]) -> (String, bool) {
         } else {
             "changes"
         };
-        let harmless = |f: &AuditFault| f.kind == AuditFaultKind::CutShort;
-        let told = u64::try_from(c.faults.len()).unwrap_or(u64::MAX);
-        let bad = c.faults_total > told || !c.faults.iter().all(harmless);
+        let bad = !audit_whole(c);
         wrong |= bad;
         // Writing to a String cannot fail.
         let _ = writeln!(
@@ -2723,11 +2728,15 @@ fn audit_check_text(dataset: &str, checks: &[AuditCheck]) -> (String, bool) {
         );
     }
     let asked = checks.iter().any(|c| c.head_found.is_some());
-    if checks.iter().any(|c| c.head_found == Some(true)) {
-        out.push_str(
+    if let Some(c) = checks.iter().find(|c| c.head_found == Some(true)) {
+        // An older part that was exchanged leaves the later ends as they were.
+        out.push_str(if audit_whole(c) {
             "The record once ended as you said: up to there nothing was exchanged or left out since, except old parts \
-             that went for their age.\n",
-        );
+             that went for their age.\n"
+        } else {
+            "The record did once end as you said, but it is not whole: what is named above may have been exchanged or \
+             left out since.\n"
+        });
     } else if asked {
         wrong = true;
         out.push_str(
@@ -3122,6 +3131,7 @@ mod tests {
         checks[0].faults[0].kind = AuditFaultKind::Broken;
         let (text, wrong) = audit_check_text("main", &checks);
         assert!(wrong && text.contains("NOT whole") && text.contains("removed, changed or put in"));
+        assert!(!text.contains("nothing was exchanged") && text.contains("but it is not whole"));
     }
 
     #[test]

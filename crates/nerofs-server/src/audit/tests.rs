@@ -23,6 +23,8 @@ use crate::storage::{StorageServices, generate_kek_file};
 const DATASET: DatasetId = DatasetId::from_bytes([7; 16]);
 /// The only erase domain of [`Flat`].
 const CLOSES: DomainId = DomainId::from_bytes([1; 16]);
+/// Longer than any look here takes.
+const LONG: Duration = Duration::from_secs(600);
 const NOW: i64 = 1_800_000_000;
 
 fn fast() -> Timing {
@@ -989,6 +991,78 @@ fn names_of_an_encrypted_dataset_are_sealed_and_go_with_their_domain() {
     r.stop();
     drop((names, vfs, r));
     open.close().unwrap();
+}
+
+/// However short a look is, the next one goes on, and it reads no more than it needs to find its place.
+#[test]
+fn a_long_record_is_read_in_short_looks() {
+    let f = Fixture::new();
+    let r = f.start(
+        settings(f.dir.path()),
+        Timing {
+            segment: 4 << 10,
+            ..fast()
+        },
+    );
+    for i in 0..600u32 {
+        let name = format!("Name{i}");
+        let e = FileEvent {
+            place: at(InodeId::ROOT, name.as_bytes()),
+            inode: Some(ino(u64::from(i) + 10)),
+            ..FileEvent::new(EventKind::Created)
+        };
+        r.record(&who(1), &e);
+        if i % 10 == 0 {
+            wait(&r);
+        }
+    }
+    wait(&r);
+    let all = |look: Duration, first: AuditQuery| {
+        let (mut got, mut query, mut looks) = (Vec::new(), first, 0);
+        loop {
+            let page = r.list_for(Record::Changes, &query, look).unwrap();
+            looks += 1;
+            assert!(page.next.is_none_or(|n| query.before.is_none_or(|b| n < b)));
+            got.extend(page.lines.into_iter().map(|l| l.number));
+            query.before = page.next;
+            if page.next.is_none() {
+                return (got, looks);
+            }
+        }
+    };
+    let whole = all(LONG, everything()).0;
+    assert!(whole.len() >= 600);
+    let dir = f.dir.path().join("audit/changes");
+    let parts = std::fs::read_dir(&dir).unwrap().count();
+    assert!(parts > 10, "{parts}");
+    let (got, looks) = all(Duration::ZERO, everything());
+    assert_eq!(got, whole);
+    assert!(looks >= 600);
+    // Nothing is found, and yet each look ends.
+    let nobody = AuditQuery {
+        uid: Some(77),
+        ..everything()
+    };
+    assert_eq!(all(Duration::ZERO, nobody).0, Vec::<u64>::new());
+    // From every place on, also when the header of a part in the middle is damaged.
+    for damaged in [false, true] {
+        if damaged {
+            let path = dir.join(format!("{:016x}.nfal", parts / 2));
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[20] ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+        }
+        let whole = all(LONG, everything()).0;
+        for before in (1..=whole[0] + 1).step_by(7) {
+            let query = AuditQuery {
+                before: Some(before),
+                ..everything()
+            };
+            let older: Vec<u64> = whole.iter().copied().filter(|n| *n < before).collect();
+            assert_eq!(all(LONG, query).0, older, "{before}");
+        }
+    }
+    r.stop();
 }
 
 /// "Deleted" is also what a rename made disappear.

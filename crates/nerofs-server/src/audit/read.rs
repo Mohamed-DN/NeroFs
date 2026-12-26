@@ -14,7 +14,8 @@ use nerofs_core::id::InodeId;
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::chain::{
-    ChainHeader, ChainReader, ChainReport, Head, MAX_SEGMENT, Segment, chain_name, chain_segments,
+    ChainHeader, ChainReader, ChainReport, HEADER_LEN, Head, MAX_SEGMENT, Segment, chain_name,
+    chain_segments,
 };
 use nerofs_journal::dir::FsDir;
 
@@ -88,6 +89,38 @@ pub struct AuditPage {
 
 /// The bytes of a segment; `None` if it has just been removed for its age.
 fn read_segment(dir: &Path, number: u64) -> Result<Option<Vec<u8>>> {
+    read_start(dir, number, MAX_SEGMENT)
+}
+
+/// The header of a segment; `None` if it is damaged or gone.
+fn read_header(dir: &Path, number: u64) -> Result<Option<ChainHeader>> {
+    let bytes = read_start(dir, number, HEADER_LEN)?.unwrap_or_default();
+    Ok(ChainHeader::decode(&bytes).ok().map(|(h, _)| h))
+}
+
+/// So many of `numbers`, from the oldest on, begin before the event `before`. Reads a few headers, however long the
+/// record is.
+fn begin_before(dir: &Path, numbers: &[u64], before: u64) -> Result<usize> {
+    let (mut low, mut high) = (0, numbers.len());
+    while low < high {
+        let middle = low + (high - low) / 2;
+        // A damaged header says nothing: the next one that can be read decides.
+        let mut found = None;
+        for (i, n) in numbers.iter().enumerate().take(high).skip(middle) {
+            if let Some(h) = read_header(dir, *n)? {
+                found = Some((i, h.first_event));
+                break;
+            }
+        }
+        match found {
+            Some((i, first)) if first < before => low = i + 1,
+            _ => high = middle,
+        }
+    }
+    Ok(low)
+}
+
+fn read_start(dir: &Path, number: u64, most: usize) -> Result<Option<Vec<u8>>> {
     let failed = |e| Error::new(ErrorKind::Io, "cannot read the record").with_source(e);
     let file = match File::open(dir.join(chain_name(number))) {
         Ok(f) => f,
@@ -95,7 +128,7 @@ fn read_segment(dir: &Path, number: u64) -> Result<Option<Vec<u8>>> {
         Err(e) => return Err(failed(e)),
     };
     let mut bytes = Vec::new();
-    let most = u64::try_from(MAX_SEGMENT).unwrap_or(u64::MAX);
+    let most = u64::try_from(most).unwrap_or(u64::MAX);
     file.take(most).read_to_end(&mut bytes).map_err(failed)?;
     Ok(Some(bytes))
 }
@@ -221,24 +254,40 @@ impl Recorder {
     ///
     /// The record cannot be read. Damage in it is no error: see [`Recorder::verify`].
     pub fn list(&self, record: Record, query: &AuditQuery) -> Result<AuditPage> {
+        self.list_for(record, query, LOOK)
+    }
+
+    /// The same, looking for so long.
+    pub(super) fn list_for(
+        &self,
+        record: Record,
+        query: &AuditQuery,
+        look: Duration,
+    ) -> Result<AuditPage> {
         let names = self.shared.names.upgrade();
-        let (dir, numbers) = self.segments(record)?;
+        let (dir, mut numbers) = self.segments(record)?;
         let began = Instant::now();
         let mut page = AuditPage::default();
         let mut after: Option<ChainHeader> = None;
+        if let Some(before) = query.before {
+            let older = begin_before(&dir, &numbers, before)?;
+            if let Some(n) = numbers.get(older) {
+                after = read_header(&dir, *n)?;
+            }
+            numbers.truncate(older);
+        }
         let mut last_seen = None;
         let mut size = 0;
+        let mut looked = None;
         for n in numbers.into_iter().rev() {
+            // Also a part without anything to show takes its time. The next look begins before the last one.
+            if let Some(first) = looked.filter(|_| began.elapsed() >= look) {
+                page.next = Some(first);
+                return Ok(page);
+            }
             let Some(bytes) = read_segment(&dir, n)? else {
                 break;
             };
-            let Ok((header, _)) = ChainHeader::decode(&bytes) else {
-                continue;
-            };
-            if query.before.is_some_and(|b| header.first_event >= b) {
-                after = Some(header);
-                continue;
-            }
             let Ok(segment) = Segment::read(&bytes) else {
                 continue;
             };
@@ -248,6 +297,7 @@ impl Recorder {
                 .and_then(|h| usize::try_from(h.previous.len).ok())
                 .unwrap_or(usize::MAX);
             after = Some(segment.header);
+            looked = Some(segment.header.first_event);
             for frame in segment.frames.iter().rev() {
                 if frame.bytes.end > end {
                     continue;
@@ -261,7 +311,7 @@ impl Recorder {
                     if last_seen.is_some()
                         && (page.lines.len() >= query.limit
                             || size >= PAGE
-                            || began.elapsed() >= LOOK)
+                            || began.elapsed() >= look)
                     {
                         page.next = last_seen;
                         return Ok(page);
