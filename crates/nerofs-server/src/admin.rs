@@ -1882,22 +1882,17 @@ fn run_quota_job(dataset: &dyn AdminDataset, action: JobAction) -> Result<JobRes
 const SPACES_PROGRAM_SOCKET: &str = "/run/nerofs-alerts/neronet.sock";
 
 fn neronet_answer(state: NeroNetState) -> nerofs_api::NeroNetAlerts {
+    let by_program = state.socket.as_deref() == Some(Path::new(SPACES_PROGRAM_SOCKET));
     let socket = state.socket.as_deref().unwrap_or(Path::new("?")).display();
     let problem = state.problem.map(|p| {
-        let (code, next_step) = match &p {
+        let (code, mut next_step) = match &p {
             NotTaken::NoNode => (
                 "no_node",
-                if state.socket.as_deref() == Some(Path::new(SPACES_PROGRAM_SOCKET)) {
-                    "nerofs-spaces brings the alerts to NeroNet and does not run. To see why: systemctl status \
-                     nerofs-spaces-alerts.socket nerofs-spaces. The server keeps trying."
-                        .to_owned()
-                } else {
-                    format!(
-                        "Is NeroNet running on this machine, and are alerts from NeroFS allowed there? Its node needs \
+                format!(
+                    "Is NeroNet running on this machine, and are alerts from NeroFS allowed there? Its node needs \
                      -storage-socket {socket}. If it uses another path, give that one with --node-socket; the \
                      server cannot see sockets below /tmp and /home. It keeps trying."
-                )
-                },
+                ),
             ),
             NotTaken::Forbidden => (
                 "forbidden",
@@ -1930,6 +1925,12 @@ fn neronet_answer(state: NeroNetState) -> nerofs_api::NeroNetAlerts {
                     .to_owned(),
             ),
         };
+        // There is no node then, and nothing to do about one.
+        if by_program && !matches!(p, NotTaken::NobodyLooks | NotTaken::Unread(_)) {
+            next_step = "nerofs-spaces brings the alerts to NeroNet from here. To see what it says: sudo systemctl status \
+                         nerofs-spaces-alerts.socket nerofs-spaces. The server keeps trying."
+                .to_owned();
+        }
         Problem {
             code: code.to_owned(),
             message: p.to_string(),
@@ -2321,8 +2322,9 @@ mod tests {
     use nerofs_api::{Alert, DatasetState, DatasetStatus};
 
     use super::{
-        AlertCode, Facts, FailureCause, SNAPSHOTS_SILENT, SnapshotSample, in_the_way,
-        keep_from_restart, problem, told,
+        AlertCode, Facts, FailureCause, NeroNetState, NotTaken, SNAPSHOTS_SILENT,
+        SPACES_PROGRAM_SOCKET, SnapshotSample, in_the_way, keep_from_restart, neronet_answer,
+        problem, told,
     };
 
     #[test]
@@ -2464,5 +2466,35 @@ mod tests {
             let step = &d.alerts.first().unwrap().next_step;
             assert_eq!(step.starts_with("First save"), d.name != "c", "{step}");
         }
+    }
+
+    #[test]
+    fn hints_name_the_program_that_brings_the_alerts() {
+        let hint = |socket: &str, problem| {
+            let state = NeroNetState {
+                on: true,
+                socket: Some(socket.into()),
+                server: None,
+                subjects: Vec::new(),
+                taken_at: None,
+                problem: Some(problem),
+                leaving: None,
+            };
+            neronet_answer(state).problem.unwrap().next_step
+        };
+        for problem in [
+            NotTaken::NoNode,
+            NotTaken::Forbidden,
+            NotTaken::Slow,
+            NotTaken::Refused("x".to_owned()),
+            NotTaken::Failed("x".to_owned()),
+        ] {
+            let without = hint(SPACES_PROGRAM_SOCKET, problem.clone());
+            assert!(without.contains("nerofs-spaces"), "{without}");
+            assert!(!without.contains("node"), "{without}");
+            assert!(hint(nerofs_api::DEFAULT_NERONET_SOCKET, problem).contains("node"));
+        }
+        let looks = hint(SPACES_PROGRAM_SOCKET, NotTaken::NobodyLooks);
+        assert!(looks.contains("nerofs status"), "{looks}");
     }
 }

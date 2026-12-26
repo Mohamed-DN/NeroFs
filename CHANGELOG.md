@@ -688,3 +688,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   `nerofs-console` on the same `state_dir` does not start: it would have written old accounts back.
 - 2026-12-26 — The view for the web console (`[admin] view_socket`, `GET /v1/overview`) now also tells what each file space is called, its number and whether it is open, so the page can
   show a name instead of a number. The socket shows more than before: such a name is often that of a person. Sizes and limits of spaces stay out of that list.
+- 2026-12-26 — **Fixed** (`nerofs-spaces`): an order that took long could use up the only first password of another person, who had stopped waiting.
+  A password now goes before all other orders, is made only while somebody waits, and is told for as long. A limit that is not whole GiB is told to
+  NeroNet too. `nerofs alerts neronet` names `nerofs-spaces`, not a NeroNet node, where that program brings the alerts.
