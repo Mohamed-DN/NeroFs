@@ -25,9 +25,10 @@ use nerofs_core::{Error, ErrorKind};
 use nerofs_server::{
     AdminChannel, AlertFiles, Alerts, DRAIN_TIMEOUT, HandlerRegistry, KeyCopyReport,
     MetricsHandler, NeroNetAlerts, NfsStack, OpenDataset, RootKeySource, Server, ServerOptions,
-    StorageServices, check_datasets, check_root_key, generate_kek_file, give_up_key_copies,
-    harden_process, log_filter, prepare_key_copies, restore_keys, save_key_copy, semantic_profile,
-    shares, verify_copies,
+    StorageServices, WORKER, check_datasets, check_root_key, generate_kek_file, give_up_key_copies,
+    harden_process, log_filter, prepare_key_copies, restore_keys, run_worker, save_key_copy,
+    semantic_profile, shares, stop_waiting_for_workers, use_worker_processes, verify_copies,
+    workers_left,
 };
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 use nerofs_vfs::data_native::MAX_DIRTY_FILES;
@@ -92,6 +93,8 @@ enum Command {
     },
     VerifyCopy(PathBuf),
     KeyCopy(PathBuf, KeyCopyCommand),
+    /// Not for people: [`WORKER`].
+    Worker,
     Invalid(String),
 }
 
@@ -192,6 +195,7 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Command {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match a.as_slice() {
         [] => Command::Invalid("no command given (use `serve --config <PATH>`)".to_owned()),
+        [WORKER] => Command::Worker,
         ["-V" | "--version"] => Command::Version,
         ["-h" | "--help"] => Command::Help,
         ["serve", "--config", path] => Command::Serve(PathBuf::from(path)),
@@ -292,6 +296,7 @@ fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
             _ = term.recv() => tracing::info!("SIGTERM received"),
             _ = int.recv() => tracing::info!("SIGINT received"),
         }
+        stop_waiting_for_workers();
     })
 }
 
@@ -446,6 +451,12 @@ fn serve(path: &Path) -> ExitCode {
     // A count of a large dataset, or a disk that hangs, must not keep the process: what was
     // acknowledged is in the journal.
     runtime.shutdown_timeout(BLOCKING_GRACE);
+    for pid in workers_left() {
+        tracing::warn!(
+            pid,
+            "the disk of copy_dir hangs, and a process still waits for it. Until it ends, every disk of NeroFS stays in use, also after umount"
+        );
+    }
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -610,6 +621,24 @@ fn switch_profile(path: &Path, dataset: &str, to: ProfileConfig) -> Result<(), S
     run().map_err(|e| e.to_string())
 }
 
+/// What waits for the disk of the key copies, for the server that started this.
+fn worker() -> ExitCode {
+    let _ = init_logging(&LogConfig::default());
+    harden_process();
+    // Not through the buffer of the standard library, which nobody wipes.
+    let input = std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned();
+    let done = input
+        .map_err(Error::from)
+        .and_then(|input| run_worker(File::from(input), std::io::stdout().lock()));
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("nerofs-server: {e}");
+            ExitCode::from(EXIT_FAILURE)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let command = match std::env::args_os()
         .skip(1)
@@ -622,7 +651,9 @@ fn main() -> ExitCode {
             bad.to_string_lossy()
         )),
     };
+    use_worker_processes();
     match command {
+        Command::Worker => worker(),
         Command::Version => {
             println!("nerofs-server {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
