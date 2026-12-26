@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use nerofs_core::config::Config;
 use nerofs_core::id::{DomainId, KeyEpoch};
 use nerofs_core::time::{ManualClock, SystemClock};
-use nerofs_journal::chain::Fault;
+use nerofs_journal::chain::{Fault, chain_name};
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 use nerofs_vfs::vfs::{EraseCapability, EraseOptions};
 
@@ -1188,6 +1188,100 @@ fn a_rename_into_the_bin_of_the_bridge_is_a_deletion() {
     assert!(!line(EventKind::Renamed, bin, bin).into_bin());
     assert!(!line(EventKind::Renamed, "/s/a", "/s/b").into_bin());
     assert!(!line(EventKind::Linked, "/s/a", bin).into_bin());
+}
+
+/// The place of a damaged part is in every answer about its time, once, however the pages are cut.
+#[test]
+fn a_damaged_part_has_a_line_at_its_place() {
+    let f = Fixture::new();
+    let r = f.begin();
+    // Three parts, an hour apart.
+    for part in 0..3 {
+        for i in 0..4 {
+            let name = format!("Name{part}{i}");
+            let e = FileEvent {
+                place: at(InodeId::ROOT, name.as_bytes()),
+                ..FileEvent::new(EventKind::Created)
+            };
+            r.record(&who(1), &e);
+            wait(&r);
+        }
+        f.clock.advance(Duration::from_secs(3600));
+    }
+    r.stop();
+    let dir = f.dir.path().join("audit/changes");
+    let ask = |r: &Recorder, query: &AuditQuery, limit| {
+        let (mut got, mut query) = (Vec::new(), query.clone());
+        query.limit = limit;
+        loop {
+            let page = r.list(Record::Changes, &query).unwrap();
+            assert!(page.lines.len() <= limit);
+            got.extend(page.lines);
+            query.before = page.next;
+            if page.next.is_none() {
+                return got;
+            }
+        }
+    };
+    let nobody = AuditQuery {
+        uid: Some(777),
+        kinds: vec![EventKind::Deleted],
+        ..everything()
+    };
+    let sound = ask(&r, &everything(), 99);
+    assert_eq!(ask(&r, &nobody, 99), vec![]);
+
+    let path = dir.join(chain_name(1));
+    let good = std::fs::read(&path).unwrap();
+    // The first event of the second hour cannot be read any more.
+    let mut bytes = good.clone();
+    let hit = bytes.windows(6).position(|w| w == b"Name10").unwrap();
+    bytes[hit] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    for limit in 1..7 {
+        let lines = ask(&r, &nobody, limit);
+        assert_eq!(lines.len(), 1, "{limit}");
+        let e = lines[0].event.as_ref().unwrap();
+        assert_eq!((e.kind, e.count), (EventKind::Lost, None));
+        assert_eq!(e.since.map(Timestamp::secs), Some(NOW));
+        assert_eq!(e.at.secs(), NOW + 3600);
+        let numbers = |l: &[AuditLine]| l.iter().map(|l| l.number).collect::<Vec<_>>();
+        let all = ask(&r, &everything(), limit);
+        assert_eq!(
+            numbers(&all),
+            numbers(&sound),
+            "one line in the place of one"
+        );
+    }
+    let when = |since, until| AuditQuery {
+        since: Timestamp::new(NOW + since, 0),
+        until: Timestamp::new(NOW + until, 0),
+        ..nobody.clone()
+    };
+    assert_eq!(ask(&r, &when(100, 200), 9).len(), 1, "between the two");
+    assert_eq!(ask(&r, &when(3700, 9000), 9).len(), 0, "later");
+    assert_eq!(ask(&r, &when(-200, -100), 9).len(), 0, "earlier");
+
+    // Its header: nothing older can be read, and with nothing newer nobody knows a time.
+    bytes = good;
+    bytes[20] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    for query in [&nobody, &everything()] {
+        let lines = ask(&r, query, 1);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].event, None);
+    }
+    let r = f.begin();
+    wait(&r);
+    r.stop();
+    for limit in 1..4 {
+        for (query, more) in [(&when(-200, -100), 0), (&everything(), 2)] {
+            let lines = ask(&r, query, limit);
+            assert_eq!(lines.len(), 1 + more, "{limit}");
+            let e = lines[more].event.as_ref().unwrap();
+            assert_eq!((e.kind, e.count, e.since), (EventKind::Lost, None, None));
+        }
+    }
 }
 
 #[test]

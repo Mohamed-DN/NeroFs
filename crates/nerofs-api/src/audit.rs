@@ -146,7 +146,8 @@ pub struct Audited {
 /// as [`crate::path::encode_name`] writes a name of up to [`MAX_BY`] bytes. It goes into the record.
 ///
 /// Whatever is asked, the page also has what may hide something from it: [`AuditKind::Lost`], a start after a hard stop,
-/// [`AuditKind::Unknown`], and events that were counted together.
+/// [`AuditKind::Unknown`], and events that were counted together. [`AuditKind::Lost`] without a count stands for a damaged or
+/// missing part of the record, from `since` to `at`; without `since` it is the oldest part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditPage {
     /// The events. There can be none although more follow: the server looks for a few seconds only.
@@ -189,9 +190,9 @@ pub enum AuditKind {
     Started,
     /// The record ends in order.
     Ended,
-    /// Nothing happened, and the record is still written.
+    /// Nothing happened, and the record is still written. Not shown on the socket of `[audit]`.
     Quiet,
-    /// Events that are not in the record.
+    /// Events that are not in the record. Without a count: a part of the record is damaged or gone.
     Lost,
     /// Old parts of the record were removed.
     Retired,

@@ -102,6 +102,10 @@ pub(super) fn question(caller: &Caller, query: Option<&str>) -> Answer<Asked> {
                 }
                 q.gone = all.contains(&AuditGroup::Deleted);
                 q.kinds = all.iter().flat_map(|g| kinds(*g)).copied().collect();
+                // One every five minutes would use up the pages of the console.
+                if caller.door == Door::Audit {
+                    q.kinds.retain(|k| *k != EventKind::Quiet);
+                }
             }
             "since" => q.since = Some(time(0)?),
             "until" => q.until = Some(time(999_999_999)?),

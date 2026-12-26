@@ -6,6 +6,7 @@
 
 use std::fs::File;
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,7 @@ const BIN: &[u8] = b"/.nerosmb-deleted/";
 /// What is asked for. Everything that is `None` or empty matches all.
 ///
 /// An answer also has what may hide something that was asked for, or "nothing there" would say too much: events that
-/// are missing, a start after a hard stop, a line that cannot be read, and events that were counted together, of which
+/// are missing, a damaged part, a start after a hard stop, a line that cannot be read, and events that were counted together, of which
 /// only the first and the last name are known.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuditQuery {
@@ -253,6 +254,100 @@ impl AuditQuery {
     }
 }
 
+/// The events of a segment up to `end`, with their numbers.
+fn events(segment: &Segment, end: usize) -> Vec<(u64, Range<usize>)> {
+    let frames = segment.frames.iter().filter(|f| f.bytes.end <= end);
+    frames
+        .flat_map(|f| (f.first_event..).zip(f.events.iter().cloned()))
+        .collect()
+}
+
+/// The oldest event that has the number `from` or a higher one, and its time.
+fn event_from(dir: &Path, numbers: &[u64], from: u64) -> Result<Option<Seen>> {
+    let begin = begin_before(dir, numbers, from.saturating_add(1))?.saturating_sub(1);
+    for n in numbers.iter().skip(begin) {
+        let bytes = read_segment(dir, *n)?.unwrap_or_default();
+        let Ok(segment) = Segment::read(&bytes) else {
+            continue;
+        };
+        let mut all = events(&segment, usize::MAX).into_iter();
+        if let Some((number, place)) = all.find(|(n, _)| *n >= from) {
+            let event = AuditEvent::decode(bytes.get(place).unwrap_or_default());
+            return Ok(Some((number, event.ok().map(|e| e.at))));
+        }
+    }
+    Ok(None)
+}
+
+/// The number of an event, and its time if it can be read.
+type Seen = (u64, Option<Timestamp>);
+
+/// A page while it is made.
+struct Walk<'a> {
+    query: &'a AuditQuery,
+    look: Duration,
+    began: Instant,
+    page: AuditPage,
+    /// Of its names and texts.
+    size: usize,
+    /// The number of the last event that is done with.
+    last_seen: Option<u64>,
+    /// The event behind the one that is looked at.
+    newer: Option<Seen>,
+}
+
+impl Walk<'_> {
+    /// One event at least is looked at, so that the next look begins further back.
+    fn is_full(&self) -> bool {
+        self.last_seen.is_some()
+            && (self.page.lines.len() >= self.query.limit
+                || self.size >= PAGE
+                || self.began.elapsed() >= self.look)
+    }
+
+    fn end(mut self) -> AuditPage {
+        self.page.next = self.last_seen;
+        self.page
+    }
+
+    fn take(&mut self, line: AuditLine) {
+        self.size += line.size();
+        self.page.lines.push(line);
+    }
+
+    /// A page that begins at a number does not know what is behind it. That costs a look only if `number` does not
+    /// come just before.
+    fn begin(&mut self, number: u64, dir: &Path, numbers: &[u64]) -> Result<()> {
+        let from = self.query.before.filter(|b| *b > number + 1);
+        if let (None, Some(from)) = (self.newer, from) {
+            self.newer = event_from(dir, numbers, from)?;
+        }
+        Ok(())
+    }
+
+    /// Numbers are missing from `number` on, up to the newer event: a part of the record is damaged or gone. `since` is
+    /// the time of the event before. Nobody knows what they were, so they answer every question about that time.
+    fn hole(&mut self, number: u64, since: Option<Timestamp>) {
+        self.last_seen = Some(number);
+        let until = self.newer.and_then(|(_, at)| at).or(since);
+        let q = self.query;
+        if q.since.is_some_and(|t| until.is_some_and(|u| u < t))
+            || q.until.is_some_and(|t| since.is_some_and(|s| s > t))
+        {
+            return;
+        }
+        self.take(AuditLine {
+            number,
+            event: until.map(|at| AuditEvent {
+                since,
+                ..AuditEvent::new(EventKind::Lost, at)
+            }),
+            name: ShownName::None,
+            to_name: ShownName::None,
+        });
+    }
+}
+
 impl Recorder {
     /// The directory of a record and the numbers of its segments.
     fn segments(&self, record: Record) -> Result<(PathBuf, Vec<u64>)> {
@@ -313,30 +408,45 @@ impl Recorder {
         look: Duration,
     ) -> Result<AuditPage> {
         let names = self.shared.names.upgrade();
-        let (dir, mut numbers) = self.segments(record)?;
-        let began = Instant::now();
-        let mut page = AuditPage::default();
+        let (dir, all) = self.segments(record)?;
+        let mut numbers = all.as_slice();
         let mut after: Option<ChainHeader> = None;
         if let Some(before) = query.before {
-            let older = begin_before(&dir, &numbers, before)?;
-            if let Some(n) = numbers.get(older) {
+            let mut older = begin_before(&dir, numbers, before)?;
+            // Parts without a header may be older than the event, so they are looked at.
+            while let Some(n) = numbers.get(older) {
                 after = read_header(&dir, *n)?;
+                if after.is_some() {
+                    break;
+                }
+                older += 1;
             }
-            numbers.truncate(older);
+            numbers = numbers.get(..older).unwrap_or_default();
         }
-        let mut last_seen = None;
-        let mut size = 0;
+        let mut walk = Walk {
+            query,
+            look,
+            began: Instant::now(),
+            page: AuditPage::default(),
+            size: 0,
+            last_seen: None,
+            newer: None,
+        };
         let mut looked = None;
-        for n in numbers.into_iter().rev() {
+        // Whether a part that cannot be read lies behind everything that was seen.
+        let mut unread = false;
+        for &n in numbers.iter().rev() {
             // Also a part without anything to show takes its time. The next look begins before the last one.
-            if let Some(first) = looked.filter(|_| began.elapsed() >= look) {
-                page.next = Some(first);
-                return Ok(page);
+            if let Some(first) = looked.filter(|_| walk.began.elapsed() >= look) {
+                walk.page.next = Some(first);
+                return Ok(walk.page);
             }
             let Some(bytes) = read_segment(&dir, n)? else {
                 break;
             };
             let Ok(segment) = Segment::read(&bytes) else {
+                // Not what a power cut leaves of a new part.
+                unread |= bytes.len() > HEADER_LEN;
                 continue;
             };
             // Behind the end that the next segment names, nothing was ever reported as written.
@@ -346,40 +456,48 @@ impl Recorder {
                 .unwrap_or(usize::MAX);
             after = Some(segment.header);
             looked = Some(segment.header.first_event);
-            for frame in segment.frames.iter().rev() {
-                if frame.bytes.end > end {
+            for (number, place) in events(&segment, end).into_iter().rev() {
+                unread = false;
+                let bytes = bytes.get(place).unwrap_or_default();
+                let event = AuditEvent::decode(bytes).ok();
+                let at = event.as_ref().map(|e| e.at);
+                if query.before.is_some_and(|b| number >= b) {
+                    walk.newer = Some((number, at));
                     continue;
                 }
-                let numbered = (frame.first_event..).zip(&frame.events);
-                for (number, place) in numbered.collect::<Vec<_>>().into_iter().rev() {
-                    if query.before.is_some_and(|b| number >= b) {
-                        continue;
+                walk.begin(number, &dir, &all)?;
+                if walk.is_full() {
+                    return Ok(walk.end());
+                }
+                // The page before may have ended with this hole.
+                let not_told = query.before.is_none_or(|b| b > number + 1);
+                if not_told && walk.newer.is_some_and(|(n, _)| n > number + 1) {
+                    walk.hole(number + 1, at);
+                    if walk.is_full() {
+                        return Ok(walk.end());
                     }
-                    // One at least, so that the next look begins further back.
-                    if last_seen.is_some()
-                        && (page.lines.len() >= query.limit
-                            || size >= PAGE
-                            || began.elapsed() >= look)
-                    {
-                        page.next = last_seen;
-                        return Ok(page);
-                    }
-                    last_seen = Some(number);
-                    let bytes = bytes.get(place.clone()).unwrap_or_default();
-                    // The names of the others need not be opened.
-                    let event = AuditEvent::decode(bytes).ok();
-                    if event.as_ref().is_some_and(|e| !query.matches(e)) {
-                        continue;
-                    }
-                    let line = self.line(record, number, bytes, names.as_deref());
-                    if query.takes(&line) {
-                        size += line.size();
-                        page.lines.push(line);
-                    }
+                }
+                walk.newer = Some((number, at));
+                walk.last_seen = Some(number);
+                // The names of the others need not be opened.
+                if event.as_ref().is_some_and(|e| !query.matches(e)) {
+                    continue;
+                }
+                let line = self.line(record, number, bytes, names.as_deref());
+                if query.takes(&line) {
+                    walk.take(line);
                 }
             }
         }
-        Ok(page)
+        if unread {
+            walk.begin(0, &dir, &all)?;
+            if walk.is_full() {
+                return Ok(walk.end());
+            }
+            let newest = walk.newer.map_or(0, |(n, _)| n.saturating_sub(1));
+            walk.hole(newest, None);
+        }
+        Ok(walk.page)
     }
 
     /// Reads one record from its oldest part on and looks whether everything follows, and whether it once ended at

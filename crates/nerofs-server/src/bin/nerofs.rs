@@ -2512,7 +2512,7 @@ const fn audit_word(kind: AuditKind) -> &'static str {
 }
 
 /// What happened, without who and when.
-fn audit_what(e: &AuditEntry) -> String {
+fn audit_what(e: &AuditEntry, zone: &TimeZone) -> String {
     let name = || audit_name(&e.path);
     let text = || one_line(e.text.as_deref().unwrap_or_default());
     let count = e.count.unwrap_or(0);
@@ -2563,6 +2563,13 @@ fn audit_what(e: &AuditEntry) -> String {
         AuditKind::Started => "begins".to_owned(),
         AuditKind::Ended => "ends in order".to_owned(),
         AuditKind::Quiet => "nothing happened".to_owned(),
+        AuditKind::Lost if e.count.is_none() => {
+            let since = e.since.map_or_else(
+                || "everything before".to_owned(),
+                |t| format!("something since {}", local_seconds(t, zone)),
+            );
+            format!("{since} can be missing: this part of the record is damaged or gone")
+        }
         AuditKind::Lost => format!(
             "{count} events are missing here ({})",
             e.what.map_or("of some kind", audit_word)
@@ -2595,7 +2602,7 @@ fn audit_text(dataset: &str, events: &[AuditEntry], more: bool, zone: &TimeZone)
             audit_word(e.kind)
         };
         // Writing to a String cannot fail.
-        let _ = write!(out, "{at}  {word:<15}{}", audit_what(e));
+        let _ = write!(out, "{at}  {word:<15}{}", audit_what(e, zone));
         let calls = matches!(
             e.kind,
             AuditKind::Read | AuditKind::Written | AuditKind::Refused
@@ -3089,6 +3096,8 @@ mod tests {
             {"number": "5", "kind": "refused", "at": 80, "what": "written", "path": {"known": "/b"}},
             {"number": "4", "kind": "changed", "at": 80, "mode": 420, "size": "0", "path": {"known": "d"}},
             {"number": "3", "kind": "lost", "at": 80, "count": 12, "what": "deleted"},
+            {"number": "3", "kind": "lost", "at": 80, "since": 70},
+            {"number": "3", "kind": "lost", "at": 80},
             {"number": "2", "kind": "painted", "at": 80},
             {"number": "2", "kind": "record_read", "at": 80, "caller": "user 0", "text": "changes"},
             {"number": "1", "kind": "admin_ended", "at": 80, "text": "snapshot_create x\u{1b}[1m done"},
@@ -3108,6 +3117,8 @@ mod tests {
             "12 events are missing here (deleted)",
             "not readable   damaged, or written by a newer",
             "--count shows more",
+            "something since 1970-01-01 00:01:10 can be missing: this part of the record is damaged",
+            "everything before can be missing",
             "somebody read it: changes  [web console, for \"user 0\"]",
         ] {
             assert!(text.contains(part), "{part}: {text}");
