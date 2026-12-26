@@ -26,7 +26,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 use super::damage::RawDamage;
 use super::pack::{
     PACK_ENTRY_LEN, PACK_FOOTER_LEN, PACK_HEADER_LEN, PackBuilder, PackIndex, parse_pack_header,
-    read_verified_chunk, verify_pack_bytes,
+    read_pack_index, read_verified_chunk, verify_pack_bytes,
 };
 
 /// Default target size when auto-sealing a local pack file (16 MiB).
@@ -947,7 +947,8 @@ pub struct LocalTier<B: PackBackend> {
 }
 
 impl<B: PackBackend> LocalTier<B> {
-    /// Opens a local tier over `backend`, verifying every sealed pack header, footer, and index.
+    /// Opens a local tier over `backend`, verifying every sealed pack header, footer, and index. Of each
+    /// pack only these are read, not the chunks.
     ///
     /// # Errors
     ///
@@ -1015,15 +1016,18 @@ impl<B: PackBackend> LocalTier<B> {
                 .checked_add(1)
                 .ok_or_else(|| Error::new(ErrorKind::NoSpace, "pack id space exhausted"))?;
             st.next_pack_id = st.next_pack_id.max(next_after);
-            let loaded = backend.read_pack(pid).and_then(|bytes| {
-                let (hdr, _ftr, idx) = verify_pack_bytes(&bytes, Some(dataset_id))?;
+            let loaded = backend.pack_len(pid).and_then(|byte_len| {
+                let (hdr, _ftr, idx) =
+                    read_pack_index(byte_len, Some(dataset_id), |offset, len| {
+                        backend.read_pack_range(pid, offset, len)
+                    })?;
                 if degraded && hdr.pack_id != pid {
                     return Err(Error::new(
                         ErrorKind::Corrupt,
                         "pack header id disagrees with its file name",
                     ));
                 }
-                Ok((bytes.len() as u64, idx))
+                Ok((byte_len, idx))
             });
             match loaded {
                 Ok((byte_len, idx)) => st.index_sealed(pid, byte_len, idx),
