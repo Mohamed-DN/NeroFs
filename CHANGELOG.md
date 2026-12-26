@@ -661,6 +661,11 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-25 — Web console (`nerofs-console`): deciding about people needs the password and a new code each time; everybody can change their
   password under their name; passwords that people try first are refused; an owner gives a new access to somebody who lost phone or password; a
   space is chosen by its name; whoever sees only their own space is told how to open their files (`files` in `console.toml`). Texts are in plain words and the same as in NeroNet and NeroID.
+- 2026-12-25 — **Fixed** (metadata engine): when the newest finished commit of the metadata file is damaged, the engine goes back to the one before,
+  replays the journal and says so. If the process was killed or the power went during that step back, the next start could say nothing about it. The
+  engine now leaves a synced note, `metadata.redb.rolled-back`, beside the file before anything is changed, and removes it when the file itself holds the mark.
+- 2026-12-25 — Alerts of NeroFS reach NeroNet also from a machine without a NeroNet node, Experimental: `nerofs-spaces alerts on`, or `connect --alerts-only`
+  where nobody orders spaces. Needs a NeroNet that takes them.
 - 2026-12-25 — Web console (`nerofs-console`, `versions` in `console.toml`): whoever sees only their own space can look at their files as they were at an earlier
   moment, search by name, also among what they deleted, and bring a file or a folder back. Off by default, for datasets in object mode, at home or through NeroNet only.
   The page of a person says where the SMB bridge keeps what they deleted (`deleted_days`), and the first page says when NeroFS last started.
@@ -670,6 +675,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   failed starts, for example when the network came back later than the server; it now goes on trying, with pauses up to a minute. `nerofs-backup`
   left its unfinished copy, as large as the data, on the disk for ever; the next run now removes it. The installation from the archive could
   leave empty files; the guide now ends it with `sync`.
+- 2026-12-25 — **Fixed** (SMB bridge): a file that was taken back from the deleted ones in the moment in which its time was over could lose its tags. And
+  when the firewall rules are lost while the bridge runs and cannot be loaded again, the bridge stops.
 - 2026-12-25 — Old versions for each person (`nerofs-server`, `nerofs-vfs`, `nerofs-api`, `nerofs-core`), Experimental and off by default: with `[admin] versions_socket` the
   web console can let people see and bring back their own files as they were, for spaces and other shares with one person behind them. They get only what was
   theirs and open to them then, and still is (`plan/phase-3/WP-3-MY-VERSIONS.md`). One search covers the snapshots and, for a space, the deleted files of the

@@ -7,7 +7,8 @@
 //!
 //! One file `metadata.redb` with two tables: `kv` (user keys) and `meta` (`applied_lsn` as 8
 //! big-endian bytes, `format` as an encoded [`FormatStamp`], and an empty `rolled_back` while a
-//! rollback is not dealt with). `Commit::Lazy` uses
+//! rollback is not dealt with). While an open goes back to an older commit, a small note about it lies
+//! beside the file (`metadata.redb.rolled-back`). `Commit::Lazy` uses
 //! `Durability::None` (a crash returns to the last durable commit, which is at or after the last
 //! checkpoint); `Commit::Checkpoint` uses `Durability::Immediate`.
 //!
@@ -46,7 +47,7 @@ use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 use redb::{
     CompactionMode, Database, DatabaseError, Durability, ReadOnlyTable, ReadableDatabase,
-    ReadableTable, ReadableTableMetadata, RepairSession, TableDefinition,
+    ReadableTable, ReadableTableMetadata, RepairSession, TableDefinition, TableError,
 };
 
 use crate::batch::{Backend, Batch, BatchEngine, Snapshot, lsn_conflict};
@@ -67,6 +68,11 @@ pub const FILE_NAME: &str = "metadata.redb";
 
 /// What a file that is still being made is called: this and a number.
 const NEW_FILE_PREFIX: &str = "metadata.redb.new-";
+
+/// Beside the database while an open goes back to an older commit: the applied LSN of that commit,
+/// in the form of [`RollbackNote::text`]. redb writes over the only trace of the lost commit before
+/// [`ROLLED_BACK_KEY`] can be stored.
+const ROLLBACK_NOTE: &str = "metadata.redb.rolled-back";
 
 /// Format of the redb engine layout (two tables, keys above).
 pub const REDB_FORMAT: FormatSupport = FormatSupport {
@@ -301,7 +307,9 @@ pub fn check_closed(dir: &Path, options: &RedbOptions) -> Result<OpenReport> {
     let file = CheckedFile::open(raw, Arc::clone(&health), true)?;
     let checked = check_on_view(&file, &health, options);
     file.release();
-    checked
+    let (mut report, state) = checked?;
+    report.rolled_back |= state.is_some() && RollbackNote::new(dir).read() == state;
+    Ok(report)
 }
 
 /// Makes `metadata.redb` in `dir` if nothing has that name. See the module documentation.
@@ -415,6 +423,94 @@ fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The file [`ROLLBACK_NOTE`]. Only for a process that has the database locked.
+///
+/// Nothing that goes wrong here stops an open: a dataset that does not start would be worse than a
+/// rollback that only this open reports.
+struct RollbackNote {
+    dir: PathBuf,
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "the engine owns its file; this is its I/O seam"
+)]
+impl RollbackNote {
+    fn new(dir: &Path) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.join(ROLLBACK_NOTE)
+    }
+
+    fn text(applied: Lsn) -> String {
+        format!("applied_lsn {}\n", applied.get())
+    }
+
+    /// The state that the database went back to. A note that is not whole was never synced, so redb
+    /// has not changed the database since: the open finds the rollback again by itself.
+    fn read(&self) -> Option<Lsn> {
+        let bytes = match std::fs::read(self.path()) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                tracing::warn!(file = %self.path().display(), error = %e, "cannot read a note about a lost commit");
+                return None;
+            }
+        };
+        let applied = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|t| t.strip_prefix("applied_lsn "))
+            .and_then(|t| t.trim_end().parse().ok())
+            .map(Lsn::new)
+            .filter(|applied| Self::text(*applied).as_bytes() == bytes);
+        if applied.is_none() {
+            tracing::warn!(file = %self.path().display(), "ignoring an unfinished note");
+        }
+        applied
+    }
+
+    /// Makes a note of `applied` durable. `noted` is what [`Self::read`] found.
+    fn keep(&self, noted: Option<Lsn>, applied: Lsn) {
+        let kept = if noted == Some(applied) {
+            // Whole, but maybe not synced: its process can have ended in between. It is not written
+            // again, because a full disk would then take it away.
+            std::fs::File::open(self.path()).and_then(|f| f.sync_all())
+        } else {
+            self.write(applied)
+        };
+        if let Err(e) = kept.map_err(io).and_then(|()| sync_dir(&self.dir)) {
+            tracing::warn!(
+                error = %e,
+                "cannot note that the newest commit is lost: if this process ends before the file is \
+                 repaired, the next start does not tell of it"
+            );
+        }
+    }
+
+    fn write(&self, applied: Lsn) -> io::Result<()> {
+        use std::io::Write as _;
+
+        self.remove();
+        let mut file = std::fs::File::create_new(self.path())?;
+        file.write_all(Self::text(applied).as_bytes())?;
+        file.sync_all()
+    }
+
+    /// Durable when this returns: a note that came back would tell of an old rollback again.
+    fn remove(&self) {
+        let removed = match std::fs::remove_file(self.path()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            removed => removed.map_err(io),
+        };
+        if let Err(e) = removed.and_then(|()| sync_dir(&self.dir)) {
+            tracing::warn!(file = %self.path().display(), error = %e, "cannot remove a note about a lost commit");
+        }
+    }
+}
+
 /// About where a file with `used` bytes ends after a compaction, rather too far: pages that find no
 /// gap of their size stay where they are. Never behind its end now: a compaction makes no file longer.
 fn compacted_end(used: u64, reserve: u64, file_bytes: u64) -> u64 {
@@ -433,8 +529,10 @@ const fn compaction_fits(avail: u64, reserve: u64, unbacked: u64) -> bool {
 fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
     create_file(dir)?;
     let path = dir.join(FILE_NAME);
+    let note = RollbackNote::new(dir);
     let open_file = |compacted| -> Result<RedbBackend> {
-        let mut backend = open_on(RawFile::open(&path, true).map_err(io)?, options, compacted)?;
+        let file = RawFile::open(&path, true).map_err(io)?;
+        let mut backend = open_on(file, options, compacted, Some(&note))?;
         backend.path = Some(path.clone());
         Ok(backend)
     };
@@ -454,15 +552,18 @@ fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
 
 /// `compacted` is the applied LSN of a file whose compaction just failed in this process. The commit
 /// it was writing is then no loss: every commit of a compaction holds the same state.
+///
+/// Without a `note` a rollback stays unknown if the process ends during the repair.
 fn open_on<M: Medium>(
     medium: M,
     options: &RedbOptions,
     compacted: Option<Lsn>,
+    note: Option<&RollbackNote>,
 ) -> Result<RedbBackend> {
     let health = Arc::new(Health::default());
     // Locks the file; the lock is kept from here until the engine closes.
     let file = CheckedFile::open(medium, Arc::clone(&health), options.check_blocks)?;
-    let opened = open_locked(&file, &health, options, compacted);
+    let opened = open_locked(&file, &health, options, compacted, note);
     match opened {
         Ok((db, stamp, report)) => Ok(RedbBackend {
             db: Some(db),
@@ -488,12 +589,25 @@ fn open_locked<M: Medium>(
     health: &Health,
     options: &RedbOptions,
     compacted: Option<Lsn>,
+    note: Option<&RollbackNote>,
 ) -> Result<(Database, FormatStamp, OpenReport)> {
-    let mut report = if options.check_integrity_on_open {
+    let (mut report, state) = if options.check_integrity_on_open {
         check_on_view(file, health, options)?
     } else {
-        OpenReport::default()
+        (OpenReport::default(), None)
     };
+    // The stamp is the first commit of a file and every later one comes after it. If it was the
+    // commit that got lost, there was no state yet: the process stopped while creating the file.
+    report.rolled_back &= state.is_some() && (compacted.is_none() || compacted != state);
+    let mut noted = None;
+    if let Some(note) = note {
+        noted = note.read();
+        if report.rolled_back {
+            // Before redb changes the file: its repair takes several writes, and after some of them
+            // the file no longer names the commit that was lost.
+            note.keep(noted, state.unwrap_or(Lsn::ZERO));
+        }
+    }
     // redb recovers the real file as it did the view: every block it reads is the one it read
     // there, or the engine stops.
     let (db, stamp) = health.guarded(|| {
@@ -502,15 +616,15 @@ fn open_locked<M: Medium>(
             .create_with_backend(CheckedBackend(Arc::clone(file)))
             .map_err(map)?;
         let (stamp, new) = check_or_init_format(&db)?;
-        // The stamp is the first commit of a file and every later one comes after it. If it was the
-        // commit that got lost, there was no state yet: the process stopped while creating the file.
-        report.rolled_back &= !new;
-        if report.rolled_back && compacted.is_some() {
-            report.rolled_back = compacted != Some(applied_lsn(&db)?);
-        }
+        // An earlier open wrote the note and did not come to its end. A file with another state is
+        // not the one it is about: the newest commit was readable after all, or the file was replaced.
+        report.rolled_back |= !new && noted.is_some() && noted == Some(applied_lsn(&db)?);
         report.rolled_back = remember_rollback(&db, report.rolled_back)?;
         Ok((db, stamp))
     })?;
+    if let Some(note) = note {
+        note.remove();
+    }
     Ok((db, stamp, report))
 }
 
@@ -521,17 +635,21 @@ fn open_locked<M: Medium>(
 /// recorded allocator state at the real open, a second view loads it the same way and compares it
 /// with a rebuilt one; that order matters, because redb may abort the process on a damaged
 /// allocator state.
+///
+/// Also returns the applied LSN of the state that redb recovered: `None` if there is no format stamp
+/// yet, or if the check did not come to its end.
 fn check_on_view<M: Medium>(
     file: &Arc<CheckedFile<M>>,
     health: &Health,
     options: &RedbOptions,
-) -> Result<OpenReport> {
+) -> Result<(OpenReport, Option<Lsn>)> {
     if file.known_len() == 0 {
         // A new file: there is nothing to check.
-        return Ok(OpenReport {
+        let new = OpenReport {
             verified: true,
             ..OpenReport::default()
-        });
+        };
+        return Ok((new, None));
     }
     let mut stored = Header::EMPTY;
     if file.known_len() >= stored.0.len() as u64 {
@@ -551,15 +669,16 @@ fn check_on_view<M: Medium>(
     let view = CowView::new(Arc::clone(file), options.check_memory_bytes);
     let recovered = run_on_view(&view, health, options, true);
     if inconclusive(view.as_ref())? {
-        return Ok(unverified);
+        return Ok((unverified, None));
     }
-    let rolled_back = stored.rolled_back(&recovered?);
+    let (recovered, state) = recovered?;
+    let rolled_back = stored.rolled_back(&recovered);
     // Two commits with the same user data: whichever redb takes, nothing is lost.
     let same = stored.slot(true).1 == stored.slot(false).1;
     if !stored.unclean() && !stored.in_order() && !same {
         match closed_at_other_slot(file, health, options)? {
             None => {
-                return inconclusive_open(options).map(|()| unverified);
+                return inconclusive_open(options).map(|()| (unverified, None));
             }
             Some(true) => {
                 return Err(Error::new(
@@ -574,15 +693,16 @@ fn check_on_view<M: Medium>(
         let view = CowView::new(Arc::clone(file), options.check_memory_bytes);
         let checked = run_on_view(&view, health, options, false);
         if inconclusive(view.as_ref())? {
-            return Ok(unverified);
+            return Ok((unverified, None));
         }
         checked?;
     }
-    Ok(OpenReport {
+    let report = OpenReport {
         verified: true,
         rolled_back,
         ..unverified
-    })
+    };
+    Ok((report, state))
 }
 
 /// Whether a file may be opened although its check needs more memory than it may use.
@@ -651,13 +771,14 @@ fn closed_at_other_slot<M: Medium>(
 
 /// Opens the view with redb, checks it and returns the recovered file header. With `verify_first`
 /// the open itself verifies all pages and ignores the recorded allocator state; otherwise it is a
-/// normal open followed by `check_integrity`, which must find nothing to repair.
+/// normal open followed by `check_integrity`, which must find nothing to repair. Also returns the
+/// applied LSN, `None` in a file without a format stamp.
 fn run_on_view<M: Medium>(
     view: &Arc<CowView<M>>,
     health: &Health,
     options: &RedbOptions,
     verify_first: bool,
-) -> Result<Header> {
+) -> Result<(Header, Option<Lsn>)> {
     // Damage in the file latches the health of the file. A panic here latches only this one, so
     // that a check which ran out of memory stays inconclusive.
     let trial = Health::default();
@@ -675,7 +796,7 @@ fn run_on_view<M: Medium>(
         }
         let mut header = Header::EMPTY;
         view.read(0, &mut header.0).map_err(map)?;
-        Ok(header)
+        Ok((header, stamped_lsn(&db)?))
     });
     health.check()?;
     checked
@@ -786,6 +907,24 @@ fn applied_lsn(db: &Database) -> Result<Lsn> {
     let meta = tx.open_table(META).map_err(map)?;
     let raw = meta.get(LSN_KEY).map_err(map)?;
     decode_lsn(raw.as_ref().map(|v| v.value()))
+}
+
+/// The applied LSN of a file that has a format stamp. Whether the stamp is good is not looked at.
+fn stamped_lsn(db: &Database) -> Result<Option<Lsn>> {
+    let tx = db.begin_read().map_err(map)?;
+    let meta = match tx.open_table(META) {
+        Ok(meta) => meta,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(map(e)),
+    };
+    if meta.get(FORMAT_KEY).map_err(map)?.is_none() {
+        return Ok(None);
+    }
+    let raw = meta.get(LSN_KEY).map_err(map)?;
+    // A malformed one is for the caller to find.
+    Ok(Some(
+        decode_lsn(raw.as_ref().map(|v| v.value())).unwrap_or(Lsn::ZERO),
+    ))
 }
 
 /// Stores that the file was rolled back; returns whether that is so, now or since an earlier open.
@@ -1534,7 +1673,10 @@ mod tests {
         compacted: Option<Lsn>,
     ) -> (super::RedbBackend, std::sync::Arc<Faults>) {
         let (file, faults) = FaultyFile::open(path);
-        (super::open_on(file, options, compacted).unwrap(), faults)
+        (
+            super::open_on(file, options, compacted, None).unwrap(),
+            faults,
+        )
     }
 
     fn put(key: &[u8], value: &[u8]) -> Batch {
@@ -1769,7 +1911,7 @@ mod tests {
             let (file, faults) = FaultyFile::open(&path);
             faults.lose_write.store(true, Ordering::SeqCst);
             faults.fail_at.store(change, Ordering::SeqCst);
-            match super::open_on(file, &RedbOptions::default(), None) {
+            match super::open_on(file, &RedbOptions::default(), None, None) {
                 Ok(b) => drop(b),
                 Err(e) => assert_eq!(e.kind(), ErrorKind::Io, "change {change}: {e}"),
             }
@@ -1826,7 +1968,7 @@ mod tests {
                 let change = usize::try_from(1 + rng.next_u64().unwrap() % 30).unwrap();
                 faults.fail_at.store(change, Ordering::SeqCst);
             }
-            let b = match super::open_on(file, &RedbOptions::default(), None) {
+            let b = match super::open_on(file, &RedbOptions::default(), None, None) {
                 Ok(b) => b,
                 Err(e) => {
                     assert_eq!(e.kind(), ErrorKind::Io, "round {round}: {e}");
@@ -1893,6 +2035,162 @@ mod tests {
         let r = e.read().unwrap();
         assert_eq!(r.applied_lsn().unwrap(), Lsn::new(1));
         assert_eq!(r.get(b"k").unwrap(), Some(vec![1]));
+    }
+
+    /// The newest finished commit is damaged and the process that goes back to the older one is killed,
+    /// at every moment, twice. The next open says that a commit was lost, whatever is left of the file.
+    #[test]
+    fn a_rollback_is_reported_after_a_killed_repair() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(super::FILE_NAME);
+        let note = d.path().join(super::ROLLBACK_NOTE);
+        let mut start = {
+            let e = open(d.path()).unwrap();
+            for lsn in 1..=2u8 {
+                let mut w = e.write().unwrap();
+                w.put(b"k", &[lsn]).unwrap();
+                w.set_applied_lsn(Lsn::new(lsn.into())).unwrap();
+                w.commit(Commit::Checkpoint).unwrap();
+            }
+            std::fs::read(&path).unwrap()
+        };
+        let slot = usize::from(start[Header::FLAGS] & Header::PRIMARY);
+        start[Header::SLOTS + slot * Header::SLOT_LEN + 120] ^= 1;
+        // Whether the process came to its end; it is killed at the given change of the file.
+        let killed_at = |change: usize| {
+            let (file, faults) = FaultyFile::open(&path);
+            faults.lose_write.store(true, Ordering::SeqCst);
+            faults.fail_at.store(change, Ordering::SeqCst);
+            let note = super::RollbackNote::new(d.path());
+            match super::open_on(file, &RedbOptions::default(), None, Some(&note)) {
+                Ok(b) => drop(b),
+                Err(e) => assert_eq!(e.kind(), ErrorKind::Io, "change {change}: {e}"),
+            }
+            faults.changes() < change
+        };
+        let mut only_noted = 0;
+        for first in 1.. {
+            std::fs::write(&path, &start).unwrap();
+            let _ = std::fs::remove_file(&note);
+            let ended = killed_at(first);
+            let between = (std::fs::read(&path).unwrap(), std::fs::read(&note).ok());
+            for second in 1.. {
+                std::fs::write(&path, &between.0).unwrap();
+                match &between.1 {
+                    Some(text) => std::fs::write(&note, text).unwrap(),
+                    None => drop(std::fs::remove_file(&note)),
+                }
+                let ended = killed_at(second);
+                if note.exists() {
+                    let copy = tempfile::tempdir().unwrap();
+                    std::fs::copy(&path, copy.path().join(super::FILE_NAME)).unwrap();
+                    only_noted += u32::from(!open(copy.path()).unwrap().open_report().rolled_back);
+                    let checked = check_closed(d.path(), &RedbOptions::default()).unwrap();
+                    assert!(checked.rolled_back, "changes {first} and {second}");
+                }
+                let e = open(d.path()).unwrap();
+                assert!(e.open_report().rolled_back, "changes {first} and {second}");
+                assert_eq!(e.read().unwrap().applied_lsn().unwrap(), Lsn::new(1));
+                assert!(!note.exists());
+                drop(e);
+                if ended {
+                    break;
+                }
+            }
+            if ended {
+                break;
+            }
+        }
+        println!("{only_noted} files said nothing about the lost commit themselves");
+        assert!(only_noted > 0);
+        open(d.path()).unwrap().protect_checkpoint().unwrap();
+        assert!(!open(d.path()).unwrap().open_report().rolled_back);
+    }
+
+    /// Without the note, an open that finds the rollback still goes on and reports it.
+    #[test]
+    fn a_note_that_cannot_be_kept_stops_no_open() {
+        let d = tempfile::tempdir().unwrap();
+        fill(d.path(), 10);
+        // Neither readable as a file, nor to be removed as one.
+        std::fs::create_dir(d.path().join(super::ROLLBACK_NOTE)).unwrap();
+        assert!(!open(d.path()).unwrap().open_report().rolled_back);
+        let path = d.path().join(super::FILE_NAME);
+        let mut bytes = {
+            let e = open(d.path()).unwrap();
+            let mut w = e.write().unwrap();
+            w.set_applied_lsn(Lsn::new(2)).unwrap();
+            w.commit(Commit::Checkpoint).unwrap();
+            std::fs::read(&path).unwrap()
+        };
+        let slot = usize::from(bytes[Header::FLAGS] & Header::PRIMARY);
+        bytes[Header::SLOTS + slot * Header::SLOT_LEN + 120] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        for _ in 0..2 {
+            assert!(open(d.path()).unwrap().open_report().rolled_back);
+        }
+    }
+
+    /// A note counts only for the state it names, and an unfinished one not at all.
+    #[test]
+    fn a_note_about_another_state_is_no_rollback() {
+        let d = tempfile::tempdir().unwrap();
+        fill(d.path(), 10);
+        let note = d.path().join(super::ROLLBACK_NOTE);
+        for (text, counts) in [
+            ("applied_lsn 0\n", false),
+            ("applied_lsn 2\n", false),
+            ("applied_lsn 1", false),
+            ("applied_lsn +1\n", false),
+            ("", false),
+            ("applied_lsn 1\n", true),
+        ] {
+            std::fs::write(&note, text).unwrap();
+            assert_eq!(
+                open(d.path()).unwrap().open_report().rolled_back,
+                counts,
+                "{text:?}"
+            );
+            assert!(!note.exists());
+        }
+        // A new file has no state that could have been lost.
+        let new = tempfile::tempdir().unwrap();
+        std::fs::write(new.path().join(super::ROLLBACK_NOTE), "applied_lsn 0\n").unwrap();
+        std::fs::write(new.path().join(super::FILE_NAME), []).unwrap();
+        assert!(!open(new.path()).unwrap().open_report().rolled_back);
+    }
+
+    /// The first commit of a new file is damaged and the repair is killed: at no moment a rollback,
+    /// because a server with an empty journal would refuse to start.
+    #[test]
+    fn a_killed_repair_of_a_new_file_is_no_rollback() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(super::FILE_NAME);
+        std::fs::write(&path, []).unwrap();
+        let mut start = {
+            let _e = open(d.path()).unwrap();
+            std::fs::read(&path).unwrap()
+        };
+        let slot = usize::from(start[Header::FLAGS] & Header::PRIMARY);
+        start[Header::SLOTS + slot * Header::SLOT_LEN + 120] ^= 1;
+        for change in 1.. {
+            std::fs::write(&path, &start).unwrap();
+            let (file, faults) = FaultyFile::open(&path);
+            faults.lose_write.store(true, Ordering::SeqCst);
+            faults.fail_at.store(change, Ordering::SeqCst);
+            let note = super::RollbackNote::new(d.path());
+            drop(super::open_on(
+                file,
+                &RedbOptions::default(),
+                None,
+                Some(&note),
+            ));
+            let e = open(d.path()).unwrap();
+            assert!(!e.open_report().rolled_back, "change {change}");
+            if faults.changes() < change {
+                break;
+            }
+        }
     }
 
     /// The commit that a failed compaction was writing is no lost commit, but one from before the

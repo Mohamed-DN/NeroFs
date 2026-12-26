@@ -208,6 +208,8 @@ fn real_options(applier: ApplierMode) -> VfsOptions {
             segment_bytes: 16 * 1024,
         },
         checkpoint_bytes: 16 * 1024,
+        checkpoint_records: 30,
+        max_pending_records: 50,
         checkpoint_interval: Duration::from_millis(100),
         applier,
         ..VfsOptions::default()

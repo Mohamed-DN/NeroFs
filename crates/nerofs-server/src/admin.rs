@@ -1877,17 +1877,27 @@ fn run_quota_job(dataset: &dyn AdminDataset, action: JobAction) -> Result<JobRes
     }
 }
 
+/// Where `nerofs-spaces alerts on` has the alerts sent, on a machine without a NeroNet node
+/// (`packaging/systemd/nerofs-spaces-alerts.socket`).
+const SPACES_PROGRAM_SOCKET: &str = "/run/nerofs-alerts/neronet.sock";
+
 fn neronet_answer(state: NeroNetState) -> nerofs_api::NeroNetAlerts {
     let socket = state.socket.as_deref().unwrap_or(Path::new("?")).display();
     let problem = state.problem.map(|p| {
         let (code, next_step) = match &p {
             NotTaken::NoNode => (
                 "no_node",
-                format!(
-                    "Is NeroNet running on this machine, and are alerts from NeroFS allowed there? Its node needs \
+                if state.socket.as_deref() == Some(Path::new(SPACES_PROGRAM_SOCKET)) {
+                    "nerofs-spaces brings the alerts to NeroNet and does not run. To see why: systemctl status \
+                     nerofs-spaces-alerts.socket nerofs-spaces. The server keeps trying."
+                        .to_owned()
+                } else {
+                    format!(
+                        "Is NeroNet running on this machine, and are alerts from NeroFS allowed there? Its node needs \
                      -storage-socket {socket}. If it uses another path, give that one with --node-socket; the \
                      server cannot see sockets below /tmp and /home. It keeps trying."
-                ),
+                )
+                },
             ),
             NotTaken::Forbidden => (
                 "forbidden",

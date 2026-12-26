@@ -8,9 +8,13 @@ It asks NeroNet for what waits, does it, and tells the result: NeroNet never con
 rights of its own, in the group nerofs-spaces: it can make a space, change its limit, close it, and pass on the first
 password of an empty one. It cannot read a file, delete anything, or open a closed space.
 
+It can also bring the alerts of NeroFS to NeroNet, when no NeroNet node runs here (section 5.16).
+
   nerofs-spaces connect ADDRESS   root: asks for the token that NeroNet showed, and starts the service
      --moved                      it is the NeroNet from before at a new address, and keeps its spaces
      --another                    it is another NeroNet, which gets nothing of the spaces from before
+     --alerts-only                NeroNet orders nothing here, and only gets the alerts
+  nerofs-spaces alerts on | off   root: whether NeroNet gets the alerts of NeroFS
   nerofs-spaces disconnect        root: stops it and forgets the token; the spaces stay
   nerofs-spaces run               the service
 """
@@ -20,10 +24,12 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 import urllib.parse
@@ -33,10 +39,15 @@ ADDRESS = SETTINGS + "/address"
 TOKEN = SETTINGS + "/token"
 SERVER_CONF = "/etc/nerofs/nerofs.toml"
 SERVICE = "nerofs-spaces.service"
+ALERTS_UNIT = "nerofs-spaces-alerts.socket"
 STATE = "/var/lib/nerofs-orders/orders.json"
 # Where the packaged directory for it is; [spaces] socket must say the same.
 SERVER_SOCKET = os.environ.get("NEROFS_SPACES_SOCKET", "/run/nerofs-spaces/spaces.sock")
 BRIDGE_SOCKET = os.environ.get("NEROFS_BRIDGE_SOCKET", "/run/nerosmb-spaces.sock")
+# ListenStream of ALERTS_UNIT.
+ALERTS_SOCKET = "/run/nerofs-alerts/neronet.sock"
+# The second line of the file with the address, if NeroNet orders nothing here.
+ALERTS_ONLY = "alerts-only"
 API = "/api/spaces/provider"
 GIB = 1024 ** 3
 MOST_BYTES = 1024 * 1024
@@ -49,6 +60,25 @@ ORDER_FORM = re.compile(r"[A-Za-z0-9_-]{1,64}")
 NAME_FORM = re.compile(r"[a-z][a-z0-9-]{0,18}[a-z0-9]")
 CODE_FORM = re.compile(r"[a-z_]{1,32}")
 
+# The lists of alerts, held to what a NeroNet node holds them to (docs/STORAGE_ALERTS.md in NeroNet).
+MOST_LINE = 64 * 1024
+MOST_OPEN = 256
+MOST_SERVERS = 4
+SERVER_FORM = re.compile(r"[A-Za-z0-9_-]{1,64}")
+ALERT_FORM = re.compile(r"[a-z0-9-]{1,48}")
+# How long a list speaks for its server, which repeats it every minute, and how long its last word is repeated.
+FRESH = 5 * 60
+ENDED = 2 * 3600
+# How long an older list is refused. After a clock was set back every list looks old.
+IN_ORDER = 2 * 60
+EXCHANGE = 5
+# NeroFS waits 5 seconds for the answer.
+ANSWER_WITHIN = 3.5
+# Between two requests, however often something changes.
+PAUSE = 2
+SEND_EVERY = 60
+SEND_AGAIN = 15
+
 
 class Refused(Exception):
     """NeroFS or the bridge said no. The text is a code."""
@@ -56,6 +86,9 @@ class Refused(Exception):
 
 class Unwanted(OSError):
     """NeroNet understood and does not take it. The same again would not help."""
+
+
+NOT_THERE = "this NeroNet does not take alerts from a file server yet; update it"
 
 
 def log(text):
@@ -218,6 +251,170 @@ class Record:
         return self.spaces.get(str(number)) == name
 
 
+# --- the alerts --------------------------------------------------------------------------------
+
+def now():
+    """Seconds that also count while the machine sleeps, and that nobody sets back."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def read_list(line):
+    """(server, at, open, ends) of one line from NeroFS. Only the fields that NeroNet takes go on."""
+    said = json.loads(line)
+    if not isinstance(said, dict) or type(said.get("version")) is not int or said["version"] != 1:
+        raise ValueError("version is not 1")
+    server, at, found, ends = (said.get(k) for k in ("server", "at", "open", "ends"))
+    if not isinstance(server, str) or not SERVER_FORM.fullmatch(server):
+        raise ValueError("server is not an id")
+    if type(at) is not int:
+        raise ValueError("at is not a time")
+    # A list that is missing is not an empty one, which says that all is well.
+    if not isinstance(found, list) or len(found) > MOST_OPEN:
+        raise ValueError(f"open is not a list of at most {MOST_OPEN} problems")
+    problems = []
+    for p in found:
+        if not (isinstance(p, dict) and all(isinstance(p.get(k), str) for k in ("code", "severity", "subject"))
+                and ALERT_FORM.fullmatch(p["code"]) and ALERT_FORM.fullmatch(p["severity"]) and len(p["severity"]) <= 16
+                and SERVER_FORM.fullmatch(p["subject"]) and type(p.get("since")) is int and 0 <= p["since"] < 2 ** 53):
+            raise ValueError("a problem is not in the form code, severity, since, subject")
+        problems.append({k: p[k] for k in ("code", "severity", "since", "subject")})
+    return server, at, problems, ends if ends in ("off", "stopped") else None
+
+
+class Lists:
+    """The last list of each NeroFS on this machine, in memory only. NeroNet gets all of them every minute and at each change.
+
+    It has threads of its own: an order can take minutes, and NeroNet would take that for silence.
+    """
+
+    def __init__(self, neronet, gives_spaces):
+        self.neronet, self.gives_spaces = neronet, gives_spaces
+        self.held = {}
+        self.change = threading.Condition()
+        # The number of the latest change, and of the latest one that NeroNet has answered.
+        self.latest, self.answered = 1, 0
+        self.refused = None
+        self.stopping = False
+
+    def speaking(self):
+        return {server: said for server, said in self.held.items()
+                if now() - said["heard"] <= (ENDED if said["ends"] else FRESH)}
+
+    def take(self, line):
+        """Keeps the list, or says in a ValueError why NeroNet does not get it."""
+        server, at, found, ends = read_list(line)
+        with self.change:
+            self.held = self.speaking()
+            before = self.held.get(server)
+            if before and at < before["at"] and now() - before["heard"] <= IN_ORDER:
+                raise ValueError("older than the last one")
+            if not before and len(self.held) >= MOST_SERVERS:
+                ended = [s for s, said in self.held.items() if said["ends"]]
+                if not ended:
+                    raise ValueError(f"more than {MOST_SERVERS} storage servers")
+                del self.held[min(ended, key=lambda s: self.held[s]["heard"])]
+            self.held[server] = {"at": at, "open": found, "ends": ends, "heard": now()}
+            if self.refused or not before or (before["open"], before["ends"]) != (found, ends):
+                self.latest += 1
+                self.change.notify_all()
+            if ends:
+                # It is held, and a server that stops has no time to wait.
+                return
+            wanted = self.latest
+            self.change.wait_for(lambda: self.answered >= wanted, ANSWER_WITHIN)
+            # A NeroNet that is only away gets it later, as from a node.
+            if self.refused:
+                raise ValueError(self.refused)
+
+    def send(self):
+        """One request with everything. Returns after how long the next one is due."""
+        with self.change:
+            number = self.latest
+            state = {"spaces": self.gives_spaces, "storage": [
+                {"server": server, "age_seconds": int(now() - said["heard"]), "open": said["open"],
+                 **({"ends": said["ends"]} if said["ends"] else {})}
+                for server, said in self.speaking().items()]}
+        refused, trouble = None, None
+        try:
+            self.neronet.request("PUT", "/storage", state)
+        except (PermissionError, Unwanted) as error:
+            refused = trouble = NOT_THERE if "404" in str(error) else str(error)
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            trouble = str(error) or type(error).__name__
+        with self.change:
+            self.refused = refused
+            if refused or not trouble:
+                self.answered = number
+            self.change.notify_all()
+        return trouble, SEND_AGAIN if trouble and not refused else SEND_EVERY
+
+    def carry(self):
+        before = None
+        while True:
+            seen = self.latest
+            trouble, wait = self.send()
+            if trouble != before:
+                log(f"NeroNet did not get the alerts: {trouble}" if trouble else "NeroNet gets the alerts again")
+                before = trouble
+            with self.change:
+                self.change.wait_for(lambda: self.stopping, PAUSE)
+                self.change.wait_for(lambda: self.latest > seen or self.stopping, wait - PAUSE)
+
+    def listen(self, listener):
+        while True:
+            connection, _ = listener.accept()
+            with connection:
+                try:
+                    self.answer(connection)
+                except OSError as error:
+                    log(f"an exchange with NeroFS failed: {error}")
+
+    def answer(self, connection):
+        end, line = time.monotonic() + EXCHANGE, b""
+        try:
+            while not line.endswith(b"\n"):
+                connection.settimeout(max(end - time.monotonic(), 0.001))
+                piece = connection.recv(MOST_LINE + 1 - len(line))
+                line += piece
+                if not piece or len(line) > MOST_LINE or b"\n" in line[:-1]:
+                    raise ValueError(f"not one line of at most {MOST_LINE} bytes")
+            self.take(line)
+            answer = {"taken": True}
+        except TimeoutError:
+            answer = {"taken": False, "reason": f"no list within {EXCHANGE} seconds"}
+        except (ValueError, RecursionError) as error:
+            answer = {"taken": False, "reason": str(error)}
+        connection.settimeout(1)
+        connection.sendall(json.dumps(answer).encode() + b"\n")
+
+    def finish(self):
+        """Before the end, NeroNet should hear that NeroFS stops or was turned off."""
+        with self.change:
+            self.stopping = True
+            self.change.notify_all()
+            self.change.wait_for(lambda: self.answered >= self.latest, EXCHANGE)
+
+
+def for_ever(work, *args):
+    """A thread that ends takes the program with it, so that systemd starts it again."""
+    def run():
+        try:
+            work(*args)
+        except BaseException as error:
+            log(f"stopped by an error: {type(error).__name__}: {error}")
+        os._exit(1)
+    threading.Thread(target=run, daemon=True).start()
+
+
+def handed_over():
+    """The socket that systemd opened for the alerts, or None if they are off."""
+    if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
+        return None
+    listener = socket.socket(fileno=3)
+    listener.setblocking(True)
+    return listener
+
+
 # --- the orders --------------------------------------------------------------------------------
 
 def tell_bridge(number=None):
@@ -357,11 +554,37 @@ def turn(record, neronet, state):
         state["report"] = time.monotonic() + REPORT_EVERY
 
 
+def read_address(path):
+    """(address, whether NeroNet orders nothing here)"""
+    with open(path) as f:
+        address, *more = f.read().split()
+    if more not in ([], [ALERTS_ONLY]):
+        raise ValueError(f"{path} is not as this version writes it")
+    return address, bool(more)
+
+
 def cmd_run():
     credentials = os.environ["CREDENTIALS_DIRECTORY"]
-    with open(credentials + "/address") as f, open(credentials + "/token") as g:
-        address = f.read().strip()
-        neronet = NeroNet(address, g.read().strip())
+    address, alerts_only = read_address(credentials + "/address")
+    with open(credentials + "/token") as f:
+        neronet = NeroNet(address, f.read().strip())
+    listener = handed_over()
+    if listener or alerts_only:
+        lists = Lists(neronet, gives_spaces=not alerts_only)
+
+        def stop(*_):
+            lists.finish()
+            os._exit(0)
+
+        signal.signal(signal.SIGTERM, stop)
+        for_ever(lists.carry)
+        # As many as there may be servers, so that none waits for another.
+        for _ in range(MOST_SERVERS if listener else 0):
+            for_ever(lists.listen, listener)
+        log(f"{neronet.host} gets the alerts of NeroFS" if listener else "the alerts of NeroFS are off")
+    if alerts_only:
+        while True:
+            signal.pause()
     record = Record(os.environ["STATE_DIRECTORY"] + "/orders.json", address)
     log(f"asking {neronet.host} for orders")
     state, trouble, wait = {}, None, WAIT
@@ -398,38 +621,129 @@ def forget_owner(path):
         os.rename(path, f"{path}.{int(time.time())}")
 
 
+def systemctl(*args, check=True):
+    return subprocess.run(["systemctl", *args], check=check).returncode == 0
+
+
+def restart():
+    """Starts the service again, with the socket for alerts if it is on: that one cannot start beside a running service."""
+    systemctl("stop", ALERTS_UNIT, SERVICE)
+    if systemctl("is-enabled", "--quiet", ALERTS_UNIT, check=False):
+        systemctl("start", ALERTS_UNIT)
+    systemctl("start", SERVICE)
+
+
+def nerofs_alerts(*args):
+    """What NeroFS says of its alerts to NeroNet, after `nerofs alerts neronet ARGS`."""
+    done = subprocess.run(["nerofs", "--output", "json", "alerts", "neronet", *args], stdout=subprocess.PIPE)
+    # 4: they are on, and NeroNet did not take the list.
+    if done.returncode not in (0, 4):
+        raise ValueError("NeroFS did not answer as it should")
+    return json.loads(done.stdout)
+
+
+def are_free():
+    """Stops if NeroFS sends its alerts elsewhere: it has one receiver only."""
+    state = nerofs_alerts()
+    if state["enabled"] and state.get("socket") != ALERTS_SOCKET:
+        raise ValueError(f"NeroFS sends its alerts to a NeroNet node already, at {state.get('socket')}. "
+                         "To use this way, first run: nerofs alerts neronet off")
+
+
+def try_alerts(neronet, gives_spaces):
+    try:
+        neronet.request("PUT", "/storage", {"spaces": gives_spaces, "storage": []})
+    except Unwanted as error:
+        raise ValueError(NOT_THERE if "404" in str(error) else str(error)) from None
+
+
+def turn_alerts_on():
+    systemctl("enable", "--quiet", ALERTS_UNIT)
+    restart()
+    problem = nerofs_alerts("on", "--node-socket", ALERTS_SOCKET).get("problem")
+    if problem:
+        raise ValueError(f"the alerts are on, but the first list was not taken: {problem['message']}")
+    print("NeroNet gets the alerts of NeroFS. To see how it goes: nerofs alerts neronet")
+
+
+def turn_alerts_off():
+    """NeroFS says that no more come, and the service passes that on."""
+    try:
+        state = nerofs_alerts()
+        if state["enabled"] and state.get("socket") == ALERTS_SOCKET:
+            nerofs_alerts("off")
+    finally:
+        systemctl("disable", "--now", "--quiet", ALERTS_UNIT, check=False)
+
+
+def cmd_alerts(on):
+    if not os.path.exists(TOKEN):
+        sys.exit("first connect this file server: nerofs-spaces connect ADDRESS, with --alerts-only if NeroNet orders no spaces here")
+    address, alerts_only = read_address(ADDRESS)
+    if on:
+        are_free()
+        with open(TOKEN) as f:
+            try_alerts(NeroNet(address, f.read().strip()), not alerts_only)
+        turn_alerts_on()
+    elif alerts_only:
+        sys.exit("NeroNet gets nothing but the alerts from here. To end it: nerofs-spaces disconnect")
+    else:
+        turn_alerts_off()
+        print("NeroNet gets no more alerts from here. The spaces go on.")
+
+
 def cmd_connect(address, choice=None):
-    with open(SERVER_CONF, "rb") as f:
-        found = tomllib.load(f).get("spaces", {}).get("socket")
-    if found != SERVER_SOCKET:
-        sys.exit(f'first put socket = "{SERVER_SOCKET}" into [spaces] of {SERVER_CONF}, and restart nerofs')
-    if not os.path.exists(BRIDGE_SOCKET):
-        sys.exit("the SMB bridge does not run with spaces; see docs/SMB_BRIDGE.md, section 10")
-    check_owner(STATE, address, choice)
+    alerts_only = choice == "--alerts-only"
+    if alerts_only:
+        if os.path.exists(STATE):
+            with open(STATE) as f:
+                if json.load(f)["spaces"]:
+                    sys.exit("NeroNet ordered spaces here, and could not change them any more; connect without --alerts-only")
+        are_free()
+    else:
+        with open(SERVER_CONF, "rb") as f:
+            found = tomllib.load(f).get("spaces", {}).get("socket")
+        if found != SERVER_SOCKET:
+            sys.exit(f'first put socket = "{SERVER_SOCKET}" into [spaces] of {SERVER_CONF}, and restart nerofs')
+        if not os.path.exists(BRIDGE_SOCKET):
+            sys.exit("the SMB bridge does not run with spaces; see docs/SMB_BRIDGE.md, section 10")
+        check_owner(STATE, address, choice)
     token = (getpass.getpass("Token from NeroNet: ") if sys.stdin.isatty() else sys.stdin.readline()).strip()
-    NeroNet(address, token).request("GET", "/orders")
-    subprocess.run(["systemctl", "stop", SERVICE], check=True)
+    neronet = NeroNet(address, token)
+    if alerts_only:
+        try_alerts(neronet, False)
+    else:
+        neronet.request("GET", "/orders")
+    systemctl("stop", ALERTS_UNIT, SERVICE)
     if choice == "--another":
         forget_owner(STATE)
     os.makedirs(SETTINGS, mode=0o700, exist_ok=True)
-    for path, text in ((ADDRESS, address), (TOKEN, token)):
+    for path, text in ((ADDRESS, f"{address}\n{ALERTS_ONLY}" if alerts_only else address), (TOKEN, token)):
         with open(os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
             f.write(text + "\n")
             f.flush()
             os.fsync(f.fileno())
         os.rename(path + ".new", path)
         sync_folder(path)
-    subprocess.run(["systemctl", "enable", "--quiet", SERVICE], check=True)
-    subprocess.run(["systemctl", "restart", SERVICE], check=True)
+    systemctl("enable", "--quiet", SERVICE)
+    if alerts_only:
+        turn_alerts_on()
+        return
+    restart()
     print(f"Connected. This file server now makes the spaces that {parse_address(address)[0]} orders.")
 
 
 def cmd_disconnect():
-    subprocess.run(["systemctl", "disable", "--now", "--quiet", SERVICE], check=False)
+    try:
+        if systemctl("is-enabled", "--quiet", ALERTS_UNIT, check=False):
+            turn_alerts_off()
+    except (OSError, ValueError) as error:
+        print(f"NeroFS could not be told that its alerts end here: {error}", file=sys.stderr)
+    systemctl("disable", "--now", "--quiet", SERVICE, check=False)
     for path in (ADDRESS, TOKEN):
         if os.path.exists(path):
             os.unlink(path)
-    print("Disconnected. The spaces stay; delete this file server in NeroNet too, which ends its token.")
+    print("Disconnected. The spaces stay; delete this file server in NeroNet too, which ends its token and its alerts.")
 
 
 def main():
@@ -438,15 +752,19 @@ def main():
         if args == ["run"]:
             cmd_run()
         elif args == ["disconnect"] or (args[:1] == ["connect"] and (
-                len(args) == 2 or len(args) == 3 and args[2] in ("--moved", "--another"))):
+                len(args) == 2 or len(args) == 3 and args[2] in ("--moved", "--another", "--alerts-only"))) \
+                or args in (["alerts", "on"], ["alerts", "off"]):
             if os.geteuid() != 0:
                 sys.exit("run it as root")
             if args[0] == "connect":
                 cmd_connect(*args[1:])
+            elif args[0] == "alerts":
+                cmd_alerts(args[1] == "on")
             else:
                 cmd_disconnect()
         else:
-            sys.exit("usage: nerofs-spaces connect https://ADDRESS-OF-NERONET [--moved | --another]\n       nerofs-spaces disconnect")
+            sys.exit("usage: nerofs-spaces connect https://ADDRESS-OF-NERONET [--moved | --another | --alerts-only]\n"
+                     "       nerofs-spaces alerts on | off\n       nerofs-spaces disconnect")
     except (OSError, ValueError, http.client.HTTPException, subprocess.CalledProcessError) as error:
         sys.exit(f"error: {error}")
 

@@ -61,7 +61,8 @@ flowchart LR
 - Namespace operations (create, link, unlink, rename, setattr, ACL change) are journal records too;
   the metadata engine applies them in lsn order. Rename across directories stays one record in the single log (atomic).
 - Recovery: find last valid record (CRC + monotonic lsn), truncate torn tail, fsync the
-  truncation, replay from last checkpoint. Bounded by checkpoint interval *(tune)*.
+  truncation, replay from last checkpoint. Bounded by the checkpoint cadence (64 MiB, 50,000 records or 30 s) and the
+  backlog (256 MiB or 50,000 records) *(tune)*.
 - Device placement: the journal can live on a separate fast device (NVMe/SSD) from bulk data.
 - Back-pressure: if the journal is full because draining is blocked (remote store down), writes
   wait up to a deadline and then fail with a no-space error (as DittoFS v0.35 does) — never drop.
