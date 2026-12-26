@@ -569,8 +569,8 @@ def save_orders(path, partial):
     return {"file": ORDERS_COPY, "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)}
 
 
-def restore_orders(source, entry, target):
-    """Puts the record of the orders back, unless there is one."""
+def restore_orders(source, entry, target, missing):
+    """Puts the record of the orders back, unless there is one. `missing`: the datasets of the backup that stay out."""
     with open_regular(source / ORDERS_COPY) as f:
         content = f.read(MOST_ORDERS + 1)
     if hashlib.sha256(content).hexdigest() != entry["sha256"]:
@@ -598,6 +598,11 @@ def restore_orders(source, entry, target):
             say(f"{target} is there already and stays as it is; the backup has its own in {source / ORDERS_COPY}")
         else:
             say(f"restored {target}")
+            if missing:
+                say(
+                    f"warning: it can name spaces in {', '.join(missing)}, which this run does not restore: restore that "
+                    "too, before NeroNet is connected again"
+                )
         finally:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(temporary, dir_fd=place)
@@ -1408,7 +1413,9 @@ def restore(args):
     problems = []
     if "orders" in manifest:
         try:
-            restore_orders(args.source, manifest["orders"], args.orders)
+            restored = {d["name"] for d in datasets}
+            missing = [name for name in manifest["datasets"] if name not in restored]
+            restore_orders(args.source, manifest["orders"], args.orders, missing)
         except (Failure, OSError) as e:
             problems.append(
                 f"the files are in place, but {args.orders}, the record of the orders from NeroNet, could not be restored: "

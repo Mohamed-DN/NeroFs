@@ -929,6 +929,21 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(self.restore(backup, "--orders", new).returncode, 0)
         self.assertEqual((new.read_text(), stat.S_IMODE(new.parent.stat().st_mode)), (self.ORDERS, 0o700))
 
+    def test_orders_beside_a_dataset_that_is_not_restored_say_so(self):
+        self.make_dataset("extra")
+        self.write_config("main", "extra")
+        orders = self.work / "orders.json"
+        orders.write_text(self.ORDERS)
+        backup = self.create("--orders", orders)
+        for args, warned in ((("--dataset", "main"), True), ((), False)):
+            orders.unlink()
+            shutil.rmtree(self.work / "restored", ignore_errors=True)
+            result = self.restore(backup, "--orders", orders, *args, names=("main", "extra"))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(orders.read_text(), self.ORDERS)
+            said = result.stdout + result.stderr
+            self.assertEqual("it can name spaces in extra" in said, warned, said)
+
     def test_a_bad_record_of_orders_costs_no_dataset(self):
         """The program that writes it is not trusted: its file goes into a backup, and one day back to it."""
         secret = self.work / "secret"
