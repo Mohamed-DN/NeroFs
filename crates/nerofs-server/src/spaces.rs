@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use hyper::StatusCode;
-use nerofs_api::{Bytes, FileSpace, SpaceChange, SpaceList};
+use nerofs_api::{Bytes, FileSpace, SpaceChange, SpaceList, SpaceName};
 use nerofs_core::config::{MAX_SPACE_ID, MIN_SPACE_ID, SPACE_EXPORT_PREFIX, SpacesConfig};
 use nerofs_core::id::InodeId;
 use nerofs_core::principal::{AccessFlags, Principal};
@@ -362,6 +362,8 @@ pub struct Spaces {
     exports: Weak<SharedExports>,
     /// One look or change at a time.
     turn: Mutex<Turn>,
+    /// As they were at the last look or change, for whoever must not wait for a disk.
+    names: Mutex<Vec<SpaceName>>,
 }
 
 impl std::fmt::Debug for Spaces {
@@ -389,7 +391,30 @@ impl Spaces {
             admin,
             exports: Arc::downgrade(exports),
             turn: Mutex::new(Turn::default()),
+            names: Mutex::default(),
         }
+    }
+
+    /// What the spaces are called, without asking the disk.
+    #[must_use]
+    pub fn names(&self) -> Vec<SpaceName> {
+        let names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+        names.clone()
+    }
+
+    /// The answer to a change, and its name for [`Self::names`].
+    fn done(&self, space: FileSpace, changed: bool) -> SpaceChange {
+        let new = SpaceName {
+            name: space.name.clone(),
+            id: space.id,
+            open: space.open,
+        };
+        let mut names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+        match names.iter_mut().find(|n| n.id == new.id) {
+            Some(n) => *n = new,
+            None => names.push(new),
+        }
+        SpaceChange { space, changed }
     }
 
     /// The name of the dataset that holds them.
@@ -440,10 +465,7 @@ impl Spaces {
             // An earlier request may have ended between the rename and this.
             work.dataset.sync()?;
             self.offer(&work, there)?;
-            return Ok(SpaceChange {
-                space: there.told(),
-                changed: false,
-            });
+            return Ok(self.done(there.told(), false));
         }
         if named.peek().is_some() && !beside_closed {
             return Err(conflict(
@@ -478,10 +500,7 @@ impl Spaces {
         work.dataset.sync()?;
         self.offer(&work, &made)?;
         record("space_made", &made);
-        Ok(SpaceChange {
-            space: made.told(),
-            changed: true,
-        })
+        Ok(self.done(made.told(), true))
     }
 
     /// Changes the limit of a space. One that holds more keeps it all and can only shrink. `slowly`: not below what
@@ -527,10 +546,7 @@ impl Spaces {
             quota: self.admin.quota(subject)?,
             ..*found
         };
-        Ok(SpaceChange {
-            space: now.told(),
-            changed,
-        })
+        Ok(self.done(now.told(), changed))
     }
 
     /// Ends the access to a space and keeps its files. `slowly`: no more than five, with lowered limits, in an hour.
@@ -543,10 +559,7 @@ impl Spaces {
         let found = work.known.find(name, id)?;
         if !found.open {
             work.dataset.sync()?;
-            return Ok(SpaceChange {
-                space: found.told(),
-                changed: false,
-            });
+            return Ok(self.done(found.told(), false));
         }
         if slowly {
             work.turn.harm(name)?;
@@ -563,14 +576,14 @@ impl Spaces {
         work.exports.remove(&export_name(found.id));
         record("space_closed", found);
         work.dataset.sync()?;
-        Ok(SpaceChange {
-            space: FileSpace {
+        Ok(self.done(
+            FileSpace {
                 open: false,
                 export: None,
                 ..found.told()
             },
-            changed: true,
-        })
+            true,
+        ))
     }
 
     /// Lets a closed space be used again, with its files, id and limit.
@@ -609,10 +622,7 @@ impl Spaces {
         if changed {
             record("space_opened", &now);
         }
-        Ok(SpaceChange {
-            space: now.told(),
-            changed,
-        })
+        Ok(self.done(now.told(), changed))
     }
 
     fn max_space(&self) -> u128 {
@@ -671,6 +681,12 @@ impl Spaces {
         let ds = dataset.as_ref();
         let places = prepare(ds)?;
         let known = self.read(ds, places)?;
+        let names = known.spaces.iter().map(|s| SpaceName {
+            name: s.name.clone(),
+            id: s.id,
+            open: s.open,
+        });
+        *self.names.lock().unwrap_or_else(PoisonError::into_inner) = names.collect();
         let mut work = Work {
             turn,
             dataset,

@@ -8,13 +8,15 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use tokio::sync::Notify;
+
 use crate::audit::LogLimiter;
 use crate::export::ConnContext;
-use crate::replies::Held;
 use crate::rpc::{
     AcceptError, CallError, Credential, parse_call, reply_accept_error, reply_auth_error,
     reply_rpc_mismatch, reply_success,
 };
+use crate::waiting::Held;
 
 /// What a procedure produced.
 #[derive(Debug, PartialEq, Eq)]
@@ -36,8 +38,23 @@ pub enum ProcOutcome {
     /// turns it into the failure body of the procedure, outside the duplicate request cache.
     Busy,
     /// Too many replies wait to be written and the call was not started: the connection driver asks
-    /// again once there is room ([`crate::replies`]).
+    /// again once there is room ([`crate::waiting`]).
     Later,
+}
+
+/// Tells the connection driver that a call has the permits of its dataset and runs.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Runs(Arc<Notify>);
+
+impl Runs {
+    pub(crate) fn mark(&self) {
+        self.0.notify_one();
+    }
+
+    /// Completes once after [`Self::mark`], also an earlier one. One waiter.
+    pub(crate) async fn marked(&self) {
+        self.0.notified().await;
+    }
 }
 
 /// What a program is told about a call.
@@ -51,6 +68,20 @@ pub struct CallCtx {
     pub version: u32,
     /// Transaction id.
     pub xid: u32,
+    pub(crate) runs: Runs,
+}
+
+impl CallCtx {
+    /// A call that no connection driver waits for.
+    pub fn new(conn: Arc<ConnContext>, credential: Credential, version: u32, xid: u32) -> Self {
+        Self {
+            conn,
+            credential,
+            version,
+            xid,
+            runs: Runs::default(),
+        }
+    }
 }
 
 /// The future a program returns.
@@ -125,6 +156,16 @@ impl RpcService {
 
     /// Handles one complete record (R-MB2-7): header, credential, program, version, procedure.
     pub async fn handle_record(&self, conn: &Arc<ConnContext>, record: &[u8]) -> Handling {
+        self.handle(conn, record, &Runs::default()).await
+    }
+
+    /// [`Self::handle_record`], which marks `runs` when the call runs on its dataset.
+    pub(crate) async fn handle(
+        &self,
+        conn: &Arc<ConnContext>,
+        record: &[u8],
+        runs: &Runs,
+    ) -> Handling {
         let call = match parse_call(record) {
             Ok(call) => call,
             Err(CallError::Truncated) => {
@@ -167,6 +208,7 @@ impl RpcService {
             credential,
             version: call.version,
             xid: call.xid,
+            runs: runs.clone(),
         };
         match program.call(&ctx, call.procedure, call.args).await {
             ProcOutcome::Results(results) => Handling::Reply(reply_success(call.xid, &results)),

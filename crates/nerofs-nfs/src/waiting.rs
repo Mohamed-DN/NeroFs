@@ -19,6 +19,9 @@
 //! What waits is therefore at most the limit, plus what ran when it was reached and what runs for long,
 //! which the permits bound ([`crate::export::TOTAL_PERMITS`]), plus one reply for each connection. Small
 //! replies are counted but never wait. The calls of a connection that wait here go on in no order.
+//!
+//! Requests have a second one of these, by the same rules: a large record is not handed to its program
+//! while too much is held, and nothing more is read from its connection meanwhile ([`crate::conn`]).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -69,15 +72,15 @@ impl Pile {
     }
 }
 
-/// The replies of a process; one for all its listeners.
+/// The replies, or the requests, of a process; one for all its listeners.
 #[derive(Debug)]
-pub struct Replies {
+pub struct Waiting {
     client_limit: usize,
     all: Pile,
     clients: Mutex<HashMap<IpAddr, Weak<Pile>>>,
 }
 
-impl Replies {
+impl Waiting {
     /// Limits in bytes for all and for one client address.
     #[must_use]
     pub fn new(limit: usize, client_limit: usize) -> Self {
@@ -90,12 +93,12 @@ impl Replies {
 
     /// Bytes that wait now.
     #[must_use]
-    pub fn waiting(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         self.all.now.load(Ordering::SeqCst)
     }
 
     /// The part of one more connection of the client at `ip`. A call runs for long after `long`.
-    pub(crate) fn of_connection(self: &Arc<Self>, ip: IpAddr, long: Duration) -> Arc<ConnReplies> {
+    pub(crate) fn of_connection(self: &Arc<Self>, ip: IpAddr, long: Duration) -> Arc<ConnWaiting> {
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
         let client = clients.get(&ip).and_then(Weak::upgrade);
         let client = client.unwrap_or_else(|| {
@@ -105,7 +108,7 @@ impl Replies {
             clients.insert(ip, Arc::downgrade(&new));
             new
         });
-        Arc::new(ConnReplies {
+        Arc::new(ConnWaiting {
             replies: Arc::clone(self),
             client,
             data_calls: Pile::new(1),
@@ -114,7 +117,7 @@ impl Replies {
     }
 }
 
-impl Default for Replies {
+impl Default for Waiting {
     fn default() -> Self {
         Self::new(ALL_WAITING, CLIENT_WAITING)
     }
@@ -122,16 +125,17 @@ impl Default for Replies {
 
 /// The replies of one connection.
 #[derive(Debug)]
-pub(crate) struct ConnReplies {
-    replies: Arc<Replies>,
+pub(crate) struct ConnWaiting {
+    replies: Arc<Waiting>,
     /// Shared by the connections of one address.
     client: Arc<Pile>,
-    /// Calls that return data and run, but not for long, or whose reply waits. One is always allowed.
+    /// Calls that return data and run, but not for long, or whose reply waits; or large requests that do
+    /// not run for long. One is always allowed.
     data_calls: Pile,
     long: Duration,
 }
 
-impl ConnReplies {
+impl ConnWaiting {
     /// Whether a call that returns data may start.
     pub(crate) fn have_room(&self) -> bool {
         self.data_calls.has_room() || self.limits_have_room()
@@ -139,6 +143,17 @@ impl ConnReplies {
 
     fn limits_have_room(&self) -> bool {
         self.client.has_room() && self.replies.all.has_room()
+    }
+
+    /// Waits until a large request may be handed to its program, and counts `bytes` for it.
+    pub(crate) async fn request(self: &Arc<Self>, bytes: usize) -> Held {
+        loop {
+            let call = self.data_call();
+            if call.start() {
+                return call.end(bytes);
+            }
+            self.room().await;
+        }
     }
 
     /// A call that returns data, not yet started.
@@ -154,7 +169,7 @@ impl ConnReplies {
         Held {
             conn: Arc::clone(self),
             bytes: 0,
-            _call: None,
+            call: None,
         }
     }
 
@@ -183,7 +198,7 @@ impl ConnReplies {
 
 #[derive(Debug, Default)]
 struct CallState {
-    /// Among [`ConnReplies::data_calls`].
+    /// Among [`ConnWaiting::data_calls`].
     counts: bool,
     runs_long: bool,
     has_reply: bool,
@@ -192,7 +207,7 @@ struct CallState {
 /// A call that returns data, from its start until its reply is written.
 #[derive(Debug)]
 pub(crate) struct DataCall {
-    conn: Arc<ConnReplies>,
+    conn: Arc<ConnWaiting>,
     state: Mutex<CallState>,
 }
 
@@ -230,7 +245,7 @@ impl DataCall {
         });
         let mut held = self.conn.small();
         held.count(bytes);
-        held._call = Some(self);
+        held.call = Some(self);
         held
     }
 
@@ -261,13 +276,18 @@ impl Drop for DataCall {
 /// A reply, which counts until this is dropped.
 #[derive(Debug)]
 pub struct Held {
-    conn: Arc<ConnReplies>,
+    conn: Arc<ConnWaiting>,
     bytes: usize,
-    /// Dropped with the reply.
-    _call: Option<Arc<DataCall>>,
+    /// Dropped with the reply, or before by [`Self::let_next`].
+    call: Option<Arc<DataCall>>,
 }
 
 impl Held {
+    /// Its connection may start another one. The bytes still count.
+    pub(crate) fn let_next(&mut self) {
+        self.call = None;
+    }
+
     /// Counts `bytes` as waiting, in place of what was counted before.
     pub(crate) fn count(&mut self, bytes: usize) {
         let before = std::mem::replace(&mut self.bytes, bytes);
@@ -306,19 +326,19 @@ mod tests {
 
     const LONG: Duration = Duration::from_millis(100);
 
-    fn start(conn: &Arc<ConnReplies>) -> Option<Arc<DataCall>> {
+    fn start(conn: &Arc<ConnWaiting>) -> Option<Arc<DataCall>> {
         let call = conn.data_call();
         call.start().then_some(call)
     }
 
     /// A reply with data that waits.
-    fn data(conn: &Arc<ConnReplies>, bytes: usize) -> Held {
+    fn data(conn: &Arc<ConnWaiting>, bytes: usize) -> Held {
         start(conn).expect("it may start").end(bytes)
     }
 
     #[test]
     fn an_address_has_a_limit_and_so_have_all_together() {
-        let r = Arc::new(Replies::new(100, 40));
+        let r = Arc::new(Waiting::new(100, 40));
         let (one, same) = (r.of_connection(ip(1), LONG), r.of_connection(ip(1), LONG));
         let _first = data(&one, 20);
         let second = data(&same, 20);
@@ -330,7 +350,7 @@ mod tests {
         let other = r.of_connection(ip(2), LONG);
         let _much = data(&other, 39);
         let last = data(&r.of_connection(ip(3), LONG), 41);
-        assert_eq!(r.waiting(), 100);
+        assert_eq!(r.bytes(), 100);
         assert!(!one.have_room() && start(&one).is_none());
         assert!(!other.have_room());
         drop(last);
@@ -343,7 +363,7 @@ mod tests {
 
     #[test]
     fn a_connection_may_always_have_one_and_never_a_second() {
-        let r = Arc::new(Replies::new(10, 10));
+        let r = Arc::new(Waiting::new(10, 10));
         let _full = data(&r.of_connection(ip(1), LONG), 1000);
         for from in [1, 2] {
             let conn = r.of_connection(ip(from), LONG);
@@ -357,23 +377,23 @@ mod tests {
             drop(running);
             assert!(start(&conn).is_some());
         }
-        assert_eq!(r.waiting(), 1000);
+        assert_eq!(r.bytes(), 1000);
     }
 
     #[test]
     fn a_reply_that_changes_its_size_is_counted_once() {
-        let r = Arc::new(Replies::new(100, 100));
+        let r = Arc::new(Waiting::new(100, 100));
         let mut held = data(&r.of_connection(ip(1), LONG), 60);
         held.count(70);
-        assert_eq!(r.waiting(), 70);
+        assert_eq!(r.bytes(), 70);
         drop(held);
-        assert_eq!(r.waiting(), 0);
+        assert_eq!(r.bytes(), 0);
     }
 
     /// Its disk may hang, and those of the others do not.
     #[tokio::test]
     async fn a_call_that_runs_for_long_keeps_no_place() {
-        let r = Arc::new(Replies::new(10, 10));
+        let r = Arc::new(Waiting::new(10, 10));
         let _full = data(&r.of_connection(ip(1), LONG), 1000);
         let conn = r.of_connection(ip(2), LONG);
         let call = start(&conn).unwrap();
@@ -397,7 +417,7 @@ mod tests {
     #[tokio::test]
     async fn whoever_waits_goes_on_when_any_limit_allows_it() {
         for case in ["own", "client", "all"] {
-            let r = Arc::new(Replies::new(100, 40));
+            let r = Arc::new(Waiting::new(100, 40));
             let conn = r.of_connection(ip(1), LONG);
             let own = data(&conn, 1);
             let of_client = data(

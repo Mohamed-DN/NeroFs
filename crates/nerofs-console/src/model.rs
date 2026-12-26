@@ -5,7 +5,7 @@
 //! What the pages show. Whoever fills it leaves out what is not known: a page says "not known" and
 //! never guesses.
 
-use nerofs_api::DatasetState;
+use nerofs_api::{DatasetState, SpaceName};
 use serde::{Deserialize, Serialize};
 
 /// Seconds since 1970.
@@ -26,6 +26,8 @@ pub struct View {
     pub datasets: Vec<Dataset>,
     /// What it offers on the network.
     pub shares: Vec<Share>,
+    /// The file spaces, also empty and closed ones. A closed one can have the name of an open one.
+    pub spaces: Vec<SpaceName>,
 }
 
 /// One dataset.

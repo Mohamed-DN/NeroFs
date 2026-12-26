@@ -1919,6 +1919,47 @@ fn spaces_from_the_command_line_survive_a_kill() {
     assert_eq!(server.stop(), 0);
 }
 
+/// The page may know what a space is called, and nothing more about it.
+#[test]
+fn the_view_tells_the_names_of_spaces_and_nothing_else_of_them() {
+    let (dir, doors, other) = (private_dir(), private_dir(), private_dir());
+    let view = other.path().join("view.sock");
+    let text = config_with_spaces(dir.path(), &doors.path().join("spaces.sock"));
+    let shown = format!("[admin]\nview_socket = \"{}\"\n", view.display());
+    let text = text.replacen("[admin]\n", &shown, 1);
+    let mut server = Server::start_text(dir.path(), "unlimited", &text);
+    let names = || {
+        let (status, all) = call(&view, "GET", "/v1/overview", "");
+        assert_eq!(status, 200);
+        assert!(!all["shares"].to_string().contains("anna"), "{all}");
+        all["spaces"].clone()
+    };
+    assert_eq!(names(), json!([]));
+    server.run("space create anna --size 1GiB", 0);
+    server.run("space create bruno --size 1GiB", 0);
+    server.run("space close anna", 0);
+    let want = json!([
+        {"name": "anna", "id": 1_900_000_000, "open": false},
+        {"name": "bruno", "id": 1_900_000_001, "open": true},
+    ]);
+    assert_eq!(names(), want);
+    let (status, e) = call(&view, "GET", "/v1/spaces", "");
+    assert_eq!(status, 404, "{e}");
+
+    // After a hard stop it knows them before anybody asks for the list.
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    let server = Server::start_text(dir.path(), "unlimited", &text);
+    let mut again = names();
+    let sorted = again.as_array_mut().unwrap();
+    sorted.sort_by_key(|s| s["id"].as_u64());
+    assert_eq!(again, want);
+    server.run("space open anna", 0);
+    let open = names();
+    assert!(open.as_array().unwrap().iter().all(|s| s["open"] == true));
+    assert_eq!(server.stop(), 0);
+}
+
 /// Anything else beside the spaces would make every later order for them fail.
 #[test]
 fn a_recovery_puts_nothing_among_the_spaces() {

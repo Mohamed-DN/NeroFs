@@ -166,6 +166,21 @@ pub struct Overview {
     pub places: Vec<Places>,
     /// The folders that are offered on the network.
     pub shares: Vec<Share>,
+    /// Whose number is whose among the file spaces, as the server last read them; empty without any, and from an
+    /// older server.
+    #[serde(default)]
+    pub spaces: Vec<SpaceName>,
+}
+
+/// A file space in [`Overview`]: only what it is called. [`FileSpace`] has the rest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceName {
+    /// The name people see, often that of a person.
+    pub name: String,
+    /// The user id that owns the files.
+    pub id: u32,
+    /// Whether it can be used.
+    pub open: bool,
 }
 
 /// Where a dataset keeps its things, and its backup.

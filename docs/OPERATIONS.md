@@ -497,6 +497,7 @@ Invite others from the page, under *People*. An **owner** sees everything and de
   copy has the date in its name. It works only at home or through NeroNet, for a share that opens with their own number, and only in object mode, which is experimental.
   With `files` and `deleted_days` the same page says where the SMB bridge keeps what they deleted.
   Owners and viewers do not see these names; use `nerofs snapshot recover` (section 5.7).
+- *"another nerofs-console uses ... already"* in its log: two of them were started with the same `state_dir`. Stop one. The command `invite` works beside a running page.
 - *"The server does not answer"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
 - *Nights* are known while the console runs and the backups are checked. Of other nights the page shows nothing rather than a guess.
 - Its own log: `journalctl -u nerofs-console`. Who signed in and what they changed is on the page, under *People*.
@@ -660,12 +661,12 @@ the SMB bridge ([`SMB_BRIDGE.md`](SMB_BRIDGE.md#10-a-space-for-each-person)); wi
 | Command | What it does |
 |---|---|
 | `sudo nerofs space list` | Every space, open or closed, with its number and what it uses |
-| `sudo nerofs space create anna --size 100GB` | Makes it. The same command again changes nothing |
-| `sudo nerofs space limit anna --size 200GB` | Changes the limit |
+| `sudo nerofs space create anna --size 100GiB` | Makes it. The same command again changes nothing |
+| `sudo nerofs space limit anna --size 200GiB` | Changes the limit |
 | `sudo nerofs space close anna` | Ends the access at once. The files stay |
 | `sudo nerofs space open anna` | Lets it be used again |
 
-- The name of a closed space stays taken, so that nobody gets the space of somebody else by mistake. To give it to another person all the same: `space create anna --size 100GB
+- The name of a closed space stays taken, so that nobody gets the space of somebody else by mistake. To give it to another person all the same: `space create anna --size 100GiB
   --beside-closed`. The new space is empty and has another number; the old one keeps its files. When several have one name, `--id` says which you mean.
 - A closed space still counts for `max_spaces` and `max_total_gib`. A smaller limit frees some of it: `space limit anna --id NUMBER --size 1MiB` deletes nothing.
 - Names have 2 to 20 small letters, digits and `-`. Names that mean something to Linux or Samba are refused.
@@ -709,6 +710,7 @@ and tells the result. NeroNet never connects to this server.
 `systemctl status nerofs-spaces` shows whether it works, and `journalctl -u nerofs-spaces` what it did. `sudo nerofs-spaces disconnect` stops it and forgets the token; the spaces stay.
 
 - **The ceilings are yours.** Whatever NeroNet orders, `max_spaces`, `max_space_gib` and `max_total_gib` hold.
+- NeroNet knows whole GiB. If you set another limit here, such as `100GB`, NeroNet shows the whole GiB below it.
 - It changes and reports only spaces that it made. One that you made by hand is refused as `not_ours`, and NeroNet does not hear of it.
 - It gives one first password for each new, empty space. A later password, and opening a closed space, need you on this server: `nerofs-smb-bridge space-password anna`,
   `nerofs space open anna`.
@@ -753,6 +755,7 @@ one owner with a password here: that is the way in when the shared sign-in is do
 4. Sign in with your password here. Under *People*, *NeroID*, choose *Read the key*. Compare it with `sudo neroid-product show nerofs` on the other server, and turn it on.
 5. People who have an account here already connect it on their own page (their name, top right). Everybody else just signs in; they get the role of their group. For *own space only* an
    owner then chooses their space under *People*.
+   A space that is closed stands last in that list, with "closed" beside it: a new space can have the same name, and the files in the closed one are somebody else's.
 
 - **Block somebody**: at the shared sign-in. They are out here after 15 minutes at the latest, or at once with *Sign them out everywhere* on their page under *People*. An owner has a password here as well, so
   remove an owner here too.
@@ -822,6 +825,7 @@ machine. If one does, use that (section 5, *Alerts on your phone through NeroNet
 `sudo nerofs alerts neronet` shows how it goes. What NeroNet gets, and how often a phone rings, is as with a node: codes and times with made-up ids, never a name or a path.
 
 - NeroNet cannot turn it on or off from there.
+- After a token stopped working, `nerofs alerts neronet` still shows the last list that was taken, until the next one, a minute at most. `journalctl -u nerofs-spaces` says it at once.
 - *"this NeroNet does not take alerts from a file server yet"*: update NeroNet.
 - If NeroNet is away, the lists wait here and NeroFS says that they were taken. They are in memory only; after a restart NeroFS brings them again within a minute.
 - NeroNet says when it hears nothing from here for 15 minutes, or for 2 hours after an orderly stop. While the power is off at home and NeroNet runs there too, nobody can tell you.

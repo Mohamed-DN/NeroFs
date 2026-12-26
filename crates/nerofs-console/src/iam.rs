@@ -455,7 +455,12 @@ impl Iam {
 
     /// Gives a token back that nobody needs any more, without waiting for it.
     pub fn forget(&self, refresh: String) {
-        let Some(url) = self.connection().and_then(|c| c.revoke.clone()) else {
+        self.forget_at(self.connection().as_deref(), refresh);
+    }
+
+    /// The same to `c`, which may have been turned off since.
+    pub fn forget_at(&self, c: Option<&Connection>, refresh: String) {
+        let Some(url) = c.and_then(|c| c.revoke.clone()) else {
             return;
         };
         let Some(client) = self.client.clone() else {

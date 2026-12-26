@@ -206,6 +206,63 @@ class Orders(unittest.TestCase):
         self.assertEqual(w.turn(order("first-password", "anna", 1900000000, key="again")),
                          {"done": True, "password": PASSWORD})
 
+    def test_a_password_goes_before_a_slow_order(self):
+        w = self.world
+        w.turn(order("make", "anna", size=5))
+        w.answers.clear()
+        w.waiting += [order("limit", "anna", 1900000000, 6), order("first-password", "anna", 1900000000)]
+        # One that is asked for while another order is under way does not wait for the ones behind it.
+        usual = w.on_nerofs
+
+        def busy(method, path, body, headers):
+            if method == "PATCH" and body["space_limit"] == str(6 * GIB):
+                w.waiting += [order("limit", "anna", 1900000000, 7, "last"), order("first-password", "anna", 1900000000, key="second")]
+            return usual(method, path, body, headers)
+
+        w.nerofs.answer = busy
+        w.turn()
+        self.assertEqual([o for o, _ in w.answers], ["spo-first-password-anna", "spo-limit-anna", "second", "last"])
+
+    def test_no_password_is_made_for_somebody_who_left(self):
+        w = self.world
+        w.turn(order("make", "anna", size=5))
+        usual = w.on_bridge
+
+        def slow(request):
+            # 45 seconds pass while the bridge makes accounts.
+            w.waiting.clear()
+            return usual(request)
+
+        w.on_bridge = slow
+        w.turn(order("first-password", "anna", 1900000000))
+        self.assertNotIn("first-password", [request["word"] for request in w.words])
+        w.on_bridge = usual
+        self.assertEqual(w.turn(order("first-password", "anna", 1900000000, key="again")), {"done": True, "password": PASSWORD})
+
+    def test_a_password_is_told_as_long_as_somebody_waits(self):
+        w = self.world
+        for name in ("WAIT", "PASSWORD_WITHIN"):
+            self.addCleanup(setattr, program, name, getattr(program, name))
+        program.WAIT = 0.01
+        w.turn(order("make", "anna", size=5))
+        w.lose_answers = 9
+        self.assertEqual(w.turn(order("first-password", "anna", 1900000000)), {"done": True, "password": PASSWORD})
+        for lost, known in ((1000000, True), (0, False)):
+            w.answers.clear()
+            w.lose_answers, w.known, program.PASSWORD_WITHIN = lost, known, 0.1
+            w.waiting.append(order("first-password", "anna", 1900000000, key=f"over{lost}"))
+            program.turn(w.record, w.client, {})
+            self.assertEqual(w.answers, [])
+            w.waiting.clear()
+
+    def test_a_limit_between_two_gib_is_told(self):
+        w = self.world
+        w.turn(order("make", "anna", size=5))
+        for limit, told in ((200 * 10 ** 9, 186), (5 * GIB, 5), (GIB - 1, None)):
+            w.spaces[0]["space_limit"] = str(limit)
+            program.report(w.record, w.client)
+            self.assertEqual(w.reports[-1][0].get("size_gib"), told)
+
     def test_an_order_is_done_once(self):
         w = self.world
         w.turn(order("make", "anna", size=5))

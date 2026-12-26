@@ -683,6 +683,17 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   SMB bridge, which are moved back without needing room.
 - 2026-12-25 — Web console (`nerofs-console`): a new access closes the old one at once. Before, a lost phone that knew the password could sign in again
   until the code was used. Now password, app and the way through NeroID end when an owner makes the code, and stay closed if it is cancelled or never used.
+- 2026-12-26 — Web console: turning NeroID off, and disconnecting one's own account, now also give the renewal tokens of the sessions that end back to it; the page of the connection says
+  that a block there leaves the password for the files. A space shows the name of whoever has it, to owners, and says when it is chosen for somebody else already. A second
+  `nerofs-console` on the same `state_dir` does not start: it would have written old accounts back.
+- 2026-12-26 — The view for the web console (`[admin] view_socket`, `GET /v1/overview`) now also tells what each file space is called, its number and whether it is open, so the page can
+  show a name instead of a number. The socket shows more than before: such a name is often that of a person. Sizes and limits of spaces stay out of that list.
+- 2026-12-26 — **Fixed** (`nerofs-spaces`): an order that took long could use up the only first password of another person, who had stopped waiting.
+  A password now goes before all other orders, is made only while somebody waits, and is told for as long. A limit that is not whole GiB is told to
+  NeroNet too. `nerofs alerts neronet` names `nerofs-spaces`, not a NeroNet node, where that program brings the alerts.
+- 2026-12-25 — **Security** (NFS): large requests, above all writes, have one memory bound for all connections (256 MiB, and 64 MiB for one client
+  address), as the replies have. Over it the server reads more slowly and refuses nothing; each connection can always have one large request running.
+- 2026-12-25 — **Security** (NFS): a repeated request gets the remembered answer only if its groups are the same too, not only user, main group and content.
 - 2026-12-25 — The disks say when they expect to fail (`packaging/nerofs-disks.py`, `nerofs-server`), off until its timer is turned on: a small program asks the disks under the
   datasets four times a day and the server raises the alert `disk-worn`. A disk that does not answer, for example in a virtual machine, is "unknown" and never good. Not tried with a real disk yet.
 - 2026-12-26 — A record of who changes what (`nerofs-server`, new table `[audit]`, off without it; `plan/phase-3/WP-3-AUDIT.md`): files and folders that are made,

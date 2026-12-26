@@ -20,9 +20,9 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::export::{BUSY_WAIT, ConnContext};
-use crate::program::{Handling, RpcService};
+use crate::program::{Handling, RpcService, Runs};
 use crate::record::{RecordDecoder, RecordError};
-use crate::replies::{Held, Replies};
+use crate::waiting::{Held, Waiting};
 
 /// Requests processed at once per connection (R-MB2-10).
 pub const MAX_INFLIGHT: usize = 16;
@@ -38,9 +38,18 @@ pub const POST_AUTH_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
 /// their number is bounded by the connection's share.
 pub const SLOT_TIMEOUT: Duration = Duration::from_secs(10);
 const _: () = assert!(SLOT_TIMEOUT.as_secs() > BUSY_WAIT.as_secs());
+/// Over the memory limit a connection has one large request at a time. One that has run on its dataset for
+/// this long lets the next one in: its disk may hang, and those behind it go elsewhere. It has permits
+/// of its dataset, which bound how many there are.
+pub const NEXT_AFTER: Duration = Duration::from_millis(250);
 /// Bytes of records that all unauthenticated connections of a process may hold together
 /// (R-MB2-27). A fixed constant until a configuration key reads it.
 pub const PRE_AUTH_BUDGET: usize = 64 * 1024 * 1024;
+/// Up to this size a request never waits for the memory that others hold. A connection has at most
+/// [`MAX_INFLIGHT`] of them, and those that run for long.
+pub const SMALL_REQUEST: usize = 8 * 1024;
+/// A WRITE copies its data out of the record.
+const COPIES: usize = 2;
 /// Bytes read from the socket at a time.
 const READ_CHUNK: usize = 64 * 1024;
 
@@ -166,7 +175,11 @@ pub struct ConnOptions {
     /// Bytes of unauthenticated records all connections sharing this budget may hold (R-MB2-27).
     pub pre_auth_budget: Arc<PreAuthBudget>,
     /// The replies that wait to be written, of all connections that share this (TM-MP-02).
-    pub replies: Arc<Replies>,
+    pub replies: Arc<Waiting>,
+    /// The same for requests larger than [`SMALL_REQUEST`], from their record until they are done or run
+    /// for long. While one waits nothing more is read from its connection. One that has run on its
+    /// dataset for [`NEXT_AFTER`] no longer keeps the next of its connection waiting.
+    pub requests: Arc<Waiting>,
 }
 
 impl Default for ConnOptions {
@@ -178,7 +191,8 @@ impl Default for ConnOptions {
             write_timeout: REPLY_WRITE_TIMEOUT,
             post_auth_idle: POST_AUTH_IDLE_TIMEOUT,
             pre_auth_budget: Arc::new(PreAuthBudget::default()),
-            replies: Arc::new(Replies::default()),
+            replies: Arc::new(Waiting::default()),
+            requests: Arc::new(Waiting::default()),
         }
     }
 }
@@ -295,6 +309,9 @@ where
     let mut seen_records = 0u64;
     let hold = Arc::new(Hold::new(Arc::clone(&opts.pre_auth_budget)));
     let waiting = ctx.count_replies(&opts.replies, opts.slot_timeout).clone();
+    let requests = opts
+        .requests
+        .of_connection(ctx.peer_ip(), opts.slot_timeout);
     tokio::pin!(shutdown);
 
     let reason = 'conn: loop {
@@ -310,13 +327,25 @@ where
             }
         }
 
-        // Every complete record waits for a permit before it runs: while all permits are taken
-        // nothing more is read, so the client feels TCP back-pressure and nothing is dropped.
+        // Every complete record waits for a permit before it runs, and a large one until not too much
+        // memory is held by such: meanwhile nothing more is read, so the client feels TCP back-pressure
+        // and nothing is dropped.
         while let Some((record, used)) = decoder.next_record_with_wire_len() {
-            let permit = tokio::select! {
-                p = Arc::clone(&permits).acquire_owned() => match p {
-                    Ok(p) => p,
-                    Err(_) => break 'conn CloseReason::TaskFailed,
+            let place = async {
+                let permit = Arc::clone(&permits).acquire_owned().await.ok()?;
+                let bytes = record.len().saturating_mul(COPIES);
+                let large = record.len() > SMALL_REQUEST;
+                let held = if large {
+                    Some(requests.request(bytes).await)
+                } else {
+                    None
+                };
+                Some((permit, held))
+            };
+            let (permit, mut request) = tokio::select! {
+                p = place => match p {
+                    Some(p) => p,
+                    None => break 'conn CloseReason::TaskFailed,
                 },
                 () = &mut shutdown => break 'conn CloseReason::Shutdown,
                 () = ctx.withdrawn() => break 'conn CloseReason::Withdrawn,
@@ -338,16 +367,32 @@ where
             );
             tasks.spawn(async move {
                 let mut slot = Some(permit);
+                let mut let_next = false;
                 let handling = loop {
-                    let mut call = std::pin::pin!(service.handle_record(&ctx, &record));
-                    let handling =
-                        if let Ok(h) = tokio::time::timeout(slot_timeout, &mut call).await {
-                            h
-                        } else {
+                    let runs = Runs::default();
+                    let mut call = std::pin::pin!(service.handle(&ctx, &record, &runs));
+                    let mut hangs = std::pin::pin!(async {
+                        runs.marked().await;
+                        tokio::time::sleep(NEXT_AFTER).await;
+                    });
+                    let mut long = std::pin::pin!(tokio::time::sleep(slot_timeout));
+                    let handling = loop {
+                        let alone = request.is_some() && !let_next;
+                        tokio::select! {
+                            h = &mut call => break h,
                             // The call goes on: it may be changing something.
-                            drop(slot.take());
-                            call.await
-                        };
+                            () = &mut long, if slot.is_some() => {
+                                drop(slot.take());
+                                drop(request.take());
+                            }
+                            () = &mut hangs, if alone => {
+                                let_next = true;
+                                if let Some(request) = &mut request {
+                                    request.let_next();
+                                }
+                            }
+                        }
+                    };
                     if handling != Handling::Later {
                         break handling;
                     }
@@ -361,7 +406,7 @@ where
                 };
                 // The request is done with its bytes: return the exact wire length (payload plus
                 // every fragment header) so multi-fragment records cannot leak budget (M-1).
-                drop(record);
+                drop((record, request));
                 hold.give(used);
                 let (bytes, mut held) = match handling {
                     Handling::Reply(bytes) => (bytes, waiting.small()),

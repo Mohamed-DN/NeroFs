@@ -26,10 +26,10 @@ pub mod nfs3;
 pub mod program;
 pub mod record;
 pub mod recorded;
-pub mod replies;
 pub mod rpc;
 pub mod rpcbind;
 pub mod secure_file;
+pub mod waiting;
 pub mod xdr;
 
 pub use conn::{CloseReason, ConnOptions, PreAuthBudget, serve_connection};

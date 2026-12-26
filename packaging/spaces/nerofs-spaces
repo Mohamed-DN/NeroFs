@@ -53,6 +53,8 @@ GIB = 1024 ** 3
 MOST_BYTES = 1024 * 1024
 WAIT = 3
 REPORT_EVERY = 60
+# How long somebody waits for the first password in front of the page.
+PASSWORD_WITHIN = 45
 # NeroNet gives an order at most a day. A finished one that comes back later is still known.
 KEEP_FINISHED = 90 * 86400
 TOKEN_FORM = re.compile(r"nfs_[A-Za-z0-9_-]{43}")
@@ -509,35 +511,56 @@ def handle(record, neronet, order):
         record.told(order["id"])
         return
     # It exists only here now, and somebody waits for it.
-    for attempt in range(5):
+    end = time.monotonic() + PASSWORD_WITHIN
+    while True:
         try:
             neronet.request("POST", path, answer)
             return
         except (OSError, http.client.HTTPException) as error:
-            log(f"the first password of {order['name']} did not reach NeroNet yet: {error}")
-            time.sleep(2 * attempt)
+            log(f"the first password of {order['name']} did not reach NeroNet: {error}")
+            if isinstance(error, (Unwanted, PermissionError)) or time.monotonic() > end:
+                return
+        time.sleep(WAIT)
 
 
 def report(record, neronet):
     """How full the spaces are that came from an order. Others are not told."""
     neronet.request("PUT", "/spaces", {"spaces": [
         {"number": s["id"], "name": s["name"], "open": s["open"], "used_bytes": int(s["space_used"]),
-         **({"size_gib": int(s["space_limit"]) // GIB} if int(s["space_limit"]) % GIB == 0 else {})}
+         # NeroNet knows whole GiB. A limit that root set to something else is told as a little less.
+         **({"size_gib": int(s["space_limit"]) // GIB} if int(s["space_limit"]) >= GIB else {})}
         for s in nerofs("GET", "")["spaces"] if record.owns(s["name"], s["id"])]})
 
 
-def turn(record, neronet, state):
+def waiting(neronet):
+    """The orders, and before all others those for a password: somebody sits in front of the page."""
     orders = neronet.request("GET", "/orders")["orders"]
-    for order in orders:
-        if not is_order(order):
-            log("skipped an order that this version does not understand")
-            continue
+    known = [order for order in orders if is_order(order)]
+    return orders, sorted(known, key=lambda order: order["kind"] != "first_password")
+
+
+def turn(record, neronet, state):
+    tried = set()
+    while True:
+        # Asked again after each one. An order can take minutes, and the next may not stand any more, or a password is wanted.
+        orders, known = waiting(neronet)
+        order = next((o for o in known if o["id"] not in tried), None)
+        if not order:
+            break
+        tried.add(order["id"])
         try:
+            if order["kind"] == "first_password" and order["id"] not in record.orders:
+                # The slow part comes first. A space has one first password, and it is not made for somebody who has left.
+                tell_bridge()
+                if all(o["id"] != order["id"] for o in waiting(neronet)[1]):
+                    continue
             handle(record, neronet, order)
         except PermissionError:
             raise
         except (OSError, http.client.HTTPException, ValueError, KeyError) as error:
             log(f"later: {order['kind']} {order['name']}: {error}")
+    if len(known) < len(orders):
+        log("skipped an order that this version does not understand")
     # NeroNet stopped waiting for these before they were told.
     listed = [order.get("id") for order in orders if isinstance(order, dict)]
     for order in [key for key, o in record.orders.items() if o.get("untold") and key not in listed]:
@@ -549,7 +572,7 @@ def turn(record, neronet, state):
             log(f"later: the answer to {order}: {error}")
             continue
         record.told(order)
-    if orders or time.monotonic() >= state.get("report", 0):
+    if tried or orders or time.monotonic() >= state.get("report", 0):
         report(record, neronet)
         state["report"] = time.monotonic() + REPORT_EVERY
 
