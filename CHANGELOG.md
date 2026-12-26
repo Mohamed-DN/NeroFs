@@ -703,3 +703,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   users and addresses have shares of the room. In an encrypted dataset names are sealed and go with a secure erase. Five new alerts (`audit-...`). `docs/OPERATIONS.md`, section 5.17.
 - 2026-12-26 — Fix (`nerofs`): a line break in the name of a file could begin a line of its own in `snapshot files` and `snapshot versions`. It is now shown as `\u{a}`.
 - 2026-12-26 — Fix (`nerofs-server`): bringing a file back from a snapshot of an encrypted dataset wrote its path into the system log, where a secure erase does not reach it. The path is now left out there.
+- 2026-12-26 — **Fixed** (`nerofs-spaces`): after an older copy of the server came back, a new space could get a number that NeroNet knows as another space. NeroNet then showed it as not
+  made while it stayed open here. It is now closed again and the reason is told. A certificate that this machine does not trust is said in plain words. The guide has the steps for spaces after
+  a restore of NeroFS or of NeroNet, and the port of the bridge for spaces.
