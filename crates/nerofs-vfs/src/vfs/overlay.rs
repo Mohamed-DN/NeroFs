@@ -704,7 +704,6 @@ impl Overlay {
     }
 
     /// Number of pending records.
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.queue.len()
     }

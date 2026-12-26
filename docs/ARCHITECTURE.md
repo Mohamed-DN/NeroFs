@@ -171,14 +171,15 @@ plane adapter `NativeData` is Linux only.** The metadata flow is:
    share one fsync.
 2. *Overlay.* A record that is logged but not yet applied lives in an in-memory overlay; readers see
    the engine plus the overlay, so a `volatile` write is readable before it is durable (R-1.5-7). The
-   overlay is bounded (`max_pending_bytes`; mutators wait above it).
+   overlay is bounded (`max_pending_bytes` and `max_pending_records`; mutators wait above them).
 3. *Applier.* One thread per dataset, the only writer of the metadata engine and of the data plane,
    applies only records at or below the durable LSN: data effects first, then one engine transaction
    committed `Lazy` (R-1.5-4, C1-2). A data-plane or engine failure fails the dataset: mutations
    return `ReadOnly`, data reads `Io`, metadata reads stay served (R-1.5-10).
 4. *Checkpoint,* in this order: sync the dirty host files and directories; put key `K` = applied LSN
    and commit `Checkpoint` in the engine; retire journal segments below `K + 1`. Cadence: 64 MiB of
-   applied payload or 30 s, after recovery and at `close`.
+   applied payload, 50,000 applied records or 30 s, after recovery and at `close`. With the bounds of the
+   overlay this limits what a crash leaves to replay to about 100,000 records.
 5. *Recovery with two cursors* (R-1.5-5). The engine replays from its applied LSN + 1; the data plane
    replays from `K + 1`, because a kept lazy engine commit can be ahead of host pages that a power cut
    dropped. A missing host file for a live inode is `Corrupt`; only a file that the replayed range

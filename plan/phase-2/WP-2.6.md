@@ -56,7 +56,7 @@ this profile must say "time-limited"; `phase2_report.py` prints it. Both profile
 | T-B3 | `large-*` | 4 KiB random reads and `local-durable` writes, 1, 8, 32 threads |
 | T-B4 | `small-object` | encrypted / plain ratio of median create and lookup throughput inside the process, per thread count, ≥ 0.85. For lookups see §3.1 |
 | T-B4, lookups | `nfs_lookup.py` | the same ratio for LOOKUP over NFS, ≥ 0.85, per thread count (§3.1) |
-| T-B5 | `recovery-*` | engine open and total open after an abort that leaves a full checkpoint interval: 64 MiB of data, or 30 s (at most 262,144) of creates |
+| T-B5 | `recovery-*` | engine open and total open after an abort that leaves the most there can be to replay: 64 MiB of data, or 30 s of creates (at most 100,000, the records of one checkpoint and a full backlog) |
 | T-B6 | report, `--baseline` | loss above 10 % against an earlier result of the same profile; the first baseline has nothing to compare with |
 | T-B7 | `key-roll`, `key-roll-openbao` | roll with 4,096 domains, one erased, on the sealed file and on the lab OpenBao |
 | B-P2-14 | `pool` | large-file phases with 4, 8 and 16 pool threads on Native File Mode, 15 s per phase |
@@ -187,7 +187,10 @@ result. It showed what the harness had to change, and what the measured run shou
   `T-B5` may fail on Native File Mode as well.
   It did in the lab trial of 24 December 2026 on bf0ef205: up to 46.1 s against 30 s in all six runs. The replay truncated
   and synced every file of the interval, although nearly all were there and empty. It now leaves those alone, and the
-  look at the file sizes before the replay uses several threads. The effect has to be measured on the lab.
+  look at the file sizes before the replay uses several threads. On the lab: 24.2 to 29.9 s, almost without
+  margin. The rest of the time is spread over the whole replay, so a checkpoint now also runs after 50,000 records and
+  writers wait above 50,000 unapplied ones; before, 30 s of creates or 262,144 of them could pile up. That is the
+  shorter cadence that `T-B5` names as its remedy. The effect has to be measured on the lab.
 - On the object plane, ops/s of `rand-write-4k` is only the journal's speed: 1,024 writes were acknowledged in 0.13
   to 1.7 s and applied in 11 s more. Only the sustained rate may be quoted.
 - `drain` and `key-roll` have not run on the lab yet.

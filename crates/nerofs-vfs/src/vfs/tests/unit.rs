@@ -587,6 +587,26 @@ fn back_pressure_bounds_the_overlay() {
     }
 }
 
+#[test]
+fn back_pressure_bounds_the_number_of_records() {
+    let s = Stack::new();
+    let options = VfsOptions {
+        max_pending_records: 10,
+        ..manual_options()
+    };
+    let v = s.open(options).unwrap();
+    for i in 0..100u8 {
+        v.create(&root(), ROOT, format!("a{i}").as_bytes(), 0o644)
+            .unwrap();
+        // The bound plus the records of one mutation, an ALLOC and its CREATE.
+        assert!(v.inner.overlay.read().unwrap().len() <= 12);
+    }
+    assert_eq!(
+        v.readdir(&root(), ROOT, 0, 0, 1000).unwrap().entries.len(),
+        100
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Applier and checkpoint (§4.3, §4.4)
 // ---------------------------------------------------------------------------------------------
@@ -689,6 +709,38 @@ fn checkpoint_cadence_by_bytes() {
         .unwrap();
     v.apply_pending().unwrap();
     assert_eq!(engine_k(&s), v.last_lsn());
+}
+
+/// What a crash can leave to replay is bounded, however small the records are and however fast they come.
+#[test]
+fn checkpoint_cadence_by_records_bounds_the_replay() {
+    let mut s = Stack::new();
+    let options = VfsOptions {
+        checkpoint_records: 20,
+        max_pending_records: 30,
+        ..manual_options()
+    };
+    let v = s.open(options.clone()).unwrap();
+    let batch = options.batch_records as u64;
+    for i in 0..400u32 {
+        v.create(&root(), ROOT, format!("f{i}").as_bytes(), 0o644)
+            .unwrap();
+        if i % 9 == 0 {
+            v.sync().unwrap();
+            v.apply_pending().unwrap();
+        }
+        let left = v.last_lsn().get() - engine_k(&s).get();
+        assert!(left < 20 + batch + 30 + 2, "{left} records to replay");
+    }
+    assert!(v.stats().checkpoints >= 400 / (20 + batch));
+    v.sync().unwrap();
+    drop(v);
+    let mut rng = SeededRng::new(5);
+    s.crash(false, &mut rng);
+    let v = s.open(options).unwrap();
+    for i in 0..400u32 {
+        v.lookup(&root(), ROOT, format!("f{i}").as_bytes()).unwrap();
+    }
 }
 
 #[test]
