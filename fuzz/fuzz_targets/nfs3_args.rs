@@ -233,12 +233,12 @@ fuzz_target!(|data: &[u8]| {
     w.opaque(&h.handle);
     let Ok(mut args) = w.finish() else { return };
     args.extend_from_slice(rest);
-    let ctx = CallCtx {
-        conn: Arc::clone(&h.conn),
-        credential: Credential::Anonymous,
-        version: 3,
-        xid: u32::from(rest.first().copied().unwrap_or(0)),
-    };
+    let ctx = CallCtx::new(
+        Arc::clone(&h.conn),
+        Credential::Anonymous,
+        3,
+        u32::from(rest.first().copied().unwrap_or(0)),
+    );
     // Raw bytes too: the handle itself is fuzzed on every other input.
     let raw = (first & 0x80 != 0).then_some(rest);
     let bytes = raw.unwrap_or(&args);

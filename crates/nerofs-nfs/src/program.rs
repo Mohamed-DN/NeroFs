@@ -71,6 +71,19 @@ pub struct CallCtx {
     pub(crate) runs: Runs,
 }
 
+impl CallCtx {
+    /// A call that no connection driver waits for.
+    pub fn new(conn: Arc<ConnContext>, credential: Credential, version: u32, xid: u32) -> Self {
+        Self {
+            conn,
+            credential,
+            version,
+            xid,
+            runs: Runs::default(),
+        }
+    }
+}
+
 /// The future a program returns.
 pub type ProgramFuture<'a> = Pin<Box<dyn Future<Output = ProcOutcome> + Send + 'a>>;
 
