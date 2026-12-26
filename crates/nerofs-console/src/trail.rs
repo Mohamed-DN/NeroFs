@@ -1,0 +1,584 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! The page "Log", for owners: the record of who changed what, as sentences. Names of files, devices and
+//! people come from other people's programs. They are only ever text, set apart in their direction, and what cannot
+//! be seen in them is shown as a sign.
+
+use std::collections::BTreeMap;
+
+use maud::{Html, html};
+use nerofs_api::ApiError;
+use nerofs_api::audit::{AuditEntry, AuditKind, AuditName, AuditPage, Audited};
+
+use crate::audit::{DAYS, Question, What, alike, counted, hides};
+use crate::forms;
+use crate::model::Time;
+use crate::pages::{Me, Page, beside, document, info, menu, top};
+use crate::past::shown;
+use crate::text::Words;
+use crate::versions::Way;
+
+/// So many of the same deed in a row stand behind one line.
+const MANY: usize = 4;
+
+/// What the page needs.
+#[derive(Debug, Clone, Copy)]
+pub struct Trail<'a> {
+    /// The words.
+    pub w: &'a Words,
+    /// Who is looking.
+    pub me: &'a Me,
+    /// The name of the machine.
+    pub server: &'a str,
+    /// The clock.
+    pub now: Time,
+    /// The people whom this page can name.
+    pub known: &'a BTreeMap<u32, String>,
+    /// Whether people can find their files again by themselves.
+    pub past: bool,
+}
+
+/// The parts of a known name: the last one, and the folders if they are known.
+struct Place {
+    name: String,
+    folder: Option<String>,
+}
+
+fn place(name: &AuditName) -> Option<Place> {
+    let AuditName::Known(text) = name else {
+        return None;
+    };
+    let way = Way::read(text)?;
+    let steps = way.folder().steps();
+    let steps: Vec<String> = steps.iter().filter_map(|s| s.name().map(shown)).collect();
+    Some(Place {
+        name: shown(way.name().unwrap_or(b"/")),
+        folder: text.starts_with('/').then(|| {
+            if steps.is_empty() {
+                "/".to_owned()
+            } else {
+                steps.join(" / ")
+            }
+        }),
+    })
+}
+
+fn bytes(n: nerofs_api::Bytes) -> u64 {
+    u64::try_from(n.0).unwrap_or(u64::MAX)
+}
+
+impl Trail<'_> {
+    fn page(&self, head: Html, body: Html) -> Html {
+        let w = self.w;
+        let body = html! {
+            (top(w, self.me, self.server, Some(Page::Shares), &menu(w)))
+            main #main { div.head { (head) } div.body { (body) } }
+        };
+        document(w, self.title(), "record", body)
+    }
+
+    const fn title(&self) -> &'static str {
+        self.w.t("Registro", "Log")
+    }
+
+    /// The server keeps no record: how to begin.
+    #[must_use]
+    pub fn off(&self) -> Html {
+        let w = self.w;
+        let body = html! { section {
+            p { (w.t("Spento. Acceso, scrive chi cancella, crea, cambia o rinomina i file.", "Off. Turned on, it writes who deletes, makes, changes or renames files.")) }
+            p.lead { strong { (w.t("Prima dillo a chi usa i file.", "Tell the people who use the files first.")) } }
+            ol.steps {
+                li { (w.t("In /etc/nerofs/nerofs.toml scrivi, con il nome che sta sotto [[dataset]]:", "In /etc/nerofs/nerofs.toml write, with the name below [[dataset]]:")) pre { code { "[audit]\ndatasets = [\"" (w.t("NOME", "NAME")) "\"]\nsocket = \"/run/nerofs-audit/audit.sock\"" } } }
+                li { (w.t("In /etc/nerofs/console.toml, prima della prima riga tra parentesi quadre:", "In /etc/nerofs/console.toml, before the first line in square brackets:")) pre { code { "audit = \"/run/nerofs-audit/audit.sock\"" } } }
+                li { (w.t("Poi:", "Then:")) pre { code { "sudo systemctl restart nerofs nerofs-console" } } }
+            }
+        } };
+        self.page(html! { h1 { (self.title()) } }, body)
+    }
+
+    /// Password and code before anything is shown. `q`: what they came for.
+    #[must_use]
+    pub fn locked(&self, q: &Question, trouble: Option<&str>) -> Html {
+        let w = self.w;
+        let title = w.t("Conferma", "Confirm");
+        let body = html! { form method="post" action="/record/open" {
+            @if let Some(t) = trouble { p.trouble role="alert" { (t) } }
+            @for (name, value) in q.fields() { input type="hidden" name=(name) value=(value); }
+            (beside(html! { h2 { (title) } }, info(w, "open", title, w.t("Mostra i nomi dei file di tutti. Resta aperto 15 minuti, e scrive anche che l'hai guardato.", "It shows the names of everybody's files. It stays open for 15 minutes, and notes that you looked."))))
+            (forms::proof(w))
+            button.go type="submit" { (w.t("Apri", "Open")) }
+        } };
+        self.page(html! { h1 { (self.title()) } }, body)
+    }
+
+    /// What the record answers to `q`. `all`: every dataset that is recorded. `damaged`: the server
+    /// says that a part of this record cannot be read; it passes over such a part without a line.
+    #[must_use]
+    pub fn events(
+        &self,
+        q: &Question,
+        dataset: &Audited,
+        all: &[Audited],
+        found: &AuditPage,
+        damaged: bool,
+    ) -> Html {
+        let w = self.w;
+        let days = w.count(u64::from(dataset.keep_days));
+        let found_none = q.what != What::Record && found.events.iter().all(|e| hides(q, e));
+        let about = format!(
+            "{} {days} {}",
+            w.t("Chi è, lo dice il dispositivo: guarda anche l'indirizzo. Il nome è quello di oggi: prima il numero poteva essere di un altro. Chi divide una cartella dell'app File risulta una persona sola. Il registro tiene fino a", "Who it is, the device says: look at the address too. The name is the one of today: the number may have been somebody else's before. Whoever shares a folder of the app Files shows as one person. The log keeps up to"
+            ),
+            w.t("giorni, meno se è pieno, e scrive anche che l'hai guardato.", "days, fewer if it is full, and notes that you looked."
+            )
+        );
+        let head = beside(
+            html! { h1 { (self.title()) } },
+            info(w, "record", self.title(), &about),
+        );
+        let body = html! {
+            section { (self.asks(q, all)) }
+            section {
+                nav.kinds aria-label=(w.t("Azione", "Action")) {
+                    @for what in What::ALL.into_iter().filter(|x| *x != What::Read || dataset.opened) {
+                        a href=(Question { what, before: None, ..q.clone() }.link()) aria-current=[(what == q.what).then_some("page")] { (self.kind(what)) }
+                    }
+                }
+                @if let Some(uid) = q.uid { p.lead { (w.t("Solo", "Only")) " " strong { bdi { (self.person(uid)) } } ". " a href=(Question { uid: None, before: None, ..q.clone() }.link()) { (w.t("Mostra tutti", "Show everybody")) } } }
+                @if damaged { p.lead role="alert" { strong { (w.t("Registro rovinato in parte: qui può mancare qualcosa.", "Log partly damaged: something may be missing here.")) } } }
+                @if found_none {
+                    p.lead role="status" { @if found.next.is_some() { (w.t("Finora niente", "Nothing so far")) } @else { (w.t("Nessun risultato", "No results")) } }
+                }
+                @if !found.events.is_empty() { (self.list(q, found)) }
+                @if let Some(next) = &found.next { p.lead { a.button.quiet href=(Question { before: Some(next.clone()), ..q.clone() }.link()) { @if found_none { (w.t("Continua", "Go on")) } @else { (w.t("Più vecchi", "Older ones")) } } } }
+            }
+        };
+        self.page(head, body)
+    }
+
+    const fn kind(&self, what: What) -> &'static str {
+        match what {
+            What::Deleted => self.w.t("Cancellati", "Deleted"),
+            What::Made => self.w.t("Creati", "Made"),
+            What::Changed => self.w.t("Modificati", "Changed"),
+            What::Renamed => self.w.t("Rinominati", "Renamed"),
+            What::Refused => self.w.t("Rifiutati", "Refused"),
+            What::Read => self.w.t("Letti", "Read"),
+            What::All => self.w.t("Tutto", "Everything"),
+            What::Record => self.w.t("Sistema", "System"),
+        }
+    }
+
+    fn asks(&self, q: &Question, all: &[Audited]) -> Html {
+        let w = self.w;
+        let span = |days: u16| match days {
+            0 => w.t("sempre", "any time").to_owned(),
+            1 => w.t("da ieri", "since yesterday").to_owned(),
+            n => format!("{n} {}", w.t("giorni", "days")),
+        };
+        html! { form.find method="get" action="/record" role="search" {
+            input type="hidden" name="what" value=(q.what.word());
+            @if let Some(uid) = q.uid { input type="hidden" name="uid" value=(uid); }
+            label for="name" { (w.t("Nome", "Name")) }
+            div.ask {
+                input #name type="search" name="name" value=(q.name) maxlength="200" autocomplete="off";
+                button.go type="submit" { (w.t("Cerca", "Search")) }
+            }
+            div.choices {
+                label { (w.t("Quando", "When")) select name="days" { @for d in DAYS { option value=(d) selected[d == q.days] { (span(d)) } } } }
+                @if all.len() > 1 { label { (w.t("Dove", "Where")) select name="dataset" { @for d in all { option value=(d.name) selected[d.name == q.dataset] { (d.name) } } } } }
+            }
+        } }
+    }
+
+    fn list(&self, q: &Question, found: &AuditPage) -> Html {
+        let mut runs: Vec<(String, Vec<&AuditEntry>)> = Vec::new();
+        for e in &found.events {
+            let day = e.at.map_or_else(
+                || self.w.t("Ora sconosciuta", "Time unknown").to_owned(),
+                |at| self.w.date(at, self.now),
+            );
+            match runs.last_mut() {
+                Some((d, run)) if *d == day && run.last().is_some_and(|l| alike(l, e)) => {
+                    run.push(e);
+                }
+                _ => runs.push((day, vec![e])),
+            }
+        }
+        let last = runs.len();
+        html! { ol.trail {
+            @for (i, (day, run)) in runs.iter().enumerate() {
+                @if i.checked_sub(1).and_then(|b| runs.get(b)).is_none_or(|(d, _)| d != day) { li.day { h2 { (day) } } }
+                @match run.as_slice() {
+                    [first, .., oldest] if run.len() >= MANY && names(first.kind) => li {
+                        // The page may end in the middle of them.
+                        (self.many(q, first, oldest, run, i + 1 == last && found.next.is_some()))
+                    },
+                    _ => @for e in run { li { (self.one(q, e)) } },
+                }
+            }
+        } }
+    }
+
+    fn many(
+        &self,
+        q: &Question,
+        newest: &AuditEntry,
+        oldest: &AuditEntry,
+        run: &[&AuditEntry],
+        open: bool,
+    ) -> Html {
+        let w = self.w;
+        let n = w.count(u64::try_from(run.len()).unwrap_or(u64::MAX));
+        html! { details {
+            summary { div {
+                strong { (self.who(q, newest, false)) " " (self.verb(newest)) " " (n) @if open { " " (w.t("o più", "or more")) } " " (self.things(newest.kind)) }
+                span {
+                    @if let Some(f) = one_folder(run) { bdi { (f) } @if newest.address.is_some() || newest.caller.is_some() { ", " } }
+                    (self.from(newest))
+                }
+            } (self.time(newest, Some(oldest))) }
+            ol { @for e in run { li { (self.one(q, e)) } } }
+        } }
+    }
+
+    const fn things(&self, kind: AuditKind) -> &'static str {
+        match kind {
+            AuditKind::FolderCreated | AuditKind::FolderDeleted => self.w.t("cartelle", "folders"),
+            AuditKind::SpecialCreated => self.w.t("collegamenti", "links"),
+            AuditKind::Refused => self.w.t("volte", "times"),
+            _ => self.w.t("file", "files"),
+        }
+    }
+
+    fn time(&self, e: &AuditEntry, oldest: Option<&AuditEntry>) -> Html {
+        let w = self.w;
+        let clock = |e: &AuditEntry| e.at.map(|at| w.clock(at));
+        let (to, from) = (clock(e), oldest.and_then(clock));
+        html! { span.when {
+            @if let Some(from) = from.filter(|f| Some(f) != to.as_ref()) { (from) "\u{2013}" }
+            @if let Some(to) = to { (to) }
+        } }
+    }
+
+    fn person(&self, uid: u32) -> String {
+        self.known.get(&uid).map_or_else(
+            || format!("{} {uid}", self.w.t("utente", "user")),
+            // The number is what was recorded. Whose it is can have changed since.
+            |name| format!("{} ({uid})", shown(name.as_bytes())),
+        )
+    }
+
+    /// Who it was, in front of what they did.
+    fn who(&self, q: &Question, e: &AuditEntry, link: bool) -> Html {
+        let w = self.w;
+        html! { bdi { @match (e.uid, &e.caller) {
+            (Some(uid), _) if link && q.uid != Some(uid) => a href=(Question { uid: Some(uid), before: None, ..q.clone() }.link()) { (self.person(uid)) },
+            (Some(uid), _) => (self.person(uid)),
+            (None, Some(caller)) => (shown(caller.as_bytes())),
+            (None, None) => (w.t("Qualcuno", "Somebody")),
+        } } }
+    }
+
+    /// From where, and what else is known of who it was.
+    fn from(&self, e: &AuditEntry) -> Html {
+        let w = self.w;
+        html! {
+            @if let Some(a) = &e.address { (w.t("da", "from")) " " bdi { (shown(a.as_bytes())) } }
+            @if let Some(c) = e.caller.as_ref().filter(|_| e.uid.is_some()) { @if e.address.is_some() { ", " } bdi { (shown(c.as_bytes())) } }
+            @if let Some(c) = e.claimed_uid { @if e.address.is_some() || e.caller.is_some() { ", " } (w.t("il dispositivo diceva di essere", "the device said to be")) " " bdi { (self.person(c)) } }
+        }
+    }
+
+    fn verb(&self, e: &AuditEntry) -> &'static str {
+        let w = self.w;
+        let more = e.count.is_some();
+        match e.kind {
+            AuditKind::Renamed if e.into_bin => w.t("ha cancellato", "deleted"),
+            AuditKind::Renamed if e.replaced => w.t("ha sostituito", "replaced"),
+            AuditKind::Renamed if moved(e) => w.t("ha spostato", "moved"),
+            AuditKind::Renamed => w.t("ha rinominato", "renamed"),
+            AuditKind::Created | AuditKind::FolderCreated => w.t("ha creato", "made"),
+            AuditKind::SpecialCreated => w.t("ha creato il collegamento", "made the link"),
+            AuditKind::Linked => w.t("ha dato un altro nome a", "gave another name to"),
+            AuditKind::Deleted | AuditKind::FolderDeleted => w.t("ha cancellato", "deleted"),
+            AuditKind::Changed => w.t("ha cambiato", "changed"),
+            AuditKind::Written if more => w.t("ha continuato a scrivere", "went on writing"),
+            AuditKind::Written => w.t("ha scritto", "wrote"),
+            AuditKind::Read if more => w.t("ha continuato a leggere", "went on reading"),
+            AuditKind::Read => w.t("ha letto", "read"),
+            AuditKind::Refused => match e.what {
+                Some(AuditKind::Read) => w.t("non ha potuto leggere", "was not allowed to read"),
+                Some(AuditKind::Written) => {
+                    w.t("non ha potuto scrivere", "was not allowed to write")
+                }
+                Some(AuditKind::Changed) => {
+                    w.t("non ha potuto cambiare", "was not allowed to change")
+                }
+                Some(AuditKind::Deleted | AuditKind::FolderDeleted) => {
+                    w.t("non ha potuto cancellare", "was not allowed to delete")
+                }
+                Some(AuditKind::Renamed) => {
+                    w.t("non ha potuto rinominare", "was not allowed to rename")
+                }
+                Some(
+                    AuditKind::Created
+                    | AuditKind::FolderCreated
+                    | AuditKind::SpecialCreated
+                    | AuditKind::Linked,
+                ) => w.t("non ha potuto creare", "was not allowed to make"),
+                _ => w.t("non ha potuto usare", "was not allowed to use"),
+            },
+            _ => "",
+        }
+    }
+
+    fn name(&self, name: &AuditName) -> Html {
+        let w = self.w;
+        match place(name) {
+            Some(p) => html! { bdi { (p.name) } },
+            None => html! { span.quiet { (match name {
+                AuditName::None => w.t("qualcosa", "something"),
+                AuditName::Erased => w.t(
+                    "un file, il nome è stato eliminato per sempre",
+                    "a file whose name was erased for good",
+                ),
+                _ => w.t("un file, il nome non si legge", "a file whose name cannot be read"),
+            }) } },
+        }
+    }
+
+    fn one(&self, q: &Question, e: &AuditEntry) -> Html {
+        if !names(e.kind) {
+            return self.other(e);
+        }
+        if counted(e) {
+            return self.bundle(q, e);
+        }
+        let w = self.w;
+        // What is gone comes first: for a rename onto another file that is the other one.
+        let lost = e.kind == AuditKind::Renamed && e.replaced && !e.into_bin;
+        let (it, with) = if lost {
+            (&e.to_path, Some(&e.path))
+        } else {
+            (&e.path, None)
+        };
+        let folder = matches!(e.kind, AuditKind::FolderCreated | AuditKind::FolderDeleted);
+        let shows =
+            matches!(e.kind, AuditKind::Renamed | AuditKind::Linked) && !lost && !e.into_bin;
+        let to = shows.then_some(&e.to_path);
+        let wide = matches!(e.kind, AuditKind::Renamed) && moved(e);
+        let details: Vec<String> = [
+            e.mode
+                .map(|m| format!("{} {m:04o}", w.t("permessi", "rights"))),
+            e.owner
+                .map(|o| format!("{} {}", w.t("proprietario", "owner"), self.person(o))),
+            e.group.map(|g| format!("{} {g}", w.t("gruppo", "group"))),
+            e.size
+                .map(|s| format!("{} {}", w.t("grandezza", "size"), w.size(bytes(s)))),
+            e.count
+                .map(|n| format!("{} {}", w.count(n), w.t("volte", "times"))),
+            e.count
+                .and(e.since)
+                .map(|at| format!("{} {}", w.t("da", "since"), w.moment(at, self.now))),
+            e.bytes.map(|b| w.size(bytes(b))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        html! {
+            div {
+                strong {
+                    (self.who(q, e, true)) " " (self.verb(e)) " " @if folder { (w.t("la cartella", "the folder")) " " } (self.name(it))
+                    @if let Some(to) = to { @if e.kind == AuditKind::Linked { ": " } @else { " " (w.t("in", "to")) " " } @if wide { @match place(to) { Some(p) => bdi { @if let Some(f) = p.folder.filter(|f| f != "/") { (f) " / " } (p.name) }, None => (self.name(to)) } } @else { (self.name(to)) } }
+                    @if let Some(with) = with { " " (w.t("con", "with")) " " (self.name(with)) }
+                }
+                span {
+                    @if let Some(p) = place(it) { @match p.folder { Some(f) => bdi { (f) }, None => (w.t("cartella non nota", "folder not known")) } @if e.address.is_some() || e.caller.is_some() || e.claimed_uid.is_some() { ", " } }
+                    (self.from(e))
+                }
+                @if !details.is_empty() { span { bdi { (details.join(", ")) } } }
+            }
+            (self.time(e, None))
+        }
+    }
+
+    /// Deeds with different things that the server only counted.
+    fn bundle(&self, q: &Question, e: &AuditEntry) -> Html {
+        let w = self.w;
+        let n = w.count(e.count.unwrap_or(0));
+        let calls = matches!(
+            e.kind,
+            AuditKind::Read | AuditKind::Written | AuditKind::Refused
+        );
+        let verb = match e.kind {
+            AuditKind::Read => w.t("ha letto", "read"),
+            AuditKind::Written => w.t("ha scritto", "wrote"),
+            AuditKind::SpecialCreated => w.t("ha creato", "made"),
+            _ => self.verb(e),
+        };
+        let more = if e.uid.is_some() {
+            w.t(
+                "Solo contati: erano tanti.",
+                "Only counted: there were many.",
+            )
+        } else {
+            w.t(
+                "Solo contati: erano tanti, forse di più persone.",
+                "Only counted: there were many, perhaps of several people.",
+            )
+        };
+        html! {
+            div {
+                strong { (self.who(q, e, true)) " " (verb) " " @if calls { (w.t("più file", "several files")) ", " (n) " " (w.t("volte", "times")) } @else { (n) " " (self.things(e.kind)) } }
+                @if e.address.is_some() { span { (self.from(e)) } }
+                span { (more) }
+                @if place(&e.path).is_some() || place(&e.to_path).is_some() { span { (w.t("Il primo:", "The first:")) " " (self.name(&e.path)) ". " (w.t("L'ultimo:", "The last:")) " " (self.name(&e.to_path)) "." } }
+                @if let Some(at) = e.since { span { (w.t("Inizio:", "Began:")) " " (w.moment(at, self.now)) } }
+            }
+            (self.time(e, None))
+        }
+    }
+
+    /// Events that are not about a file.
+    fn other(&self, e: &AuditEntry) -> Html {
+        let w = self.w;
+        let count = w.count(e.count.unwrap_or(0));
+        let text = e.text.as_deref().map(|t| shown(t.as_bytes()));
+        let what = match e.kind {
+            AuditKind::AdminStarted => w
+                .t("Comando sul server: inizio", "Command on the server: start")
+                .to_owned(),
+            AuditKind::AdminEnded => w
+                .t("Comando sul server: fine", "Command on the server: end")
+                .to_owned(),
+            AuditKind::Started if e.since.is_some() => w
+                .t(
+                    "Registro riavviato dopo un arresto brusco: possono mancare gli ultimi secondi",
+                    "Log restarted after a hard stop: the last seconds may be missing",
+                )
+                .to_owned(),
+            AuditKind::Started if e.text.is_some() => w
+                .t(
+                    "Registro riavviato: una parte di prima è rovinata",
+                    "Log restarted: a part before it is damaged",
+                )
+                .to_owned(),
+            AuditKind::Started => w.t("Registro avviato", "Log started").to_owned(),
+            AuditKind::Ended => w.t("Registro fermato", "Log stopped").to_owned(),
+            // A part that the server cannot read. How much was in it, nobody knows.
+            AuditKind::Lost if e.count.is_none() && e.since.is_some() => w
+                .t(
+                    "Parte illeggibile: qui può mancare qualcosa",
+                    "Part not readable: something may be missing here",
+                )
+                .to_owned(),
+            AuditKind::Lost if e.count.is_none() => w
+                .t(
+                    "Parte illeggibile: prima può mancare qualcosa",
+                    "Part not readable: something may be missing before this",
+                )
+                .to_owned(),
+            AuditKind::Lost => format!(
+                "{} {count} {}",
+                w.t("Qui mancano", "Missing here:"),
+                match e.what {
+                    Some(AuditKind::Deleted | AuditKind::FolderDeleted) =>
+                        w.t("cancellazioni", "deletions"),
+                    Some(AuditKind::Read) => w.t("letture", "reads"),
+                    Some(AuditKind::Written) => w.t("scritture", "writes"),
+                    Some(AuditKind::Refused) => w.t("rifiuti", "refusals"),
+                    _ => w.t("eventi", "events"),
+                }
+            ),
+            AuditKind::Retired => w
+                .t(
+                    "Parte più vecchia tolta, per età o per spazio",
+                    "Oldest part removed, for its age or its size",
+                )
+                .to_owned(),
+            AuditKind::RecordRead => w.t("Registro letto", "Log read").to_owned(),
+            _ => w
+                .t(
+                    "Evento illeggibile: rovinato, o di una versione più nuova",
+                    "Event not readable: damaged, or of a newer version",
+                )
+                .to_owned(),
+        };
+        // Such a name is what this console said, and no user of the file server.
+        let caller = e.caller.as_deref().map(|c| shown(c.as_bytes()));
+        html! {
+            div {
+                strong { (what) }
+                @if e.kind == AuditKind::RecordRead && e.uid.is_none() { @if let Some(c) = &caller { span { (w.t("da questa console, per", "from this console, for")) " " bdi { (c) } } } }
+                @else if e.uid.is_some() || caller.is_some() || e.address.is_some() { span { @if let Some(uid) = e.uid { bdi { (self.person(uid)) } " " } @else if let Some(c) = &caller { bdi { (c) } " " } (self.from(e)) } }
+                @if let Some(at) = e.since { span { @if e.kind == AuditKind::Started { (w.t("Ultimo segno prima:", "Last sign before:")) } @else { (w.t("Inizio:", "Began:")) } " " (w.moment(at, self.now)) } }
+                @if let Some(t) = text.filter(|_| e.kind != AuditKind::Started) { span lang="en" { bdi { (t) } } }
+            }
+            (self.time(e, None))
+        }
+    }
+
+    /// The server said no.
+    #[must_use]
+    pub fn refused(&self, q: &Question, e: &ApiError) -> Html {
+        let w = self.w;
+        let ours = match e.code.as_str() {
+            "too_many" => w.t(
+                "Per ora basta: ogni ora si legge un numero limitato di pagine.",
+                "That is enough for now: only so many pages are read in an hour.",
+            ),
+            "busy" => w.t(
+                "Il server ha già molto da fare. Riprova tra poco.",
+                "The server is busy already. Try again soon.",
+            ),
+            _ => w.t(
+                "Il server dice di no. Queste sono le sue parole:",
+                "The server says no. These are its words:",
+            ),
+        };
+        let body = html! {
+            p role="alert" { (ours) }
+            p.note lang="en" { bdi { (shown(e.message.as_bytes())) " " (shown(e.next_step.as_bytes())) } }
+            p { a href=(q.link()) { (w.t("Riprova", "Try again")) } }
+        };
+        self.page(html! { h1 { (self.title()) } }, body)
+    }
+}
+
+/// Whether it happened to a file or folder.
+const fn names(kind: AuditKind) -> bool {
+    matches!(
+        kind,
+        AuditKind::Created
+            | AuditKind::FolderCreated
+            | AuditKind::SpecialCreated
+            | AuditKind::Linked
+            | AuditKind::Deleted
+            | AuditKind::FolderDeleted
+            | AuditKind::Renamed
+            | AuditKind::Changed
+            | AuditKind::Written
+            | AuditKind::Read
+            | AuditKind::Refused
+    )
+}
+
+/// The folder of all of them, if it is one.
+fn one_folder(run: &[&AuditEntry]) -> Option<String> {
+    let mut all = run.iter().map(|e| place(&e.path)?.folder);
+    let first = all.next()??;
+    all.all(|f| f.as_ref() == Some(&first)).then_some(first)
+}
+
+/// Whether a rename led into another folder.
+fn moved(e: &AuditEntry) -> bool {
+    let folder = |n: &AuditName| place(n).and_then(|p| p.folder);
+    match (folder(&e.path), folder(&e.to_path)) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}

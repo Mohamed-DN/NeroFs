@@ -293,6 +293,8 @@ pub enum Event {
     Proved,
     /// Somebody began to bring back an earlier version of a file or folder of theirs.
     BroughtBack,
+    /// An owner opened the record of who changed what.
+    OpenedRecord,
     /// Somebody chose a new password. Their other sessions ended.
     NewPassword,
     /// The shared sign-in sent somebody for the first time.
