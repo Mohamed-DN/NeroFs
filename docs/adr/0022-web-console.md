@@ -126,6 +126,8 @@ the whole words. What is wrong is named in two or three words, such as "3 nights
 - A certificate made at home gives one warning in each browser. NeroNet names with a trusted certificate remove it; passkeys need such a name and come with it.
 - Whoever takes over the page can lie to the owner about the state of the storage, but not change it.
 - Accounts of the page are not accounts of the file shares.
+- Whoever sees everything about the storage, so also a viewer, sees what the server and the configuration call a number: `[names]` and the names of file spaces, which are often those of
+  people. That somebody has an account in the page is another thing, and only owners see it: a number that has a name only through such an account stays a number for a viewer.
 - One page for each state directory. It holds the accounts in memory and writes them whole, so a second one would write back what it read at its start, also somebody who was removed since. The
   directory has a lock that ends with the process; a second page says so and does not start. If a second machine takes over one day, it needs this directory and the first one stopped.
 - The page knows who may come in over NFS, not who comes in through the SMB bridge, and says so.
