@@ -691,3 +691,12 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-26 — **Fixed** (`nerofs-spaces`): an order that took long could use up the only first password of another person, who had stopped waiting.
   A password now goes before all other orders, is made only while somebody waits, and is told for as long. A limit that is not whole GiB is told to
   NeroNet too. `nerofs alerts neronet` names `nerofs-spaces`, not a NeroNet node, where that program brings the alerts.
+- 2026-12-25 — The disks say when they expect to fail (`packaging/nerofs-disks.py`, `nerofs-server`), off until its timer is turned on: a small program asks the disks under the
+  datasets four times a day and the server raises the alert `disk-worn`. A disk that does not answer, for example in a virtual machine, is "unknown" and never good. Not tried with a real disk yet.
+- 2026-12-26 — A record of who changes what (`nerofs-server`, new table `[audit]`, off without it; `plan/phase-3/WP-3-AUDIT.md`): files and folders that are made,
+  written, renamed, changed or deleted over NFS, by which user and from which address, and the administrative changes of the dataset. Reads too with
+  `opened = true`. `nerofs audit list` searches it by kind, name, user and time; `nerofs audit verify` says whether it is whole. It survives power cuts: at
+  most the last second is missing, and with `strict = true` a change is reported as done only when its record is on disk. Nobody hides a deletion by making noise:
+  users and addresses have shares of the room. In an encrypted dataset names are sealed and go with a secure erase. Five new alerts (`audit-...`). `docs/OPERATIONS.md`, section 5.17.
+- 2026-12-26 — Fix (`nerofs`): a line break in the name of a file could begin a line of its own in `snapshot files` and `snapshot versions`. It is now shown as `\u{a}`.
+- 2026-12-26 — Fix (`nerofs-server`): bringing a file back from a snapshot of an encrypted dataset wrote its path into the system log, where a secure erase does not reach it. The path is now left out there.

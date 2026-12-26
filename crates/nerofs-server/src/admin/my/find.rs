@@ -214,7 +214,7 @@ impl State {
             let (slot, person) = theirs;
             let dataset = slot.dataset.as_ref();
             let label = label_of(jiff::Timestamp::now());
-            audited(&who, dataset.name(), &change, || {
+            audited(&who, Some(dataset), &change, || {
                 dataset.take_from_bin(&person, &bin, &what, &label)
             })
         });

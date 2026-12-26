@@ -28,7 +28,7 @@ use nerofs_nfs::export::{CREATE_VERIFIER_LEN, ExportTable, Resolved, SharedExpor
 use nerofs_nfs::handle::HandleRegistry;
 use nerofs_server::{NfsStack, SpaceError, Spaces};
 use nerofs_vfs::vfs::{DirPage, Limits, PathConf, WriteReply};
-use nerofs_vfs::{Attr, SetAttr, StatFs};
+use nerofs_vfs::{Attr, Gone, Moved, SetAttr, StatFs};
 
 const GIB: u128 = 1 << 30;
 const FIRST: u32 = 1_900_000_000;
@@ -352,7 +352,7 @@ impl Dataset for Dying {
         self.step()?;
         self.real.setattr(p, ino, set, flags)
     }
-    fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
+    fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Gone> {
         self.step()?;
         self.real.rmdir(p, dir, name)
     }
@@ -363,7 +363,7 @@ impl Dataset for Dying {
         sname: &[u8],
         ddir: InodeId,
         dname: &[u8],
-    ) -> Result<()> {
+    ) -> Result<Option<Moved>> {
         self.step()?;
         self.real.rename(p, sdir, sname, ddir, dname)
     }
@@ -410,7 +410,7 @@ impl Dataset for Dying {
     ) -> Result<WriteReply> {
         unused()
     }
-    fn unlink(&self, _: &Principal, _: InodeId, _: &[u8]) -> Result<()> {
+    fn unlink(&self, _: &Principal, _: InodeId, _: &[u8]) -> Result<Gone> {
         unused()
     }
     fn statfs(&self) -> Result<StatFs> {

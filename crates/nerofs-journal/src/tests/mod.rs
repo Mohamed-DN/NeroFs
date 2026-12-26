@@ -12,6 +12,7 @@
 )]
 
 mod basic;
+mod chain;
 mod crash;
 #[cfg(target_os = "linux")]
 mod error_writes;

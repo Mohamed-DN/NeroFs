@@ -11,6 +11,7 @@
 //!   a caller that leaves changes nothing.
 //! - Work that may take long is a job: the answer comes at once, and the caller asks again.
 
+mod audit;
 mod my;
 mod recover;
 
@@ -30,6 +31,7 @@ use hyper::header::{self, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use nerofs_api::audit::AuditVerify;
 use nerofs_api::my::{MyFindRecover, MyJob, MyRecover};
 use nerofs_api::{
     ApiError, BackupState, Bytes, DatasetState, DatasetStatus, Difference, ErrorReply, Job,
@@ -39,6 +41,7 @@ use nerofs_api::{
     SnapshotCreate, SnapshotDelete, SnapshotList, SnapshotPlan, SnapshotRecover, Space,
     SpaceChange, SpaceCreate, SpaceLimit, SpaceWhich, Status, Subject, Usage,
 };
+use nerofs_core::audit::EventKind;
 use nerofs_core::config::{Config, ExportConfig, Protocol};
 use nerofs_core::rand::{OsRng, Rng};
 use nerofs_core::{Error, ErrorKind, Result};
@@ -108,7 +111,7 @@ struct Slot {
     busy: Arc<Semaphore>,
     /// One reading at a time for each socket. A disk that hangs keeps its thread for ever, also after whoever
     /// asked has gone, and the files are served from the same threads.
-    reading: [Arc<Semaphore>; 4],
+    reading: [Arc<Semaphore>; 5],
     /// One question about free space at a time, because a disk that hangs never answers. Everybody
     /// who asks meanwhile gets the same answer.
     asking_space: Arc<Semaphore>,
@@ -116,6 +119,8 @@ struct Slot {
     space: watch::Sender<Option<Space>>,
     /// The newest last.
     jobs: Mutex<VecDeque<Job>>,
+    /// Who last asked the record of changes for what, and when: the pages of one question are one reading.
+    audit_read: Arc<Mutex<Option<(String, Instant)>>>,
 }
 
 impl Slot {
@@ -123,11 +128,12 @@ impl Slot {
         Self {
             dataset,
             busy: Arc::new(Semaphore::new(1)),
-            reading: [(); 4].map(|()| Arc::new(Semaphore::new(1))),
+            reading: [(); 5].map(|()| Arc::new(Semaphore::new(1))),
             asking_space: Arc::new(Semaphore::new(1)),
             asked_space_at: Mutex::new(tokio::time::Instant::now()),
             space: watch::channel(None).0,
             jobs: Mutex::new(VecDeque::new()),
+            audit_read: Arc::default(),
         }
     }
 
@@ -166,6 +172,8 @@ struct State {
     run: u32,
     requests: AtomicU64,
     refusals: LogLimiter,
+    /// When the socket of `[audit]` gave a page.
+    audit_pages: Mutex<VecDeque<Instant>>,
     /// Set once somebody looks for alerts.
     alerts: OnceLock<OpenAlerts>,
     /// Set once they can go to NeroNet.
@@ -191,6 +199,8 @@ enum Door {
     Spaces,
     /// For the page on which people get back their own old versions: `/v1/my` and nothing else.
     Versions,
+    /// For the page with the record of who changed what (`[audit] socket`): it reads that, and nothing else.
+    Audit,
 }
 
 /// Who asked, for the log.
@@ -381,6 +391,17 @@ struct Change {
     values: String,
 }
 
+impl Change {
+    /// The values for the record of who changed what, and for the log of an encrypted dataset. In such a dataset only the record's own seal may cover
+    /// names of files, and these actions have some among their values.
+    fn values_without_names(&self) -> &str {
+        match self.action {
+            "snapshot_recover" | "my_recover" => "",
+            _ => &self.values,
+        }
+    }
+}
+
 /// The running admin channel.
 pub struct AdminChannel {
     state: Arc<State>,
@@ -422,6 +443,7 @@ impl AdminChannel {
             run,
             requests: AtomicU64::new(0),
             refusals: LogLimiter::new(),
+            audit_pages: Mutex::default(),
             alerts: OnceLock::new(),
             neronet: OnceLock::new(),
             shares: OnceLock::new(),
@@ -517,6 +539,26 @@ impl AdminChannel {
         self.tasks.push(tokio::spawn(accept_loop(
             Arc::clone(&self.state),
             Door::Versions,
+            socket,
+            listener,
+            self.stop.subscribe(),
+        )));
+        Ok(())
+    }
+
+    /// Opens a socket at `path` for the page that shows the records of who changed what. Whoever may open the file sees
+    /// the names of all files in them, and nothing else. It has connections of its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub fn open_audit(&mut self, path: &Path) -> Result<()> {
+        let (socket, listener) = AdminSocket::bind_for_group(path)?;
+        let listener = in_runtime(listener)?;
+        tracing::info!(socket = %socket.path().display(), "socket for the record of changes open, read only");
+        self.tasks.push(tokio::spawn(accept_loop(
+            Arc::clone(&self.state),
+            Door::Audit,
             socket,
             listener,
             self.stop.subscribe(),
@@ -737,6 +779,18 @@ impl State {
                 "Everything else is done with the command `nerofs`, as root.",
             ));
         }
+        let reads = matches!(
+            path.as_slice(),
+            ["v1", "audit"] | ["v1", "datasets", _, "audit"]
+        );
+        if door == Door::Audit && !(reads && head.method == Method::GET) {
+            return Err(caller.refuse(
+                StatusCode::FORBIDDEN,
+                "audit_only",
+                "this socket only shows the record of who changed what",
+                "Everything else is done with the command `nerofs`, as root.",
+            ));
+        }
         let query = head.uri.query();
         let method = &head.method;
         let only = |allowed: Method| {
@@ -753,7 +807,7 @@ impl State {
         };
         let takes_query = matches!(
             path.as_slice(),
-            ["v1", "datasets", _, "quotas" | "versions"]
+            ["v1", "datasets", _, "quotas" | "versions" | "audit"]
                 | ["v1", "datasets", _, "snapshots", _, "folder"]
                 | ["v1", "my", _, "versions" | "find"]
                 | ["v1", "my", _, "days", _, "folder"]
@@ -857,6 +911,7 @@ impl State {
                 }
                 _ => Err(not_found(caller)),
             },
+            ["v1", "audit"] if door == Door::Audit => Ok(json(StatusCode::OK, &self.audited())),
             ["v1", "my", rest @ ..] if door == Door::Versions => match rest {
                 [] => {
                     only(Method::GET)?;
@@ -989,6 +1044,18 @@ impl State {
                         let job = self.recover(caller, &slot, id, wanted).await?;
                         Ok(job_answer(&job))
                     }
+                    ["audit"] if matches!(door, Door::Admin | Door::Audit) => {
+                        only(Method::GET)?;
+                        let asked = audit::question(caller, query)?;
+                        let page = self.audit(caller, &slot, asked).await?;
+                        Ok(json(StatusCode::OK, &page))
+                    }
+                    ["audit", "verify"] => {
+                        only(Method::POST)?;
+                        let wanted: AuditVerify = read_body(caller, body).await?;
+                        let job = self.verify_audit(caller, &slot, &wanted)?;
+                        Ok(job_answer(&job))
+                    }
                     ["scrub"] => {
                         only(Method::GET)?;
                         let view = self.read(caller, &slot, |d| d.scrub()).await?;
@@ -1068,7 +1135,7 @@ impl State {
         let (who, theirs) = (caller.clone(), neronet.clone());
         let done = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            audited(&who, "", &change, || {
+            audited(&who, None, &change, || {
                 let done = if wanted.enabled {
                     theirs.turn_on(socket.as_deref())
                 } else {
@@ -1137,7 +1204,7 @@ impl State {
         let (who, theirs) = (caller.clone(), Arc::clone(&slot));
         let done = tokio::task::spawn_blocking(move || {
             let _held = (busy, permit);
-            audited(&who, theirs.dataset.name(), &change, || f(&spaces))
+            audited(&who, Some(theirs.dataset.as_ref()), &change, || f(&spaces))
         })
         .await;
         done.unwrap_or_else(|_| Err(panicked().into()))
@@ -1212,12 +1279,13 @@ impl State {
         slot: &Arc<Slot>,
         f: impl FnOnce(&dyn AdminDataset) -> Result<T> + Send + 'static,
     ) -> Answer<T> {
-        let [admin, view, spaces, versions] = &slot.reading;
+        let [admin, view, spaces, versions, audit] = &slot.reading;
         let reading = match caller.door {
             Door::Admin => admin,
             Door::View => view,
             Door::Spaces => spaces,
             Door::Versions => versions,
+            Door::Audit => audit,
         };
         let turn = tokio::time::timeout(READ_TURN, Arc::clone(reading).acquire_owned()).await;
         let Ok(Ok(turn)) = turn else {
@@ -1262,6 +1330,7 @@ impl State {
                 }),
                 snapshots: f.live_snapshots.and_then(|n| u64::try_from(n).ok()),
                 collects: f.collects,
+                disks: f.disks,
             }
         });
         Overview {
@@ -1458,7 +1527,7 @@ impl State {
                 limits.inodes = files;
             }
             change.values = format!("{} -> {}", shown(before.limits), shown(limits));
-            audited(&who, dataset.name(), &change, || {
+            audited(&who, Some(dataset), &change, || {
                 dataset.set_quota(engine, limits)?;
                 let after = dataset.quota(engine)?;
                 Ok(QuotaChange {
@@ -1504,7 +1573,7 @@ impl State {
                 subject: String::new(),
                 values: start.map_or_else(String::new, |s| format!("s3_full {}", s.s3_full)),
             };
-            audited(&who, dataset.name(), &change, || {
+            audited(&who, Some(dataset), &change, || {
                 match start {
                     Some(options) => dataset.start_scrub(options.s3_full)?,
                     None => dataset.pause_scrub()?,
@@ -1578,7 +1647,7 @@ impl State {
         let mut ended = job.clone();
         tokio::task::spawn_blocking(move || {
             let dataset = theirs.dataset.as_ref();
-            match audited(&who, dataset.name(), &change, || f(dataset)) {
+            match audited(&who, Some(dataset), &change, || f(dataset)) {
                 Ok(result) => {
                     ended.state = JobState::Done;
                     ended.result = Some(result);
@@ -1856,6 +1925,7 @@ fn run_quota_job(dataset: &dyn AdminDataset, action: JobAction) -> Result<JobRes
         JobAction::SnapshotCreate
         | JobAction::SnapshotDelete
         | JobAction::SnapshotRecover
+        | JobAction::AuditVerify
         | JobAction::Unknown => Err(panicked()),
         JobAction::QuotaCheck => {
             let found = dataset.verify_quotas()?;
@@ -1956,7 +2026,7 @@ fn neronet_answer(state: NeroNetState) -> nerofs_api::NeroNetAlerts {
 /// of the job are never missing while the server lives.
 fn audited<T, E: From<Error> + std::fmt::Display>(
     who: &Caller,
-    dataset: &str,
+    of: Option<&dyn AdminDataset>,
     change: &Change,
     f: impl FnOnce() -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
@@ -1965,12 +2035,37 @@ fn audited<T, E: From<Error> + std::fmt::Display>(
         subject,
         values,
     } = change;
+    let dataset = of.map_or("", AdminDataset::name);
+    // The log outlives a secure erase.
+    let values = if of.is_some_and(AdminDataset::encrypted) {
+        change.values_without_names()
+    } else {
+        values
+    };
+    let note = |kind, end: &str| {
+        if let Some(record) = of.and_then(AdminDataset::recorder) {
+            let values = change.values_without_names();
+            let text = [*action, subject.as_str(), values, end];
+            let text = text.into_iter().filter(|t| !t.is_empty());
+            record.note(
+                kind,
+                Some(who.uid),
+                None,
+                text.collect::<Vec<_>>().join(" "),
+            );
+        }
+    };
+    note(EventKind::AdminStarted, "");
     tracing::info!(
         target: AUDIT_TARGET, event = "admin_started", request_id = %who.request_id, uid = who.uid,
         pid = who.pid, action, dataset, subject, values, "admin command started"
     );
     let result =
         std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(panicked().into()));
+    note(
+        EventKind::AdminEnded,
+        if result.is_ok() { "done" } else { "failed" },
+    );
     match &result {
         Ok(_) => tracing::info!(
             target: AUDIT_TARGET, event = "admin_done", request_id = %who.request_id, uid = who.uid,
@@ -2162,6 +2257,12 @@ fn told(code: AlertCode, since: i64, dataset: &str, about: Option<&Facts>) -> ne
                 next_step = format!("The reason: {why}{end} {next_step}");
             }
         }
+        AlertCode::AuditBroken | AlertCode::AuditStopsChanges => {
+            let audit = about.and_then(|f| f.audit.as_ref());
+            if let Some((_, why)) = audit.and_then(|a| a.broken.as_ref()) {
+                next_step = format!("The reason: {why}. {next_step}");
+            }
+        }
         AlertCode::DiskFull | AlertCode::DiskLow if live > 0 => {
             // Writing to a String cannot fail.
             let _ = write!(
@@ -2322,10 +2423,23 @@ mod tests {
     use nerofs_api::{Alert, DatasetState, DatasetStatus};
 
     use super::{
-        AlertCode, Facts, FailureCause, NeroNetState, NotTaken, SNAPSHOTS_SILENT,
-        SPACES_PROGRAM_SOCKET, SnapshotSample, in_the_way, keep_from_restart, neronet_answer,
-        problem, told,
+        AlertCode, Change, Facts, FailureCause, JobAction, NeroNetState, NotTaken,
+        SNAPSHOTS_SILENT, SPACES_PROGRAM_SOCKET, SnapshotSample, in_the_way, keep_from_restart,
+        neronet_answer, problem, told,
     };
+
+    #[test]
+    fn the_record_gets_no_names_of_files_in_words() {
+        let change = |action, values: &str| Change {
+            action,
+            subject: "s".to_owned(),
+            values: values.to_owned(),
+        };
+        for action in [JobAction::SnapshotRecover.as_str(), "my_recover"] {
+            assert_eq!(change(action, "id=1 path=/a").values_without_names(), "");
+        }
+        assert_eq!(change("scrub_start", "x").values_without_names(), "x");
+    }
 
     #[test]
     fn an_alert_says_what_is_in_the_way_of_the_snapshots() {
@@ -2345,6 +2459,8 @@ mod tests {
             collects,
             snapshots: snapshots.cloned(),
             key_copy: None,
+            audit: None,
+            disks: None,
         };
         let stopped = |s: Option<&SnapshotSample>| {
             let about = about(3, Some(true), s);

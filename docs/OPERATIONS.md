@@ -362,6 +362,7 @@ sudo nerofs snapshot versions main /docs/plan.txt        # which old versions of
 sudo nerofs snapshot files main before-update /docs      # what a folder held then
 sudo nerofs snapshot recover main before-update /docs/plan.txt    # bring it back beside that of today
 sudo nerofs scrub status            # was the stored data checked, and is it intact (section 5.10)
+sudo nerofs audit list main --kind deleted    # who deleted what (section 5.17)
 ```
 
 - **`quota on` and `quota repair` count every file, and everybody who writes to the dataset waits until the count is
@@ -426,7 +427,7 @@ sudo nerofs alerts neronet off
 
 For scripts, `--output json` prints the answer as JSON, `--yes` skips the question, and the exit status is 0 done,
 1 refused or failed, 2 wrong usage, 3 no server answers or it does not let you in, 4 a problem was found (`status` when a dataset is not writable or has an urgent alert, or the server no longer looks for alerts, `quota check`
-when numbers are wrong, `snapshot list` when the schedule has a problem, `scrub status` when something is damaged or a disk answers no read, `alerts neronet` when it is on and NeroNet does not take the list).
+when numbers are wrong, `snapshot list` when the schedule has a problem, `scrub status` when something is damaged or a disk answers no read, `audit verify` when the record is not whole or never ended as `--head` says, `alerts neronet` when it is on and NeroNet does not take the list).
 
 *"no NeroFS server answers"* although the service runs: either the service was not restarted since an upgrade, or
 the configuration comes from an older package and does not have the socket. Add this and restart:
@@ -791,8 +792,27 @@ versions_shares = ["spaces"]        # all spaces; or the names of exports, such 
 - **Whoever is in the group `nerofs-versions` sees the names of files in these shares**, also of deleted ones. The user of the web console is, and nobody else should be. List only the shares that need it.
 - **Do not list a share that several people use**, for example a folder of the SMB bridge with more than one account: they all have the same number, so each of them would be shown everything in it. What the
   bridge keeps of deleted files is left out there, because nothing says whose it is.
-- Who brought back what is in the log: `journalctl -u nerofs --grep my_recover`.
+- Who brought back what is in the log: `journalctl -u nerofs --grep my_recover`. For an encrypted dataset without the name of the file, because the log outlives a secure erase.
 
+### 5.15 Ask the disks how they are
+Disks count their own errors, and some say so before they fail. The server is not allowed to ask them, on purpose. A small program of its own can, and tells the server:
+
+```bash
+sudo apt install --no-install-recommends smartmontools
+sudo systemctl enable --now nerofs-disks.timer
+sudo nerofs-disks
+```
+
+The last line shows the answer now: each disk under your datasets, also below RAID, LVM and encryption. The timer asks four times a day. If a disk warns, the alert `disk-worn` comes up in `sudo nerofs status` and
+wherever you get your alerts. Then check your backup, and plan a new disk.
+
+- **"says nothing bad" is no promise.** In a [study of 67,814 disks](https://www.backblaze.com/blog/what-smart-stats-indicate-hard-drive-failures/) about a quarter of those that failed had said nothing before. Only a backup helps against that.
+- **"unknown"** means that the disk says nothing. Inside a virtual machine that is normal: the disks there are not real, and some always claim to be well, which is not believed. Run the program where the real disks are; in Proxmox, look at
+  *Disks* of the node. Many USB cases, RAID controllers and ZFS also say nothing here.
+- Errors that were counted warn for 30 days after the last new one. At the first look nobody knows how old they are, so they count as new.
+- A disk that sleeps is not woken, unless it has slept for a week.
+- The program runs as root, because only root may ask a disk. It has no network, listens to nobody, takes nothing from the server, and opens the disks for reading only. Turn it off with `sudo systemctl disable --now nerofs-disks.timer`, and remove
+  `/var/lib/nerofs-disks` to end an open alert. The same helps if the alert stays after the disk was replaced, because another disk is always "unknown".
 ### 5.16 Alerts through NeroNet without a node here
 
 **Status: Experimental.** `nerofs-spaces` can bring the alerts of `nerofs status` to NeroNet, which tells its administrators on their phones. Use it when no NeroNet node runs on this
@@ -812,6 +832,43 @@ machine. If one does, use that (section 5, *Alerts on your phone through NeroNet
 - Only the server and root can write to `/run/nerofs-alerts/neronet.sock`. `nerofs-spaces` cannot change anything in NeroFS through it.
 - **If somebody stole the token,** they could send NeroNet false alerts, or say that all is well here. `sudo nerofs status` and the web console go on telling the truth. A new token in NeroNet ends it;
   `connect` again with that one.
+
+### 5.17 Who changed what
+
+NeroFS can keep a record of who made, changed, renamed or deleted what. It is off until you ask for it. Tell the people concerned first: it says what
+each of them does.
+
+```toml
+[audit]
+datasets = ["main"]
+```
+
+Restart the server. [CONFIGURATION.md](CONFIGURATION.md#audit-optional-one) has the other keys: record reads too (`opened`), report a change only when its record is on disk
+(`strict`), how long and how much is kept. Then:
+
+```sh
+sudo nerofs audit list main                                  # the last 100 changes, the newest first
+sudo nerofs audit list main --kind deleted --path /photos    # who deleted something there
+sudo nerofs audit list main --user 1000 --since 7d           # what one user did in the last week
+sudo nerofs audit list main --kind read,refused --since 2026-12-24    # needs `opened` for reads
+sudo nerofs audit verify main                                # is the record whole
+```
+
+- **Who** is a user number and the address of the machine. A client can claim any number that the rules of the share let it have, so the address stands beside it. People who
+  share a folder of the SMB bridge are one user here; each space has its own.
+- Paths begin at the top of the dataset. A name without a slash means that the folders around it are not known any more. `--path` finds a part of a path, in small or large letters.
+- Many writes or reads of one file are two lines: the first one at once, the others together later, with their number.
+- "deleted" is also a file that the SMB bridge moved into its bin, or that another one replaced.
+- In an encrypted dataset the names are gone after a secure erase; the line stays.
+- Whatever you look for, the answer also has the places where something can be hidden from it: events that are missing, a damaged part of the record, a start after a power cut, and events that were counted
+  together on a busy day, of which only the first and the last name are known.
+- **That you looked is recorded too**, with your user number and what you asked for. For the web console the record has the name that the console gave.
+- `audit verify` finds damage. It cannot find a record that somebody with all rights on this machine shortened or wrote anew. If that matters to you, send the server's log
+  to another machine as it is written (for example with `systemd-journal-upload`). It has a line `record_head` at each start, each end and once an hour. Take `head=` from one of
+  them there, and run `sudo nerofs audit verify main --head RECORD:NUMBER:HASH`: it says whether the record still holds everything up to there. RECORD is the name
+  of the record: one that began anew, because `/var/lib/nerofs/state` was not brought along to another machine, has another one.
+- Alerts tell you when the record cannot be written, is damaged, or does not reach back as far as `keep_days`.
+- A backup does not hold the record. Going back to a snapshot does not change it. After a restore bring it back as in section 7.
 
 ## 6. Backup
 
@@ -990,6 +1047,23 @@ What this cannot do:
 - Two partitions of one disk look like two disks. The server cannot tell; you can.
 - With an OpenBao key holder the keys are in OpenBao, which has backups of its own, and `nerofs-backup` leaves the dataset out.
 
+### 6.3 What the backup does not hold
+
+`nerofs-backup` saves the datasets and `nerofs.toml`. Save the rest yourself if you want it back, as root and to a place that only root can read: some of it are secrets.
+
+| What | Where | Without it |
+|---|---|---|
+| The root key and the key copies of encrypted datasets | section 6.2 | nobody opens the backup |
+| The record of who changed what, silenced alerts | `/var/lib/nerofs/state` | the record begins anew |
+| The other settings | `/etc/nerofs/console.toml`, `/etc/nerofs/backup.env`, what you added with `systemctl edit` | set them again |
+| The people of the web console, its certificate | `/var/lib/nerofs-console` | invite them again |
+| Names, passwords and settings of the SMB bridge | `/etc/nerosmb` | add the users again, with new passwords |
+| **The number of the user `nerosmb`** | `id nerosmb`; also `anon_uid` in `nerofs.toml` if you added the bridge as it printed | **all files from phones belong to this number** |
+| Which orders of NeroNet were done, which spaces are its own | `/var/lib/nerofs-orders/orders.json` | NeroNet does not manage the spaces that it had made |
+| The token for NeroNet | `/etc/nerofs-spaces` | make a new one: that is better than a copy |
+
+The files that people deleted on the bridge and the old versions of snapshots are in the dataset, so the backup has them.
+
 ## 7. Restore
 
 **Unmount the share on every client first.** Restoring fills **missing or empty** directories. The tool never overwrites a dataset, so move the
@@ -999,8 +1073,11 @@ old one away first and delete it only when you are happy with the result:
 sudo systemctl stop nerofs
 sudo mv /var/lib/nerofs /var/lib/nerofs.old          # if there is an old one
 sudo nerofs-backup restore --from /mnt/backup/nerofs-20260101T020000Z
+sudo mv /var/lib/nerofs.old/state /var/lib/nerofs/   # what the server knows of itself: the record of who changed what, alerts
 sudo systemctl start nerofs
 ```
+
+Without the `mv` of `state` the record of who changed what (section 5.17) begins anew, and the old one stays in `nerofs.old`: do not delete that then.
 
 With separate disks, move the dataset directories (`.../journal/main` and so on) instead, one by one.
 
@@ -1028,6 +1105,28 @@ out again, and an old handle could reach a different file. If you go back in tim
 - A copy of the directories: delete `nfs-handle-keys` in the metadata directory of each dataset before you start the server.
 - A snapshot of a virtual machine: disconnect its network before you go back, because the server may already run with the
   old keys. Then stop the service, delete the file for each dataset, start the service, and connect the network again.
+
+### 7.1 Another machine takes over
+
+For a dead or a new machine. Each step is one that this guide has elsewhere; **the whole way was not tried yet**, so keep the backup and the old disks until you are happy.
+
+1. **The old machine never runs again** with these datasets: two servers for one dataset, one bucket or one set of keys destroy each other's data. Turn it off, and take away its automatic start and its
+   network. **Do not delete it yet**, neither a virtual machine nor its disks: the next steps need what section 6.3 lists, and perhaps the disks. If it still starts, read that without a network and with
+   the service off. Delete it only when everything works here and a new backup has passed its drill.
+2. **The old numbers, before you install anything.** With the SMB bridge: `sudo groupadd --system --gid OLD nerosmb` and `sudo useradd --system --uid OLD --gid nerosmb --no-create-home --home-dir
+   /var/lib/nerosmb --shell /usr/sbin/nologin nerosmb`. If you connect the old disks instead of restoring a backup, do the same for `nerofs`, whose home is `/var/lib/nerofs`: the files on them belong to its
+   number. If a number is taken, use a system where it is not.
+3. Install the package (section 3), and put `nerofs.toml` in its place: from the backup or from the old disk. Change addresses that are different. Do not start the server.
+4. The data: restore (section 7, for encrypted datasets section 6.2), **or** mount the old disks at the same places (section 5.2).
+5. What section 6.3 lists, as far as you have it. `state` belongs in `/var/lib/nerofs/` and to `nerofs` (`sudo chown -R nerofs: /var/lib/nerofs/state`), `/var/lib/nerofs-console` to
+   `nerofs-console`.
+6. `sudo systemctl enable --now nerofs`, then `sudo nerofs status`.
+7. The bridge: `sudo nerofs-smb-bridge install` with your networks, `add-user` for each person, `space-password` for each space, `start` ([`SMB_BRIDGE.md`](SMB_BRIDGE.md)).
+8. NeroNet: make a **new** token for this file server there and `sudo nerofs-spaces connect` with it. A token belongs to one machine.
+9. Let the names that people use lead to the new address, in your DNS or in NeroNet. After a restore every NFS client mounts again.
+10. Turn on the nightly backup (section 6.1), and make one with its drill at once.
+
+With `[audit]`: `sudo nerofs audit verify DATASET` shows the name of the record. It is the old one if `state` came along.
 
 ## 8. Upgrade
 
@@ -1076,7 +1175,7 @@ by the new package, keep yours (the default); new settings are in `/usr/share/do
 does the same with `apt-get -o Dpkg::Options::=--force-confold install`.
 
 To go back: stop the service, remove settings the old version does not know from `/etc/nerofs/nerofs.toml` (such as `[admin]`), move `/var/lib/nerofs` away, install the old package
-(`sudo apt install --allow-downgrades ./nerofs_OLD_amd64.deb`), then restore (section 7).
+(`sudo apt install --allow-downgrades ./nerofs_OLD_amd64.deb`), then restore (section 7) and bring `state` back as it says there.
 
 ## 9. Remove
 
