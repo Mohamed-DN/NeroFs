@@ -50,6 +50,9 @@ pub struct Config {
     pub deleted_days: Option<u16>,
     /// The socket of the server for old versions (`[admin] versions_socket`). Without it nobody is offered any.
     pub versions: Option<PathBuf>,
+    /// The socket of the server for the record of who changed what (`[audit] socket`). Without it the page says how to
+    /// turn it on.
+    pub audit: Option<PathBuf>,
 }
 
 /// The door behind a Cloudflare tunnel. It is a Unix socket, because on a port of this machine every program
@@ -170,6 +173,7 @@ struct File {
     files: Option<String>,
     deleted_days: Option<u16>,
     versions: Option<PathBuf>,
+    audit: Option<PathBuf>,
 }
 
 /// `smb://host/share`, with nothing in it that a person would have to encode or that hides another server.
@@ -357,6 +361,9 @@ impl Config {
         if f.versions.as_ref().is_some_and(|p| !p.is_absolute()) {
             return Err("versions must be an absolute path".to_owned());
         }
+        if f.audit.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err("audit must be an absolute path".to_owned());
+        }
         let tls = match (f.certificate, f.key) {
             (Some(c), Some(k)) => Some((c, k)),
             (None, None) => None,
@@ -400,6 +407,7 @@ impl Config {
             files: f.files,
             deleted_days: f.deleted_days,
             versions: f.versions,
+            audit: f.audit,
         })
     }
 

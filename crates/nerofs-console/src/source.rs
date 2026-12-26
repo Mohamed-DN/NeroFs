@@ -121,38 +121,23 @@ impl Source {
         &self.server
     }
 
-    /// The people whom this page can name, and those who have files: by their number.
-    pub async fn known(&self) -> BTreeMap<u32, String> {
+    /// The people whom this page can name, and those who have files or a space, by their number, and which of these
+    /// spaces are closed. Both from one look: a closed one never stands there as if it was open.
+    pub async fn known(&self) -> (BTreeMap<u32, String>, BTreeSet<u32>) {
         let mut all = self.names.clone();
-        if let Ok(v) = self.view().await {
-            for p in v
-                .datasets
-                .iter()
-                .filter_map(|d| d.people.as_ref())
-                .flatten()
-                // Nobody's space.
-                .filter(|p| p.uid != 0)
-            {
-                all.entry(p.uid).or_insert_with(|| p.name.clone());
-            }
-            // Also one in which nothing is yet.
-            for s in v.spaces.iter().filter(|s| s.id != 0) {
-                all.entry(s.id).or_insert_with(|| s.name.clone());
-            }
+        let Ok(v) = self.view().await else {
+            return (all, BTreeSet::new());
+        };
+        let people = v.datasets.iter().filter_map(|d| d.people.as_ref());
+        let people = people.flatten().map(|p| (p.uid, &p.name));
+        // Also a space in which nothing is yet.
+        let spaces = v.spaces.iter().map(|s| (s.id, &s.name));
+        // Nobody's space is that of the server.
+        for (uid, name) in people.chain(spaces).filter(|(uid, _)| *uid != 0) {
+            all.entry(uid).or_insert_with(|| name.clone());
         }
-        all
-    }
-
-    /// The file spaces that are closed.
-    pub async fn closed(&self) -> BTreeSet<u32> {
-        let view = self.view().await;
-        view.map_or_else(
-            |_| BTreeSet::new(),
-            |v| {
-                let closed = v.spaces.iter().filter(|s| !s.open);
-                closed.map(|s| s.id).collect()
-            },
-        )
+        let closed = v.spaces.iter().filter(|s| !s.open).map(|s| s.id);
+        (all, closed.collect())
     }
 
     /// The server now, or why it does not answer.

@@ -482,7 +482,7 @@ Invite others from the page, under *People*. An **owner** sees everything and de
   Deciding about people needs your password and a new code of the app each time, so an open browser is not enough.
 
 - **You want another password:** choose your name, then *Change your password*, at home or through NeroNet. Your other browsers are signed out.
-- **Somebody lost their password or phone:** *People*, their name, *Did they lose their phone or password?* From that moment the old password, app and connection
+- **Somebody lost their password or phone:** *People*, their name, *New access* From that moment the old password, app and connection
   with NeroID no longer open this page, so whoever has the lost phone is out at once. You get a code for them, for 24 hours, or one hour if they are an owner. Role and space stay. If the code
   ends unused or you cancel it, they stay out until you make another. An older version of `nerofs-console` does not start while somebody is out like this.
   If the page says that it was not saved, make the new access again before you trust that the old one is closed.
@@ -490,13 +490,14 @@ Invite others from the page, under *People*. An **owner** sees everything and de
   their own. The log of the page keeps when the old access was closed and when the new one was used.
 - **You remove an owner, or give them another role:** the open codes that they made in the page end with it.
 - **You lost yours, and there is no other owner:** run step 3 again with the same name, on the server. A second owner spares you this.
-- **Somebody left a browser open somewhere:** *People*, their name, *Sign them out everywhere*. Their password and app still work; for a lost phone make a new access.
+- **Somebody left a browser open somewhere:** *People*, their name, *Sign out everywhere*. Their password and app still work; for a lost phone make a new access.
 - **Never forward this port from the internet.** From outside, use NeroNet or another VPN, or a public name as in section 5.9.
 - **Somebody deleted or spoiled a file:** if `versions` is set in `console.toml` and `versions_socket` and `versions_shares` in `nerofs.toml`, a person with *own space only*
   finds *Find a file again* on their page: what they deleted lately, a search by name, and every moment that was kept, with the folder as it was. One click brings a file or a folder back. Nothing is replaced; if the name is taken, the
   copy has the date in its name. It works only at home or through NeroNet, for a share that opens with their own number, and only in object mode, which is experimental.
   With `files` and `deleted_days` the same page says where the SMB bridge keeps what they deleted.
-  Owners and viewers do not see these names; use `nerofs snapshot recover` (section 5.7).
+  Owners and viewers do not see that page; use `nerofs snapshot recover` (section 5.7).
+- **You want to know who deleted or changed something:** *Shares*, then *Log* (section 5.17).
 - *"another nerofs-console uses ... already"* in its log: two of them were started with the same `state_dir`. Stop one. The command `invite` works beside a running page.
 - *"The server does not answer"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
 - *Nights* are known while the console runs and the backups are checked. Of other nights the page shows nothing rather than a guess.
@@ -757,7 +758,7 @@ one owner with a password here: that is the way in when the shared sign-in is do
    owner then chooses their space under *People*.
    A space that is closed stands last in that list, with "closed" beside it: a new space can have the same name, and the files in the closed one are somebody else's.
 
-- **Block somebody**: at the shared sign-in. They are out here after 15 minutes at the latest, or at once with *Sign them out everywhere* on their page under *People*. An owner has a password here as well, so
+- **Block somebody**: at the shared sign-in. They are out here after 15 minutes at the latest, or at once with *Sign out everywhere* on their page under *People*. An owner has a password here as well, so
   remove an owner here too.
 - **"NeroID comes with a key that nobody accepted"**: if somebody renewed the key there, compare and accept the new one under *People*, *NeroID*. If nobody did, do not.
 - **"NeroID refuses this console"**: the secret is wrong or was changed. Repeat step 2 and restart the page.
@@ -854,8 +855,22 @@ sudo nerofs audit list main --kind read,refused --since 2026-12-24    # needs `o
 sudo nerofs audit verify main                                # is the record whole
 ```
 
+To see it in the web console too (section 5.8), give the record a socket, tell the console where it is, and restart both, `nerofs` first:
+
+```toml
+# /etc/nerofs/nerofs.toml, under [audit]
+socket = "/run/nerofs-audit/audit.sock"
+
+# /etc/nerofs/console.toml, before the first line in square brackets
+audit = "/run/nerofs-audit/audit.sock"
+```
+
+Owners then find the *Log* under *Shares*. It opens with what was deleted in the last 7 days. It asks for the password and a new code, stays open for a quarter of an hour in that browser, and
+works only at home or through NeroNet. Your viewers never see it. All owners together have 240 pages an hour.
+
 - **Who** is a user number and the address of the machine. A client can claim any number that the rules of the share let it have, so the address stands beside it. People who
   share a folder of the SMB bridge are one user here; each space has its own.
+  In the console a name stands before the number, "Anna (1000)". It is the name of today: the number may have been somebody else's before.
 - Paths begin at the top of the dataset. A name without a slash means that the folders around it are not known any more. `--path` finds a part of a path, in small or large letters.
 - Many writes or reads of one file are two lines: the first one at once, the others together later, with their number.
 - "deleted" is also a file that the SMB bridge moved into its bin, or that another one replaced.
