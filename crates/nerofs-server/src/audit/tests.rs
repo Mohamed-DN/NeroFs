@@ -355,6 +355,21 @@ fn nobody_hides_a_deletion_behind_noise() {
     let all = u64::try_from(detail).unwrap() - 2 + counted[0].3.count.unwrap();
     assert_eq!(all, 20_000);
     assert_eq!(counted[0].2, known("/noise19999"), "the last name");
+    // Whoever asks for one of those that were only counted sees that they were counted.
+    let of = |uid| AuditQuery {
+        name: Some(b"/noise15000".to_vec()),
+        uid: Some(uid),
+        kinds: vec![EventKind::Deleted],
+        ..everything()
+    };
+    let lines = r.list(Record::Changes, &of(6)).unwrap().lines;
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        lines[0].event.as_ref().unwrap().count,
+        counted[0].3.count,
+        "the bundle"
+    );
+    assert_eq!(r.list(Record::Changes, &of(7)).unwrap().lines, vec![]);
     assert!(got.iter().any(|g| g.1 == known("/old")));
     assert!(got.iter().any(|g| g.1 == known("/theirs")));
     // The next day they are recorded in detail again.
@@ -575,6 +590,31 @@ fn a_full_queue_counts_what_is_lost() {
         .collect();
     assert_eq!((lost.len(), lost[0].count), (1, Some(30)));
     assert_eq!(lost[0].what, Some(EventKind::Deleted));
+    // Nobody can say whose they were or how they were called, so no question for deletions hides that they are missing.
+    let mut nobody = AuditQuery {
+        name: Some(b"none".to_vec()),
+        uid: Some(777),
+        kinds: vec![EventKind::Deleted],
+        ..everything()
+    };
+    let missing = |q: &AuditQuery| {
+        let mut q = q.clone();
+        let mut lines = Vec::new();
+        loop {
+            let page = r.list(Record::Changes, &q).unwrap();
+            lines.extend(page.lines);
+            q.before = page.next;
+            if q.before.is_none() {
+                break lines.len();
+            }
+        }
+    };
+    assert_eq!(missing(&nobody), 1);
+    nobody.kinds = vec![EventKind::Written];
+    assert_eq!(missing(&nobody), 0, "none of those is missing");
+    nobody.kinds.clear();
+    nobody.until = Timestamp::new(NOW - 1, 0);
+    assert_eq!(missing(&nobody), 0, "not at that time");
     let deleted = events
         .iter()
         .filter(|e| e.kind == EventKind::Deleted)
@@ -666,6 +706,28 @@ fn a_start_says_whether_something_may_be_missing() {
     f.clock.advance(Duration::from_secs(100));
     let r = f.start(settings(copy.path()), fast());
     assert_eq!(started(&r), Some(NOW + 100), "the time of the last event");
+    // The time in between counts, whatever is asked; an orderly start hides nothing.
+    let between = AuditQuery {
+        kinds: vec![EventKind::Deleted],
+        uid: Some(777),
+        since: Timestamp::new(NOW + 150, 0),
+        until: Timestamp::new(NOW + 160, 0),
+        ..everything()
+    };
+    let always = AuditQuery {
+        since: None,
+        until: None,
+        ..between.clone()
+    };
+    for q in [between, always] {
+        let lines = r.list(Record::Changes, &q).unwrap().lines;
+        assert_eq!(lines.len(), 1);
+        let event = lines[0].event.as_ref().unwrap();
+        assert_eq!(
+            (event.kind, event.at.secs()),
+            (EventKind::Started, NOW + 200)
+        );
+    }
     r.stop();
     for record in [Record::Changes, Record::Rest] {
         assert_eq!(r.verify(record, None, &|| false).unwrap().0.faults, vec![]);

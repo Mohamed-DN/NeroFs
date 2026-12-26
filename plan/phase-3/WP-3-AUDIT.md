@@ -107,6 +107,7 @@ When size removes what `keep_days` promised, the alert `audit-short` is raised. 
 
 - `nerofs audit list DATASET [--kind] [--path] [--user] [--since] [--until] [--count]`, `nerofs audit verify DATASET [--head N:HASH]`. Local admin socket, root only, paged; a page has at most
   1000 events and about 256 KiB of names, and one question looks for 2 seconds: what comes after is another question. It finds its place by the headers of a few files, however long the record is.
+- Every question is also answered with what may hide something from it: `lost`, a start after a hard stop, unreadable lines and events counted together. Otherwise "nothing there" says too much.
 - `--kind deleted` also finds what a rename made disappear: a file that was replaced, and one that the SMB bridge moved into its bin.
 - Reading is an event of its own (`record_read`), once for all pages of one question within ten minutes. It says what was asked, but not the path that was looked for.
 - An event that is damaged or from a newer version is a line that says so; the list goes on.

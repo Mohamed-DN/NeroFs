@@ -827,6 +827,8 @@ sudo nerofs audit verify main                                # is the record who
 - Many writes or reads of one file are two lines: the first one at once, the others together later, with their number.
 - "deleted" is also a file that the SMB bridge moved into its bin, or that another one replaced.
 - In an encrypted dataset the names are gone after a secure erase; the line stays.
+- Whatever you look for, the answer also has the places where something can be hidden from it: events that are missing, a start after a power cut, and events that were counted
+  together on a busy day, of which only the first and the last name are known.
 - **That you looked is recorded too**, with your user number and what you asked for. For the web console the record has the name that the console gave.
 - `audit verify` finds damage. It cannot find a record that somebody with all rights on this machine shortened or wrote anew. If that matters to you, send the server's log
   to another machine as it is written (for example with `systemd-journal-upload`). It has a line `record_head` at each start, each end and once an hour. Take `head=` from one of

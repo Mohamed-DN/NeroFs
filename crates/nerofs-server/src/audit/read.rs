@@ -29,11 +29,15 @@ const PAGE: usize = 256 * 1024;
 const BIN: &[u8] = b"/.nerosmb-deleted/";
 
 /// What is asked for. Everything that is `None` or empty matches all.
+///
+/// An answer also has what may hide something that was asked for, or "nothing there" would say too much: events that
+/// are missing, a start after a hard stop, a line that cannot be read, and events that were counted together, of which
+/// only the first and the last name are known.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuditQuery {
     /// Only events before this number: where the last page ended.
     pub before: Option<u64>,
-    /// Not older.
+    /// Not older. What stands for some time counts with all of it.
     pub since: Option<Timestamp>,
     /// Not newer.
     pub until: Option<Timestamp>,
@@ -171,9 +175,42 @@ impl AuditLine {
     }
 }
 
+/// Whether it stands for some calls of different things: whoever they were, they do not have a line of their own.
+fn is_bundle(e: &AuditEvent) -> bool {
+    use EventKind as K;
+    let of_files = match e.kind {
+        K::Created | K::FolderCreated | K::SpecialCreated | K::Linked | K::Deleted => true,
+        K::FolderDeleted | K::Renamed | K::Changed | K::Written | K::Read | K::Refused => true,
+        K::AdminStarted | K::AdminEnded | K::Started | K::Ended | K::Quiet | K::Lost => false,
+        K::Retired | K::RecordRead => false,
+    };
+    // Calls for one thing have the share.
+    of_files && e.count.is_some() && e.export.is_none()
+}
+
 impl AuditQuery {
+    fn asks_for(&self, kind: EventKind) -> bool {
+        if self.kinds.is_empty() && !self.gone {
+            return kind != EventKind::Quiet;
+        }
+        self.kinds.contains(&kind) || (self.gone && kind == EventKind::Renamed)
+    }
+
+    /// Whether something that is asked for can be missing here.
+    fn is_gap(&self, e: &AuditEvent) -> bool {
+        match e.kind {
+            EventKind::Lost => e.what.is_none_or(|k| self.asks_for(k)),
+            EventKind::Started => e.since.is_some() || e.text.is_some(),
+            _ => false,
+        }
+    }
+
     /// Whether a line is asked for, now that its names are known.
     fn takes(&self, line: &AuditLine) -> bool {
+        let hides = |e: &AuditEvent| self.is_gap(e) || is_bundle(e);
+        if line.event.as_ref().is_none_or(hides) {
+            return true;
+        }
         let named = self
             .name
             .as_ref()
@@ -189,19 +226,19 @@ impl AuditQuery {
 
     /// Everything but the names.
     fn matches(&self, e: &AuditEvent) -> bool {
-        self.since.is_none_or(|t| e.at >= t)
-            && self.until.is_none_or(|t| e.at <= t)
-            && self
-                .uid
-                .is_none_or(|u| e.uid == Some(u) || e.claimed_uid == Some(u))
-            && if self.kinds.is_empty() && !self.gone {
-                e.kind != EventKind::Quiet
-            } else {
-                self.kinds.contains(&e.kind) || (self.gone && e.kind == EventKind::Renamed)
-            }
-            && self
-                .inode
-                .is_none_or(|i| [e.inode, e.replaced, e.folder, e.to_folder].contains(&Some(i)))
+        let from = e.since.map_or(e.at, |t| t.min(e.at));
+        if self.since.is_some_and(|t| e.at < t) || self.until.is_some_and(|t| from > t) {
+            return false;
+        }
+        let bundle = is_bundle(e);
+        let user = |u| e.uid == Some(u) || e.claimed_uid == Some(u) || (bundle && e.uid.is_none());
+        let things = [e.inode, e.replaced, e.folder, e.to_folder];
+        self.is_gap(e)
+            || (self.asks_for(e.kind)
+                && self.uid.is_none_or(user)
+                && self
+                    .inode
+                    .is_none_or(|i| bundle || things.contains(&Some(i))))
     }
 }
 

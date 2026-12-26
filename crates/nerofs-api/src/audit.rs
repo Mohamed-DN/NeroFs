@@ -144,6 +144,9 @@ pub struct Audited {
 /// `uid`, `path` (a part of a path, as [`crate::path`] writes it), `limit` (up to [`MAX_EVENTS`]), and `before`, which
 /// is [`AuditPage::next`] of the page before. On the socket of `[audit]` also `by`, which that socket needs: the person who asks,
 /// as [`crate::path::encode_name`] writes a name of up to [`MAX_BY`] bytes. It goes into the record.
+///
+/// Whatever is asked, the page also has what may hide something from it: [`AuditKind::Lost`], a start after a hard stop,
+/// [`AuditKind::Unknown`], and events that were counted together.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditPage {
     /// The events. There can be none although more follow: the server looks for a few seconds only.
