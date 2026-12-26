@@ -779,7 +779,7 @@ versions_shares = ["spaces"]        # all spaces; or the names of exports, such 
 - **Whoever is in the group `nerofs-versions` sees the names of files in these shares**, also of deleted ones. The user of the web console is, and nobody else should be. List only the shares that need it.
 - **Do not list a share that several people use**, for example a folder of the SMB bridge with more than one account: they all have the same number, so each of them would be shown everything in it. What the
   bridge keeps of deleted files is left out there, because nothing says whose it is.
-- Who brought back what is in the log: `journalctl -u nerofs --grep my_recover`.
+- Who brought back what is in the log: `journalctl -u nerofs --grep my_recover`. For an encrypted dataset without the name of the file, because the log outlives a secure erase.
 
 ### 5.15 Ask the disks how they are
 Disks count their own errors, and some say so before they fail. The server is not allowed to ask them, on purpose. A small program of its own can, and tells the server:
@@ -827,7 +827,7 @@ sudo nerofs audit verify main                                # is the record who
 - Many writes or reads of one file are two lines: the first one at once, the others together later, with their number.
 - "deleted" is also a file that the SMB bridge moved into its bin, or that another one replaced.
 - In an encrypted dataset the names are gone after a secure erase; the line stays.
-- **That you looked is recorded too**, with your user number and what you asked for.
+- **That you looked is recorded too**, with your user number and what you asked for. For the web console the record has the name that the console gave.
 - `audit verify` finds damage. It cannot find a record that somebody with all rights on this machine shortened or wrote anew. If that matters to you, send the server's log
   to another machine as it is written (for example with `systemd-journal-upload`). It has a line `record_head` at each start, each end and once an hour. Take `head=` from one of
   them there, and run `sudo nerofs audit verify main --head NUMBER:HASH`: it says whether the record still holds everything up to there.

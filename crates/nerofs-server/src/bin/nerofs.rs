@@ -2616,7 +2616,12 @@ fn audit_text(dataset: &str, events: &[AuditEntry], more: bool, zone: &TimeZone)
         let mut who = Vec::new();
         who.extend(e.uid.map(|u| format!("user {u}")));
         who.extend(e.claimed_uid.map(|u| format!("who said to be user {u}")));
-        who.extend(e.caller.as_deref().map(one_line));
+        // The console says for whom it asks, and the server only believes it.
+        let said = |c: &str| match e.kind {
+            AuditKind::RecordRead => format!("web console, for {:?}", one_line(c)),
+            _ => one_line(c),
+        };
+        who.extend(e.caller.as_deref().map(said));
         who.extend(
             e.address
                 .as_deref()
@@ -3079,6 +3084,7 @@ mod tests {
             {"number": "4", "kind": "changed", "at": 80, "mode": 420, "size": "0", "path": {"known": "d"}},
             {"number": "3", "kind": "lost", "at": 80, "count": 12, "what": "deleted"},
             {"number": "2", "kind": "painted", "at": 80},
+            {"number": "2", "kind": "record_read", "at": 80, "caller": "user 0", "text": "changes"},
             {"number": "1", "kind": "admin_ended", "at": 80, "text": "snapshot_create x\u{1b}[1m done"},
         ]))
         .unwrap();
@@ -3096,6 +3102,7 @@ mod tests {
             "12 events are missing here (deleted)",
             "not readable   damaged, or written by a newer",
             "--count shows more",
+            "somebody read it: changes  [web console, for \"user 0\"]",
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }

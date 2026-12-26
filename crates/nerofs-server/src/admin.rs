@@ -392,7 +392,7 @@ struct Change {
 }
 
 impl Change {
-    /// The values for the record of who changed what. In an encrypted dataset only the record's own seal may cover
+    /// The values for the record of who changed what, and for the log of an encrypted dataset. In such a dataset only the record's own seal may cover
     /// names of files, and these actions have some among their values.
     fn values_without_names(&self) -> &str {
         match self.action {
@@ -2024,6 +2024,12 @@ fn audited<T, E: From<Error> + std::fmt::Display>(
         values,
     } = change;
     let dataset = of.map_or("", AdminDataset::name);
+    // The log outlives a secure erase.
+    let values = if of.is_some_and(AdminDataset::encrypted) {
+        change.values_without_names()
+    } else {
+        values
+    };
     let note = |kind, end: &str| {
         if let Some(record) = of.and_then(AdminDataset::recorder) {
             let values = change.values_without_names();

@@ -112,6 +112,7 @@ pub struct OpenDataset {
     scrub: Option<ScrubThread>,
     /// The record of who changed what, if one is kept.
     audit: Option<Arc<Recorder>>,
+    encrypted: bool,
     /// Keeps other processes out of the directories while anything uses the dataset.
     locks: Arc<DirLocks>,
 }
@@ -1023,6 +1024,7 @@ impl OpenDataset {
             key_copy,
             scrub,
             audit: None,
+            encrypted: cfg.encrypted(),
             locks,
         })
     }
@@ -1261,6 +1263,7 @@ impl OpenDataset {
             scrub: self.scrub.as_ref().map(|s| Arc::clone(&s.0)),
             contents: matches!(self.plane, Plane::Object(_)),
             audit: self.audit.clone(),
+            encrypted: self.encrypted,
         })
     }
 
@@ -1448,6 +1451,10 @@ pub trait AdminDataset: Send + Sync + 'static {
     fn recorder(&self) -> Option<&Recorder> {
         None
     }
+    /// Whether names of files are encrypted on the disk, so that they belong in no log.
+    fn encrypted(&self) -> bool {
+        false
+    }
     /// The usable snapshots, and what the schedule makes of them.
     ///
     /// # Errors
@@ -1598,6 +1605,7 @@ struct VfsAdmin<S: DataStore + 'static> {
     /// Whether file data has checksums.
     contents: bool,
     audit: Option<Arc<Recorder>>,
+    encrypted: bool,
 }
 
 impl<S: DataStore + 'static> VfsAdmin<S> {
@@ -1798,6 +1806,10 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
 
     fn recorder(&self) -> Option<&Recorder> {
         self.audit.as_deref()
+    }
+
+    fn encrypted(&self) -> bool {
+        self.encrypted
     }
 }
 
