@@ -498,7 +498,7 @@ where
         if (self.stop)() {
             return Err(Error::new(
                 ErrorKind::Unavailable,
-                "the server is stopping; nothing was recovered",
+                "it was stopped, because the server stops or the space is closed; nothing was recovered",
             ));
         }
         Ok(())

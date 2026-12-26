@@ -66,6 +66,7 @@ class World:
         self.spaces, self.words, self.taken, self.down = [], [], set(), False
         self.lose_answers = 0
         self.closings_left, self.known = 5, True
+        self.numbers_taken, self.busy = set(), False
         self.neronet = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.neronet.answer = self.on_neronet
         program.SERVER_SOCKET, program.BRIDGE_SOCKET = folder + "/fs", folder + "/smb"
@@ -109,6 +110,8 @@ class World:
             return 502, {}
         if not self.known:
             return 404, {}
+        if body.get("number") in self.numbers_taken:
+            return 409, {"error": "another space has this name or number", "code": "number_taken"}
         order = path.rpartition("/")[2]
         self.answers.append((order, body))
         self.waiting = [o for o in self.waiting if o["id"] != order]
@@ -123,6 +126,8 @@ class World:
         name = path.removeprefix("/v1/spaces").strip("/").split("/")[0]
         if method == "GET":
             return 200, {"spaces": self.spaces}
+        if self.busy:
+            return 409, {"error": {"code": "busy", "message": "another change is running"}}
         if method == "POST" and not name:
             for space in self.spaces:
                 if space["name"] == body["name"]:
@@ -280,6 +285,7 @@ class Orders(unittest.TestCase):
         self.assertEqual(w.turn(), {"done": True, "number": 1900000000})
         # Cut short after the space was made, before that was written down.
         w.record.begin("spo-make-ben")
+        w.record.remember_highest("spo-make-ben", 1900000000)
         w.spaces.append({"name": "ben", "id": 1900000007, "open": True, "space_used": "0", "space_limit": str(5 * GIB)})
         self.assertEqual(w.turn(order("make", "ben", size=5)), {"done": True, "number": 1900000007})
 
@@ -292,6 +298,35 @@ class Orders(unittest.TestCase):
                              {"done": False, "refusal": "not_ours"})
         self.assertTrue(w.spaces[0]["open"])
         self.assertEqual(w.reports[-1], [])
+
+    def test_a_second_try_takes_nothing_that_was_there_before(self):
+        w = self.world
+        w.spaces.append({"name": "ben", "id": 1900000005, "open": True, "space_used": "9", "space_limit": str(5 * GIB)})
+        # The first try finds no server, as after a start of the machine.
+        w.down = True
+        with self.assertRaises(OSError):
+            w.turn(order("make", "ben", size=5))
+        self.assertEqual(w.answers, [])
+        w.down = False
+        w.record = program.Record(w.path)
+        self.assertEqual(w.turn(), {"done": False, "refusal": "name_taken"})
+        self.assertTrue(w.spaces[0]["open"])
+        self.assertEqual(w.reports[-1], [])
+        # Nor when only the request itself was cut short.
+        w.record.begin("spo-second")
+        w.record.remember_highest("spo-second", 1900000005)
+        self.assertEqual(w.turn(order("make", "ben", size=5, key="spo-second")), {"done": False, "refusal": "name_taken"})
+
+    def test_a_busy_server_does_not_end_an_order(self):
+        w = self.world
+        w.turn(order("make", "anna", size=5))
+        for n, kind in enumerate(("limit", "close"), start=1):
+            w.busy = True
+            w.turn(order(kind, "anna", 1900000000, 9 if kind == "limit" else None))
+            self.assertEqual(len(w.answers), n)
+            w.busy = False
+            self.assertEqual(w.turn(), {"done": True})
+        self.assertFalse(w.spaces[0]["open"])
 
     def test_a_name_that_the_machine_uses(self):
         w = self.world
@@ -329,6 +364,37 @@ class Orders(unittest.TestCase):
         w.known = True
         w.turn()
         self.assertEqual(len(w.answers), 1)
+
+    def test_a_number_that_neronet_gave_somebody_else_leaves_no_open_space(self):
+        w = self.world
+        # After an older copy of this server came back.
+        w.numbers_taken, w.closings_left = {1900000000}, 0
+        w.turn(order("make", "anna", size=5))
+        self.assertEqual((w.answers, w.spaces[0]["open"]), ([], True))
+        w.closings_left = 1
+        self.assertEqual(w.turn(), {"done": False, "refusal": "number_taken"})
+        self.assertFalse(w.spaces[0]["open"])
+        self.assertTrue(any("first_id" in line for line in self.said))
+        w.turn()
+        self.assertEqual(len(w.answers), 1)
+        # The next one has another number, and is as any other.
+        self.assertEqual(w.turn(order("make", "ben", size=5)), {"done": True, "number": 1900000001})
+
+    def test_the_same_when_the_order_is_over(self):
+        w = self.world
+        w.lose_answers = 1
+        w.turn(order("make", "anna", size=5))
+        self.assertTrue(w.spaces[0]["open"])
+        w.waiting.clear()
+        w.lose_answers, w.numbers_taken = 0, {1900000000}
+        self.assertEqual(w.turn(), {"done": False, "refusal": "number_taken"})
+        self.assertFalse(w.spaces[0]["open"])
+
+    def test_any_other_refusal_closes_nothing(self):
+        w = self.world
+        w.known = False
+        w.turn(order("make", "anna", size=5))
+        self.assertTrue(w.spaces[0]["open"])
 
     def test_nerofs_is_down(self):
         w = self.world

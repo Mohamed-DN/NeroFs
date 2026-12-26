@@ -84,8 +84,8 @@ sudo nerofs-smb-bridge start
 
 If the file already has a listener on port 2049 for your network, use another port for the bridge, for
 example 2050, there, in `/etc/nerosmb/firewall.nft` (`nfs_port`) and in both places of
-`/etc/systemd/system/var-lib-nerosmb-share.mount` (`port=`, `mountport=`), and run
-`sudo systemctl daemon-reload`. Change the mount unit again after each `install`.
+`/etc/systemd/system/var-lib-nerosmb-share.mount` (`port=`, `mountport=`), with spaces (section 10) also in both places of
+`/etc/systemd/system/nerosmb-space@.service`, and run `sudo systemctl daemon-reload`. Change these units again after each `install`.
 
 The files in the share must belong to `nerosmb`. That is why a new dataset is the easy way. To show an
 existing dataset instead, export it to the bridge and first give its files to `nerosmb`, from an NFS
@@ -334,7 +334,7 @@ open, the sooner a device waits for the disk.
 A space is not served when its name already belongs to a user or group of the machine, a user of the bridge, or a share in `share.conf`; `status` says so. Close it and make one
 with another name.
 
-**When `[spaces]` gets another dataset, or an older copy of it comes back,** numbers can begin again. Before you make a space, run
+**When `[spaces]` gets another dataset, or an older copy of it comes back,** numbers can begin again. Raise `first_id` as in OPERATIONS.md, section 5.12. Before you make a space, run
 `sudo systemctl start nerosmb-spaces-sync`: it ends every account whose space is not there any more. Otherwise the next space with the same name and number would open with the old
 password.
 

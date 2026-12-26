@@ -9,7 +9,7 @@
 //! this socket does not answer for get one answer.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ use nerofs_metadata::snapshot::SnapshotRecord;
 use nerofs_nfs::SharedExports;
 use nerofs_nfs::rpc::SquashPolicy;
 use nerofs_vfs::vfs::{Person, RecoverRequest};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::recover::{Question, kind, label, names};
 use super::{Answer, Caller, Change, Refusal, Slot, State, audited, new_job, snapshot_id};
@@ -87,6 +87,15 @@ pub(super) struct My {
     /// Nobody knows how many there were before.
     since: Instant,
     jobs: Mutex<HashMap<String, VecDeque<MyJob>>>,
+    /// By dataset.
+    running: Mutex<HashMap<String, Running>>,
+}
+
+/// The recovery that runs in a dataset. It can take hours, and must not hold up a change to a space.
+struct Running {
+    share: String,
+    turn: Weak<OwnedSemaphorePermit>,
+    stop: Arc<AtomicBool>,
 }
 
 /// A share with the one person behind it.
@@ -112,6 +121,40 @@ impl My {
             searches: Arc::new(Semaphore::new(SEARCHES)),
             since: Instant::now(),
             jobs: Mutex::default(),
+            running: Mutex::default(),
+        }
+    }
+
+    /// Writes down that a recovery of `share` begins, and gives what ends it early.
+    fn begins(
+        &self,
+        dataset: &str,
+        share: &str,
+        turn: &Arc<OwnedSemaphorePermit>,
+    ) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let new = Running {
+            share: share.to_owned(),
+            turn: Arc::downgrade(turn),
+            stop: Arc::clone(&stop),
+        };
+        let mut all = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        all.insert(dataset.to_owned(), new);
+        stop
+    }
+
+    /// The turn of the recovery that runs in `dataset`, for a change that may go on beside it. Nothing else begins
+    /// before both are done.
+    pub(super) fn turn_beside(&self, dataset: &str) -> Option<Arc<OwnedSemaphorePermit>> {
+        let all = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        all.get(dataset)?.turn.upgrade()
+    }
+
+    /// Ends the recovery of a share that was closed.
+    pub(super) fn closed(&self, dataset: &str, share: &str) {
+        let all = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(running) = all.get(dataset).filter(|r| r.share == share) {
+            running.stop.store(true, Ordering::SeqCst);
         }
     }
 
@@ -432,9 +475,9 @@ impl State {
         let found = days.iter().find(|s| s.snapshot_id == id);
         let label = label(found.ok_or_else(|| not_there(caller))?);
         let job_id = random_id().map_err(|e| explain(caller, &e))?;
+        let my = self.my(caller)?;
         let theirs = Self::busy_permit(caller, &mine.slot).map_err(|_| busy(caller))?;
         let permit = self.work_permit(caller)?;
-        let my = self.my(caller)?;
         my.take_turn(&mine.share, Instant::now()).map_err(|wait| {
             let minutes = wait.as_secs().div_ceil(60).max(1);
             caller.refuse(
@@ -450,6 +493,10 @@ impl State {
             result: None,
             error: None,
         };
+        let theirs = Arc::new(theirs);
+        let closed = my.begins(mine.slot.dataset.name(), &mine.share, &theirs);
+        // Closed since the beginning of this call: nobody would have ended it.
+        self.mine(caller, &mine.share)?;
         my.set_job(&mine.share, job.clone());
         // For the administrator, who sees that something runs and not what.
         let mut shown = new_job(caller, JobAction::SnapshotRecover);
@@ -468,7 +515,7 @@ impl State {
                 to: None,
                 label: &label,
             };
-            let stop = || state.stopping.load(Ordering::SeqCst);
+            let stop = || state.stopping.load(Ordering::SeqCst) || closed.load(Ordering::SeqCst);
             let done = audited(&who, Some(dataset), &change, || {
                 dataset.recover_for(&mine.person, request, &stop)
             });
@@ -704,7 +751,24 @@ mod tests {
         let files = find(&*ds, "open/anna/files");
         write(&*ds, files, "a b.txt", anna, "hers");
         write(&*ds, files, "his", bruno, "his");
-        write(&*ds, find(&*ds, "open/bruno/files"), "secret", bruno, "his");
+        let his_files = find(&*ds, "open/bruno/files");
+        write(&*ds, his_files, "secret", bruno, "his");
+        write(&*ds, his_files, "film", bruno, "");
+        let film = find(&*ds, "open/bruno/files/film");
+        for n in 0_u64..48 {
+            let piece: Vec<u8> = (0_u64..1 << 17)
+                .flat_map(|i| ((i + (n << 17)).wrapping_mul(0x9e37_79b9_7f4a_7c15)).to_le_bytes())
+                .collect();
+            ds.write(
+                &Principal::root(),
+                film,
+                n << 20,
+                &piece,
+                Durability::LocalDurable,
+                AccessFlags::NONE,
+            )
+            .unwrap();
+        }
         let id = people.admin().create_snapshot("one").unwrap().snapshot_id;
         let day = id.to_string();
 
@@ -852,6 +916,27 @@ mod tests {
         assert_eq!(people_now["last_job"]["action"], "snapshot_recover");
         assert!(!seen.to_string().contains("secret"), "{seen}");
 
+        // Bringing back something large does not hold up the closing of the space, nor changes to others.
+        let post = format!("/v1/my/space-1900000001/days/{day}/recover");
+        let (status, job) = call(&socket, "POST", &post, "{\"path\":\"/film\"}").await;
+        assert_eq!(status, 202, "{job}");
+        let new = "{\"name\":\"dora\",\"space_limit\":\"1073741824\"}";
+        let (status, dora) = call(&admin.socket, "POST", "/v1/spaces", new).await;
+        assert_eq!((status, &dora["changed"]), (200, &json!(true)), "{dora}");
+        // Another change of the dataset waits as before.
+        let snapshots = "/v1/datasets/people/snapshots";
+        let (status, _) = call(&admin.socket, "POST", snapshots, "{\"name\":\"two\"}").await;
+        assert_eq!(status, 409);
+        let close = "/v1/spaces/bruno/close";
+        let (status, closed) = call(&admin.socket, "POST", close, "{}").await;
+        assert_eq!((status, &closed["space"]["open"]), (200, &json!(false)));
+        let turn = channel.state.my.get().unwrap();
+        while turn.turn_beside("people").is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (_, seen) = call(&admin.socket, "GET", "/v1/status", "").await;
+        let last = &seen["datasets"].as_array().unwrap()[0]["last_job"];
+        assert_eq!(last["error"]["code"], "interrupted", "{last}");
         // A closed space is gone at once, and its number never comes back.
         spaces.close("anna", None, false).unwrap();
         spaces.create("anna", 1 << 30, true).unwrap();

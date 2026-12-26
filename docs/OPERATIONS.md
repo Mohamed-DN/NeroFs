@@ -707,6 +707,9 @@ and tells the result. NeroNet never connects to this server.
 3. In NeroNet add this file server. It shows a token once.
 4. `sudo nerofs-spaces connect https://neronet.example.org`, with the address of your NeroNet, and paste the token. It is tried before anything is saved.
 
+*"this machine does not trust the certificate"*: your NeroNet has a certificate of an authority of its own. Copy the certificate of that authority to
+`/usr/local/share/ca-certificates/neronet.crt`, run `sudo update-ca-certificates` and connect again.
+
 `systemctl status nerofs-spaces` shows whether it works, and `journalctl -u nerofs-spaces` what it did. `sudo nerofs-spaces disconnect` stops it and forgets the token; the spaces stay.
 
 - **The ceilings are yours.** Whatever NeroNet orders, `max_spaces`, `max_space_gib` and `max_total_gib` hold.
@@ -720,6 +723,11 @@ and tells the result. NeroNet never connects to this server.
   Without this file the spaces go on, but NeroNet can no longer change them.
 - **Another NeroNet.** With spaces already here, `connect` to another address stops and asks which it is: `--moved` for the same NeroNet at a new address, which keeps its spaces, or
   `--another`, which gets none of them. Add `--another` also when a new, empty NeroNet has the old address.
+- **When an older copy of this server comes back,** it would give numbers a second time that NeroNet knows as other spaces. Before `nerofs` starts, set `first_id` in `[spaces]` to a
+  number well above all that were given, for example 1000 above the highest that `sudo nerofs space list` or NeroNet shows. If you forget it, NeroNet refuses the new space, it is closed here
+  again, and `journalctl -u nerofs-spaces` names `first_id`. Spaces made after the copy are gone here, and NeroNet says so beside each.
+- **When an older copy of NeroNet comes back,** it does not know the spaces made since. They stay open, and nobody closes them when their person goes. Go through `sudo nerofs space list`, and close
+  what NeroNet does not show.
 - While an order waits because `nerofs` does not answer, do not make a space of the same name by hand: the order would take yours as its own work.
 - `sudo nerofs space list` shows every space of this server, also one that NeroNet does not know. That can happen when this server was away for more than a day, and somebody asked for the
   same name again meanwhile. Close it with `sudo nerofs space close NAME`; its files stay.
@@ -1076,6 +1084,8 @@ sudo nerofs-backup restore --from /mnt/backup/nerofs-20260101T020000Z
 sudo mv /var/lib/nerofs.old/state /var/lib/nerofs/   # what the server knows of itself: the record of who changed what, alerts
 sudo systemctl start nerofs
 ```
+
+If this server has spaces (section 5.11), raise `first_id` in `[spaces]` before that last command: section 5.12 says to what, and why.
 
 Without the `mv` of `state` the record of who changed what (section 5.17) begins anew, and the old one stays in `nerofs.old`: do not delete that then.
 
