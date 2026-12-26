@@ -98,7 +98,17 @@ fn answer(path: &str, marco: u128) -> String {
             name: "bruno".into(),
             id: 4301,
             open: true,
-        }],
+        }]
+        .into_iter()
+        // An earlier one of the same name, of somebody else, and a new one without a file.
+        .chain(
+            [("bruno", 4298, false), ("carla", 4302, true)].map(|(name, id, open)| SpaceName {
+                name: name.into(),
+                id,
+                open,
+            }),
+        )
+        .collect(),
     })
     .unwrap()
 }
@@ -524,6 +534,10 @@ async fn a_space_is_chosen_by_name() {
         !page.contains("value=\"0\""),
         "the server has no space: {page}"
     );
+    // The one that is closed is known as such and stands last: its files are somebody else's.
+    let at = |text: &str| page.find(text).unwrap();
+    assert!(at("value=\"4301\">bruno (4301)<") < at("value=\"4298\">bruno (4298), closed<"));
+    assert!(at("value=\"4302\">carla (4302)<") < at("(4298), closed<"));
     // Whoever has it here gives it one, for owners only, and nobody chooses it twice without seeing that.
     let vera = h.invited("Vera", Role::Viewer, None).await;
     let _leo = h.invited("Leo", Role::Person, Some(4300)).await;

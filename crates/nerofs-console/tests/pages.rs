@@ -76,6 +76,7 @@ fn view(datasets: Vec<Dataset>) -> View {
         now: NOW,
         alerts_checked_at: Some(NOW - 5),
         started_at: Some(NOW - 3600),
+        spaces: vec![],
         datasets,
         shares: vec![],
     }

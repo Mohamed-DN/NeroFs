@@ -87,6 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         now: NOW,
         alerts_checked_at: Some(NOW - 9),
         started_at: Some(NOW - 50_520),
+        spaces: vec![],
         datasets: vec![
             Dataset {
                 name: "famiglia".into(),

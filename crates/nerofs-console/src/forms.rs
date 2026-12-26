@@ -5,7 +5,7 @@
 //! The pages with a form: the door, invitations, one's own account and one person. Every form works
 //! without the script.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use maud::{Html, html};
 use qrcodegen::{QrCode, QrCodeEcc};
@@ -312,10 +312,14 @@ fn space(w: &Words, typed: &Typed) -> Html {
     let (known, now) = (&typed.known, typed.uid);
     let shared = now.and_then(|uid| typed.chosen.get(&uid));
     let other = now.filter(|uid| !known.contains_key(uid));
+    let is_closed = |uid: &u32| typed.closed.contains(uid);
+    // The open ones first.
+    let open = known.iter().filter(|(uid, _)| !is_closed(uid));
+    let all = open.chain(known.iter().filter(|(uid, _)| is_closed(uid)));
     html! {
         label { (w.t("Il suo spazio, per chi vede solo quello", "Their space, for whoever sees only that")) select name="uid" {
             option value="" { (w.t("Non ancora scelto", "Not chosen yet")) }
-            @for (uid, name) in known { option value=(uid) selected[now == Some(*uid)] { (name) @if *name != uid.to_string() { " (" (uid) ")" } @if let Some(whose) = typed.chosen.get(uid) { ", " (w.t("già scelto per", "chosen already for")) " " (whose) } } }
+            @for (uid, name) in all { option value=(uid) selected[now == Some(*uid)] { (name) @if *name != uid.to_string() { " (" (uid) ")" } @if is_closed(uid) { ", " (w.t("chiuso", "closed")) } @if let Some(whose) = typed.chosen.get(uid) { ", " (w.t("già scelto per", "chosen already for")) " " (whose) } } }
         } }
         @if let Some(whose) = shared { p { strong { (w.t("Questo spazio è anche di", "This space also belongs to")) " " (whose) (w.t(": vedono gli stessi file.", ": they see the same files.")) } } }
         p { (w.t("Vedrà anche i nomi dei file vecchi e cancellati di questo spazio, e potrà riportarli indietro.", "They will also see the names of old and deleted files in this space, and can bring them back.")) }
@@ -339,6 +343,8 @@ pub struct Typed {
     pub known: BTreeMap<u32, String>,
     /// Those that were chosen for somebody else already, with whom.
     pub chosen: BTreeMap<u32, String>,
+    /// Those that are closed. A new space may have the name of a closed one, whose files are somebody else's.
+    pub closed: BTreeSet<u32>,
 }
 
 impl Default for Typed {
@@ -349,6 +355,7 @@ impl Default for Typed {
             uid: None,
             known: BTreeMap::new(),
             chosen: BTreeMap::new(),
+            closed: BTreeSet::new(),
         }
     }
 }

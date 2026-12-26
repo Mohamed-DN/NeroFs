@@ -752,6 +752,7 @@ one owner with a password here: that is the way in when the shared sign-in is do
 4. Sign in with your password here. Under *People*, *NeroID*, choose *Read the key*. Compare it with `sudo neroid-product show nerofs` on the other server, and turn it on.
 5. People who have an account here already connect it on their own page (their name, top right). Everybody else just signs in; they get the role of their group. For *own space only* an
    owner then chooses their space under *People*.
+   A space that is closed stands last in that list, with "closed" beside it: a new space can have the same name, and the files in the closed one are somebody else's.
 
 - **Block somebody**: at the shared sign-in. They are out here after 15 minutes at the latest, or at once with *Sign them out everywhere* on their page under *People*. An owner has a password here as well, so
   remove an owner here too.

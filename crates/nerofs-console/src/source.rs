@@ -5,7 +5,7 @@
 //! What the server says, over its view socket: a door that shows and changes nothing. One answer serves
 //! every browser for a few seconds, so many open pages ask the server as much as one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -135,8 +135,24 @@ impl Source {
             {
                 all.entry(p.uid).or_insert_with(|| p.name.clone());
             }
+            // Also one in which nothing is yet.
+            for s in v.spaces.iter().filter(|s| s.id != 0) {
+                all.entry(s.id).or_insert_with(|| s.name.clone());
+            }
         }
         all
+    }
+
+    /// The file spaces that are closed.
+    pub async fn closed(&self) -> BTreeSet<u32> {
+        let view = self.view().await;
+        view.map_or_else(
+            |_| BTreeSet::new(),
+            |v| {
+                let closed = v.spaces.iter().filter(|s| !s.open);
+                closed.map(|s| s.id).collect()
+            },
+        )
     }
 
     /// The server now, or why it does not answer.
@@ -221,7 +237,7 @@ impl Source {
     ) -> View {
         // What the owner wrote down counts before what a space is called.
         let mut names: BTreeMap<u32, String> =
-            o.spaces.into_iter().map(|s| (s.id, s.name)).collect();
+            o.spaces.iter().map(|s| (s.id, s.name.clone())).collect();
         names.extend(self.names.clone());
         let datasets = o.status.datasets.into_iter().map(|d| {
             let places = o.places.iter().find(|p| p.dataset == d.name);
@@ -277,6 +293,7 @@ impl Source {
                 .filter(|t| *t > 0),
             alerts_checked_at: o.status.alerts_checked_at.filter(|t| *t > 0),
             datasets: datasets.collect(),
+            spaces: o.spaces,
             shares: o
                 .shares
                 .into_iter()

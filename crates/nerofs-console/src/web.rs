@@ -1406,6 +1406,7 @@ impl Site {
     /// The spaces to choose from in a form about `name`, and for whom they were chosen already.
     async fn spaces(&self, name: &str, mut typed: Typed) -> Typed {
         typed.known = self.source.known().await;
+        typed.closed = self.source.closed().await;
         typed.chosen = self.door.chosen(name);
         for (uid, whose) in &typed.chosen {
             let n = typed.known.entry(*uid).or_default();
