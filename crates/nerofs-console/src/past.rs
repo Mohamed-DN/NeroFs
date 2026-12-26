@@ -159,7 +159,7 @@ impl Past<'_> {
                     @match &kept.days {
                         None => {
                             (heading)
-                            p.lead { (w.t("Questi file sono in un archivio che non tiene le versioni di prima.", "These files are in a storage that keeps no earlier versions.")) @if bin.is_none() { " " (w.t("Se ne hai cancellato uno per sbaglio, dillo subito a chi gestisce il server.", "If you deleted one by mistake, tell whoever runs the server at once.")) } }
+                            p.lead { (w.t("Di questi file non si tengono le versioni di prima.", "No earlier versions of these files are kept.")) @if bin.is_none() { " " (w.t("Se ne hai cancellato uno per sbaglio, dillo subito a chi gestisce il server.", "If you deleted one by mistake, tell whoever runs the server at once.")) } }
                         },
                         Some(days) if days.is_empty() => { (heading) p.lead { (w.t("Non c'è ancora nessuna versione di prima.", "There is no earlier version yet.")) } },
                         Some(days) => { (beside(heading, info(w, &format!("days-{id}"), earlier, how))) p.lead { (w.t("Non è una copia di sicurezza.", "This is not a backup.")) } (self.calendar(&kept.share, days)) },
@@ -431,8 +431,8 @@ impl Past<'_> {
                 "It is not there, not there any more, or not yours.",
             ),
             nerofs_api::my::NO_VERSIONS => w.t(
-                "Questi file sono in un archivio che non tiene le versioni di prima.",
-                "These files are in a storage that keeps no earlier versions.",
+                "Di questi file non si tengono le versioni di prima.",
+                "No earlier versions of these files are kept.",
             ),
             nerofs_api::my::TOO_MANY => w.t(
                 "Per ora basta: ogni ora si possono riportare indietro poche cose, e nella prima ora dopo un riavvio del server nessuna. Niente è andato perso, riprova più tardi.",

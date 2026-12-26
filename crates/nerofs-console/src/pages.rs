@@ -504,7 +504,7 @@ fn held(w: &Words, d: &Dataset) -> (String, String) {
         let text = format!(
             " {}",
             w.t(
-                "Finché nella configurazione del server c'è gc_interval_secs = 0, cancellare file o snapshot non libera spazio per i file. Se l'hai messo dopo aver ripristinato un backup, controlla prima che i tuoi file ci siano tutti.",
+                "Finché nella configurazione del server c'è gc_interval_secs = 0, cancellare file o istantanee non libera spazio per i file. Se l'hai messo dopo aver ripristinato un backup, controlla prima che i tuoi file ci siano tutti.",
                 "As long as gc_interval_secs = 0 in the server's configuration, deleting files or snapshots frees no room for files. If you set that after restoring a backup, first check that your files are all there."
             )
         );
@@ -513,7 +513,7 @@ fn held(w: &Words, d: &Dataset) -> (String, String) {
     let short = format!(
         " {} {}.",
         w.t(
-            "Quello che togli libera spazio solo quando nessuno snapshot lo tiene più. Snapshot presenti:",
+            "Quello che togli libera spazio solo quando nessuna istantanea lo tiene più. Istantanee presenti:",
             "What you delete frees its room only when no snapshot holds it any more. Snapshots now:"
         ),
         d.snapshots,
@@ -831,7 +831,7 @@ pub fn space(w: &Words, me: &Me, v: &View) -> Html {
             }
         } @else {
             @let title = w.t("Chi usa lo spazio", "Who uses the space");
-            (beside(html! { h1 { (title) } }, info(w, "space", title, w.t("I tuoi dati sono divisi in archivi. Se due archivi stanno sullo stesso disco si dividono lo spazio libero: non sommarlo.", "Your data is divided into datasets. Two of them on one disk share its free space: do not add it up."))))
+            (beside(html! { h1 { (title) } }, info(w, "space", title, w.t("I tuoi dati sono divisi in più parti. Se due stanno sullo stesso disco si dividono lo spazio libero: non sommarlo.", "Your data is divided into several parts. Two of them on one disk share its free space: do not add it up."))))
         }
     };
     let colours = cloth::colours(v);
@@ -1016,7 +1016,7 @@ fn share(w: &Words, v: &View, s: &Share) -> Html {
         section {
             div.top {
                 h2 { (s.name) }
-                p { (value(w.t("Archivio e percorso", "Dataset and path"), &format!("{}, {}", s.dataset, s.path))) }
+                p { (value(w.t("Dove si trova", "Where it is"), &format!("{}, {}", s.dataset, s.path))) }
             }
             ul.arrivals {
                 @for z in &s.from {
@@ -1133,8 +1133,8 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
         section {
             details { summary { (w.t("Tornare a una copia di sicurezza", "Going back to a backup")) }
             p.lead { (w.t(
-                "Una copia riporta indietro tutto l'archivio, non un file solo, e quello che è arrivato dopo la copia non c'è. Si fa dal terminale del server.",
-                "A backup brings a whole dataset back, not a single file, and what came after the backup is not in it. It is done in the terminal of the server.",
+                "Una copia di sicurezza riporta indietro tutto, non un file solo, e quello che è arrivato dopo la copia non c'è. Si fa dal terminale del server.",
+                "A backup brings everything back, not a single file, and what came after the backup is not in it. It is done in the terminal of the server.",
             )) }
             ol.steps {
                 li { (w.t("Guarda quali copie ci sono:", "See which backups there are:")) " " code { "sudo nerofs-backup status --in " (w.t("DISCO", "DISK")) } }
@@ -1157,7 +1157,7 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
 pub(crate) fn role(w: &Words, r: Role) -> &str {
     match r {
         Role::Owner => w.t("Proprietario", "Owner"),
-        Role::Operator => w.t("Gestore", "Operator"),
+        Role::Operator => w.t("Amministratore", "Administrator"),
         Role::Viewer => w.t("Osservatore", "Viewer"),
         Role::Person => w.t("Solo il suo spazio", "Own space only"),
     }
@@ -1477,11 +1477,11 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: &Files<'_>) ->
                         @if p.space >= l { (used) p { strong { (w.t("Il limite è raggiunto: i file nuovi vengono rifiutati, quelli che hai restano.", "The limit is reached: new files are refused, those you have stay.")) } } }
                         @else { (beside(used, info(w, &format!("limit-{id}"), w.t("Il limite", "The limit"), w.t("Se arrivi al limite, i file nuovi vengono rifiutati e quelli che hai restano.", "If you reach the limit, new files are refused and those you have stay.")))) }
                     } @else { p { (w.size(p.space)) ", " (w.count(p.files)) " " (w.t("file", "files")) } }
-                    (beside(html! { p.state { @if let Some(at) = d.backup.proven { @let late = is_behind(d, v.now); (sign(if late { "warning" } else { "good" })) span { (w.t("Copia", "Backup")) " " (w.moment(at, v.now)) @if late { ", " strong { (w.t("in ritardo", "late")) } } } } @else { (sign("unknown")) span { (w.t("Ancora nessuna copia controllata", "No proven backup yet")) } } } }, info(w, &format!("backup-{id}"), w.t("La copia di sicurezza", "The backup"), w.t("L'ultima copia di sicurezza che il server ha controllato. Serve se il disco si rompe: riporta tutto insieme, non un file solo.", "The last backup that the server checked. It is for a broken disk: it brings everything back together, not a single file."))))
+                    (beside(html! { p.state { @if let Some(at) = d.backup.proven { @let late = is_behind(d, v.now); (sign(if late { "warning" } else { "good" })) span { (w.t("Copia di sicurezza", "Backup")) " " (w.moment(at, v.now)) @if late { ", " strong { (w.t("in ritardo", "late")) } } } } @else { (sign("unknown")) span { (w.t("Ancora nessuna copia di sicurezza controllata", "No proven backup yet")) } } } }, info(w, &format!("backup-{id}"), w.t("La copia di sicurezza", "The backup"), w.t("L'ultima copia di sicurezza che il server ha controllato. Serve se il disco si rompe: riporta tutto insieme, non un file solo.", "The last backup that the server checked. It is for a broken disk: it brings everything back together, not a single file."))))
                 }
             }
             @if let Some(address) = files.address.filter(|_| uid.is_some()) { (open_files(w, address)) }
-            @if unsure { p.note { (w.t("Una parte dell'archivio non dice chi usa quanto: qui può mancare qualcosa.", "Part of the storage does not say who uses how much: something may be missing here.")) } }
+            @if unsure { p.note { (w.t("Una parte dei dischi non dice chi usa quanto: qui può mancare qualcosa.", "Part of the storage does not say who uses how much: something may be missing here.")) } }
             @if uid.is_some() { section {
                 h2 { (w.t("Un file cancellato o rovinato?", "A file deleted or spoiled?")) }
                 @if finds && files.home { p.connect { a.button href="/past" { (w.t("Ritrova un file", "Find a file again")) } } }

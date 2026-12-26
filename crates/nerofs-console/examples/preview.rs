@@ -286,6 +286,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             role: a.map_or(Role::Person, |a| a.role),
             uid: a.and_then(|a| a.uid),
             known: known.clone(),
+            chosen: std::collections::BTreeMap::from([(1002, "Marco".to_owned())]),
             ..forms::Typed::default()
         };
         let account = people.accounts.last().ok_or("no accounts")?;
