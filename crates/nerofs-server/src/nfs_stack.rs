@@ -16,6 +16,7 @@ use nerofs_core::rand::{OsRng, Rng};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_nfs::conn::{CloseReason, ConnOptions, serve_connection};
 use nerofs_nfs::handle::HandleRegistry;
+use nerofs_nfs::waiting::Waiting;
 use nerofs_nfs::{
     BlockingGate, ConnContext, Dataset, ExportTable, MountProgram, MountTable, NfsEndpoint,
     NfsProgram, PortTable, RpcService, RpcbindProgram, SharedExports,
@@ -257,7 +258,11 @@ impl NfsStack {
             Arc::clone(&ports),
         ))]));
         // One pre-authentication budget for every connection of the process (R-MB2-27).
-        let options = ConnOptions::default();
+        let mut options = ConnOptions::default();
+        if let Some(memory) = crate::memory::usable() {
+            options.replies = Arc::new(Waiting::for_memory(memory));
+            options.requests = Arc::new(Waiting::for_memory(memory));
+        }
         let listeners = config
             .listeners
             .iter()

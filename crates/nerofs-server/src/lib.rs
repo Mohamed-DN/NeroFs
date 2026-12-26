@@ -32,6 +32,7 @@ mod key_copies;
 mod listen;
 mod logging;
 mod maintenance;
+mod memory;
 mod metrics;
 mod neronet;
 mod nfs_stack;

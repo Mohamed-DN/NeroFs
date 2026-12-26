@@ -710,3 +710,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   restart waits 5 seconds at most and not 8 minutes, and `KillMode=process` in the unit leaves that process behind. If you followed section 6.2 of
   `docs/OPERATIONS.md` before, change `ReadWritePaths=` in your drop-in to the place where the disk is **mounted** (`-/mnt/keys`, not
   `-/mnt/keys/nerofs`): with the old line systemd itself waits for a disk that hangs, and NeroFS does not start.
+- 2026-12-26 — NFS on a small machine: the two memory bounds, for large requests and for replies that wait, are an eighth of the memory each where the server may use less than 2 GiB
+  (at least 16 MiB). A limit of the control group, such as `MemoryMax=` of systemd, counts. With 2 GiB or more nothing changes: 256 MiB each.

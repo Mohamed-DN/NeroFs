@@ -1874,6 +1874,15 @@ pub(crate) mod tests {
         }
 
         fn call(&self, xid: u32, procedure: u32) -> impl Future<Output = ProcOutcome> + use<> {
+            self.call_as(crate::rpc::Credential::Anonymous, xid, procedure)
+        }
+
+        fn call_as(
+            &self,
+            credential: crate::rpc::Credential,
+            xid: u32,
+            procedure: u32,
+        ) -> impl Future<Output = ProcOutcome> + use<> {
             let (program, conn) = (Arc::clone(&self.program), Arc::clone(&self.conn));
             let args = if procedure == procs::READ {
                 self.read.clone()
@@ -1881,7 +1890,7 @@ pub(crate) mod tests {
                 self.args.clone()
             };
             async move {
-                let ctx = CallCtx::new(conn, crate::rpc::Credential::Anonymous, 3, xid);
+                let ctx = CallCtx::new(conn, credential, 3, xid);
                 program.dispatch(&ctx, procedure, &args).await
             }
         }
@@ -1901,6 +1910,26 @@ pub(crate) mod tests {
         assert_eq!(status(server.call(1, procs::REMOVE).await), stat::OK);
         let events = record.events.lock().unwrap().clone();
         assert_eq!(events, [(EventKind::Deleted, Some(b"f".to_vec()), 65534)]);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_request_with_other_groups_is_a_new_one() {
+        let record = SlowRecord::new(false);
+        let server = RecordedServer::new(Arc::clone(&record));
+        let with = |gids: &[u32]| {
+            crate::rpc::Credential::Sys(crate::rpc::AuthSys {
+                stamp: 0,
+                machine_name_len: 0,
+                uid: 1000,
+                gid: 1000,
+                gids: gids.to_vec(),
+            })
+        };
+        for (gids, done) in [(&[7][..], 1), (&[7], 1), (&[8], 2), (&[], 3)] {
+            let out = server.call_as(with(gids), 1, procs::REMOVE).await;
+            assert_eq!(status(out), stat::OK);
+            assert_eq!(record.count(), done, "{gids:?}");
+        }
     }
 
     #[tokio::test]
