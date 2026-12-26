@@ -16,8 +16,10 @@
 )]
 
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
+use nerofs_core::audit::{AuditEvent, EventKind};
 use nerofs_core::config::Config;
 use nerofs_core::durability::Durability;
 use nerofs_core::id::InodeId;
@@ -25,7 +27,9 @@ use nerofs_core::principal::Principal;
 use nerofs_nfs::record::frame;
 use nerofs_nfs::rpc::{encode_auth_sys, encode_call};
 use nerofs_nfs::xdr::{XdrReader, XdrWriter};
-use nerofs_server::{HandlerRegistry, NfsStack, Server, ServerOptions};
+use nerofs_server::{
+    AuditQuery, HandlerRegistry, NfsStack, Record, Server, ServerOptions, ShownName,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 
@@ -114,7 +118,10 @@ struct Running {
 /// Opens the stack and serves it. The directories the exports point at are made first, open to
 /// everyone (the tests act as ordinary users).
 async fn start(config: &Config) -> Running {
-    let stack = NfsStack::open(config).expect("open datasets");
+    serve(config, NfsStack::open(config).expect("open datasets")).await
+}
+
+async fn serve(config: &Config, stack: NfsStack) -> Running {
     {
         let tank = stack
             .dataset("tank")
@@ -549,6 +556,178 @@ fn tempconfig() -> (tempfile::TempDir, Config) {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = load(dir.path());
     (dir, config)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The record of who did what
+// ---------------------------------------------------------------------------------------------
+
+/// The events of files of "tank", oldest first: kind, first and second name.
+fn recorded(stack: &NfsStack, record: Record) -> Vec<(AuditEvent, ShownName, ShownName)> {
+    let recorder = stack.dataset("tank").unwrap().recorder().unwrap();
+    let query = AuditQuery {
+        limit: 1000,
+        ..AuditQuery::default()
+    };
+    let page = recorder.list(record, &query).unwrap();
+    let lines = page.lines.into_iter().rev();
+    lines
+        .map(|l| (l.event.unwrap(), l.name, l.to_name))
+        .filter(|(e, ..)| e.uid.is_some())
+        .collect()
+}
+
+/// Asks the record of the running server until `n` events are there.
+async fn recorded_soon(stack: &NfsStack, record: Record, n: usize) -> Vec<String> {
+    for _ in 0..200 {
+        let got = recorded(stack, record);
+        if got.len() >= n {
+            let shown = |n: &ShownName| match n {
+                ShownName::Known(n) => String::from_utf8(n.clone()).unwrap(),
+                other => format!("{other:?}"),
+            };
+            let line = |(e, a, b): &(AuditEvent, ShownName, ShownName)| {
+                let what = e.what.map_or(String::new(), |w| format!("({w:?})"));
+                format!(
+                    "{}: {:?}{what} {} {}",
+                    e.uid.unwrap(),
+                    e.kind,
+                    shown(a),
+                    shown(b)
+                )
+            };
+            return got.iter().map(line).collect();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    unreachable!("{n} events: {:?}", recorded(stack, record));
+}
+
+/// With `strict` a call has its record on disk when it is answered.
+async fn every_call_is_recorded(strict: bool) {
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let text = config_text(dir.path())
+        + &format!("[audit]\ndatasets = [\"tank\"]\nopened = true\nstrict = {strict}\n");
+    let config = Config::from_toml_bytes(text.as_bytes()).unwrap();
+    let e = NfsStack::open(&config).unwrap_err();
+    assert!(e.message().contains("STATE_DIRECTORY"), "{e}");
+    let open = || NfsStack::open_with_state(&config, Some(dir.path())).unwrap();
+    let running = serve(&config, open()).await;
+    assert!(
+        running
+            .stack
+            .dataset("scratch")
+            .unwrap()
+            .recorder()
+            .is_none()
+    );
+
+    let mut c = lan(&running, 1000).await;
+    let root = c.mount("proj").await;
+    let (_, sub) = c.mkdir(&root, "sub", 0o700).await;
+    let sub = sub.unwrap();
+    let (_, file) = c.create(&sub, "a", 0o600).await;
+    let file = file.unwrap();
+    for i in 0..5 {
+        assert_eq!(c.write(&file, i * 3, UNSTABLE, b"abc").await.0, OK);
+    }
+    for i in 0..5 {
+        assert_eq!(c.read(&file, i * 3, 3).await.1, b"abc");
+    }
+    assert_eq!(c.setattr(&file, Some(0o644), None, None).await.0, OK);
+    // Times alone are nothing to tell.
+    assert_eq!(c.setattr(&file, None, None, None).await.0, OK);
+    assert_eq!(c.link(&file, &root, "b").await, OK);
+    assert_eq!(c.rename((&root, "b"), (&sub, "c")).await, OK);
+    // Two names of one file: nothing happens, and nothing is told.
+    assert_eq!(c.rename((&sub, "c"), (&sub, "a")).await, OK);
+    assert_eq!(c.remove(&sub, "c").await, OK);
+    assert_eq!(c.remove(&sub, "c").await, NOENT);
+    // A file with several names has the one that was seen last.
+    assert_eq!(c.lookup(&sub, "a").await.0, OK);
+    let mut other = lan(&running, 2000).await;
+    assert_eq!(other.lookup(&sub, "a").await.0, ACCES);
+    for _ in 0..10 {
+        assert_eq!(other.write(&file, 0, UNSTABLE, b"x").await.0, ACCES);
+    }
+    assert_eq!(c.remove(&sub, "a").await, OK);
+    if strict {
+        let now = recorded(&running.stack, Record::Changes);
+        assert_eq!(now.last().unwrap().0.kind, EventKind::Deleted);
+    }
+    assert_eq!(c.rmdir(&root, "sub").await, OK);
+
+    let changes = [
+        "1000: FolderCreated /proj/sub None",
+        "1000: Created /proj/sub/a None",
+        "1000: Written /proj/sub/a None",
+        "1000: Changed /proj/sub/a None",
+        "1000: Linked /proj/b None",
+        "1000: Renamed /proj/b /proj/sub/c",
+        "1000: Deleted /proj/sub/c None",
+        "1000: Deleted /proj/sub/a None",
+        "1000: FolderDeleted /proj/sub None",
+    ];
+    assert_eq!(
+        recorded_soon(&running.stack, Record::Changes, changes.len()).await,
+        changes
+    );
+    let rest = [
+        "1000: Read /proj/sub/a None",
+        "2000: Refused(Read) /proj/sub/a None",
+        "2000: Refused(Written) /proj/sub/a None",
+    ];
+    assert_eq!(
+        recorded_soon(&running.stack, Record::Rest, rest.len()).await,
+        rest
+    );
+    let all = recorded(&running.stack, Record::Changes);
+    let e = &all[0].0;
+    assert_eq!(
+        (e.export.as_deref(), e.gid, e.mode),
+        (Some("proj"), Some(1000), None)
+    );
+    assert_eq!(e.address, Some("127.0.0.2".parse().unwrap()));
+    assert_eq!(all[3].0.mode, Some(0o644));
+
+    // The other calls are in summaries, which an orderly end writes.
+    drop((c, other));
+    running.stop().await;
+    let stack = open();
+    let sum = |record, kind, what| -> u64 {
+        let all = recorded(&stack, record);
+        let of_it = all
+            .iter()
+            .filter(|(e, ..)| e.kind == kind && e.what == what);
+        of_it.map(|(e, ..)| e.count.unwrap_or(1)).sum()
+    };
+    assert_eq!(sum(Record::Changes, EventKind::Written, None), 5);
+    assert_eq!(sum(Record::Rest, EventKind::Read, None), 5);
+    assert_eq!(
+        sum(Record::Rest, EventKind::Refused, Some(EventKind::Written)),
+        10
+    );
+    for record in [Record::Changes, Record::Rest] {
+        let recorder = stack.dataset("tank").unwrap().recorder().unwrap();
+        assert_eq!(
+            recorder.verify(record, None, &|| false).unwrap().0.faults,
+            vec![]
+        );
+    }
+    stack.close().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_call_is_recorded_once() {
+    every_call_is_recorded(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_strict_call_is_recorded_when_it_is_answered() {
+    every_call_is_recorded(true).await;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1213,6 +1392,7 @@ fn a_closed_dataset_is_an_alert_until_it_opens() {
     let files = nerofs_server::AlertFiles {
         state_dir: Some(dir.path().to_owned()),
         backup_note: None,
+        disk_note: None,
     };
     let look = |begun: Option<i64>| {
         let stack = NfsStack::open(&config).expect("open");
@@ -1850,7 +2030,8 @@ async fn journal_sync_failure_returns_rofs_and_keeps_reads_serving() {
     use nerofs_nfs::{ConnOptions, NfsProgram, PreAuthBudget, RpcService, serve_connection};
     use nerofs_vfs::data::SimData;
     use nerofs_vfs::{
-        Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, Vfs, VfsOptions, WriteReply,
+        Attr, DirPage, FileType, Gone, Limits, Moved, PathConf, SetAttr, StatFs, Vfs, VfsOptions,
+        WriteReply,
     };
 
     const ROFS: u32 = 30;
@@ -1976,10 +2157,10 @@ async fn journal_sync_failure_returns_rofs_and_keeps_reads_serving() {
         ) -> nerofs_core::Result<Attr> {
             self.vfs.setattr_with(p, ino, set, flags)
         }
-        fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> nerofs_core::Result<()> {
+        fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> nerofs_core::Result<Gone> {
             self.vfs.unlink(p, dir, name)
         }
-        fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> nerofs_core::Result<()> {
+        fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> nerofs_core::Result<Gone> {
             self.vfs.rmdir(p, dir, name)
         }
         fn rename(
@@ -1989,7 +2170,7 @@ async fn journal_sync_failure_returns_rofs_and_keeps_reads_serving() {
             sname: &[u8],
             ddir: InodeId,
             dname: &[u8],
-        ) -> nerofs_core::Result<()> {
+        ) -> nerofs_core::Result<Option<Moved>> {
             self.vfs.rename(p, sdir, sname, ddir, dname)
         }
         fn readdir(

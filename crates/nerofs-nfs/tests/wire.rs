@@ -34,7 +34,9 @@ use nerofs_nfs::replies::Replies;
 use nerofs_nfs::rpc::{SquashPolicy, encode_auth_sys, encode_call};
 use nerofs_nfs::xdr::XdrWriter;
 use nerofs_nfs::{MountProgram, NfsProgram, RpcbindProgram};
-use nerofs_vfs::{Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, WriteReply};
+use nerofs_vfs::{
+    Attr, DirPage, FileType, Gone, Limits, Moved, PathConf, SetAttr, StatFs, WriteReply,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::{Semaphore, oneshot};
 
@@ -180,15 +182,22 @@ impl Dataset for FakeDataset {
         no()
     }
 
-    fn unlink(&self, _: &Principal, _: InodeId, _: &[u8]) -> Result<()> {
+    fn unlink(&self, _: &Principal, _: InodeId, _: &[u8]) -> Result<Gone> {
         no()
     }
 
-    fn rmdir(&self, _: &Principal, _: InodeId, _: &[u8]) -> Result<()> {
+    fn rmdir(&self, _: &Principal, _: InodeId, _: &[u8]) -> Result<Gone> {
         no()
     }
 
-    fn rename(&self, _: &Principal, _: InodeId, _: &[u8], _: InodeId, _: &[u8]) -> Result<()> {
+    fn rename(
+        &self,
+        _: &Principal,
+        _: InodeId,
+        _: &[u8],
+        _: InodeId,
+        _: &[u8],
+    ) -> Result<Option<Moved>> {
         no()
     }
 
@@ -1733,9 +1742,9 @@ impl Dataset for Hung {
         read(p: &Principal, i: InodeId, o: u64, l: u32, f: AccessFlags) -> Result<Vec<u8>>;
         write(p: &Principal, i: InodeId, o: u64, b: &[u8], c: Durability, f: AccessFlags) -> Result<WriteReply>;
         setattr(p: &Principal, i: InodeId, s: SetAttr, f: AccessFlags) -> Result<Attr>;
-        unlink(p: &Principal, d: InodeId, n: &[u8]) -> Result<()>;
-        rmdir(p: &Principal, d: InodeId, n: &[u8]) -> Result<()>;
-        rename(p: &Principal, a: InodeId, b: &[u8], c: InodeId, d: &[u8]) -> Result<()>;
+        unlink(p: &Principal, d: InodeId, n: &[u8]) -> Result<Gone>;
+        rmdir(p: &Principal, d: InodeId, n: &[u8]) -> Result<Gone>;
+        rename(p: &Principal, a: InodeId, b: &[u8], c: InodeId, d: &[u8]) -> Result<Option<Moved>>;
         readdir(p: &Principal, d: InodeId, c: u64, v: u64, l: u32) -> Result<DirPage>;
         statfs() -> Result<StatFs>;
         pathconf() -> PathConf;

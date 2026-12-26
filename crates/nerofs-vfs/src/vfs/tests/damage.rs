@@ -1424,8 +1424,8 @@ fn a_full_tier_refuses_the_write_and_opens_again() {
 fn a_damaged_cookie_row_refuses_the_operation_and_not_the_dataset() {
     type Op = fn(&DamageVfs) -> Result<(), Error>;
     let ops: [(&str, Op); 5] = [
-        ("unlink", |v| v.unlink(&root(), ROOT, b"file")),
-        ("rmdir", |v| v.rmdir(&root(), ROOT, b"dir")),
+        ("unlink", |v| v.unlink(&root(), ROOT, b"file").map(drop)),
+        ("rmdir", |v| v.rmdir(&root(), ROOT, b"dir").map(drop)),
         ("rename", |v| {
             v.rename(&root(), ROOT, b"file", ROOT, b"new").map(drop)
         }),

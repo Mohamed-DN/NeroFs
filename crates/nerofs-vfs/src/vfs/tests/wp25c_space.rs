@@ -776,9 +776,11 @@ fn a_large_row_that_cannot_move_waits() {
     assert!(v.verify_snapshot(old, true).unwrap().is_clean());
     let view = v.snapshot_view(old).unwrap();
     assert_eq!(view.read(&root(), big, 0, 8).unwrap(), [0; 8]);
-    v.unlink(&root(), ROOT, &name(0)).unwrap_or_else(|e| {
-        assert_eq!(e.kind(), ErrorKind::NoSpace, "{e}");
-    });
+    v.unlink(&root(), ROOT, &name(0))
+        .map(drop)
+        .unwrap_or_else(|e| {
+            assert_eq!(e.kind(), ErrorKind::NoSpace, "{e}");
+        });
     v.delete_snapshot(old).unwrap();
     v.finish_snapshot_cleanup().unwrap();
     healthy(&v, "deleted both");

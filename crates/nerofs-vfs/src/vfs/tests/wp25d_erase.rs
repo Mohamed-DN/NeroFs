@@ -192,10 +192,16 @@ fn assert_out_of_reach(v: &ObjVfs, t: &Tree) {
                 v.mknod(&r, ino, b"n", SpecialFileKind::Fifo, 0o600, None)
                     .map(drop),
             ),
-            ("unlink", v.unlink(&r, ino, b"file")),
-            ("rmdir", v.rmdir(&r, ino, b"sub")),
-            ("rename from", v.rename(&r, ino, b"sub", ROOT, b"n")),
-            ("rename to", v.rename(&r, ROOT, b"open", ino, b"n")),
+            ("unlink", v.unlink(&r, ino, b"file").map(drop)),
+            ("rmdir", v.rmdir(&r, ino, b"sub").map(drop)),
+            (
+                "rename from",
+                v.rename(&r, ino, b"sub", ROOT, b"n").map(drop),
+            ),
+            (
+                "rename to",
+                v.rename(&r, ROOT, b"open", ino, b"n").map(drop),
+            ),
             (
                 "set_directory_domain",
                 v.set_directory_domain(&admin(), ino).map(drop),

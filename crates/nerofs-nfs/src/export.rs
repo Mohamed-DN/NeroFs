@@ -16,13 +16,14 @@ use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, Generation, InodeId};
 use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::{Error, ErrorKind, Result};
-use nerofs_vfs::{Attr, DirPage, Limits, PathConf, SetAttr, StatFs, WriteReply};
+use nerofs_vfs::{Attr, DirPage, Gone, Limits, Moved, PathConf, SetAttr, StatFs, WriteReply};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use crate::audit::LogLimiter;
 use crate::handle::{FileHandle, HandleError, HandleRegistry, export_id};
 use crate::nfs3::ShownOwner;
+use crate::recorded::FileAudit;
 use crate::replies::{ConnReplies, Replies};
 use crate::rpc::{AuthSys, Credential, SquashPolicy};
 
@@ -187,14 +188,14 @@ pub trait Dataset: Send + Sync + 'static {
     /// # Errors
     ///
     /// As `Vfs::unlink`.
-    fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()>;
+    fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Gone>;
 
     /// `Vfs::rmdir`.
     ///
     /// # Errors
     ///
     /// As `Vfs::rmdir`.
-    fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()>;
+    fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Gone>;
 
     /// `Vfs::rename` inside this dataset.
     ///
@@ -208,7 +209,7 @@ pub trait Dataset: Send + Sync + 'static {
         sname: &[u8],
         ddir: InodeId,
         dname: &[u8],
-    ) -> Result<()>;
+    ) -> Result<Option<Moved>>;
 
     /// `Vfs::readdir`.
     ///
@@ -253,6 +254,11 @@ pub trait Dataset: Send + Sync + 'static {
     ///
     /// `ReadOnly` after a failure.
     fn sync(&self) -> Result<()>;
+
+    /// The record of who does what in this dataset, if one is kept.
+    fn audit(&self) -> Option<Arc<dyn FileAudit>> {
+        None
+    }
 }
 
 /// One export as the protocol code sees it.
@@ -1051,6 +1057,7 @@ pub struct ConnContext {
     replies: OnceLock<Arc<ConnReplies>>,
     on_authenticated: AuthHook,
     identity: Option<Credential>,
+    caller: Option<Arc<str>>,
     withdrawn: Notify,
 }
 
@@ -1087,6 +1094,7 @@ impl ConnContext {
             replies: OnceLock::new(),
             on_authenticated: Box::new(on_authenticated),
             identity: None,
+            caller: None,
             withdrawn: Notify::new(),
         }
     }
@@ -1103,6 +1111,19 @@ impl ConnContext {
             gids: groups.to_vec(),
         }));
         self
+    }
+
+    /// The same connection, of a person and device that the network names so.
+    #[must_use]
+    pub fn with_caller(mut self, person: &str, device: &str) -> Self {
+        self.caller = Some(format!("{person} / {device}").into());
+        self
+    }
+
+    /// The person and the device, for the record of who did what.
+    #[must_use]
+    pub fn caller(&self) -> Option<&Arc<str>> {
+        self.caller.as_ref()
     }
 
     /// The identity that replaces the one in a call, if the network gave one.
@@ -1231,7 +1252,7 @@ mod tests {
 
     fn dataset() -> Arc<dyn Dataset> {
         // The same id each time: the gate tells datasets apart by the object.
-        Arc::new(StubDs(DatasetId::from_bytes([7; 16])))
+        Arc::new(StubDs(DatasetId::from_bytes([7; 16]), None))
     }
 
     fn conn() -> Arc<ConnContext> {

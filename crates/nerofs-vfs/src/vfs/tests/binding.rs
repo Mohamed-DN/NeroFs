@@ -170,8 +170,8 @@ fn changed_entry_rows_fail_on_every_name_lookup() {
             v.create(&root(), ROOT, b"c", 0o644)?;
             v.rename(&root(), ROOT, b"c", ROOT, b"a").map(drop)
         }),
-        ("unlink", |v| v.unlink(&root(), ROOT, b"a")),
-        ("rmdir", |v| v.rmdir(&root(), ROOT, b"a")),
+        ("unlink", |v| v.unlink(&root(), ROOT, b"a").map(drop)),
+        ("rmdir", |v| v.rmdir(&root(), ROOT, b"a").map(drop)),
     ];
     for profile in [SemanticProfile::Posix, SemanticProfile::Mixed] {
         for (name, op) in ops {

@@ -303,13 +303,19 @@ fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
     })
 }
 
+/// The server's own directory, if it was given one.
+fn state_dir() -> Option<PathBuf> {
+    std::env::var_os("STATE_DIRECTORY").and_then(|v| Alerts::state_dir(&v))
+}
+
 async fn serve_async(config: Config) -> Result<(), String> {
     // Signal handlers first: a SIGTERM during a long journal replay is then kept and acted on
     // once the datasets are open, instead of killing the process mid-recovery (I-1).
     let signal = shutdown_signal().map_err(|e| format!("cannot install signal handlers: {e}"))?;
     // Datasets open (and recover) before any listener binds. One that does not open is reported in
     // the log and by the metrics endpoint, and the others are served.
-    let stack = NfsStack::open(&config).map_err(|e| e.to_string())?;
+    let stack =
+        NfsStack::open_with_state(&config, state_dir().as_deref()).map_err(|e| e.to_string())?;
     let mut handlers = HandlerRegistry::new();
     stack.register(&mut handlers);
     let metrics = MetricsHandler::new(
@@ -338,6 +344,9 @@ async fn serve_async(config: Config) -> Result<(), String> {
                     let shares = a.versions_shares.clone();
                     channel.open_versions(socket, shares, stack.exports())?;
                 }
+                if let Some(socket) = config.audit.as_ref().and_then(|a| a.socket.as_ref()) {
+                    channel.open_audit(socket)?;
+                }
                 Ok::<_, nerofs_core::Error>(channel)
             })
             .transpose()?;
@@ -360,12 +369,16 @@ async fn serve_async(config: Config) -> Result<(), String> {
     stack.publish_ports(&server.local_addrs());
     metrics.publish_gate_stats(server.stats());
     // systemd names the directory; started by hand, the list is not kept over a restart.
-    let files = AlertFiles {
-        state_dir: std::env::var_os("STATE_DIRECTORY").and_then(|v| Alerts::state_dir(&v)),
-        // The unit of the package names it, where the units for the backup write it.
-        backup_note: std::env::var_os("NEROFS_BACKUP_NOTE")
+    let note = |variable: &str| {
+        std::env::var_os(variable)
             .map(PathBuf::from)
-            .filter(|p| p.is_absolute()),
+            .filter(|p| p.is_absolute())
+    };
+    let files = AlertFiles {
+        state_dir: state_dir(),
+        // The unit of the package names them, where the units for the backup and for the disks write them.
+        backup_note: note("NEROFS_BACKUP_NOTE"),
+        disk_note: note("NEROFS_DISK_NOTE"),
     };
     let state_dir = files.state_dir.clone();
     let alerts = Alerts::start(&config, &stack, files)
