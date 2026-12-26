@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
-use std::sync::{Arc, Mutex, PoisonError, TryLockError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use nerofs_core::config::{Config, DatasetConfig, KeyHolderBackend, KeyHolderConfig};
@@ -30,12 +30,15 @@ use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use self::worker::{Answer, Job};
 use crate::alerts::unix_time;
 use crate::datasets::{DATASET_ID_FILE, OpenDataset, private_dir, read_dataset_id};
 use crate::hardening::dirty_files_per_dataset;
 use crate::storage::{
     self, KEYSTORE_DIR, ROOT_DOMAIN_FILE, StorageServices, exists, invalid, io, remove_durably,
 };
+
+pub(crate) mod worker;
 
 /// In `metadata_dir` of a dataset that `nerofs-backup restore` unpacked: which keys it needs. As long as
 /// it is there, the dataset does not open.
@@ -45,7 +48,7 @@ const MAX_PRINT_BYTES: u64 = 64 * 1024 * 1024;
 /// After so long an administrator should try the root key kept elsewhere again.
 const CHECK_AGAIN: i64 = 183 * 86_400;
 
-/// So long a key copy may take. It is small, but a stick can be slow. A stop of the server waits as long at most.
+/// So long a key copy may take. It is small, but a stick can be slow.
 const DISK_PATIENCE: Duration = Duration::from_secs(60);
 /// So long a start waits for that disk.
 const START_PATIENCE: Duration = Duration::from_secs(10);
@@ -201,12 +204,18 @@ impl LocalHolder {
         };
         let shown = KeyCopyShown::new(KeyCopyState::Waiting);
         let theirs = shown.clone();
-        let one_at_a_time = Arc::new(Mutex::new(()));
+        let others = self.others.to_vec();
         let save = move |contents: &[u8]| {
             let saved = copies.prepare(contents).and_then(|pending| {
-                without_waiting_for_ever(&one_at_a_time, DISK_PATIENCE, move || {
-                    pending.write(&mut OsRng)
-                })
+                let job = Job::Write {
+                    marker: pending.marker().to_owned(),
+                    others: others.clone(),
+                };
+                let secret = pending.to_secret(&mut OsRng)?;
+                match worker::do_it(pending.dir(), &job, secret, DISK_PATIENCE)? {
+                    Answer::Written(root_key_checked) => Ok(root_key_checked),
+                    _ => Err(worker::defect()),
+                }
             });
             theirs.set(match &saved {
                 Ok(root_key_checked) => KeyCopySample {
@@ -226,52 +235,9 @@ impl LocalHolder {
 
 /// Where `copy_dir` leads, or its own path if that cannot be found out, also because its disk hangs.
 pub(crate) fn real_place(dir: &Path) -> PathBuf {
-    let path = dir.to_owned();
-    let look = move || storage::real_path(&path);
-    without_waiting_for_ever(&Arc::default(), START_PATIENCE, look)
-        .unwrap_or_else(|_| dir.to_owned())
-}
-
-/// Runs `work`, which uses the disk of the key copies, in a thread of its own, and leaves it there if it takes
-/// longer than `patience`: a stick that hangs must not hold up a shutdown, erases or a backup. Until it has
-/// ended, the next one is refused.
-fn without_waiting_for_ever<T: Send + 'static>(
-    one_at_a_time: &Arc<Mutex<()>>,
-    patience: Duration,
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let hangs = || {
-        Error::new(
-            ErrorKind::Unavailable,
-            "the disk of copy_dir does not answer. If it stays so, disconnect it and restart the server",
-        )
-    };
-    let (tell, told) = mpsc::sync_channel(1);
-    let turn = Arc::clone(one_at_a_time);
-    if turn
-        .try_lock()
-        .is_err_and(|e| matches!(e, TryLockError::WouldBlock))
-    {
-        return Err(hangs());
-    }
-    std::thread::Builder::new()
-        .name("nerofs-keycopy".to_owned())
-        .spawn(move || {
-            let _mine = turn.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = tell.send(work());
-        })
-        .map_err(Error::from)?;
-    match told.recv_timeout(patience) {
-        Ok(result) => {
-            // The thread is at its end; the next one must not find it still there.
-            drop(one_at_a_time.lock().unwrap_or_else(PoisonError::into_inner));
-            result
-        }
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(hangs()),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::new(
-            ErrorKind::Io,
-            "a defect in the server ended this attempt (panic, see above)",
-        )),
+    match worker::do_it(dir, &Job::RealPath, Zeroizing::default(), START_PATIENCE) {
+        Ok(Answer::Path(real)) => real,
+        _ => dir.to_owned(),
     }
 }
 
@@ -373,14 +339,15 @@ pub(crate) fn note(config: &Config, cfg: &DatasetConfig) -> Option<String> {
             holder.name
         ),
         Ok(dir) => {
-            let (place, others) = (dir.to_owned(), others(config, holder));
-            let look = move || {
-                fit(&place, &others)?;
-                KeyCopyPlace::new(place).is_prepared()
-            };
-            match without_waiting_for_ever(&Arc::default(), START_PATIENCE, look) {
-                Ok(true) => return None,
-                Ok(false) => format!("copy_dir {} is not prepared, or not mounted", dir.display()),
+            let others = others(config, holder).to_vec();
+            match worker::do_it(
+                dir,
+                &Job::Look { others },
+                Zeroizing::default(),
+                START_PATIENCE,
+            ) {
+                Ok(Answer::Prepared(true)) => return None,
+                Ok(_) => format!("copy_dir {} is not prepared, or not mounted", dir.display()),
                 Err(e) => e.message().to_owned(),
             }
         }
@@ -762,10 +729,6 @@ pub fn restore_keys(
         })?;
     let needed = needed.fingerprint()?;
     let id = id_of(cfg)?;
-    let place = KeyCopyPlace::new(match from {
-        Some(dir) => dir,
-        None => copy_dir(holder)?,
-    });
     let services = StorageServices::open_for_restore(config, cfg)?;
     let local = services.local_holder(cfg)?;
     if needed.dataset != id {
@@ -774,10 +737,11 @@ pub fn restore_keys(
             "the backup names the keys of another dataset",
         ));
     }
-    let (holder, from) = (Arc::clone(&local.holder), place.clone());
-    let copy = without_waiting_for_ever(&Arc::default(), DISK_PATIENCE, move || {
-        holder.newest_copy(&from, id)
-    })?;
+    let from = from.map_or_else(|| copy_dir(holder), Ok)?;
+    let (holder, place) = (Arc::clone(&local.holder), KeyCopyPlace::new(from));
+    let looked_in = place.clone();
+    let look = move || holder.newest_copy(&looked_in, id);
+    let copy = worker::in_a_thread(from, DISK_PATIENCE, look)?;
     copy.fingerprint().covers(&needed).map_err(|e| {
         Error::new(
             e.kind(),
@@ -837,6 +801,7 @@ pub fn restore_keys(
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::sync::mpsc;
 
     use nerofs_core::Result;
     use nerofs_core::config::Config;
@@ -944,24 +909,55 @@ mod tests {
 
     #[test]
     fn a_disk_that_hangs_is_left_alone() {
-        let turn = Arc::new(Mutex::new(()));
         let soon = Duration::from_millis(50);
+        let (hung, other) = (Path::new("/hung"), Path::new("/other"));
         let (go, wait) = mpsc::channel::<()>();
-        let hung = without_waiting_for_ever(&turn, soon, move || {
+        let first = worker::in_a_thread(hung, soon, move || {
             let _ = wait.recv();
             Ok(1)
         });
-        assert!(hung.unwrap_err().message().contains("does not answer"));
-        let next = || without_waiting_for_ever(&turn, Duration::from_secs(60), || Ok(2));
-        next().unwrap_err();
+        assert!(first.unwrap_err().message().contains("does not answer"));
+        let next = |dir| worker::in_a_thread(dir, Duration::from_secs(60), || Ok(2));
+        next(hung).unwrap_err();
+        assert_eq!(next(other).unwrap(), 2);
         go.send(()).unwrap();
-        while next().is_err() {
+        while next(hung).is_err() {
             std::thread::sleep(soon);
         }
         // One right after the other is not taken for a hung one.
         for _ in 0..100 {
-            assert_eq!(next().unwrap(), 2);
+            assert_eq!(next(hung).unwrap(), 2);
         }
+    }
+
+    #[test]
+    fn a_worker_answers_one_job_and_takes_nothing_else() {
+        let dir = tempdir_in("/tmp");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let ask = |head: &[u8], secret: &[u8]| {
+            let length = |part: &[u8]| u32::try_from(part.len()).unwrap().to_be_bytes();
+            let input = [&length(head)[..], head, &length(secret), secret].concat();
+            let mut out = Vec::new();
+            worker::run_worker(&input[..], &mut out).map(|()| serde_json::from_slice(&out).unwrap())
+        };
+        let job = |job: Job| serde_json::to_vec(&(&link, job)).unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(ask(&job(Job::RealPath), b"").unwrap(), Answer::Path(real));
+        let others = vec![("the system".to_owned(), PathBuf::from("/tmp"))];
+        let write = Job::Write {
+            marker: "00".repeat(16),
+            others,
+        };
+        for secret in [&b"short"[..], &[7; 500]] {
+            let answer = ask(&job(write.clone()), secret).unwrap();
+            let is_refused = matches!(&answer, Answer::Failed { kind, .. } if kind == "corrupt");
+            assert!(is_refused, "this is no key copy: {answer:?}");
+        }
+        for bad in [&b"{}"[..], b""] {
+            assert!(ask(bad, b"").is_err());
+        }
+        assert!(worker::run_worker(&[255; 9][..], Vec::new()).is_err());
     }
 
     #[test]

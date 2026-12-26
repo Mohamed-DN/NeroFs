@@ -992,7 +992,8 @@ since. So only the newest key copy exists, and the server replaces it when keys 
 
 **Set it up once.** A small disk or stick that stays connected is enough, formatted with ext4 or XFS (a new stick usually is not: FAT and
 exFAT know no owner of a file). A network disk is refused. A disk that hangs is given up after a minute, with the alert.
-While it hangs, systemd can need some minutes more to stop the server, because it waits for the process that waits for the disk: disconnect it.
+A stop or a restart of the server waits for it a few seconds at most: a process of its own (`nerofs-server key-copy-worker`) writes the copies, and stays
+behind until the disk answers or is disconnected.
 
 ```sh
 sudo mkdir -m 0700 /mnt/keys/nerofs && sudo chown nerofs: /mnt/keys/nerofs   # /mnt/keys is the mounted disk
@@ -1006,11 +1007,25 @@ sudo nerofs status                             # "Keys    its keys are copied, .
 
 ```ini
 [Service]
-ReadWritePaths=-/mnt/keys/nerofs
+ReadWritePaths=-/mnt/keys
 ```
+
+Name the place where the disk is **mounted**, not the directory in it. systemd looks the path up before it starts the server, and for a
+directory on a disk that hangs that lookup never ends: NeroFS would not start. The mount point needs no answer from the disk. The rights stay as
+they are: the server can write only to the directory that belongs to it.
 
 The `-` lets the server start without the disk. Then it serves your files, says so with the alert `key-copy-failed`, and writes nothing to
 the empty directory: only the prepared place has the mark that it looks for. After you have connected the disk again, restart the server.
+
+**Before you take out, repair or move any disk of NeroFS**, also one with your files, stop the server and look for a process that it left behind:
+
+```sh
+pgrep -af key-copy-worker
+```
+
+It should print nothing. A process there waits for a disk of the key copies that hangs, and as long as it is there **all disks of NeroFS stay in
+use, even after `umount`**, which reports no error. Disconnect the disk that hangs and look again. If the process stays, shut the machine down
+before you touch the other disks. The log says so too when the server stops.
 
 **Show that you have the root key.** Bring the copy from where you keep it, for example on a stick, and try it. The server may run:
 
