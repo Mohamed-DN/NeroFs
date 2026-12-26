@@ -362,6 +362,7 @@ sudo nerofs snapshot versions main /docs/plan.txt        # which old versions of
 sudo nerofs snapshot files main before-update /docs      # what a folder held then
 sudo nerofs snapshot recover main before-update /docs/plan.txt    # bring it back beside that of today
 sudo nerofs scrub status            # was the stored data checked, and is it intact (section 5.10)
+sudo nerofs audit list main --kind deleted    # who deleted what (section 5.17)
 ```
 
 - **`quota on` and `quota repair` count every file, and everybody who writes to the dataset waits until the count is
@@ -425,7 +426,7 @@ sudo nerofs alerts neronet off
 
 For scripts, `--output json` prints the answer as JSON, `--yes` skips the question, and the exit status is 0 done,
 1 refused or failed, 2 wrong usage, 3 no server answers or it does not let you in, 4 a problem was found (`status` when a dataset is not writable or has an urgent alert, or the server no longer looks for alerts, `quota check`
-when numbers are wrong, `snapshot list` when the schedule has a problem, `scrub status` when something is damaged or a disk answers no read, `alerts neronet` when it is on and NeroNet does not take the list).
+when numbers are wrong, `snapshot list` when the schedule has a problem, `scrub status` when something is damaged or a disk answers no read, `audit verify` when the record is not whole or never ended as `--head` says, `alerts neronet` when it is on and NeroNet does not take the list).
 
 *"no NeroFS server answers"* although the service runs: either the service was not restarted since an upgrade, or
 the configuration comes from an older package and does not have the socket. Add this and restart:
@@ -752,6 +753,40 @@ one owner with a password here: that is the way in when the shared sign-in is do
 - **Turn it off** in the page, or remove `[login]`. Whoever came in from there is signed out, and connected people can use their password here again, also those who are blocked there.
 - **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of
   `/var/lib/nerofs-console` that you made before.
+
+### 5.17 Who changed what
+
+NeroFS can keep a record of who made, changed, renamed or deleted what. It is off until you ask for it. Tell the people concerned first: it says what
+each of them does.
+
+```toml
+[audit]
+datasets = ["main"]
+```
+
+Restart the server. [CONFIGURATION.md](CONFIGURATION.md#audit-optional-one) has the other keys: record reads too (`opened`), report a change only when its record is on disk
+(`strict`), how long and how much is kept. Then:
+
+```sh
+sudo nerofs audit list main                                  # the last 100 changes, the newest first
+sudo nerofs audit list main --kind deleted --path /photos    # who deleted something there
+sudo nerofs audit list main --user 1000 --since 7d           # what one user did in the last week
+sudo nerofs audit list main --kind read,refused --since 2026-12-24    # needs `opened` for reads
+sudo nerofs audit verify main                                # is the record whole
+```
+
+- **Who** is a user number and the address of the machine. A client can claim any number that the rules of the share let it have, so the address stands beside it. People who
+  share a folder of the SMB bridge are one user here; each space has its own.
+- Paths begin at the top of the dataset. A name without a slash means that the folders around it are not known any more. `--path` finds a part of a path, in small or large letters.
+- Many writes or reads of one file are two lines: the first one at once, the others together later, with their number.
+- "deleted" is also a file that the SMB bridge moved into its bin, or that another one replaced.
+- In an encrypted dataset the names are gone after a secure erase; the line stays.
+- **That you looked is recorded too**, with your user number and what you asked for.
+- `audit verify` finds damage. It cannot find a record that somebody with all rights on this machine shortened or wrote anew. If that matters to you, send the server's log
+  to another machine as it is written (for example with `systemd-journal-upload`). It has a line `record_head` at each start, each end and once an hour. Take `head=` from one of
+  them there, and run `sudo nerofs audit verify main --head NUMBER:HASH`: it says whether the record still holds everything up to there.
+- Alerts tell you when the record cannot be written, is damaged, or does not reach back as far as `keep_days`.
+- A backup does not hold the record. Going back to a snapshot does not change it.
 
 ## 6. Backup
 

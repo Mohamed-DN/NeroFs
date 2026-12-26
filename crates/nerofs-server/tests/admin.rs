@@ -574,6 +574,153 @@ fn hostile_callers_do_not_disturb_the_shares() {
 }
 
 /// The check of the stored data of `main`.
+/// Everything that is asked of the record, on a real server.
+#[test]
+fn the_record_of_changes_is_read_and_checked() {
+    let dir = private_dir();
+    let quiet = Server::start(dir.path());
+    for line in ["audit list main", "audit verify main"] {
+        let text = quiet.run(line, 1);
+        assert!(text.contains("datasets = [\"main\"]"), "{text}");
+    }
+    assert_eq!(quiet.stop(), 0);
+
+    let other = private_dir();
+    let view = other.path().join("view.sock");
+    let server = Server::start_with_view(dir.path(), &view, "[audit]\ndatasets = [\"main\"]\n");
+    // Each is noted before and after.
+    server.run("quota on main --yes", 0);
+    server.run("quota off main", 0);
+    let texts = |line: &str| -> Vec<String> {
+        let all = server.json(line, 0);
+        let events = all["events"].as_array().unwrap().iter();
+        events
+            .map(|e| {
+                let text = e["text"].as_str().unwrap_or_default();
+                format!("{} {text}", e["kind"].as_str().unwrap())
+            })
+            .collect()
+    };
+    let admin = [
+        "admin_ended quota_off done",
+        "admin_started quota_off",
+        "admin_ended quota_on done",
+        "admin_started quota_on",
+    ];
+    let end = Instant::now() + Duration::from_secs(20);
+    while texts("audit list main --kind admin") != admin {
+        assert!(Instant::now() < end, "{:?}", texts("audit list main"));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(texts("audit list main --kind admin --count 1"), admin[..1]);
+    assert_eq!(texts("audit list main --kind admin --since 1h"), admin);
+    let me = rustix_uid();
+    assert_eq!(
+        texts(&format!("audit list main --kind admin --user {me}")),
+        admin
+    );
+    for none in [
+        format!("--user {}", me + 1),
+        "--until 1h".to_owned(),
+        "--path x".to_owned(),
+    ] {
+        let line = format!("audit list main --kind admin {none}");
+        assert_eq!(texts(&line), Vec::<String>::new(), "{line}");
+    }
+    assert!(
+        server
+            .run("audit list main --since never", 2)
+            .contains("2026-12-24")
+    );
+    let text = server.run("audit list main", 0);
+    assert!(text.contains("administrator  quota_off done"), "{text}");
+    let raw = |query: &str| {
+        call(
+            &server.socket,
+            "GET",
+            &format!("/v1/datasets/main/audit?{query}"),
+            "",
+        )
+    };
+    for bad in [
+        "limit=0",
+        "limit=1001",
+        "limit=1&limit=1",
+        "what=read,made",
+        "what=",
+        "before=x",
+        "uid=-1",
+        "path=..",
+        "path=%2f",
+        "since=1.5",
+        "colour=red",
+    ] {
+        let (status, e) = raw(bad);
+        assert_eq!(
+            (status, &e["error"]["code"]),
+            (400, &json!("bad_request")),
+            "{bad}"
+        );
+    }
+    // Its names are not for the page without a login.
+    assert_eq!(call(&view, "GET", "/v1/datasets/main/audit", "").0, 404);
+    assert_eq!(
+        call(&view, "POST", "/v1/datasets/main/audit/verify", "{}").0,
+        403
+    );
+
+    // The pages of one question are one reading, and the path that was looked for is not told.
+    let end = Instant::now() + Duration::from_secs(20);
+    let readings = || {
+        let (_, all) = raw("what=record");
+        let events: Vec<Value> = all["events"].as_array().unwrap().clone();
+        let read = events.iter().filter(|e| e["kind"] == "record_read");
+        read.map(|e| e["text"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    while !readings()
+        .iter()
+        .any(|t| t == "changes what=admin path=...")
+    {
+        assert!(Instant::now() < end, "{:?}", readings());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    let own = readings()
+        .iter()
+        .filter(|t| *t == "changes what=record")
+        .count();
+    assert_eq!(own, 1, "{:?}", readings());
+
+    let text = server.run("audit verify main", 0);
+    assert!(
+        text.contains("whole from event 1 on") && text.contains("It cannot find"),
+        "{text}"
+    );
+    let heads = server.audit("record_head", 2);
+    assert!(heads.len() >= 2, "{heads:?}");
+    for line in &heads {
+        let head = line.split("head=").nth(1).unwrap();
+        let head = head
+            .trim_start_matches(['\\', '"'])
+            .split([' ', '"'])
+            .next()
+            .unwrap();
+        let text = server.run(&format!("audit verify main --head {head}"), 0);
+        assert!(text.contains("once ended as you said"), "{head}: {text}");
+        let (number, hash) = head.split_once(':').unwrap();
+        let other = format!("{number}:{}", hash.chars().rev().collect::<String>());
+        let text = server.run(&format!("audit verify main --head {other}"), 4);
+        assert!(text.contains("neither record"), "{text}");
+    }
+    assert!(
+        server
+            .run("audit verify main --head 7", 1)
+            .contains("number:hash")
+    );
+    assert_eq!(server.stop(), 0);
+}
+
 fn scrub_of(server: &Server, exit: i32) -> Value {
     server.json("scrub status main", exit)["datasets"]["main"].clone()
 }

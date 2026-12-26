@@ -36,6 +36,7 @@ use self::known::{Known, Name};
 use self::tally::{Counted, Pauses, Same, Seen, Tally, Thing};
 
 pub use self::read::{AuditLine, AuditPage, AuditQuery, ShownName};
+pub(crate) use self::writer::head_text;
 
 mod known;
 mod limits;

@@ -655,6 +655,8 @@ the dataset. The SMB bridge comes over NFS too: a space is one person, but accou
 | `keep_days` | 1 to 3660 | `90` | How long events are kept, if there is room |
 | `max_size_mib` | 128 to 1048576 | `1024` | Largest size for each dataset: three quarters for changes, one quarter for reads and refusals. When it is full the oldest go first |
 
+How to read it: [OPERATIONS.md](OPERATIONS.md#517-who-changed-what), section 5.17.
+
 The files are in `/var/lib/nerofs/state/audit`, not in the dataset, so going back to a snapshot does not change them. That directory is the server's own (`STATE_DIRECTORY`): a server
 started by hand without it refuses this table. A backup by `nerofs-backup` does not hold the record.
 

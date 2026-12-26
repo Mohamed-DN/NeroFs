@@ -14,7 +14,7 @@ use nerofs_core::id::InodeId;
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_journal::chain::{
-    ChainHeader, ChainReader, ChainReport, MAX_SEGMENT, Segment, chain_name, chain_segments,
+    ChainHeader, ChainReader, ChainReport, Head, MAX_SEGMENT, Segment, chain_name, chain_segments,
 };
 use nerofs_journal::dir::FsDir;
 
@@ -22,6 +22,10 @@ use super::{Names, Record, Recorder};
 
 /// So long one request looks. What it has found by then is the answer, and the next one goes on from there.
 const LOOK: Duration = Duration::from_secs(2);
+/// A page ends when its names and texts have so many bytes: the longest names would make a very large answer.
+const PAGE: usize = 256 * 1024;
+/// Where the SMB bridge moves what somebody deletes.
+const BIN: &[u8] = b"/.nerosmb-deleted/";
 
 /// What is asked for. Everything that is `None` or empty matches all.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,8 +38,10 @@ pub struct AuditQuery {
     pub until: Option<Timestamp>,
     /// The user whose rights counted, or that the client named.
     pub uid: Option<u32>,
-    /// These kinds.
+    /// These kinds. If there are none, all but the signs of life.
     pub kinds: Vec<EventKind>,
+    /// Beside `kinds`, renames that made something disappear: into the bin of the SMB bridge, or over another file.
+    pub gone: bool,
     /// This file or folder.
     pub inode: Option<InodeId>,
     /// These bytes are in one of its names, in upper or lower case.
@@ -104,7 +110,50 @@ fn holds(name: &ShownName, wanted: &[u8]) -> bool {
             .any(|w| w.eq_ignore_ascii_case(wanted))
 }
 
+fn in_bin(name: &ShownName) -> bool {
+    holds(name, BIN)
+}
+
+impl AuditLine {
+    /// Whether it is a rename by which somebody deleted something at the SMB bridge.
+    #[must_use]
+    pub fn into_bin(&self) -> bool {
+        let renamed = self
+            .event
+            .as_ref()
+            .is_some_and(|e| e.kind == EventKind::Renamed);
+        renamed && in_bin(&self.to_name) && !in_bin(&self.name)
+    }
+
+    fn size(&self) -> usize {
+        let name = |n: &ShownName| match n {
+            ShownName::Known(n) => n.len(),
+            _ => 0,
+        };
+        let texts = self.event.as_ref().map_or(0, |e| {
+            let all = [&e.text, &e.caller, &e.export];
+            all.into_iter().flatten().map(String::len).sum()
+        });
+        name(&self.name) + name(&self.to_name) + texts
+    }
+}
+
 impl AuditQuery {
+    /// Whether a line is asked for, now that its names are known.
+    fn takes(&self, line: &AuditLine) -> bool {
+        let named = self
+            .name
+            .as_ref()
+            .is_none_or(|w| holds(&line.name, w) || holds(&line.to_name, w));
+        let only_if_gone = self.gone
+            && line.event.as_ref().is_some_and(|e| {
+                e.kind == EventKind::Renamed
+                    && !self.kinds.contains(&e.kind)
+                    && e.replaced.is_none()
+            });
+        named && (!only_if_gone || line.into_bin())
+    }
+
     /// Everything but the names.
     fn matches(&self, e: &AuditEvent) -> bool {
         self.since.is_none_or(|t| e.at >= t)
@@ -112,7 +161,11 @@ impl AuditQuery {
             && self
                 .uid
                 .is_none_or(|u| e.uid == Some(u) || e.claimed_uid == Some(u))
-            && (self.kinds.is_empty() || self.kinds.contains(&e.kind))
+            && if self.kinds.is_empty() && !self.gone {
+                e.kind != EventKind::Quiet
+            } else {
+                self.kinds.contains(&e.kind) || (self.gone && e.kind == EventKind::Renamed)
+            }
             && self
                 .inode
                 .is_none_or(|i| [e.inode, e.replaced, e.folder, e.to_folder].contains(&Some(i)))
@@ -174,6 +227,7 @@ impl Recorder {
         let mut page = AuditPage::default();
         let mut after: Option<ChainHeader> = None;
         let mut last_seen = None;
+        let mut size = 0;
         for n in numbers.into_iter().rev() {
             let Some(bytes) = read_segment(&dir, n)? else {
                 break;
@@ -205,7 +259,9 @@ impl Recorder {
                     }
                     // One at least, so that the next look begins further back.
                     if last_seen.is_some()
-                        && (page.lines.len() >= query.limit || began.elapsed() >= LOOK)
+                        && (page.lines.len() >= query.limit
+                            || size >= PAGE
+                            || began.elapsed() >= LOOK)
                     {
                         page.next = last_seen;
                         return Ok(page);
@@ -218,11 +274,8 @@ impl Recorder {
                         continue;
                     }
                     let line = self.line(record, number, bytes, names.as_deref());
-                    if query
-                        .name
-                        .as_ref()
-                        .is_none_or(|w| holds(&line.name, w) || holds(&line.to_name, w))
-                    {
+                    if query.takes(&line) {
+                        size += line.size();
                         page.lines.push(line);
                     }
                 }
@@ -231,22 +284,34 @@ impl Recorder {
         Ok(page)
     }
 
-    /// Reads one record from its oldest part on and looks whether everything follows. `stop` ends it early.
+    /// Reads one record from its oldest part on and looks whether everything follows, and whether it once ended at
+    /// `head`. `stop` ends it early.
     ///
     /// # Errors
     ///
     /// The record cannot be read, or `stop`.
-    pub fn verify(&self, record: Record, stop: &dyn Fn() -> bool) -> Result<ChainReport> {
+    pub fn verify(
+        &self,
+        record: Record,
+        head: Option<&Head>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(ChainReport, bool)> {
         let (dir, numbers) = self.segments(record)?;
         let mut reader = ChainReader::new();
+        let mut found = false;
+        let mut look = |s: Option<&Segment>| {
+            found |= head.is_some_and(|h| s.is_some_and(|s| s.was_head(h)));
+        };
         for n in numbers {
             if stop() {
                 return Err(Error::new(ErrorKind::Unavailable, "the server stops"));
             }
             if let Some(bytes) = read_segment(&dir, n)? {
-                reader.push(n, &bytes);
+                look(reader.push(n, &bytes).as_ref());
             }
         }
-        Ok(reader.finish())
+        let report = reader.finish();
+        look(report.last.as_ref());
+        Ok((report, found))
     }
 }

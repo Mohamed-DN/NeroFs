@@ -14,7 +14,7 @@ use nerofs_core::id::{DomainId, InodeId};
 use nerofs_core::rand::OsRng;
 use nerofs_core::time::{MonoInstant, Timestamp};
 use nerofs_core::{Error, ErrorKind, Result};
-use nerofs_journal::chain::{ChainLog, MAX_FRAME, chain_name, chain_segments, frame_len};
+use nerofs_journal::chain::{ChainLog, Head, MAX_FRAME, chain_name, chain_segments, frame_len};
 use nerofs_journal::dir::{FsDir, JournalDir};
 
 use super::limits::{Counts, Day, Together};
@@ -676,8 +676,7 @@ impl<'a> Writer<'a> {
                 event = "record_head",
                 dataset = %self.s.name,
                 record = s.number,
-                next_event = head.next_event,
-                hash = %hex(&head.hash),
+                head = head_text(&head),
                 "head of the record of changes"
             );
         }
@@ -691,10 +690,14 @@ fn size_in_file(encoded: &[u8]) -> u64 {
         .saturating_add(4)
 }
 
-fn hex(bytes: &[u8]) -> String {
+/// A head as the system log has it, and as `nerofs audit verify` takes it: `number:hash`.
+pub(crate) fn head_text(head: &Head) -> String {
     use std::fmt::Write as _;
-    bytes.iter().fold(String::new(), |mut out, b| {
-        let _ = write!(out, "{b:02x}");
-        out
-    })
+    head.hash
+        .iter()
+        .fold(format!("{}:", head.next_event), |mut out, b| {
+            // Writing to a String cannot fail.
+            let _ = write!(out, "{b:02x}");
+            out
+        })
 }

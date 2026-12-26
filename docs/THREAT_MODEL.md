@@ -139,9 +139,9 @@ server has no configuration that uses it.
 | State | Rows | What to know |
 |---|---|---|
 | Built and tested | TM-AC-03, TM-AC-05 (NFS), TM-CF-01, TM-CX-01, TM-DS-03 (explicit failure), TM-MC-01, 02, 05, 07, 08, TM-MP-01, 03, 04, 06, TM-PE-01, 07, TM-PT-01, 02, 03, 07, TM-RP-01, 03, TM-SC-05, 08 | TM-MC-05: the journal header carries the dataset id, there is no instance id. TM-AC-05: `AUTH_NONE` is accepted as the anonymous user |
-| Partly built | TM-AC-01, 02, TM-CR-05, 07, 08, TM-CX-06, TM-DS-04, TM-JR-01, TM-MC-03, TM-MP-02, 05, TM-NW-01, 02, 03, 04, TM-PA-01, 04, TM-PE-02, 03, 04, 05, TM-PT-04, 05, TM-SC-01, 06, 07, TM-XT-01, 04, 05 | See the notes below |
+| Partly built | TM-AC-01, 02, 06, TM-CR-05, 07, 08, TM-CX-06, TM-DS-04, TM-JR-01, TM-MC-03, 06, TM-MP-02, 05, TM-NW-01, 02, 03, 04, TM-PA-01, 04, TM-PE-02, 03, 04, 05, TM-PT-04, 05, TM-SC-01, 06, 07, TM-XT-01, 04, 05 | See the notes below |
 | Experimental, off by default | TM-CX-02, 03, TM-MC-04, TM-PA-03, TM-RP-02, TM-XT-02 | Encryption, the remote tier and object mode can be switched on for a new dataset (WP-2.2c). Going back to an old copy of the metadata, whole or of a single row, is not detected. Separate S3 credentials for each dataset are up to the configuration. **In a dataset without them, the default, data, metadata and journal are plaintext on disk** |
-| Not built | TM-AC-06, TM-CR-04, TM-DS-01, TM-MC-06, TM-NW-05, TM-PE-06, TM-RW-01 to 04, TM-SC-02, 03 | No Kerberos or TLS: **NFS traffic and identities are cleartext**. No audit trail of file operations and no hash chain. Quotas exist, but are off until an administrator turns them on. No signed releases or SBOM |
+| Not built | TM-CR-04, TM-DS-01, TM-NW-05, TM-PE-06, TM-RW-01 to 04, TM-SC-02, 03 | No Kerberos or TLS: **NFS traffic and identities are cleartext**. The record of who changes what (`[audit]`) is off until an administrator turns it on. Quotas exist, but are off until an administrator turns them on. No signed releases or SBOM |
 | Not applicable yet | TM-AC-04, 07, 08, 09, TM-CC-01 to 05, TM-CR-01, 02, 03, 06, TM-CX-04, 05, TM-DS-02, TM-NW-06, TM-PA-02, TM-PL-01 to 08, TM-PT-06, TM-RA-01 to 08, TM-SC-04, TM-XT-03 | The component does not exist |
 
 Notes on the partly built rows:
@@ -151,6 +151,8 @@ Notes on the partly built rows:
 - **TM-AC-02:** only uid 0 and gid 0 are squashed by default; `all_squash` is an option. An export accepts
   only reserved source ports by default (`require_reserved_port`), so an ordinary user of a trusted client
   cannot forge a uid. Root on such a client still can.
+- **TM-AC-06:** `[audit]` records every change over NFS, reads and refusals if asked, and administrative changes, for the datasets it names. It is a record of what
+  was done, not of each decision: a failed LOOKUP is in it, a "no" to an ACCESS call is not. `strict = true` is the `fail = closed` of the row. The uid is the one that the client claims.
 - **TM-CR-05, TM-CX-06:** the server process is not dumpable and secrets are redacted in debug output. Not every key
   buffer is wiped and none is locked in memory; the S3 client library keeps its own unwiped copies of the credentials.
 - **TM-CR-07:** handle keys are plaintext in `metadata_dir` (mode 0600), and so are backups of it.
@@ -162,6 +164,8 @@ Notes on the partly built rows:
   Whoever can write to the journal directory can remove the mark; the file system rights protect it like the segments.
 - **TM-MC-03:** checksums exist in object mode only. In native mode damage by the disk to the contents
   of files is not detected. The scrub checks journal, metadata and name index there, and the contents in object mode only.
+- **TM-MC-06:** the record is a hash chain, and its end goes to the system log every hour. `nerofs audit verify` finds damage and edits; against root on the same machine it helps
+  only with `--head` from a copy of that log elsewhere, which the administrator sets up.
 - **TM-MP-02:** memory after authentication is bounded per connection, not for the whole server. While a disk hangs a
   connection can hold more than its 16 requests, see the row.
 - **TM-MP-05, TM-XT-04:** the metrics listener is the only HTTP service on the network. It has no login and no TLS, and binds

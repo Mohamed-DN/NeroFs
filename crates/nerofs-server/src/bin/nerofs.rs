@@ -16,6 +16,10 @@ use hyper::body::Bytes as Body;
 use hyper::{Method, Request, header};
 use hyper_util::rt::TokioIo;
 use jiff::tz::TimeZone;
+use nerofs_api::audit::{
+    AuditCheck, AuditEntry, AuditFault, AuditFaultKind, AuditGroup, AuditKind, AuditName,
+    AuditPage, AuditVerify, groups,
+};
 use nerofs_api::{
     Alert, ApiError, Bytes, DEFAULT_SOCKET, DatasetState, DatasetStatus, ErrorReply, FileKind,
     FolderEntry, FolderPage, Job, JobAction, JobState, LimitsPatch, NeroNetAlerts, NeroNetSetting,
@@ -69,6 +73,9 @@ Usage: nerofs status [DATASET]
        nerofs scrub status [DATASET]
        nerofs scrub start DATASET [--s3-full]
        nerofs scrub stop DATASET
+       nerofs audit list DATASET [--kind KIND,...] [--path TEXT] [--user UID]
+                        [--since WHEN] [--until WHEN] [--count NUMBER]
+       nerofs audit verify DATASET [--head NUMBER:HASH]
        nerofs space list
        nerofs space create NAME --size SIZE [--beside-closed]
        nerofs space limit NAME --size SIZE [--id NUMBER]
@@ -99,6 +106,9 @@ Commands:
   scrub start   Check everything now, in the background and at the configured pace, or go
                 on with a check that was stopped
   scrub stop    Stop checking for a day, or until `scrub start`
+  audit list    Who made, changed or deleted what, the newest first, if [audit] of the
+                configuration records it. That you looked is recorded too
+  audit verify  Whether that record is whole
   space list    The file spaces of single persons, open and closed, and what they use
   space create  Make a space with a limit, for the zones in [spaces] of the configuration
   space limit   Change the limit. A space that holds more keeps its files and cannot grow
@@ -115,6 +125,15 @@ Options:
   --id NUMBER      Which space, when several closed ones have one name
   --beside-closed  Give the name of a closed space to a new one; both keep their own files
   --s3-full        Also read the whole copy in the S3 store, which may charge for it
+  --kind KIND      made, deleted, renamed, written, changed, admin or record; some of them
+                   with commas between them. Or read, refused: these are never together
+                   with the others
+  --path TEXT      Only names with this in them, such as /photos/2026 or .jpg
+  --since WHEN     2026-12-24, 2026-12-24T18:30, or so long ago: 30min, 12h, 7d
+  --until WHEN     The same. A day counts to its end
+  --count NUMBER   How many events, 100 if left out
+  --head N:HASH    Also look whether the record once ended so. An older copy of the server's
+                   log on another machine has such lines (record_head)
   --yes            Do not ask before `quota on`, `quota repair` and `--s3-full`
   --to FOLDER      An existing folder for what `snapshot recover` brings back
   --confirm NAME   The name of the snapshot once more, to delete it without a question
@@ -155,6 +174,9 @@ enum Action {
     SnapshotFiles(String, String, String),
     /// Dataset, name of the snapshot, path, and the folder to put it in.
     SnapshotRecover(String, String, String, Option<String>),
+    AuditList(String, AuditSearch),
+    /// Dataset, and where a record once ended.
+    AuditVerify(String, Option<String>),
     ScrubStatus(Option<String>),
     ScrubStart(String, ScrubStart),
     ScrubStop(String),
@@ -164,6 +186,17 @@ enum Action {
     SpaceLimit(String, SpaceLimit),
     /// Whether to open it, its name and its number.
     SpaceAccess(bool, String, SpaceWhich),
+}
+
+/// What `audit list` looks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AuditSearch {
+    kinds: Vec<AuditGroup>,
+    path: Option<String>,
+    uid: Option<u32>,
+    since: Option<String>,
+    until: Option<String>,
+    count: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +226,8 @@ struct Options {
     node_socket: Option<String>,
     confirm: Option<String>,
     to: Option<String>,
+    search: AuditSearch,
+    head: Option<String>,
     json: bool,
     yes: bool,
     s3_full: bool,
@@ -292,6 +327,12 @@ fn option<'a>(
             | "--size"
             | "--id"
             | "--to"
+            | "--kind"
+            | "--path"
+            | "--since"
+            | "--until"
+            | "--count"
+            | "--head"
     ) {
         return Err(format!("unknown option: {}", clean(name)));
     }
@@ -341,6 +382,22 @@ fn option<'a>(
             }
             Ok(())
         }
+        "--kind" => {
+            if !options.search.kinds.is_empty() {
+                return twice();
+            }
+            options.search.kinds = groups(value).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        "--path" => once(&mut options.search.path, name, value.to_owned()),
+        "--since" => once(&mut options.search.since, name, value.to_owned()),
+        "--until" => once(&mut options.search.until, name, value.to_owned()),
+        "--head" => once(&mut options.head, name, value.to_owned()),
+        "--count" => {
+            let count = value.parse().ok().filter(|n| *n > 0);
+            let count = count.ok_or_else(|| "--count needs a number above 0".to_owned())?;
+            once(&mut options.search.count, name, count)
+        }
         "--output" => match value {
             "json" => {
                 options.json = true;
@@ -376,6 +433,13 @@ fn option<'a>(
             }
             Ok(())
         }
+    }
+}
+
+fn once<T>(place: &mut Option<T>, name: &str, value: T) -> Result<(), String> {
+    match place.replace(value) {
+        None => Ok(()),
+        Some(_) => Err(format!("{name} is given twice")),
     }
 }
 
@@ -449,6 +513,17 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         options
             .subject
             .ok_or_else(|| "say whose: --total, --user UID or --group GID".to_owned())
+    };
+    let search = || {
+        let uid = match options.subject {
+            None => None,
+            Some(Subject::User(uid)) => Some(uid),
+            Some(_) => return Err("the record is searched by --user only".to_owned()),
+        };
+        Ok(AuditSearch {
+            uid,
+            ..options.search.clone()
+        })
     };
     let limit = || {
         options
@@ -539,6 +614,17 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         {
             return Err(format!("unknown command: snapshot {}", clean(verb)));
         }
+        ["audit", "list", dataset] => Action::AuditList(name(dataset)?, search()?),
+        ["audit", "verify", dataset] => Action::AuditVerify(name(dataset)?, options.head.clone()),
+        ["audit", verb @ ("list" | "verify")] => {
+            return Err(format!(
+                "audit {verb} needs the name of a dataset; `nerofs status` lists them"
+            ));
+        }
+        ["audit"] => return Err("audit needs list or verify".to_owned()),
+        ["audit", verb, ..] if !matches!(*verb, "list" | "verify") => {
+            return Err(format!("unknown command: audit {}", clean(verb)));
+        }
         ["scrub", "status"] => Action::ScrubStatus(None),
         ["scrub", "status", dataset] => Action::ScrubStatus(Some(name(dataset)?)),
         ["scrub", "start", dataset] => {
@@ -610,7 +696,7 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
             return Err(format!("unknown command: alerts {}", clean(other)));
         }
         [
-            "status" | "quota" | "snapshot" | "scrub" | "alerts" | "space",
+            "status" | "quota" | "snapshot" | "scrub" | "alerts" | "space" | "audit",
             ..,
         ] => {
             return Err("too many words".to_owned());
@@ -657,9 +743,23 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
     if has_limits && !matches!(action, Action::QuotaSet(..)) {
         return Err("--space and --files belong to `quota set`".to_owned());
     }
-    if has_subject && !matches!(action, Action::QuotaSet(..) | Action::QuotaShow(..)) {
+    if options.search != AuditSearch::default() && !matches!(action, Action::AuditList(..)) {
         return Err(
-            "--total, --user and --group belong to `quota show` and `quota set`".to_owned(),
+            "--kind, --path, --since, --until and --count belong to `audit list`".to_owned(),
+        );
+    }
+    if options.head.is_some() && !matches!(action, Action::AuditVerify(..)) {
+        return Err("--head belongs to `audit verify`".to_owned());
+    }
+    if has_subject
+        && !matches!(
+            action,
+            Action::QuotaSet(..) | Action::QuotaShow(..) | Action::AuditList(..)
+        )
+    {
+        return Err(
+            "--total, --user and --group belong to `quota show` and `quota set`, --user also to `audit list`"
+                .to_owned(),
         );
     }
     Ok(action)
@@ -934,6 +1034,11 @@ fn clean(text: &str) -> String {
     out
 }
 
+/// The same for a name in a line: nobody makes a line of their own with it.
+fn one_line(text: &str) -> String {
+    clean(text).replace('\n', "\\u{a}")
+}
+
 /// `12.3 GiB`, rounded down.
 fn human(bytes: Bytes) -> String {
     const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
@@ -1107,6 +1212,7 @@ const fn doing(action: JobAction) -> &'static str {
         JobAction::SnapshotCreate => "taking a snapshot",
         JobAction::SnapshotDelete => "deleting a snapshot",
         JobAction::SnapshotRecover => "bringing back a file or folder from a snapshot",
+        JobAction::AuditVerify => "checking the record of changes",
         JobAction::Unknown => "something this command does not know",
     }
 }
@@ -1265,6 +1371,7 @@ fn job_text(dataset: &str, job: &Job) -> String {
         JobAction::SnapshotCreate
         | JobAction::SnapshotDelete
         | JobAction::SnapshotRecover
+        | JobAction::AuditVerify
         | JobAction::Unknown => "Done.\n".to_owned(),
         JobAction::QuotaCheck if result.differences_total == 0 => {
             format!("The numbers of dataset {dataset} are correct.\n")
@@ -1656,6 +1763,10 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
         Action::SnapshotRecover(dataset, name, path, to) => {
             recover(&client, dataset, name, path, to.as_deref(), invocation).await
         }
+        Action::AuditList(dataset, search) => audit_list(&client, dataset, search).await,
+        Action::AuditVerify(dataset, head) => {
+            audit_verify(&client, dataset, head.clone(), invocation).await
+        }
         Action::QuotaJob(dataset, action) => quota_job(&client, dataset, *action, invocation).await,
         Action::ScrubStatus(only) => scrub_status(&client, only.as_deref()).await,
         Action::ScrubStart(dataset, start) => {
@@ -1901,6 +2012,7 @@ async fn quota_job(
         JobAction::SnapshotCreate
         | JobAction::SnapshotDelete
         | JobAction::SnapshotRecover
+        | JobAction::AuditVerify
         | JobAction::Unknown => {
             return Err(Failure::new(
                 EXIT_FAILURE,
@@ -2086,7 +2198,7 @@ fn shown_path(encoded: &str) -> String {
             |name| String::from_utf8_lossy(&name).into_owned(),
         )
     });
-    clean(&parts.collect::<Vec<_>>().join("/"))
+    one_line(&parts.collect::<Vec<_>>().join("/"))
 }
 
 /// `text` as one word for a shell.
@@ -2273,6 +2385,364 @@ fn recovered_text(snapshot: &str, done: &RecoveredPath) -> String {
     out
 }
 
+/// Unix seconds of what somebody typed as a time: a day, a day and a time of it, or so long ago. `end`: a day counts
+/// to its end.
+fn moment(option: &str, text: &str, end: bool, now: i64, zone: &TimeZone) -> Result<i64, Failure> {
+    let unclear = || {
+        Failure::new(
+            EXIT_USAGE,
+            "bad_time",
+            format!("{option}: {} is no time", one_line(text)),
+            "Write a day (2026-12-24), a day and a time (2026-12-24T18:30), or so long ago: 30min, 12h, 7d.",
+        )
+    };
+    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = match text.get(digits.len()..) {
+        Some("min") => 60,
+        Some("h") => 3600,
+        Some("d") => 86_400,
+        _ => 0,
+    };
+    if unit > 0 {
+        let ago: Option<i64> = digits.parse::<u32>().ok().map(|n| i64::from(n) * unit);
+        return ago.map(|ago| now - ago).ok_or_else(unclear);
+    }
+    let day = text.parse::<jiff::civil::Date>().ok();
+    let at = match day.filter(|_| !text.contains([':', 'T', 't', ' '])) {
+        Some(day) if end => day.at(23, 59, 59, 0),
+        Some(day) => day.at(0, 0, 0, 0),
+        None => text
+            .parse::<jiff::civil::DateTime>()
+            .map_err(|_| unclear())?,
+    };
+    let at = zone.to_timestamp(at).map_err(|_| unclear())?;
+    Ok(at.as_second())
+}
+
+async fn audit_list(
+    client: &Client,
+    dataset: &str,
+    search: &AuditSearch,
+) -> Result<Output, Failure> {
+    let (now, zone) = (now(), TimeZone::system());
+    let mut path = format!("/v1/datasets/{dataset}/audit?");
+    // Writing to a String cannot fail.
+    if !search.kinds.is_empty() {
+        let words: Vec<_> = search.kinds.iter().map(|g| g.as_str()).collect();
+        let _ = write!(path, "what={}&", words.join(","));
+    }
+    if let Some(since) = &search.since {
+        let _ = write!(
+            path,
+            "since={}&",
+            moment("--since", since, false, now, &zone)?
+        );
+    }
+    if let Some(until) = &search.until {
+        let _ = write!(
+            path,
+            "until={}&",
+            moment("--until", until, true, now, &zone)?
+        );
+    }
+    if let Some(uid) = search.uid {
+        let _ = write!(path, "uid={uid}&");
+    }
+    if let Some(name) = &search.path {
+        let encoded: Vec<_> = name
+            .split('/')
+            .map(|n| path::encode_name(n.as_bytes()))
+            .collect();
+        let _ = write!(path, "path={}&", encoded.join("/"));
+    }
+    let count = search.count.unwrap_or(100);
+    let (mut known, mut all, mut before) = (Vec::new(), Vec::new(), None::<String>);
+    loop {
+        let limit = (count - known.len()).min(1000);
+        let place = before.map_or_else(String::new, |b| format!("&before={b}"));
+        let mut page: Reply<AuditPage> = client.get(&format!("{path}limit={limit}{place}")).await?;
+        known.extend(page.known.events);
+        if let Some(events) = page.all["events"].as_array_mut() {
+            all.append(events);
+        }
+        before = page.known.next;
+        if before.is_none() || known.len() >= count {
+            break;
+        }
+    }
+    let text = audit_text(dataset, &known, before.is_some(), &zone);
+    Ok(Output::new(
+        json!({"events": all, "next": before}),
+        text,
+        false,
+    ))
+}
+
+fn audit_name(name: &AuditName) -> String {
+    match name {
+        AuditName::None => "(no name)".to_owned(),
+        AuditName::Known(name) => shown_path(name),
+        AuditName::Erased => "(name erased)".to_owned(),
+        AuditName::Damaged => "(name damaged)".to_owned(),
+        AuditName::Unknown => "(name not known to this command)".to_owned(),
+    }
+}
+
+const fn audit_word(kind: AuditKind) -> &'static str {
+    match kind {
+        AuditKind::Created | AuditKind::SpecialCreated => "made",
+        AuditKind::FolderCreated => "made folder",
+        AuditKind::Linked => "linked",
+        AuditKind::Deleted => "deleted",
+        AuditKind::FolderDeleted => "deleted folder",
+        AuditKind::Renamed => "renamed",
+        AuditKind::Changed => "changed",
+        AuditKind::Written => "written",
+        AuditKind::AdminStarted | AuditKind::AdminEnded => "administrator",
+        AuditKind::Read => "read",
+        AuditKind::Refused => "refused",
+        AuditKind::Started
+        | AuditKind::Ended
+        | AuditKind::Quiet
+        | AuditKind::Lost
+        | AuditKind::Retired
+        | AuditKind::RecordRead => "record",
+        AuditKind::Unknown => "not readable",
+    }
+}
+
+/// What happened, without who and when.
+fn audit_what(e: &AuditEntry) -> String {
+    let name = || audit_name(&e.path);
+    let text = || one_line(e.text.as_deref().unwrap_or_default());
+    let count = e.count.unwrap_or(0);
+    match e.kind {
+        AuditKind::Renamed if e.into_bin => format!("{}, now in the bin of the SMB bridge", name()),
+        AuditKind::Renamed => format!(
+            "{} -> {}{}",
+            name(),
+            audit_name(&e.to_path),
+            if e.replaced {
+                ", in the place of another file, which is gone"
+            } else {
+                ""
+            }
+        ),
+        AuditKind::Changed => {
+            let mut parts = Vec::new();
+            parts.extend(e.mode.map(|m| format!("rights {m:04o}")));
+            parts.extend(e.owner.map(|o| format!("owner {o}")));
+            parts.extend(e.group.map(|g| format!("group {g}")));
+            parts.extend(e.size.map(|s| format!("size {}", human(s))));
+            if parts.is_empty() {
+                name()
+            } else {
+                format!("{}: {}", name(), parts.join(", "))
+            }
+        }
+        AuditKind::Refused => {
+            let what = e.what.map_or("something", |w| match w {
+                AuditKind::Read => "to read",
+                AuditKind::Written => "to write",
+                AuditKind::Changed => "to change rights, owner or size of",
+                AuditKind::Deleted | AuditKind::FolderDeleted => "to delete",
+                AuditKind::Renamed => "to rename",
+                AuditKind::Created
+                | AuditKind::FolderCreated
+                | AuditKind::SpecialCreated
+                | AuditKind::Linked => "to make",
+                _ => "something with",
+            });
+            format!("{what} {}", name())
+        }
+        AuditKind::AdminStarted => format!("{}: begins", text()),
+        AuditKind::AdminEnded => text(),
+        AuditKind::Started if e.since.is_some() => {
+            "begins again after a hard stop: the last seconds before it can be missing".to_owned()
+        }
+        AuditKind::Started => "begins".to_owned(),
+        AuditKind::Ended => "ends in order".to_owned(),
+        AuditKind::Quiet => "nothing happened".to_owned(),
+        AuditKind::Lost => format!(
+            "{count} events are missing here ({})",
+            e.what.map_or("of some kind", audit_word)
+        ),
+        AuditKind::Retired => "the oldest part was removed, for its age or its size".to_owned(),
+        AuditKind::RecordRead => format!("somebody read it: {}", text()),
+        AuditKind::Unknown => {
+            "damaged, or written by a newer version than this command knows".to_owned()
+        }
+        _ => name(),
+    }
+}
+
+fn audit_text(dataset: &str, events: &[AuditEntry], more: bool, zone: &TimeZone) -> String {
+    if events.is_empty() {
+        return format!(
+            "Nothing like that is in the record of dataset {dataset}. Without options it shows the last changes: \
+             sudo nerofs audit list {dataset}\n"
+        );
+    }
+    let mut out = "The newest first. Times are those of this machine.\n\n".to_owned();
+    for e in events {
+        let at = e.at.map_or_else(
+            || "at an unknown time".to_owned(),
+            |t| local_seconds(t, zone),
+        );
+        let word = if e.into_bin {
+            "deleted"
+        } else {
+            audit_word(e.kind)
+        };
+        // Writing to a String cannot fail.
+        let _ = write!(out, "{at}  {word:<15}{}", audit_what(e));
+        let calls = matches!(
+            e.kind,
+            AuditKind::Read | AuditKind::Written | AuditKind::Refused
+        );
+        if let Some(count) = e
+            .count
+            .filter(|_| e.kind != AuditKind::Lost && e.kind != AuditKind::Retired)
+        {
+            let since = e.since.map_or_else(String::new, |t| {
+                format!(" since {}", local_seconds(t, zone))
+            });
+            let bytes = e
+                .bytes
+                .map_or_else(String::new, |b| format!(", {}", human(b)));
+            let what = if calls { "more calls" } else { "events in one" };
+            let _ = write!(out, " ({count} {what}{since}{bytes})");
+        }
+        let mut who = Vec::new();
+        who.extend(e.uid.map(|u| format!("user {u}")));
+        who.extend(e.claimed_uid.map(|u| format!("who said to be user {u}")));
+        who.extend(e.caller.as_deref().map(one_line));
+        who.extend(
+            e.address
+                .as_deref()
+                .map(|a| format!("from {}", one_line(a))),
+        );
+        if !who.is_empty() {
+            let _ = write!(out, "  [{}]", who.join(", "));
+        }
+        out.push('\n');
+    }
+    if more {
+        out.push_str("\nThere are older ones: --count shows more, --until begins further back.\n");
+    }
+    out
+}
+
+/// `2026-12-24 15:04:05`, in `zone`.
+fn local_seconds(secs: i64, zone: &TimeZone) -> String {
+    jiff::Timestamp::from_second(secs).map_or_else(
+        |_| "at an unknown time".to_owned(),
+        |t| {
+            t.to_zoned_datetime(zone.clone())
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        },
+    )
+}
+
+async fn audit_verify(
+    client: &Client,
+    dataset: &str,
+    head: Option<String>,
+    invocation: &Invocation,
+) -> Result<Output, Failure> {
+    let path = format!("/v1/datasets/{dataset}/audit/verify");
+    let wanted = AuditVerify { head };
+    let job = client.call(Method::POST, &path, Some(&wanted)).await?;
+    let job = finished(client, dataset, job, invocation).await?;
+    let checks = job.known.result.map(|r| r.audit).unwrap_or_default();
+    let (text, problem) = audit_check_text(dataset, &checks);
+    Ok(Output::new(job.all, text, problem))
+}
+
+fn audit_fault(f: &AuditFault) -> String {
+    let file = f.segment.as_deref().unwrap_or("?");
+    let amount = f.amount.unwrap_or(0);
+    match f.kind {
+        AuditFaultKind::Damaged if amount > 0 => {
+            format!("{amount} bytes of file {file} cannot be read")
+        }
+        AuditFaultKind::Damaged => format!("file {file} cannot be read"),
+        AuditFaultKind::Broken => format!(
+            "file {file} does not follow the one before: something was removed, changed or put in"
+        ),
+        AuditFaultKind::Missing => format!(
+            "{amount} events from number {} on are not there",
+            f.from.as_deref().unwrap_or("?")
+        ),
+        AuditFaultKind::CutShort => format!(
+            "file {file} ends with {amount} bytes that were not finished, as after a power cut. That alone is no damage"
+        ),
+        AuditFaultKind::Unknown => "something that this command does not know".to_owned(),
+    }
+}
+
+/// The text, and whether something is wrong.
+fn audit_check_text(dataset: &str, checks: &[AuditCheck]) -> (String, bool) {
+    let mut out = String::new();
+    let mut wrong = false;
+    for c in checks {
+        let what = if c.rest {
+            "reads and refusals"
+        } else {
+            "changes"
+        };
+        let harmless = |f: &AuditFault| f.kind == AuditFaultKind::CutShort;
+        let told = u64::try_from(c.faults.len()).unwrap_or(u64::MAX);
+        let bad = c.faults_total > told || !c.faults.iter().all(harmless);
+        wrong |= bad;
+        // Writing to a String cannot fail.
+        let _ = writeln!(
+            out,
+            "Record of {what} of dataset {dataset}: {}",
+            match (&c.first, bad) {
+                (_, true) => "NOT whole".to_owned(),
+                (None, false) => "empty".to_owned(),
+                (Some(first), false) => format!("whole from event {first} on"),
+            }
+        );
+        for f in c.faults.iter().take(20) {
+            let _ = writeln!(out, "  {}", audit_fault(f));
+        }
+        if c.faults_total > 20 {
+            let _ = writeln!(out, "  and {} more", c.faults_total - 20);
+        }
+        if let Some(head) = &c.head {
+            let _ = writeln!(out, "  It ends now at {head}");
+        }
+    }
+    if wrong {
+        out.push_str(
+            "What is damaged cannot be repaired; the rest can be read, and new events are recorded. A bad disk does this: look \
+             at `dmesg`. If the disk is well, somebody may have changed the files.\n",
+        );
+    }
+    let asked = checks.iter().any(|c| c.head_found.is_some());
+    if checks.iter().any(|c| c.head_found == Some(true)) {
+        out.push_str(
+            "The record once ended as you said: up to there nothing was exchanged or left out since, except old parts \
+             that went for their age.\n",
+        );
+    } else if asked {
+        wrong = true;
+        out.push_str(
+            "Problem: neither record ever ended as you said. It was written anew or shortened, or that part has gone for \
+             its age, or the line comes from another dataset.\n",
+        );
+    } else {
+        out.push_str(
+            "This finds damage. It cannot find a record that somebody with all rights on this machine shortened or wrote \
+             anew: for that, compare with --head and a copy of the server's log on another machine.\n",
+        );
+    }
+    (out, wrong)
+}
+
 /// Says what is lost and has the name typed. `again`: the schedule may take another one at once. `Err` if
 /// nobody can be asked.
 fn ask_for_name(
@@ -2392,10 +2862,12 @@ fn main() -> ExitCode {
 #[allow(clippy::unwrap_used, reason = "a failure is a failed test")]
 mod tests {
     use super::{
-        Action, Bytes, DatasetState, JobAction, LimitsPatch, NeroNetSetting, Parsed, Scrub,
-        ScrubActivity, ScrubStart, SnapshotList, SpaceCreate, SpaceWhich, Status, Subject,
-        TimeZone, VersionList, clean, human, json, local, needs_somebody, parse, quoted,
-        scrub_text, shown_path, size, snapshots_text, status_text, typed_path, versions_text,
+        Action, AuditCheck, AuditEntry, AuditFaultKind, AuditGroup, AuditSearch, Bytes,
+        DatasetState, JobAction, LimitsPatch, NeroNetSetting, Parsed, Scrub, ScrubActivity,
+        ScrubStart, SnapshotList, SpaceCreate, SpaceWhich, Status, Subject, TimeZone, VersionList,
+        audit_check_text, audit_text, clean, human, json, local, moment, needs_somebody, parse,
+        quoted, scrub_text, shown_path, size, snapshots_text, status_text, typed_path,
+        versions_text,
     };
 
     fn args(line: &str) -> Parsed {
@@ -2515,6 +2987,141 @@ mod tests {
                 other => panic_with(line, &other),
             }
         }
+    }
+
+    #[test]
+    fn the_record_is_searched_and_checked() {
+        let search = AuditSearch {
+            kinds: vec![AuditGroup::Deleted, AuditGroup::Renamed],
+            path: Some("/a/b".into()),
+            uid: Some(1000),
+            since: Some("7d".into()),
+            until: None,
+            count: Some(5),
+        };
+        assert_eq!(
+            action(
+                "audit list main --kind deleted,renamed --path /a/b --user 1000 --since=7d --count 5"
+            ),
+            Action::AuditList("main".into(), search)
+        );
+        assert_eq!(
+            action("audit verify main --head 7:ab"),
+            Action::AuditVerify("main".into(), Some("7:ab".into()))
+        );
+        for (line, why) in [
+            ("audit", "list or verify"),
+            ("audit list", "name of a dataset"),
+            ("audit erase main", "unknown command: audit erase"),
+            ("audit list main other", "too many words"),
+            ("audit list main --kind read,made", "not together"),
+            ("audit list main --kind painted", "the kinds are"),
+            ("audit list main --count 0", "above 0"),
+            ("audit list main --path a --path b", "twice"),
+            ("audit list main --group 5", "--user only"),
+            ("audit list main --head 7:ab", "--head belongs to"),
+            ("audit verify main --since 7d", "belong to `audit list`"),
+            ("status --kind read", "belong to `audit list`"),
+        ] {
+            match args(line) {
+                Parsed::Invalid(m) => assert!(m.contains(why), "{line}: {m}"),
+                other => panic_with(line, &other),
+            }
+        }
+    }
+
+    #[test]
+    fn times_are_days_moments_or_so_long_ago() {
+        let rome = TimeZone::fixed(jiff::tz::offset(1));
+        let at = |text: &str, end| moment("--since", text, end, 1_000_000, &rome).ok();
+        assert_eq!(at("2h", false), Some(1_000_000 - 7200));
+        assert_eq!(at("30min", false), Some(1_000_000 - 1800));
+        assert_eq!(at("7d", true), Some(1_000_000 - 604_800));
+        assert_eq!(at("1970-01-02", false), Some(86_400 - 3600));
+        assert_eq!(at("1970-01-02", true), Some(2 * 86_400 - 3601));
+        for text in ["1970-01-02T10:30", "1970-01-02 10:30:00"] {
+            assert_eq!(at(text, true), Some(86_400 + 9 * 3600 + 1800), "{text}");
+        }
+        for bad in [
+            "",
+            "h",
+            "-2h",
+            "2w",
+            "2",
+            "yesterday",
+            "2026-13-01",
+            "99999999999d",
+        ] {
+            assert_eq!(at(bad, false), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_record_is_told_in_lines_that_nobody_else_writes() {
+        let events: Vec<AuditEntry> = serde_json::from_value(json!([
+            {"number": "9", "kind": "deleted", "at": 100, "uid": 1000, "claimed_uid": 0, "address": "192.0.2.1",
+             "caller": "x\n1970-01-01 forged", "path": {"known": "/a%0A1970-01-01%1B%5B2J"}},
+            {"number": "8", "kind": "written", "at": 90, "since": 30, "count": 4, "bytes": "2048", "uid": 5,
+             "path": {"known": "/b"}},
+            {"number": "7", "kind": "renamed", "at": 80, "path": {"known": "/s/c"}, "into_bin": true,
+             "to_path": {"known": "/s/.nerosmb-deleted/1000/c"}},
+            {"number": "6", "kind": "renamed", "at": 80, "path": "erased", "to_path": "damaged", "replaced": true},
+            {"number": "5", "kind": "refused", "at": 80, "what": "written", "path": {"known": "/b"}},
+            {"number": "4", "kind": "changed", "at": 80, "mode": 420, "size": "0", "path": {"known": "d"}},
+            {"number": "3", "kind": "lost", "at": 80, "count": 12, "what": "deleted"},
+            {"number": "2", "kind": "painted", "at": 80},
+            {"number": "1", "kind": "admin_ended", "at": 80, "text": "snapshot_create x\u{1b}[1m done"},
+        ]))
+        .unwrap();
+        let text = audit_text("main", &events, true, &TimeZone::UTC);
+        assert_eq!(text.lines().count(), 2 + events.len() + 2, "{text}");
+        assert!(!text.contains('\u{1b}'));
+        for part in [
+            "1970-01-01 00:01:40  deleted        /a\\u{a}1970-01-01\\u{1b}[2J",
+            "user 1000, who said to be user 0, x\\u{a}1970-01-01 forged, from 192.0.2.1]",
+            "written        /b (4 more calls since 1970-01-01 00:00:30, 2.0 KiB)",
+            "deleted        /s/c, now in the bin",
+            "(name erased) -> (name damaged), in the place of another file",
+            "refused        to write /b",
+            "d: rights 0644, size 0 B",
+            "12 events are missing here (deleted)",
+            "not readable   damaged, or written by a newer",
+            "--count shows more",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(audit_text("main", &[], false, &TimeZone::UTC).contains("Nothing like that"));
+        assert_eq!(shown_path("/a%0Ab"), "/a\\u{a}b");
+    }
+
+    #[test]
+    fn a_check_of_the_record_says_what_it_cannot_see() {
+        let mut checks: Vec<AuditCheck> = serde_json::from_value(json!([
+            {"rest": false, "first": "4", "head": "9:ab", "faults_total": 1,
+             "faults": [{"kind": "cut_short", "segment": "2", "amount": 7}]},
+            {"rest": true, "first": null, "head": null, "faults_total": 0, "faults": []},
+        ]))
+        .unwrap();
+        let (text, wrong) = audit_check_text("main", &checks);
+        assert!(!wrong);
+        for part in [
+            "whole from event 4 on",
+            "after a power cut",
+            "empty",
+            "It cannot find",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        checks[1].head_found = Some(false);
+        checks[0].head_found = Some(true);
+        let (text, wrong) = audit_check_text("main", &checks);
+        assert!(!wrong && text.contains("once ended as you said"), "{text}");
+        checks[0].head_found = Some(false);
+        assert!(audit_check_text("main", &checks).1);
+        checks[0].head_found = Some(true);
+        checks[0].faults[0].kind = AuditFaultKind::Broken;
+        let (text, wrong) = audit_check_text("main", &checks);
+        assert!(wrong && text.contains("NOT whole") && text.contains("removed, changed or put in"));
     }
 
     #[test]

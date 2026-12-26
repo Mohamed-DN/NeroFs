@@ -105,7 +105,11 @@ When size removes what `keep_days` promised, the alert `audit-short` is raised. 
 
 ## 7. Reading
 
-- `nerofs audit list DATASET [--since] [--until] [--path] [--user] [--kind] [--deleted]`, `nerofs audit verify [--head N:HASH]`. Local admin socket, root only, paged, bounded in time.
+- `nerofs audit list DATASET [--kind] [--path] [--user] [--since] [--until] [--count]`, `nerofs audit verify DATASET [--head N:HASH]`. Local admin socket, root only, paged; a page has at most
+  1000 events and about 256 KiB of names, and one question looks for 2 seconds: what comes after is another question.
+- `--kind deleted` also finds what a rename made disappear: a file that was replaced, and one that the SMB bridge moved into its bin.
+- Reading is an event of its own (`record_read`), once for all pages of one question within ten minutes. It says what was asked, but not the path that was looked for.
+- An event that is damaged or from a newer version is a line that says so; the list goes on.
 - For the console a socket of its own with group `nerofs-audit`, read-only, because it shows names of all files; only for owners. The console asks for a fresh second factor; pages have a fixed size, and the server itself limits how many are read in an hour. The server writes each reading into the record: what the console says who it is, and the span. The page comes with the console's next set. A person's own view ("what happened in my space") is a later step.
 - Names are hostile text: escaped on the terminal, text on the page, never in the system log.
 - Whoever turns it on is told that the people concerned should know, and the page can say on their own view that their actions are recorded.
@@ -114,7 +118,7 @@ When size removes what `keep_days` promised, the alert `audit-short` is raised. 
 ## 8. What the chain proves
 
 It shows accidental damage, and an edit by somebody who cannot write the whole file anew. It does **not** stop root on this machine, who can write a new chain. For that the newest number and hash go to the system log at each start, each end and once an hour
-(`audit head`): with a copy of that log on another machine, `verify --head` shows a record that was rewritten or shortened after it. The log on the same machine is no such place, and `verify` without `--head` says that it cannot see a shortened or rewritten record. Sealing with a key that is forgotten at every step would protect what was written before somebody became root; a head kept elsewhere does the same and is simpler. An independent place through NeroNet is a later step.
+(`record_head`): with a copy of that log on another machine, `verify --head` shows a record that was rewritten or shortened after it. The log on the same machine is no such place, and `verify` without `--head` says that it cannot see a shortened or rewritten record. Sealing with a key that is forgotten at every step would protect what was written before somebody became root; a head kept elsewhere does the same and is simpler. An independent place through NeroNet is a later step.
 
 ## 9. Proof
 

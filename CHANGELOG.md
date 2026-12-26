@@ -666,3 +666,9 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   failed starts, for example when the network came back later than the server; it now goes on trying, with pauses up to a minute. `nerofs-backup`
   left its unfinished copy, as large as the data, on the disk for ever; the next run now removes it. The installation from the archive could
   leave empty files; the guide now ends it with `sync`.
+- 2026-12-26 — A record of who changes what (`nerofs-server`, new table `[audit]`, off without it; `plan/phase-3/WP-3-AUDIT.md`): files and folders that are made,
+  written, renamed, changed or deleted over NFS, by which user and from which address, and the administrative changes of the dataset. Reads too with
+  `opened = true`. `nerofs audit list` searches it by kind, name, user and time; `nerofs audit verify` says whether it is whole. It survives power cuts: at
+  most the last second is missing, and with `strict = true` a change is reported as done only when its record is on disk. Nobody hides a deletion by making noise:
+  users and addresses have shares of the room. In an encrypted dataset names are sealed and go with a secure erase. Five new alerts (`audit-...`). `docs/OPERATIONS.md`, section 5.17.
+- 2026-12-26 — Fix (`nerofs`): a line break in the name of a file could begin a line of its own in `snapshot files` and `snapshot versions`. It is now shown as `\u{a}`.

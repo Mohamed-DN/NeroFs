@@ -712,7 +712,10 @@ async fn every_call_is_recorded(strict: bool) {
     );
     for record in [Record::Changes, Record::Rest] {
         let recorder = stack.dataset("tank").unwrap().recorder().unwrap();
-        assert_eq!(recorder.verify(record, &|| false).unwrap().faults, vec![]);
+        assert_eq!(
+            recorder.verify(record, None, &|| false).unwrap().0.faults,
+            vec![]
+        );
     }
     stack.close().unwrap();
 }

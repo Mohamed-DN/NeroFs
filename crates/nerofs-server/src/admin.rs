@@ -11,6 +11,7 @@
 //!   a caller that leaves changes nothing.
 //! - Work that may take long is a job: the answer comes at once, and the caller asks again.
 
+mod audit;
 mod recover;
 
 use std::collections::VecDeque;
@@ -29,6 +30,7 @@ use hyper::header::{self, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use nerofs_api::audit::AuditVerify;
 use nerofs_api::{
     ApiError, BackupState, Bytes, DatasetState, DatasetStatus, Difference, ErrorReply, Job,
     JobAction, JobResult, JobState, LimitsPatch, MAX_PAGE, NeroNetSetting, NeroNetSubject,
@@ -114,6 +116,8 @@ struct Slot {
     space: watch::Sender<Option<Space>>,
     /// The newest last.
     jobs: Mutex<VecDeque<Job>>,
+    /// Who last asked the record of changes for what, and when: the pages of one question are one reading.
+    audit_read: Arc<Mutex<Option<(String, Instant)>>>,
 }
 
 impl Slot {
@@ -126,6 +130,7 @@ impl Slot {
             asked_space_at: Mutex::new(tokio::time::Instant::now()),
             space: watch::channel(None).0,
             jobs: Mutex::new(VecDeque::new()),
+            audit_read: Arc::default(),
         }
     }
 
@@ -710,7 +715,7 @@ impl State {
         };
         let takes_query = matches!(
             path.as_slice(),
-            ["v1", "datasets", _, "quotas" | "versions"]
+            ["v1", "datasets", _, "quotas" | "versions" | "audit"]
                 | ["v1", "datasets", _, "snapshots", _, "folder"]
         );
         if query.is_some() && !takes_query {
@@ -897,6 +902,18 @@ impl State {
                         let id = snapshot_id(caller, id)?;
                         let wanted: SnapshotRecover = read_body(caller, body).await?;
                         let job = self.recover(caller, &slot, id, wanted).await?;
+                        Ok(job_answer(&job))
+                    }
+                    ["audit"] if door == Door::Admin => {
+                        only(Method::GET)?;
+                        let asked = audit::question(caller, query)?;
+                        let page = self.audit(caller, &slot, asked).await?;
+                        Ok(json(StatusCode::OK, &page))
+                    }
+                    ["audit", "verify"] => {
+                        only(Method::POST)?;
+                        let wanted: AuditVerify = read_body(caller, body).await?;
+                        let job = self.verify_audit(caller, &slot, &wanted)?;
                         Ok(job_answer(&job))
                     }
                     ["scrub"] => {
@@ -1764,6 +1781,7 @@ fn run_quota_job(dataset: &dyn AdminDataset, action: JobAction) -> Result<JobRes
         JobAction::SnapshotCreate
         | JobAction::SnapshotDelete
         | JobAction::SnapshotRecover
+        | JobAction::AuditVerify
         | JobAction::Unknown => Err(panicked()),
         JobAction::QuotaCheck => {
             let found = dataset.verify_quotas()?;

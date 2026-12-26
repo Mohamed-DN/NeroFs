@@ -424,6 +424,16 @@ impl Segment {
         }
     }
 
+    /// Whether the chain once ended here with `head`.
+    #[must_use]
+    pub fn was_head(&self, head: &Head) -> bool {
+        (head.next_event == self.header.first_event && head.hash == self.header_hash)
+            || self
+                .frames
+                .iter()
+                .any(|f| f.next_event() == head.next_event && f.hash == head.hash)
+    }
+
     /// The head at `end`, or `None` if no frame ends there with that hash.
     #[must_use]
     pub fn head_at(&self, end: &Previous) -> Option<Head> {

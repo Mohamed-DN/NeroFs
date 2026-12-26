@@ -557,8 +557,16 @@ fn a_full_queue_counts_what_is_lost() {
     std::fs::remove_file(f.dir.path().join("audit")).unwrap();
     wait(&r);
     r.stop();
-    let page = r.list(Record::Changes, &everything()).unwrap();
-    let events: Vec<_> = page.lines.into_iter().map(|l| l.event.unwrap()).collect();
+    // More than one page takes, whatever the limit.
+    let (mut events, mut query) = (Vec::new(), everything());
+    loop {
+        let page = r.list(Record::Changes, &query).unwrap();
+        events.extend(page.lines.into_iter().map(|l| l.event.unwrap()));
+        query.before = page.next;
+        if page.next.is_none() {
+            break;
+        }
+    }
     let lost: Vec<_> = events
         .iter()
         .filter(|e| e.kind == EventKind::Lost)
@@ -658,7 +666,7 @@ fn a_start_says_whether_something_may_be_missing() {
     assert_eq!(started(&r), Some(NOW + 100), "the time of the last event");
     r.stop();
     for record in [Record::Changes, Record::Rest] {
-        assert_eq!(r.verify(record, &|| false).unwrap().faults, vec![]);
+        assert_eq!(r.verify(record, None, &|| false).unwrap().0.faults, vec![]);
     }
 }
 
@@ -738,7 +746,10 @@ fn old_parts_go_and_the_record_says_how_far_it_reaches() {
     assert!(!page.lines.iter().any(|l| l.name == known("/file0")));
     let retired = |l: &AuditLine| l.event.as_ref().unwrap().kind == EventKind::Retired;
     assert!(page.lines.iter().any(retired));
-    assert_eq!(r.verify(Record::Changes, &|| false).unwrap().faults, vec![]);
+    assert_eq!(
+        r.verify(Record::Changes, None, &|| false).unwrap().0.faults,
+        vec![]
+    );
     r.stop();
 
     // By age. A clock that has jumped far takes nothing before a day has passed.
@@ -971,10 +982,76 @@ fn names_of_an_encrypted_dataset_are_sealed_and_go_with_their_domain() {
         vec![ShownName::Erased, known("/Openname.txt"), ShownName::None]
     );
     assert!(!raw(dir.path()).windows(4).any(|w| w == b"Late"));
-    assert_eq!(r.verify(Record::Changes, &|| false).unwrap().faults, vec![]);
+    assert_eq!(
+        r.verify(Record::Changes, None, &|| false).unwrap().0.faults,
+        vec![]
+    );
     r.stop();
     drop((names, vfs, r));
     open.close().unwrap();
+}
+
+/// "Deleted" is also what a rename made disappear.
+#[test]
+fn what_is_gone_is_found_however_it_went() {
+    let f = Fixture::new();
+    let r = f.begin();
+    let rename = |to: &[u8], over: bool| {
+        r.record(
+            &who(1),
+            &FileEvent {
+                inode: Some(InodeId::new(9).unwrap()),
+                place: at(InodeId::ROOT, b"old"),
+                to: at(InodeId::ROOT, to),
+                before: Some(f.gone(9, 9, 4000)),
+                replaced: over.then(|| f.gone(5, 9, 4000)),
+                ..FileEvent::new(EventKind::Renamed)
+            },
+        );
+    };
+    rename(b"new", false);
+    rename(b"over", true);
+    r.record(
+        &who(1),
+        &FileEvent {
+            place: at(InodeId::ROOT, b"x"),
+            before: Some(f.gone(6, 9, 4000)),
+            ..FileEvent::new(EventKind::Deleted)
+        },
+    );
+    wait(&r);
+    let names = |kinds: Vec<EventKind>, gone| -> Vec<ShownName> {
+        let query = AuditQuery {
+            kinds,
+            gone,
+            ..everything()
+        };
+        let lines = r.list(Record::Changes, &query).unwrap().lines;
+        lines.into_iter().map(|l| l.name).collect()
+    };
+    assert_eq!(
+        names(vec![EventKind::Deleted], true),
+        [known("/x"), known("/old")]
+    );
+    assert_eq!(names(vec![EventKind::Deleted], false), [known("/x")]);
+    assert_eq!(names(vec![EventKind::Renamed], true).len(), 2);
+    r.stop();
+}
+
+#[test]
+fn a_rename_into_the_bin_of_the_bridge_is_a_deletion() {
+    let line = |kind, name: &str, to: &str| AuditLine {
+        number: 1,
+        event: Some(AuditEvent::new(kind, Timestamp::new(NOW, 0).unwrap())),
+        name: known(name),
+        to_name: known(to),
+    };
+    let bin = "/s/.nerosmb-deleted/1000/a";
+    assert!(line(EventKind::Renamed, "/s/a", bin).into_bin());
+    assert!(!line(EventKind::Renamed, bin, "/s/a").into_bin());
+    assert!(!line(EventKind::Renamed, bin, bin).into_bin());
+    assert!(!line(EventKind::Renamed, "/s/a", "/s/b").into_bin());
+    assert!(!line(EventKind::Linked, "/s/a", bin).into_bin());
 }
 
 #[test]
@@ -993,7 +1070,7 @@ fn a_changed_file_is_found() {
     let place = bytes.windows(6).position(|w| w == b"monday").unwrap();
     bytes[place] = b'M';
     std::fs::write(&path, bytes).unwrap();
-    let faults = r.verify(Record::Changes, &|| false).unwrap().faults;
+    let faults = r.verify(Record::Changes, None, &|| false).unwrap().0.faults;
     assert!(
         faults.iter().any(|f| matches!(f, Fault::Damaged { .. })),
         "{faults:?}"
