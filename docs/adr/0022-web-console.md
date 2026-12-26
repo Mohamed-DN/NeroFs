@@ -42,7 +42,11 @@ Option 3, with HTML made on the server.
    Inviting, changing a role, removing somebody and giving a new access need the password and a new code each time, because a session can be stolen or left open. So does a
    new password; it ends the other sessions of that person. A password that people try first (common words, years, the own name, rows of keys) is refused when it is chosen.
    A **new access** is an invitation for an account that exists: it replaces password and app, ends a connection with
-   the shared sign-in, and leaves role and space. Making it ends the sessions of that person. Nobody makes one for themselves; for another owner it takes an owner with a password session
+   the shared sign-in, and leaves role and space. Making it closes the account at once: in the same write as the invitation the stored password and the secret of the app are erased,
+   the sessions end, and the shared sign-in no longer lets that person in. A lost phone is worth nothing from then on, and a code that is cancelled or never used opens nothing again; there
+   is no softer choice, because whoever needs a new access cannot use the old one. The connection stays on record until the code is used, or the phone could arrive from there as somebody new.
+   One check, where every session begins and at every request, refuses a closed account, whatever the door. The code is shown only once the change is on the disk.
+   A closed owner does not count as an owner, so there is always one who can come in. While somebody is closed the file has version 3, which older versions refuse. Nobody makes one for themselves; for another owner it takes an owner with a password session
    and works for one hour. It ends when the role changes or the account is removed, so nobody can
    keep one for the day on which that person becomes an owner. Whoever has to come in through the shared sign-in gets none.
 7. **The page never claims more than is known.** Unknown is shown as unknown (also a night of which no later check of the backups was seen), a dataset without a proven backup or one that does not work is always something to do, and a silent server is said to be silent instead of
@@ -95,10 +99,27 @@ nothing changes. It is OpenID Connect with a code and PKCE, and needs a client w
   `Strict`, so the page answers with a page that goes on by itself.
 - **Not at the public door**, which has a sign-in of its own in front and no way to change who comes in.
 
+### Earlier versions of one's own files
+A person can bring back a file of theirs without anybody's help (`versions` in `console.toml`, off without it). It is the first thing that the page does in the storage.
+
+- **A socket of its own.** The view socket still changes nothing. The new one names shares, not persons, and the server uses the identity that the share gives to everybody who opens it.
+- **The page decides who may ask about which share:** a person with a space of their own, and a share whose number is theirs. It is checked at every request, also for a job.
+- **Not for owners and viewers.** The names of somebody's files are not shown to them. An owner could still make an access for that space for themselves; that is in the log.
+- **Not at the public door.** The names would pass through Cloudflare.
+- **The log of the page says who brought something back,** not what: the server knows only the share, and owners read the log. The entry comes after the server's yes, so its limit is also one for the log.
+- **Nothing is replaced and nothing is deleted,** so no second code is asked for. The server limits how often it can be done, and the copy counts against the person's limit.
+- **One search.** Whoever lost a file does not know whether it is still among the deleted ones or only in an earlier version, so one field looks in both, and what was deleted lately stands
+  there without a question. The number that comes with a row goes back to the server unread, in a form; the server decides about it anew. What a search could not look at is said: "nothing" is never claimed for it.
+- **Names are shown, never trusted.** They can hold any byte. Signs that turn or hide text are replaced, and addresses carry them as the server writes them.
+
 ### Look
 The first page shows each dataset as a cloth. Its height is the disk, a coloured thread is a piece of somebody's space, time runs to the right, and the nightly backup weaves the threads
 together. A night without one leaves them loose. Orange dots mean "look here", with numbers that stand both in the text and on the cloth, and are used for nothing else. The colours are calm
 on purpose; those of the threads, with the orange, were checked in pairs for colour-blind readers, and a name always stands beside them. Dark and light theme.
+
+A page says little by itself. What explains something stands in a bubble behind a small "i", one for a group: a tap, the mouse or the keyboard opens it, Escape or a tap elsewhere closes it, and it
+works without the script (the popover of HTML). A state is its value alone, such as a date, with an "i" that says what it is; whoever cannot see it hears
+the whole words. What is wrong is named in two or three words, such as "3 nights missed", and all well needs none. Errors, warnings that are true now, the next step, and what an action gives or takes away stay in sight.
 
 ## Consequences
 - Two processes and two configuration files instead of one. A guided setup is a later step.

@@ -5,12 +5,15 @@
 //! Writes every page with made-up data to a directory, to look at. It is not part of the product.
 //! Usage: `cargo run -p nerofs-console --example preview -- DIR`
 
-use nerofs_api::DatasetState;
+use nerofs_api::my::{MyDay, MyJob, MyVersion};
+use nerofs_api::{Bytes, DatasetState, FileKind, JobState, RecoveredPath};
 use nerofs_console::auth::People;
 use nerofs_console::forms;
 use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
+use nerofs_console::past::{Kept, Past, Search};
 use nerofs_console::text::{Lang, Theme, Words};
+use nerofs_console::versions::{Folder, Hit, Hits, Item, Way as Place};
 
 const NOW: Time = 1_798_044_120; // 2026-12-23 17:42 in Rome
 const DAY: i64 = 86_400;
@@ -83,6 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         server: "nero-casa".into(),
         now: NOW,
         alerts_checked_at: Some(NOW - 9),
+        started_at: Some(NOW - 50_520),
         datasets: vec![
             Dataset {
                 name: "famiglia".into(),
@@ -191,6 +195,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ways: vec![Way::PasswordAndCode],
             last_seen: Some(NOW - 120),
             sessions: 2,
+            closed: false,
         },
         Account {
             name: "Marco".into(),
@@ -199,6 +204,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ways: vec![Way::PasswordAndCode],
             last_seen: Some(NOW - DAY - 20_000),
             sessions: 1,
+            closed: false,
         },
         Account {
             name: "Anna".into(),
@@ -207,6 +213,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ways: vec![Way::PasswordAndCode],
             last_seen: Some(NOW - 5 * DAY),
             sessions: 0,
+            closed: false,
         },
     ];
     let open = vec![Invitation {
@@ -292,7 +299,165 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             changing: false,
         };
         let own = &family.people.as_ref().ok_or("no people")?[0];
+        let files = pages::Files {
+            address: Some("smb://nerofs.example.org/family"),
+            deleted_days: Some(30),
+            past: true,
+            home: true,
+        };
+        let past = Past {
+            files,
+            w: &w,
+            me: &anna,
+            server: &v.server,
+            now: v.now,
+        };
+        let day = |back: i64| MyDay {
+            id: back.to_string(),
+            taken_at: NOW - back,
+        };
+        let hit = |at: &str, kind, size, deleted, back: Option<i64>| Hit {
+            id: at.into(),
+            at: Place::read(at).unwrap_or_default(),
+            kind,
+            size: Some(size),
+            files: None,
+            deleted,
+            gone_at: back.map(|b| NOW - b),
+        };
+        let hours = (0..24).map(|h| day(h * 3600 + 2520));
+        let moments = hours.chain((2..30).map(|d| day(d * DAY + 63_720)));
+        let kept = Kept {
+            share: "space-1".into(),
+            days: Some(moments.collect()),
+            gone: Some(Hits {
+                all: vec![
+                    hit(
+                        "/Foto/Mare 2026/IMG_2041.HEIC",
+                        FileKind::File,
+                        3_100_000,
+                        true,
+                        Some(4000),
+                    ),
+                    Hit {
+                        files: Some(212),
+                        ..hit(
+                            "/Foto/Compleanno",
+                            FileKind::Folder,
+                            1_900_000_000,
+                            true,
+                            Some(2 * DAY),
+                        )
+                    },
+                    hit("/Bozza.docx", FileKind::File, 48_000, false, Some(3 * DAY)),
+                ],
+                next: Some("10".into()),
+                partial: false,
+                nameless: 2,
+            }),
+        };
+        let found = Hits {
+            all: vec![
+                hit(
+                    "/Documenti/Ricette della nonna.docx",
+                    FileKind::File,
+                    184_000,
+                    false,
+                    None,
+                ),
+                hit(
+                    "/Ricette vecchie.pdf",
+                    FileKind::File,
+                    920_000,
+                    true,
+                    Some(DAY),
+                ),
+                Hit {
+                    size: None,
+                    ..hit(
+                        "/Archivio/Ricette",
+                        FileKind::Folder,
+                        0,
+                        false,
+                        Some(6 * DAY),
+                    )
+                },
+            ],
+            ..Hits::default()
+        };
+        let item = |name: &str, kind, size, back| Item {
+            name: name.into(),
+            kind,
+            size,
+            changed_at: NOW - back,
+        };
+        let held = Folder {
+            items: vec![
+                item("Bollette", FileKind::Folder, 14, 9 * DAY),
+                item("Scuola", FileKind::Folder, 31, DAY),
+                item("Contratto casa.pdf", FileKind::File, 2_410_000, 80 * DAY),
+                item("Ricette della nonna.docx", FileKind::File, 184_000, 5000),
+                item(
+                    "Un nome molto lungo che qualcuno ha scritto tutto di seguito senza pensarci.txt",
+                    FileKind::File,
+                    900,
+                    400 * DAY,
+                ),
+            ],
+            next: None,
+        };
+        let documents = Place::read("/Documenti").ok_or("no path")?;
+        let recipe = documents.with(b"Ricette della nonna.docx".to_vec());
+        let version = |back: i64, size, current| MyVersion {
+            kind: FileKind::File,
+            size: Bytes(size),
+            changed_at: NOW - back - 4000,
+            newest: day(back),
+            oldest: day(back + DAY),
+            current,
+        };
+        let versions = [
+            version(2520, 184_000, true),
+            version(2 * DAY, 181_000, false),
+            version(9 * DAY, 96_000, false),
+        ];
+        let job = |state, result| MyJob {
+            id: "a".into(),
+            state,
+            result,
+            error: None,
+        };
+        let back = RecoveredPath {
+            path: "/Documenti/Ricette della nonna (2026-12-21 17.42).docx".into(),
+            files: 1,
+            folders: 0,
+            bytes: Bytes(181_000),
+            left_out: 0,
+            owner_only: 0,
+        };
         for (name, page) in [
+            ("past", past.days(&[kept])),
+            (
+                "past-find",
+                past.found(&Search {
+                    share: "space-1",
+                    name: "ricette",
+                    hits: Some(&found),
+                    day: Some("2520"),
+                }),
+            ),
+            (
+                "past-folder",
+                past.folder("space-1", &day(2 * DAY), &documents, &held, false),
+            ),
+            (
+                "past-file",
+                past.file("space-1", &day(2 * DAY), &recipe, &versions),
+            ),
+            (
+                "past-back",
+                past.job("space-1", &job(JobState::Done, Some(back))),
+            ),
             ("today", pages::today(&w, &me, &v)),
             ("calm", pages::today(&w, &me, &calm)),
             ("space", pages::space(&w, &me, &v)),
@@ -309,16 +474,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Some(("NeroID", w.t("È acceso.", "It is on."))),
                 ),
             ),
-            (
-                "own",
-                pages::own(
-                    &w,
-                    &anna,
-                    &v,
-                    Some(own.uid),
-                    Some("smb://nerofs.example.org/family"),
-                ),
-            ),
+            ("own", pages::own(&w, &anna, &v, Some(own.uid), &files)),
             (
                 "invite",
                 forms::invite(&w, &me, &v.server, &typed(None), None),

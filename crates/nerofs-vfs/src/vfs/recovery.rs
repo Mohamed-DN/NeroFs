@@ -54,7 +54,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use crate::state::{StateConfig, StateManager};
@@ -1600,6 +1600,7 @@ where
             restore_epoch,
             overlay: RwLock::new(Overlay::default()),
             pending_bytes: AtomicU64::new(0),
+            pending_records: AtomicUsize::new(0),
             held_bytes: AtomicU64::new(0),
             last_lsn: AtomicU64::new(last.get()),
             last_change: AtomicU64::new(0),
@@ -1774,6 +1775,7 @@ where
             ),
         );
         let pending = overlay.bytes();
+        let pending_records = overlay.len();
         // A read-only open does not bump the boot counter (the engine is not written), so it
         // reports the stored value: the same as the previous boot (G2 N-5). No binary of this lane
         // sets an unknown `ro_compat` bit, so the case cannot arise today.
@@ -1803,6 +1805,7 @@ where
             restore_epoch,
             overlay: RwLock::new(overlay),
             pending_bytes: AtomicU64::new(pending),
+            pending_records: AtomicUsize::new(pending_records),
             held_bytes: AtomicU64::new(0),
             last_lsn: AtomicU64::new(last.get()),
             last_change: AtomicU64::new(0),

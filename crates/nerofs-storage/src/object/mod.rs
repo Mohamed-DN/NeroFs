@@ -61,7 +61,7 @@ pub use manifest::{
 pub use pack::{
     PACK_ENTRY_LEN, PACK_FOOTER_LEN, PACK_FOOTER_MAGIC, PACK_FORMAT, PACK_HEADER_LEN, PACK_MAGIC,
     PackBuilder, PackFooter, PackHeader, PackIndex, PackSpan, parse_pack_footer, parse_pack_header,
-    parse_pack_index, read_verified_chunk, verify_pack_bytes,
+    parse_pack_index, read_pack_index, read_verified_chunk, verify_pack_bytes,
 };
 pub use remote::{
     ObjectMeta, PutOpts, PutReceipt, RemoteCaps, RemoteHealth, RemoteSecret, RemoteStore, S3Config,

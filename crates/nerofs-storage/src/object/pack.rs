@@ -347,7 +347,67 @@ pub fn parse_pack_index(
     Ok(map)
 }
 
-/// Validates an entire sealed `NFPK` pack file in memory and returns its header, footer, and index.
+/// Bytes read from the end of a pack to get the footer and, for most packs, the whole index with it.
+const PACK_TAIL_LEN: u64 = 64 * 1024;
+
+/// Validates the header, footer and index of a sealed `NFPK` pack file of `file_len` bytes, and gives
+/// them back. `read(offset, len)` has to return exactly those bytes of the file; it is asked for the two
+/// ends only. The envelopes are not looked at: each is verified against its address when it is read, and
+/// scrub reads them all.
+///
+/// # Errors
+///
+/// [`ErrorKind::UnsupportedFormat`] or [`ErrorKind::Corrupt`]; those of `read`.
+pub fn read_pack_index(
+    file_len: u64,
+    expected_dataset: Option<DatasetId>,
+    mut read: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+) -> Result<(PackHeader, PackFooter, PackIndex)> {
+    let to_len = |n: u64| usize::try_from(n).map_err(|_| corrupt("pack range overflows usize"));
+    let header = parse_pack_header(&read(0, to_len(file_len.min(PACK_HEADER_LEN as u64))?)?)?;
+    if let Some(ds) = expected_dataset
+        && header.dataset_id != ds
+    {
+        return Err(corrupt("pack dataset_id mismatch"));
+    }
+    let tail_start = file_len.saturating_sub(PACK_TAIL_LEN);
+    let tail = read(tail_start, to_len(file_len - tail_start)?)?;
+    let footer = parse_pack_footer(&tail)?;
+    if footer.pack_id != header.pack_id {
+        return Err(corrupt("pack footer pack_id disagrees with header"));
+    }
+    let footer_start = file_len
+        .checked_sub(PACK_FOOTER_LEN as u64)
+        .ok_or_else(|| corrupt("pack shorter than footer"))?;
+    if footer.index_offset < PACK_HEADER_LEN as u64 || footer.index_offset > footer_start {
+        return Err(corrupt("pack index_offset out of bounds"));
+    }
+    let index_len = footer_start - footer.index_offset;
+    if index_len > (4 + MAX_PACK_ENTRIES * PACK_ENTRY_LEN) as u64 {
+        return Err(corrupt("pack index is larger than the maximum"));
+    }
+    let (body, footer_bytes) = tail
+        .split_at_checked(tail.len().saturating_sub(PACK_FOOTER_LEN))
+        .ok_or_else(|| corrupt("pack footer missing"))?;
+    let footer_prefix = footer_bytes
+        .get(..32)
+        .ok_or_else(|| corrupt("pack footer prefix missing"))?;
+    let index = match footer.index_offset.checked_sub(tail_start) {
+        Some(at) => {
+            let index_bytes = body
+                .get(to_len(at)?..)
+                .ok_or_else(|| corrupt("pack index slice out of bounds"))?;
+            parse_pack_index(index_bytes, footer_prefix, &footer, file_len)?
+        }
+        None => {
+            let index_bytes = read(footer.index_offset, to_len(index_len)?)?;
+            parse_pack_index(&index_bytes, footer_prefix, &footer, file_len)?
+        }
+    };
+    Ok((header, footer, index))
+}
+
+/// As [`read_pack_index`], for a pack file in memory.
 ///
 /// # Errors
 ///
@@ -356,33 +416,13 @@ pub fn verify_pack_bytes(
     bytes: &[u8],
     expected_dataset: Option<DatasetId>,
 ) -> Result<(PackHeader, PackFooter, PackIndex)> {
-    let header = parse_pack_header(bytes)?;
-    if let Some(ds) = expected_dataset
-        && header.dataset_id != ds
-    {
-        return Err(corrupt("pack dataset_id mismatch"));
-    }
-    let footer = parse_pack_footer(bytes)?;
-    if footer.pack_id != header.pack_id {
-        return Err(corrupt("pack footer pack_id disagrees with header"));
-    }
-    let footer_start = bytes
-        .len()
-        .checked_sub(PACK_FOOTER_LEN)
-        .ok_or_else(|| corrupt("pack shorter than footer"))?;
-    let idx_start = usize::try_from(footer.index_offset)
-        .map_err(|_| corrupt("pack index_offset overflows usize"))?;
-    if idx_start < PACK_HEADER_LEN || idx_start > footer_start {
-        return Err(corrupt("pack index_offset out of bounds"));
-    }
-    let index_bytes = bytes
-        .get(idx_start..footer_start)
-        .ok_or_else(|| corrupt("pack index slice out of bounds"))?;
-    let footer_prefix = bytes
-        .get(footer_start..footer_start + 32)
-        .ok_or_else(|| corrupt("pack footer prefix missing"))?;
-    let index = parse_pack_index(index_bytes, footer_prefix, &footer, bytes.len() as u64)?;
-    Ok((header, footer, index))
+    read_pack_index(bytes.len() as u64, expected_dataset, |offset, len| {
+        usize::try_from(offset)
+            .ok()
+            .and_then(|at| bytes.get(at..at.checked_add(len)?))
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| corrupt("pack range out of bounds"))
+    })
 }
 
 /// Extracts a chunk envelope from `pack_bytes` using `index` and verifies `BLAKE3(env) == address`
@@ -597,5 +637,68 @@ mod tests {
             verify_pack_bytes(&bytes, Some(DS)).unwrap().1.entry_count,
             0
         );
+    }
+
+    /// Reads both ends only, also when the index does not fit into the first read of the tail, and says
+    /// the same as a look at the whole file.
+    #[test]
+    fn the_index_is_read_without_the_chunks() {
+        for (chunks, size) in [(1u32, 200_000usize), (3, 40), (2000, 100)] {
+            let mut b = PackBuilder::new(DS, 7);
+            for n in 0..chunks {
+                let mut env = vec![0x5a; size];
+                env[..4].copy_from_slice(&n.to_be_bytes());
+                b.push(&env).unwrap();
+            }
+            let (bytes, idx) = b.finish().unwrap();
+            let body =
+                PACK_HEADER_LEN as u64..PACK_HEADER_LEN as u64 + u64::from(chunks) * size as u64;
+            let index_len = bytes.len() as u64 - body.end;
+            let mut read = 0u64;
+            let (hdr, ftr, got) = read_pack_index(bytes.len() as u64, Some(DS), |at, len| {
+                read += len as u64;
+                let at = usize::try_from(at).unwrap();
+                Ok(bytes[at..at + len].to_vec())
+            })
+            .unwrap();
+            assert_eq!((hdr.pack_id, ftr.entry_count, &got), (7, chunks, &idx));
+            let most = PACK_HEADER_LEN as u64 + PACK_TAIL_LEN + index_len;
+            assert!(read <= most, "{read} bytes read of {}", bytes.len());
+
+            // Damage anywhere behind the chunks is found, and so is a file that lost its end.
+            for back in (1..=index_len).step_by(97) {
+                let mut bad = bytes.clone();
+                let at = bytes.len() - usize::try_from(back).unwrap();
+                bad[at] ^= 0x01;
+                assert!(
+                    verify_pack_bytes(&bad, Some(DS)).is_err(),
+                    "{back} from the end"
+                );
+                assert!(verify_pack_bytes(&bytes[..at], Some(DS)).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_footer_that_claims_a_huge_index_is_refused_before_it_is_read() {
+        let (bytes, _) = {
+            let mut b = PackBuilder::new(DS, 7);
+            b.push(b"x").unwrap();
+            b.finish().unwrap()
+        };
+        // A sparse file of 1 TiB whose footer puts the index right behind the header.
+        let mut footer = bytes[bytes.len() - PACK_FOOTER_LEN..].to_vec();
+        footer[16..24].copy_from_slice(&(PACK_HEADER_LEN as u64).to_be_bytes());
+        let err = read_pack_index(1 << 40, Some(DS), |at, len| {
+            assert!(len <= PACK_TAIL_LEN as usize, "{len} bytes asked for");
+            if at == 0 {
+                return Ok(bytes[..len].to_vec());
+            }
+            let mut tail = vec![0; len - PACK_FOOTER_LEN];
+            tail.extend_from_slice(&footer);
+            Ok(tail)
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Corrupt);
     }
 }

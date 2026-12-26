@@ -45,6 +45,11 @@ pub struct Config {
     pub names: BTreeMap<u32, String>,
     /// Where people open their files, `smb://host/share`; the page then says how.
     pub files: Option<String>,
+    /// For how many days the server for SMB keeps what somebody deletes. Only an administrator can say so: the
+    /// page has no way to know it.
+    pub deleted_days: Option<u16>,
+    /// The socket of the server for old versions (`[admin] versions_socket`). Without it nobody is offered any.
+    pub versions: Option<PathBuf>,
 }
 
 /// The door behind a Cloudflare tunnel. It is a Unix socket, because on a port of this machine every program
@@ -163,6 +168,8 @@ struct File {
     #[serde(default)]
     names: BTreeMap<String, String>,
     files: Option<String>,
+    deleted_days: Option<u16>,
+    versions: Option<PathBuf>,
 }
 
 /// `smb://host/share`, with nothing in it that a person would have to encode or that hides another server.
@@ -344,6 +351,12 @@ impl Config {
                 return Err(format!("{key} must be an absolute path"));
             }
         }
+        if f.deleted_days.is_some_and(|d| d == 0 || f.files.is_none()) {
+            return Err("deleted_days: at least 1, and only together with files".to_owned());
+        }
+        if f.versions.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err("versions must be an absolute path".to_owned());
+        }
         let tls = match (f.certificate, f.key) {
             (Some(c), Some(k)) => Some((c, k)),
             (None, None) => None,
@@ -385,6 +398,8 @@ impl Config {
             language,
             names,
             files: f.files,
+            deleted_days: f.deleted_days,
+            versions: f.versions,
         })
     }
 
@@ -421,6 +436,22 @@ mod tests {
         ] {
             let c = Config::parse(&format!("{GOOD}files = \"{address}\"\n"));
             assert_eq!(c.is_ok(), good, "{address}");
+        }
+    }
+
+    #[test]
+    fn the_bin_is_named_only_with_its_place_and_time() {
+        let files = "files = \"smb://nero.local/x\"\n";
+        for (more, good) in [
+            (format!("{files}deleted_days = 30\n"), true),
+            (format!("{files}deleted_days = 0\n"), false),
+            ("deleted_days = 30\n".to_owned(), false),
+        ] {
+            assert_eq!(
+                Config::parse(&format!("{GOOD}{more}")).is_ok(),
+                good,
+                "{more}"
+            );
         }
     }
 

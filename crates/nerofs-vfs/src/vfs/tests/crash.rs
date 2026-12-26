@@ -1145,7 +1145,13 @@ pub(super) fn sweep_point_with(
 }
 
 fn sweep_point(seed: u64, mix: &Mix) {
-    sweep_point_with_options(seed, mix, sweep_options());
+    let mut options = sweep_options();
+    if seed.is_multiple_of(5) {
+        // Checkpoints by the number of records, and writers that wait.
+        options.checkpoint_records = 8;
+        options.max_pending_records = 10;
+    }
+    sweep_point_with_options(seed, mix, options);
 }
 
 pub(super) const MIXES: [Mix; 12] = [
