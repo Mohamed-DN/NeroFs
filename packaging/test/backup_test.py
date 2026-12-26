@@ -15,6 +15,7 @@ import importlib.util
 import io
 import json
 import os
+import pwd
 import resource
 import shutil
 import stat
@@ -900,6 +901,52 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(list(target.iterdir()), [])
 
     ORDERS = json.dumps({"address": "https://neronet.example", "orders": {}, "spaces": {"1900000000": "anna"}})
+
+    def test_a_dataset_is_read_with_the_rights_of_its_owner(self):
+        if os.geteuid() != 0:
+            self.skipTest("needs root")
+        nobody = pwd.getpwnam("nobody")
+        self.work.chmod(0o755)
+        for path in (self.work / "live", *(self.work / "live").rglob("*")):
+            os.chown(path, nobody.pw_uid, nobody.pw_gid)
+        backup = self.create("--owner", "nobody")
+        self.assertIn("data", json.loads((backup / "manifest.json").read_text())["datasets"]["main"])
+
+        # The server's user puts a link in place of a directory, or of the one above it.
+        secret = self.work / "secret"
+        (secret / "data").mkdir(parents=True, mode=0o700)
+        (secret / "data" / "key").write_text("SECRET")
+        (secret / "data" / "key").chmod(0o600)
+        secret.chmod(0o700)
+        for other in (0, 1234):
+            os.chown(secret, other, other)
+            os.chown(secret / "data", other, other)
+            os.chown(secret / "data" / "key", other, other)
+            for place, target in (
+                (self.directory("main", "data"), secret / "data"), (self.directory("main", "").parent / "main", secret),
+            ):
+                with self.subTest(owner=other, place=place):
+                    aside = place.with_name("aside")
+                    place.rename(aside)
+                    place.symlink_to(target)
+                    shutil.rmtree(self.work / "backups")
+                    (self.work / "backups").mkdir(mode=0o700)
+                    result = self.tool(
+                        "create", "--to", self.work / "backups", "--config", self.config, "--owner", "nobody"
+                    )
+                    self.refused(result, "main")
+                    self.assertEqual(list((self.work / "backups").iterdir()), [])
+                    place.unlink()
+                    aside.rename(place)
+
+        # The operator's link to a larger disk is followed, and what the owner cannot read is noticed at once.
+        place, larger = self.directory("main", "data"), self.work / "larger"
+        place.rename(larger)
+        place.symlink_to(larger)
+        self.create("--owner", "nobody")
+        os.chown(larger / SHARD, 0, 0)
+        result = self.tool("create", "--to", self.work / "backups", "--config", self.config, "--owner", "nobody")
+        self.refused(result, "cannot be read by the user of the server")
 
     def test_the_record_of_the_orders_comes_back_only_where_there_is_none(self):
         orders = self.work / "orders" / "orders.json"

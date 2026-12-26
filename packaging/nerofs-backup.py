@@ -270,10 +270,45 @@ def not_in_a_dataset(mode):
     return None
 
 
+def only_way_of(uid, path):
+    """Whether nobody but root and that user can change where a path leads, or what is in the directory there."""
+    for place, step in way_to(path):
+        status = os.stat(place)
+        if status.st_uid not in (0, uid):
+            return False
+        if status.st_mode & 0o022:
+            # In a directory such as /tmp nobody can replace what belongs to these two.
+            sticky = status.st_mode & stat.S_ISVTX and step is not None
+            if not sticky or os.lstat(os.path.join(place, step)).st_uid not in (0, uid):
+                return False
+    return True
+
+
+@contextlib.contextmanager
+def dataset_directory(path, server_user):
+    """Opens a directory of a dataset. Yields a path to exactly that directory, for this process and what it
+    starts, and the user to read it as.
+
+    Whoever may change the way to it could lead root elsewhere, for example with a symbolic link. So it is read with
+    the rights of its owner, or of the user of the server if somebody else has a hand in the way.
+    """
+    place = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        reader = None
+        if os.geteuid() == 0:
+            status = os.fstat(place)
+            reader = (status.st_uid, status.st_gid)
+            if not only_way_of(status.st_uid, path):
+                reader = owner_ids(server_user)
+        yield f"/proc/self/fd/{place}", reader
+    finally:
+        os.close(place)
+
+
 def archive_size(directory):
     """About how large the archive of a directory gets; the server may be changing it meanwhile.
 
-    Refuses what a restore would refuse, so that it is noticed now.
+    Refuses what a restore would refuse, and what this user cannot read, so that it is noticed now.
     """
     size = 0
     lost_and_found = os.path.join(directory, "lost+found")
@@ -292,6 +327,8 @@ def archive_size(directory):
                         # tar leaves sockets out.
                         if reason is not None and not stat.S_ISSOCK(status.st_mode):
                             raise Failure(f"{entry.path} does not belong in a dataset: {reason}")
+                        if reason is None and not os.access(entry.path, os.R_OK) and os.path.lexists(entry.path):
+                            raise Failure(f"{entry.path} cannot be read by the user of the server")
                         if entry.is_dir(follow_symlinks=False):
                             pending.append(entry.path)
         except FileNotFoundError:
@@ -335,13 +372,14 @@ def sha256_copy(source, sink=None):
     return digest.hexdigest(), size
 
 
-def archive(directory, target, leave_out=()):
+def archive(directory, server_user, target, leave_out=()):
     """Archives a directory, keeping holes in sparse files, and returns its checksum and size."""
-    command = [
-        "tar", "--create", "--sparse", "--numeric-owner", "--exclude=./lost+found", *leave_out,
-        "--directory", str(directory), "--file=-", ".",
-    ]
-    with open(target, "xb") as sink, subprocess.Popen(command, stdout=subprocess.PIPE) as tar:
+    command = ["tar", "--create", "--sparse", "--numeric-owner", "--exclude=./lost+found", *leave_out, "--file=-", "."]
+    with (
+        open(target, "xb") as sink,
+        dataset_directory(directory, server_user) as (place, reader),
+        subprocess.Popen(command, stdout=subprocess.PIPE, **run_as(reader) | {"cwd": place}) as tar,
+    ):
         checksum, size = sha256_copy(tar.stdout, sink)
         # tar exits with 1 when a file changed while it was read: nothing may change here.
         if tar.wait() != 0:
@@ -439,12 +477,20 @@ def stopped_service(unit):
                 say(problems[-1])
 
 
-def readable_size(dataset):
+def readable_size(dataset, server_user):
     """About how large the archives of a dataset get; a Failure if it cannot be backed up."""
     metadata = Path(dataset["metadata_dir"]) / METADATA_FILE
     try:
-        os.close(os.open(metadata, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC))
-        return sum(archive_size(dataset[f"{part}_dir"]) for part in PARTS)
+        os.close(os.open(metadata, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC))
+        size = 0
+        for part in PARTS:
+            directory = dataset[f"{part}_dir"]
+            with dataset_directory(directory, server_user) as (place, reader):
+                try:
+                    size += as_owner(reader, lambda place=place: archive_size(place))
+                except Failure as e:
+                    raise Failure(str(e).replace(place, directory)) from e
+        return size
     except OSError as e:
         raise Failure(f"dataset \"{dataset['name']}\" was not backed up: {e.filename}: {e.strerror}") from e
     except Failure as e:
@@ -530,7 +576,7 @@ def copy_dataset(args, dataset, partial, owner):
     keys = (f"--exclude=./{KEYSTORE}", f"--exclude=./{KEYSTORE}.*")
     for part in PARTS:
         entry[part] = archive(
-            dataset[f"{part}_dir"], partial / f"{dataset['name']}.{part}.tar", keys if part == "metadata" else ()
+            dataset[f"{part}_dir"], args.owner, partial / f"{dataset['name']}.{part}.tar", keys if part == "metadata" else ()
         )
     return entry
 
@@ -622,7 +668,7 @@ def create(args):
             check_supported(args.config, d)
             if is_encrypted(d):
                 check_key_place(args, d, parent)
-            size += readable_size(d)
+            size += readable_size(d, args.owner)
             datasets.append(d)
         except Failure as e:
             say(f"warning: {e}")
@@ -1118,10 +1164,12 @@ def run_as(owner):
 
 
 def as_owner(owner, action):
-    """Calls `action` as the user the files will belong to, never as root in that user's directory."""
+    """Calls `action` as the user the files belong to, never as root in that user's directory.
+
+    Returns what it returns, which must fit in JSON.
+    """
     if owner is None:
-        action()
-        return
+        return action()
     receive, send = os.pipe()
     child = os.fork()
     if child == 0:
@@ -1132,7 +1180,8 @@ def as_owner(owner, action):
             os.setgid(owner[1])
             os.setuid(owner[0])
             os.chdir("/")
-            action()
+            result = json.dumps(action())
+            os.write(send, result.encode())
             status = 0
         except BaseException as e:
             os.write(send, str(e).encode("utf-8", "backslashreplace")[:4096])
@@ -1142,14 +1191,15 @@ def as_owner(owner, action):
     try:
         os.close(send)
         with open(receive, encoding="utf-8", errors="replace") as f:
-            reason = f.read()
+            answer = f.read()
         _, status = os.waitpid(child, 0)
     except BaseException:
         os.kill(child, signal.SIGKILL)
         os.waitpid(child, 0)
         raise
     if status != 0:
-        raise Failure(reason or "the process that unpacks it was killed")
+        raise Failure(answer or "the process that works for its owner was killed")
+    return json.loads(answer)
 
 
 def way_to(path):
