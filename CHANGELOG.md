@@ -705,3 +705,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-26 — Fix (`nerofs-server`): bringing a file back from a snapshot of an encrypted dataset wrote its path into the system log, where a secure erase does not reach it. The path is now left out there.
 - 2026-12-26 — The backup (`nerofs-backup`) also holds the record of the orders from NeroNet, so after a restore NeroNet still manages the spaces that it made.
   It comes back only where there is none. `docs/OPERATIONS.md`, section 6.3.
+- 2026-12-26 — `nerofs-backup create` reads each dataset with the rights of the user it belongs to, no longer as root. A file in there that this user cannot read, for example one that root
+  copied in by hand, now stops the backup of that dataset with its name, before the service is stopped.
