@@ -131,6 +131,7 @@ where
         let mut ov = inner.overlay.write().map_err(|_| poisoned("overlay"))?;
         let left = ov.prune(last);
         inner.pending_bytes.store(left, Ordering::SeqCst);
+        inner.pending_records.store(ov.len(), Ordering::SeqCst);
     }
     inner.drained.notify_all();
     Ok(batch.len())
@@ -151,7 +152,10 @@ where
     if newest.lsn <= durable {
         return Ok(false);
     }
-    if force || ov.bytes() > inner.options.max_pending_bytes / 2 {
+    if force
+        || ov.bytes() > inner.options.max_pending_bytes / 2
+        || ov.len() > inner.options.max_pending_records / 2
+    {
         return Ok(true);
     }
     // The oldest record that is not durable yet.
@@ -181,7 +185,11 @@ where
         .saturating_duration_since(st.last_checkpoint);
     // Then it is made also without room: changes that wait take room as well.
     let must = st.bytes_since_checkpoint >= inner.options.checkpoint_bytes;
-    if must || elapsed >= inner.options.checkpoint_interval {
+    let records = st.applied.get().saturating_sub(st.checkpoint.get());
+    if must
+        || elapsed >= inner.options.checkpoint_interval
+        || records >= inner.options.checkpoint_records
+    {
         let _work = inner.applying.begin();
         // The error is already recorded as a failure cause of the dataset, or it was put off.
         let _ = if must {

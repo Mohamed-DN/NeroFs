@@ -29,6 +29,9 @@ fn options(seed: u64) -> VfsOptions {
         } else {
             u64::MAX
         },
+        // The same by the number of records, and with writers that wait.
+        checkpoint_records: if seed.is_multiple_of(4) { 9 } else { u64::MAX },
+        max_pending_records: if seed.is_multiple_of(7) { 6 } else { 50_000 },
         batch_records: 1 + (seed % 5) as usize,
         ..manual_options()
     }
