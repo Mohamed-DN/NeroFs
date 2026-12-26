@@ -10,7 +10,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use nerofs_core::audit::{AuditEvent, EventKind, EventName, MAX_NAME, NameContext, NamePlace};
-use nerofs_core::id::InodeId;
+use nerofs_core::id::{DomainId, InodeId};
 use nerofs_core::rand::OsRng;
 use nerofs_core::time::{MonoInstant, Timestamp};
 use nerofs_core::{Error, ErrorKind, Result};
@@ -54,7 +54,11 @@ pub(super) fn run(shared: &Arc<Shared>) {
     loop {
         let stop = w.wait(failures);
         lock(&shared.status).busy = Some(shared.clock.monotonic());
-        let done = w.round(stop);
+        let names = shared.names.upgrade();
+        // Before the disk of the record is asked for anything: it may be broken.
+        w.look_at_domains(names.as_deref(), failures > 0);
+        let done = w.round(stop, names.as_deref());
+        drop(names);
         lock(&shared.status).busy = None;
         match done {
             Ok(()) => {
@@ -94,6 +98,7 @@ struct Stream {
     out: VecDeque<Vec<u8>>,
     day: Day,
     counts: Counts,
+    counted: MonoInstant,
     lost: Lost,
     /// The day of the newest frame in the current segment.
     written_on: Option<i64>,
@@ -107,9 +112,8 @@ struct Writer<'a> {
     streams: [Stream; 2],
     /// The number of the newest event that was taken from the queue.
     taken: u64,
-    closed_domains: usize,
+    closed: Vec<DomainId>,
     started: MonoInstant,
-    counted: MonoInstant,
     head_told: Option<MonoInstant>,
     cleaned: Option<MonoInstant>,
     /// There was a long time without an event before the start.
@@ -133,8 +137,9 @@ impl<'a> Writer<'a> {
             budget,
             log: None,
             out: VecDeque::new(),
-            day: Day::new(budget),
+            day: Day::new(record, budget),
             counts: Counts::default(),
+            counted: now,
             lost: Lost::new(),
             written_on: None,
             written_at: now,
@@ -148,9 +153,8 @@ impl<'a> Writer<'a> {
                 stream(Record::Rest, quarter),
             ],
             taken: 0,
-            closed_domains: 0,
+            closed: Vec::new(),
             started: now,
-            counted: now,
             head_told: None,
             cleaned: None,
             clock_unsure: false,
@@ -192,12 +196,14 @@ impl<'a> Writer<'a> {
         self.said_end && lock(&self.s.queue).entries.is_empty()
     }
 
-    fn round(&mut self, stop: bool) -> Result<()> {
+    fn round(&mut self, stop: bool, names: Option<&dyn Names>) -> Result<()> {
+        let now = self.s.clock.now();
+        for s in &mut self.streams {
+            s.day.begin(now);
+        }
         self.open()?;
         // What a failure left behind goes first: its numbers are given.
         self.flush()?;
-        let names = self.s.names.upgrade();
-        self.look_at_domains(names.as_deref());
         loop {
             let batch: Vec<Entry> = {
                 let mut q = lock(&self.s.queue);
@@ -213,11 +219,11 @@ impl<'a> Writer<'a> {
             }
             self.taken += u64::try_from(batch.len()).unwrap_or(0);
             for e in batch {
-                self.take(e, names.as_deref());
+                self.take(e, names);
             }
             self.flush()?;
         }
-        self.look_at_what_is_due(stop, names.as_deref());
+        self.look_at_what_is_due(stop, names);
         if stop && !self.said_end {
             let now = self.s.clock.now();
             for i in 0..2 {
@@ -227,6 +233,7 @@ impl<'a> Writer<'a> {
         }
         self.flush()?;
         self.clean()?;
+        lock(&self.s.status).sample.crowded = self.streams[0].day.is_crowded();
         self.tell_heads(stop);
         Ok(())
     }
@@ -277,17 +284,29 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// Names of a domain that is being erased leave the memory.
-    fn look_at_domains(&mut self, names: Option<&dyn Names>) {
-        let closed = names.and_then(|n| n.closed_domains().ok());
+    /// Names of a domain that is being erased leave the memory. `again`: events have been waiting since the last look, so
+    /// there may be some that came while the domain was closed.
+    fn look_at_domains(&mut self, names: Option<&dyn Names>, again: bool) {
+        let Some(names) = names else { return };
+        let closed = names.closed_domains();
         // Not known after an erase that went wrong: then they go too.
-        let grown = names.is_some() && closed.is_none_or(|n| n > self.closed_domains);
+        let grown = closed
+            .as_ref()
+            .map_or(true, |c| c.len() > self.closed.len());
         if grown {
-            self.closed_domains = closed.unwrap_or(self.closed_domains);
-            self.s.forget_names();
+            lock(&self.s.known).clear();
             for s in &mut self.streams {
                 s.counts.forget_names();
             }
+        }
+        match closed {
+            Ok(closed) => {
+                if grown || (again && !closed.is_empty()) {
+                    self.s.forget_queued(Some(&closed));
+                }
+                self.closed = closed;
+            }
+            Err(_) => self.s.forget_queued(None),
         }
     }
 
@@ -306,12 +325,12 @@ impl<'a> Writer<'a> {
     fn take(&mut self, e: Entry, names: Option<&dyn Names>) {
         let p = match e {
             Entry::Note(e) => return self.put(stream_of(e.kind), &e),
+            Entry::Summary(c) => return self.put_summary(&c, names),
             Entry::File(p) => *p,
         };
         let i = stream_of(p.kind);
         let event = self.event(i, &p, names);
-        let len = u64::try_from(event.encode().len()).unwrap_or(u64::MAX) + 4;
-        if self.streams[i].day.takes(&p, len) {
+        if self.streams[i].day.takes(&p, size_of_event(&event)) {
             self.put(i, &event);
         } else {
             self.streams[i].counts.add(&p);
@@ -426,30 +445,27 @@ impl<'a> Writer<'a> {
     fn look_at_what_is_due(&mut self, stop: bool, names: Option<&dyn Names>) {
         let (now, mono) = (self.s.clock.now(), self.s.clock.monotonic());
         let t = self.s.timing;
-        let (due, more) = {
-            let mut tally = lock(&self.s.tally);
-            let due = tally.due((!stop).then_some(mono), t.pauses);
-            (due, tally.overflow())
-        };
+        let due: Vec<_> = self
+            .s
+            .tallies
+            .iter()
+            .flat_map(|tally| lock(tally).due((!stop).then_some(mono), t.pauses))
+            .collect();
         for c in due {
-            let i = stream_of(c.same.kind);
-            let e = self.summary(&c, names);
-            self.put(i, &e);
+            self.put_summary(&c, names);
         }
-        for (kind, what, count, bytes) in more {
-            let e = AuditEvent {
-                what: what.or(Some(kind)),
-                count: Some(count),
-                bytes: Some(bytes),
-                ..AuditEvent::new(kind, now)
+        for i in 0..2 {
+            let st = &mut self.streams[i];
+            let pause = if st.day.has_many_counts() {
+                HOUR
+            } else {
+                t.counts
             };
-            self.put(stream_of(kind), &e);
-        }
-        if stop || mono.saturating_duration_since(self.counted) >= t.counts {
-            self.counted = mono;
-            for i in 0..2 {
-                for c in self.streams[i].counts.take() {
+            if stop || mono.saturating_duration_since(st.counted) >= pause {
+                st.counted = mono;
+                for c in st.counts.take() {
                     let e = self.together(i, c, names);
+                    self.streams[i].day.counted(size_of_event(&e));
                     self.put(i, &e);
                 }
             }
@@ -468,6 +484,16 @@ impl<'a> Writer<'a> {
         let changes = &self.streams[0];
         if changes.out.is_empty() && mono.saturating_duration_since(changes.written_at) >= t.quiet {
             self.put(0, &AuditEvent::new(EventKind::Quiet, now));
+        }
+    }
+
+    fn put_summary(&mut self, c: &Counted, names: Option<&dyn Names>) {
+        let i = stream_of(c.same.kind);
+        let e = self.summary(c, names);
+        if self.streams[i].day.takes_summary(c, size_of_event(&e)) {
+            self.put(i, &e);
+        } else {
+            self.streams[i].counts.add_summary(c);
         }
     }
 
@@ -506,6 +532,8 @@ impl<'a> Writer<'a> {
         let (name, part) = self.name(stream, number, NamePlace::First, first.as_ref(), names);
         let (to_name, to_part) = self.name(stream, number, NamePlace::Second, last.as_ref(), names);
         AuditEvent {
+            uid: t.who.map(|w| w.0),
+            address: t.who.map(|w| w.1),
             folder: t.folder,
             name,
             to_name,
@@ -574,7 +602,6 @@ impl<'a> Writer<'a> {
         if !due(self.cleaned, self.s.timing.clean) {
             return Ok(());
         }
-        self.cleaned = Some(mono);
         let now = self.s.clock.now();
         let keep = DAY * self.s.settings.keep_days;
         let by_age = !self.clock_unsure || runs >= DAY;
@@ -625,7 +652,9 @@ impl<'a> Writer<'a> {
                 });
         }
         lock(&self.s.status).sample.short = short;
-        self.flush()
+        self.flush()?;
+        self.cleaned = Some(mono);
+        Ok(())
     }
 
     /// The newest number and hash go to the system log: with a copy of it elsewhere, a record that was written anew or
@@ -652,6 +681,13 @@ impl<'a> Writer<'a> {
             );
         }
     }
+}
+
+/// What an event takes in the file.
+fn size_of_event(e: &AuditEvent) -> u64 {
+    u64::try_from(e.encode().len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(4)
 }
 
 fn hex(bytes: &[u8]) -> String {

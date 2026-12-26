@@ -4,8 +4,12 @@
 
 //! Reads, writes and refusals come by the thousand. The first of each kind for a person and a file is recorded at once,
 //! the others as one summary when nothing came for a while, or after an hour.
+//!
+//! There is only so much room. Who needs more than their share has their own oldest entry written and closed for it, so
+//! nobody takes the place of somebody else, and no call is ever without a name.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +24,7 @@ pub(super) struct Same {
     pub(super) kind: EventKind,
     pub(super) what: Option<EventKind>,
     pub(super) uid: u32,
-    pub(super) address: std::net::IpAddr,
+    pub(super) address: IpAddr,
     pub(super) thing: Thing,
 }
 
@@ -47,31 +51,32 @@ pub(super) struct Counted {
     pub(super) last: Timestamp,
     began: MonoInstant,
     used: MonoInstant,
+    /// Lower for older entries.
+    turn: u64,
 }
 
 /// What came of a call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum Seen {
-    /// The first of its kind: record it, and tell its number with [`Tally::began`].
-    First,
+    /// The first of its kind: record it, and tell its number with [`Tally::began`]. An older entry may have made room; its
+    /// summary comes before.
+    First(Option<Counted>),
     /// Counted. The first one has this number.
     Again(u64),
-    /// Too many things at once: counted without saying of what.
-    Overflow,
 }
 
-/// So many files and persons are told apart.
+/// So many files and persons are told apart,
 const MOST: usize = 16_384;
-/// Above so many, summaries are written sooner.
-const CROWDED: usize = MOST / 2;
+/// of one user so many,
+const MOST_OF_USER: usize = MOST / 4;
+/// and from one address so many.
+const MOST_OF_ADDRESS: usize = MOST / 2;
 
 /// When a summary is written.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Pauses {
     /// After so long without a call.
     pub(super) quiet: Duration,
-    /// The same when there are many.
-    pub(super) crowded: Duration,
     /// After so long at the latest.
     pub(super) longest: Duration,
 }
@@ -79,7 +84,10 @@ pub(super) struct Pauses {
 #[derive(Debug, Default)]
 pub(super) struct Tally {
     open: HashMap<Same, Counted>,
-    overflow: HashMap<(EventKind, Option<EventKind>), (u64, u64)>,
+    turns: BTreeMap<u64, Same>,
+    users: HashMap<u32, BTreeSet<u64>>,
+    addresses: HashMap<IpAddr, BTreeSet<u64>>,
+    next: u64,
 }
 
 impl Tally {
@@ -105,12 +113,12 @@ impl Tally {
             (c.last, c.used) = (now, mono);
             return Seen::Again(c.first);
         }
-        if self.open.len() >= MOST {
-            let (count, sum) = self.overflow.entry((same.kind, same.what)).or_default();
-            *count = count.saturating_add(1);
-            *sum = sum.saturating_add(bytes);
-            return Seen::Overflow;
-        }
+        let left = self.make_room(same);
+        let turn = self.next;
+        self.next += 1;
+        self.turns.insert(turn, same.clone());
+        self.users.entry(same.uid).or_default().insert(turn);
+        self.addresses.entry(same.address).or_default().insert(turn);
         self.open.insert(
             same.clone(),
             Counted {
@@ -124,9 +132,43 @@ impl Tally {
                 last: now,
                 began: mono,
                 used: mono,
+                turn,
             },
         );
-        Seen::First
+        Seen::First(left.filter(|c| c.count > 0))
+    }
+
+    /// Takes out the oldest entry of whoever has too many.
+    fn make_room(&mut self, same: &Same) -> Option<Counted> {
+        let oldest = |of: Option<&BTreeSet<u64>>, most| {
+            of.filter(|t| t.len() >= most)
+                .and_then(BTreeSet::first)
+                .copied()
+        };
+        let turn = oldest(self.users.get(&same.uid), MOST_OF_USER)
+            .or_else(|| oldest(self.addresses.get(&same.address), MOST_OF_ADDRESS))
+            .or_else(|| {
+                let first = self.turns.first_key_value();
+                first
+                    .filter(|_| self.turns.len() >= MOST)
+                    .map(|(turn, _)| *turn)
+            })?;
+        self.remove(turn)
+    }
+
+    fn remove(&mut self, turn: u64) -> Option<Counted> {
+        fn leave<K: std::hash::Hash + Eq>(all: &mut HashMap<K, BTreeSet<u64>>, key: &K, turn: u64) {
+            if let Some(turns) = all.get_mut(key) {
+                turns.remove(&turn);
+                if turns.is_empty() {
+                    all.remove(key);
+                }
+            }
+        }
+        let same = self.turns.remove(&turn)?;
+        leave(&mut self.users, &same.uid, turn);
+        leave(&mut self.addresses, &same.address, turn);
+        self.open.remove(&same)
     }
 
     pub(super) fn began(&mut self, same: &Same, number: u64) {
@@ -135,38 +177,32 @@ impl Tally {
         }
     }
 
-    pub(super) fn is_crowded(&self) -> bool {
-        self.open.len() > CROWDED
-    }
-
     /// The summaries that are due, all of them with `None`. Things that rest are forgotten, so their next call is a
     /// first one again.
     pub(super) fn due(&mut self, now: Option<MonoInstant>, pauses: Pauses) -> Vec<Counted> {
-        let quiet = if self.is_crowded() {
-            pauses.crowded
-        } else {
-            pauses.quiet
-        };
         let mut out = Vec::new();
-        self.open.retain(|_, c| {
-            let rests = now.is_none_or(|n| n.saturating_duration_since(c.used) >= quiet);
+        let mut resting = Vec::new();
+        for c in self.open.values_mut() {
+            let rests = now.is_none_or(|n| n.saturating_duration_since(c.used) >= pauses.quiet);
             let long = now.is_some_and(|n| n.saturating_duration_since(c.began) >= pauses.longest);
             if (rests || long) && c.count > 0 {
                 out.push(c.clone());
             }
-            if long && let Some(n) = now {
+            if rests {
+                resting.push(c.turn);
+            } else if long && let Some(n) = now {
                 (c.count, c.bytes, c.began) = (0, 0, n);
             }
-            !rests
-        });
+        }
+        for turn in resting {
+            self.remove(turn);
+        }
+        out.sort_unstable_by_key(|c| c.turn);
         out
     }
 
-    /// What was counted without saying of what: kind, kind of what was refused, calls, bytes.
-    pub(super) fn overflow(&mut self) -> Vec<(EventKind, Option<EventKind>, u64, u64)> {
-        let all = std::mem::take(&mut self.overflow);
-        all.into_iter()
-            .map(|((kind, what), (count, bytes))| (kind, what, count, bytes))
-            .collect()
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.open.len()
     }
 }

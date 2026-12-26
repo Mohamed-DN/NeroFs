@@ -2076,6 +2076,12 @@ fn told(code: AlertCode, since: i64, dataset: &str, about: Option<&Facts>) -> ne
                 next_step = format!("The reason: {why}{end} {next_step}");
             }
         }
+        AlertCode::AuditBroken | AlertCode::AuditStopsChanges => {
+            let audit = about.and_then(|f| f.audit.as_ref());
+            if let Some((_, why)) = audit.and_then(|a| a.broken.as_ref()) {
+                next_step = format!("The reason: {why}. {next_step}");
+            }
+        }
         AlertCode::DiskFull | AlertCode::DiskLow if live > 0 => {
             // Writing to a String cannot fail.
             let _ = write!(
@@ -2258,6 +2264,7 @@ mod tests {
             collects,
             snapshots: snapshots.cloned(),
             key_copy: None,
+            audit: None,
         };
         let stopped = |s: Option<&SnapshotSample>| {
             let about = about(3, Some(true), s);

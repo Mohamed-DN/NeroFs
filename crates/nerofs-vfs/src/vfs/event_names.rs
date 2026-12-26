@@ -89,15 +89,14 @@ impl<E: MetadataEngine, D: JournalDir, S: DataStore> Vfs<E, D, S> {
         name.open(place, |_, _| Ok(keys.as_ref().map(|k| &k.audit)))
     }
 
-    /// How many erase domains are closed or erased. When it grows, names of them must leave every memory outside of here.
+    /// The erase domains that are closed or erased. Names of them must leave every memory outside of here.
     ///
     /// # Errors
     ///
     /// As [`crate::crypto::DatasetCrypto::barred_domains`].
-    pub fn closed_domains(&self) -> Result<usize> {
-        self.inner
-            .crypto
-            .as_deref()
-            .map_or(Ok(0), |c| c.barred_domains().map(|d| d.len()))
+    pub fn closed_domains(&self) -> Result<Vec<DomainId>> {
+        self.inner.crypto.as_deref().map_or(Ok(Vec::new()), |c| {
+            c.barred_domains().map(|d| d.into_iter().collect())
+        })
     }
 }

@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nerofs_core::config::Config;
-use nerofs_core::id::DomainId;
+use nerofs_core::id::{DomainId, KeyEpoch};
 use nerofs_core::time::{ManualClock, SystemClock};
 use nerofs_journal::chain::Fault;
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
@@ -21,6 +21,8 @@ use crate::datasets::{ObjectVfs, OpenDataset};
 use crate::storage::{StorageServices, generate_kek_file};
 
 const DATASET: DatasetId = DatasetId::from_bytes([7; 16]);
+/// The only erase domain of [`Flat`].
+const CLOSES: DomainId = DomainId::from_bytes([1; 16]);
 const NOW: i64 = 1_800_000_000;
 
 fn fast() -> Timing {
@@ -116,15 +118,21 @@ struct Flat {
 }
 
 impl Names for Flat {
-    fn names_of(&self, _: InodeId) -> Result<NamesOf> {
-        Ok(NamesOf::Plain)
+    fn names_of(&self, folder: InodeId) -> Result<NamesOf> {
+        // As if folder 60 were in a domain of its own.
+        Ok(if folder.get() == 60 {
+            NamesOf::Domain(CLOSES, KeyEpoch::INITIAL)
+        } else {
+            NamesOf::Plain
+        })
     }
     fn folder_name(&self, ino: InodeId) -> Result<Option<(InodeId, Vec<u8>)>> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         Ok((ino.get() == 50).then(|| (InodeId::ROOT, b"found".to_vec())))
     }
-    fn event_name(&self, name: &[u8], _: NamesOf, _: &NameContext) -> Result<Option<EventName>> {
-        Ok(Some(EventName::Plain(name.to_vec())))
+    fn event_name(&self, name: &[u8], of: NamesOf, _: &NameContext) -> Result<Option<EventName>> {
+        let gone = of != NamesOf::Plain && self.closed.load(Ordering::SeqCst) > 0;
+        Ok((!gone).then(|| EventName::Plain(name.to_vec())))
     }
     fn read_event_name(&self, name: &EventName, _: &NameContext) -> Result<Option<Vec<u8>>> {
         Ok(match name {
@@ -132,8 +140,8 @@ impl Names for Flat {
             EventName::Sealed { .. } => None,
         })
     }
-    fn closed_domains(&self) -> Result<usize> {
-        Ok(self.closed.load(Ordering::SeqCst))
+    fn closed_domains(&self) -> Result<Vec<DomainId>> {
+        Ok(vec![CLOSES; self.closed.load(Ordering::SeqCst)])
     }
 }
 
@@ -338,7 +346,8 @@ fn nobody_hides_a_deletion_behind_noise() {
     std::thread::sleep(Duration::from_millis(50));
     let got = read(&r, Record::Changes);
     let detail = got.iter().filter(|g| g.3.count.is_none()).count();
-    assert!((1000..5000).contains(&detail), "{detail}");
+    assert!((500..3000).contains(&detail), "{detail}");
+    assert!(!r.sample().crowded, "only their own");
     let counted: Vec<_> = got.iter().filter(|g| g.3.count.is_some()).collect();
     assert_eq!(counted.len(), 1);
     let all = u64::try_from(detail).unwrap() - 2 + counted[0].3.count.unwrap();
@@ -354,6 +363,146 @@ fn nobody_hides_a_deletion_behind_noise() {
             .iter()
             .any(|g| g.1 == known("/tomorrow"))
     );
+    r.stop();
+}
+
+/// Two users of one person: one makes, the other deletes.
+#[test]
+fn what_was_there_has_a_part_of_its_own_and_even_that_has_an_end() {
+    let f = Fixture::new();
+    let set = AuditSettings {
+        max_bytes: 4 << 20,
+        ..settings(f.dir.path())
+    };
+    let small = Timing {
+        segment: 64 << 10,
+        clean: Duration::ZERO,
+        ..fast()
+    };
+    let r = f.start(set, small);
+    let delete = |uid, name: &[u8], gone| {
+        let e = FileEvent {
+            place: at(InodeId::ROOT, name),
+            inode: Some(ino(5)),
+            before: Some(gone),
+            ..FileEvent::new(EventKind::Deleted)
+        };
+        r.record(&who(uid), &e);
+    };
+    delete(9, b"the real one", f.gone(5, 8, 4000));
+    for _day in 0..2 {
+        for i in 0..60_000 {
+            delete(6, format!("noise{i}").as_bytes(), f.gone(5, 7, 1));
+            if i % 5000 == 0 {
+                wait(&r);
+            }
+        }
+        wait(&r);
+        assert!(r.sample().crowded);
+        // Somebody else still has room, also for what is new.
+        let made = FileEvent {
+            place: at(InodeId::ROOT, b"new"),
+            ..FileEvent::new(EventKind::Created)
+        };
+        r.record(&who(1), &made);
+        f.clock.advance(Duration::from_secs(43_200));
+        std::thread::sleep(Duration::from_millis(100));
+        let got = read(&r, Record::Changes);
+        assert!(got.iter().any(|g| g.1 == known("/the real one")));
+        assert!(got.iter().any(|g| g.1 == known("/new")));
+        let counted: Vec<_> = got.iter().filter(|g| g.3.count.is_some()).collect();
+        assert!(counted.iter().all(|g| g.3.uid == Some(6)));
+        f.clock.advance(Duration::from_secs(43_200));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!r.sample().crowded);
+    }
+    r.stop();
+}
+
+#[test]
+fn who_reads_very_much_takes_the_place_of_nobody() {
+    let f = Fixture::new();
+    let r = f.begin();
+    let call = |uid, kind, n: u64| {
+        let e = FileEvent {
+            inode: Some(ino(n)),
+            bytes: 1,
+            ..FileEvent::new(kind)
+        };
+        r.record(&who(uid), &e);
+    };
+    for _ in 0..2 {
+        call(8, EventKind::Read, 5);
+        call(7, EventKind::Written, 5);
+        call(6, EventKind::Written, 5);
+    }
+    for i in 0..40_000 {
+        call(6, EventKind::Read, 100 + i);
+        if i % 4000 == 0 {
+            wait(&r);
+        }
+    }
+    let open = [0, 1].map(|i| lock(&r.shared.tallies[i]).len());
+    assert_eq!(open, [2, 1 + 4096]);
+    for i in 0..4096 {
+        call(6, EventKind::Written, 100 + i);
+    }
+    call(7, EventKind::Written, 5);
+    r.stop();
+    let mut got = r.list(Record::Changes, &everything()).unwrap().lines;
+    got.reverse();
+    let of = |uid| {
+        let events = got.iter().filter_map(|l| l.event.as_ref());
+        let theirs = events.filter(move |e| e.uid == Some(uid) && e.inode == Some(ino(5)));
+        theirs.map(|e| e.count).collect::<Vec<_>>()
+    };
+    assert_eq!(of(7), [None, Some(2)], "one summary at the end");
+    assert_eq!(of(6), [None, Some(1)], "their oldest made room");
+    let events = got.iter().map(|l| l.event.as_ref().unwrap());
+    let mut calls = events.filter(|e| !is_about_the_record(e.kind));
+    assert!(calls.all(|e| e.uid.is_some() && e.address.is_some()));
+}
+
+#[test]
+fn a_broken_record_keeps_no_names_of_an_erased_domain() {
+    let f = Fixture::new();
+    let audit = f.dir.path().join("audit");
+    std::fs::write(&audit, "in the way").unwrap();
+    let r = f.begin();
+    let made = |folder, name: &'static [u8]| {
+        let e = FileEvent {
+            place: at(folder, name),
+            to: at(folder, name),
+            ..FileEvent::new(EventKind::Renamed)
+        };
+        r.record(&who(1), &e);
+    };
+    r.learn(ino(60), b"Secret", ino(9), FileType::Regular);
+    made(ino(60), b"Secret");
+    made(InodeId::ROOT, b"other");
+    f.names.closed.store(1, Ordering::SeqCst);
+    let secrets = || {
+        let q = lock(&r.shared.queue);
+        let files = q.entries.iter().filter_map(|e| match e {
+            Entry::File(p) => Some(p),
+            _ => None,
+        });
+        let names = files.flat_map(|p| [&p.place, &p.to]).flatten();
+        names.filter(|p| *p.name == *b"Secret").count()
+    };
+    let gone = || {
+        while secrets() > 0 || lock(&r.shared.known).len() > 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    gone();
+    // One that was under way.
+    made(ino(60), b"Secret");
+    gone();
+    std::fs::remove_file(&audit).unwrap();
+    let got = read(&r, Record::Changes);
+    let names: Vec<_> = got.into_iter().map(|g| g.1).collect();
+    assert_eq!(names, [ShownName::None, known("/other"), ShownName::None]);
     r.stop();
 }
 
@@ -529,7 +678,9 @@ fn old_parts_go_and_the_record_says_how_far_it_reaches() {
         };
         r.record(&who(1), &e);
         if i % 500 == 0 {
+            // A new day, because one day never fills the record.
             wait(&r);
+            f.clock.advance(Duration::from_secs(86_400));
         }
     }
     wait(&r);
@@ -654,10 +805,18 @@ fn a_strict_change_waits_for_the_disk_and_their_number_is_limited() {
     assert!(r.admit().is_none());
     drop(places);
     assert!(r.admit().is_some());
-    // An event that never reaches the disk ends the wait with the thread.
+    // An event that never reaches the disk ends the wait with the thread, and one that comes after it is never there.
     let never = r.durable(n + 1000);
     r.stop();
     assert!(!rt.block_on(never));
+    let late = r.record(&who(1), &e);
+    assert!(!rt.block_on(r.durable(late)));
+    let refused = FileEvent::new(EventKind::Refused);
+    assert_eq!(
+        r.record(&who(1), &refused),
+        0,
+        "nothing was done, so it is not waited for"
+    );
 }
 
 fn object_dataset(root: &Path) -> (OpenDataset, StorageServices) {

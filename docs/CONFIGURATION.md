@@ -230,11 +230,16 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 | `backup-unknown` | A notice: the check of the backups was never set up ([how](OPERATIONS.md)), so the server knows of none |
 | `snapshots-stopped` | The snapshot schedule has not done its work for a day, or the dataset has 256 snapshots and none of them may go, which is told at once. Also when new ones are taken and only the removal of old ones is stuck. `sudo nerofs status` names the reason: full list, wrong date, no room, an unfinished erase, or the log. It ends when the schedule has done all it had to |
 | `key-copy-failed` | An encrypted dataset has no copy of its keys in `copy_dir` that is sure to open: the disk is away, full or another one, the place was not prepared, or the dataset was restored. `sudo nerofs status` has the reason. The server tries again after a minute, then after longer and longer pauses up to a day. Old wrapping keys are kept meanwhile. Not raised without a `copy_dir` |
+| `audit-broken` | The record of who changes what ([`[audit]`](#audit)) cannot be written. Files are served; events that no longer fit into memory are only counted. The server tries again within 15 seconds |
+| `audit-stops-changes` | The same with `strict = true`: changes are answered with "try again later" until the record can be written |
+| `audit-damaged` | A part of the record was damaged when the server started. Until the next start. `sudo nerofs audit verify` says what is missing |
+| `audit-crowded` | So much was deleted or replaced today that the record lists only a part and counts the rest by folder and user. Until the end of the day (UTC) |
+| `audit-short` | A notice: `max_size_mib` does not suffice for `keep_days` |
 
 The backup codes need the note that the backup units of the package write to `/var/lib/nerofs-backup/status.json`. The unit of the server names that
 file in the environment variable `NEROFS_BACKUP_NOTE`. Without the variable these codes do not exist.
 
-The list is looked at every 15 seconds, so when a disk fills very quickly the first refused write can come before the alert. The space alerts, `disk-hangs` and `disk-errors` stay for 5 minutes after the trouble is over, so that a disk
+The list is looked at every 15 seconds, so when a disk fills very quickly the first refused write can come before the alert. The space alerts, `disk-hangs`, `disk-errors`, `audit-broken` and `audit-stops-changes` stay for 5 minutes after the trouble is over, so that a disk
 around the limit does not report again and again. Under systemd the open alerts are kept in `/var/lib/nerofs/state/alerts.json`
 (with the names of the datasets, mode 600), so a restart does not report them as new. That file can be deleted at any time.
 
@@ -636,6 +641,27 @@ at least 100,000. The limits bound what people see as used: snapshots, and versi
 without watching the room on its disks.
 
 If the dataset holds anything that the server did not make, there are no spaces, and the log and `nerofs space list` say why. The rest of the server works.
+
+### `[audit]` (optional, one)
+
+The record of who changes what in the files, for each dataset by itself. Off without this table. Only what comes over NFS is recorded, and the administrative changes of
+the dataset. The SMB bridge comes over NFS too: a space is one person, but accounts that share a folder there are one user for the record.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `datasets` | list of names | required | The `[[dataset]]` tables that are recorded |
+| `opened` | bool | `false` | Record also what is only read. It tells who looked at what, so tell the people concerned |
+| `strict` | bool | `false` | A change is reported as done only when its record is on disk. While the record cannot be written, clients are told to try again later. The second and later writes of a file wait only for the record of the first, which says who and when: after a power cut their number and size can be missing. It makes many small changes slower |
+| `keep_days` | 1 to 3660 | `90` | How long events are kept, if there is room |
+| `max_size_mib` | 128 to 1048576 | `1024` | Largest size for each dataset: three quarters for changes, one quarter for reads and refusals. When it is full the oldest go first |
+
+The files are in `/var/lib/nerofs/state/audit`, not in the dataset, so going back to a snapshot does not change them. That directory is the server's own (`STATE_DIRECTORY`): a server
+started by hand without it refuses this table. A backup by `nerofs-backup` does not hold the record.
+
+Reads, writes and refusals of one file by one user are recorded once at the first, then together: when nothing came for 5 minutes, or once an hour. One day never fills
+more than half of the record, so the last two days are in it whatever happens: beyond a limit for each user and address, events are only counted, by folder, user and address. An export with
+`all_squash` makes one user of all people, also for the record: only the address tells them apart. In an encrypted dataset the names are encrypted with keys of the dataset, and gone after an erase; users,
+addresses and times stay readable. In any other dataset the names of deleted files stay in the record for `keep_days`.
 
 ### Not in schema 2 yet
 

@@ -61,7 +61,7 @@ count is the next thing written.
 files, learned from LOOKUP, READDIR, MKDIR, CREATE and RENAME. A READ or WRITE names only an inode: its name is taken when the call comes, and a file with several names has the one that was seen last. A folder that it does not know is looked up in its parent, at most 10,000 entries; then the
 record has the inode and the name alone and says that the path is not known. It is the path as known when the event was written: a folder renamed in the same second may show its new name.
 
-**Erase.** Queue, folder map and the counts of section 6 hold names in memory. The thread asks at every round, at most 20 seconds apart, whether a domain was closed; then all three are emptied of names, and an event of the domain that comes later is written without a name. Summaries hold inodes only.
+**Erase.** Queue, folder map and the counts of section 6 hold names in memory. The thread asks at every round, at most 20 seconds apart, and also while the record cannot be written, whether a domain was closed; then all three are emptied of names, and an event of the domain that comes later is written without a name. Only while a call to the disk of the record hangs nobody looks, and the names stay in memory until it returns or the server ends. Summaries hold inodes only.
 
 ## 4. On disk
 
@@ -81,7 +81,7 @@ record has the inode and the name alone and says that the path is not known. It 
 ## 5. When it cannot be written
 
 - Normal: files are served, the alert `audit-broken` is raised, the lost events are counted and the count is written once it works again. The record never uses the reserve of its file system (1/16, at most 64 MiB).
-- `strict = true`: the reply to a client waits until its event is on disk, so **whatever a client was told is done has a record**. Waiting requests share one sync. If the record cannot be written, everything that would be recorded is
+- `strict = true`: the reply to a client waits until its event is on disk, so **whatever a client was told is done has a record**, with one exception: the second and later writes of a file by the same person wait only for the event of the first one, which says who and when. Their number and size are in memory until the summary, and a power cut loses them. Waiting requests share one sync. If the record cannot be written, everything that would be recorded is
   answered with "try again later" *before* it is done. A change that was made and has no record yet gets **no answer at all**: never an error, and the duplicate request cache does not answer for it either until the record is durable. Waiting has a limit in number (1024 calls) and time (30 seconds, then the client asks again), a disk that is slow for 10 seconds refuses what is new, and reads that are not recorded go on, also with a disk that hangs. The opposite gap stays open and is written in the guide: a change that a power cut hit between the VFS and the record exists without a
   record, and its client never got an answer. An event beyond the limit of a day (section 6) is only counted in this mode too.
 - A disk of the record that hangs must not hold up the end of the server: the thread is left behind after 5 seconds with a line in the log. (Same lesson as with the key copies: a thread in a hung call keeps the process; the system disk hanging stops far more than NeroFS, so no process of its own here.)
@@ -91,8 +91,16 @@ record has the inode and the name alone and says that the path is not known. It 
 Whole segments are removed when older than `keep_days`, or the oldest when `max_size_mib` is reached; the chain says which, and the first segment that is left names the hash before it. If the size bites before the days,
 the page and `status` say how far back the record goes.
 
-Somebody who wants to hide a deletion could make millions of events, with as many uids as they like. So a day may take at most a quarter of the size for all together, and 1/8 for one uid and for one address. Beyond it events are counted by folder and kind, with the first and the last name, once a minute.
-A deletion of something that the same uid did **not** make in the last hour stays in detail all the same, and so does a rename that replaces such a thing: what is there already limits it. A rename that replaces nothing can be repeated for ever, so each thing has one a day. The tables of "first of its kind" and of summaries have a fixed size; full means counting together.
+Somebody who wants to hide a deletion could make millions of events, with as many uids as they like. So one day never fills the record:
+
+| Class, in the record of changes | All together | One uid, one address |
+|---|---|---|
+| Deleting or replacing something that the same uid did not make in the last hour, and the first rename of such a thing in a day | 1/4 | 1/8 |
+| Everything else, summaries too | 1/8 | 1/16 |
+
+Beyond it events are counted by kind, folder, uid and address, with the first and the last name, once a minute (once an hour when the counts themselves reach 1/32). That is less than half of the record, so two whole days are always in it. When the first class is full, the alert `audit-crowded` is raised at once: a mass deletion is worth a look anyway. In the other record one class has 1/4, and 1/8 for each.
+
+The tables of "first of its kind" are one for writes and one for reads and refusals, with 16,384 entries each: a quarter for one uid, half for one address. Whoever has no room left gets their own oldest entry written as its summary and closed. No call is ever recorded without uid and address for lack of room.
 When size removes what `keep_days` promised, the alert `audit-short` is raised. After a week without the server, or a jump of the clock, nothing goes for its age before the server has run for a day: the clock may be wrong.
 
 ## 7. Reading

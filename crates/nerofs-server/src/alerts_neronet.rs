@@ -1384,6 +1384,11 @@ mod tests {
             AlertCode::BackupUnknown,
             AlertCode::SnapshotsStopped,
             AlertCode::KeyCopyFailed,
+            AlertCode::AuditBroken,
+            AlertCode::AuditStopsChanges,
+            AlertCode::AuditDamaged,
+            AlertCode::AuditShort,
+            AlertCode::AuditCrowded,
         ];
         let names: Vec<_> = (0..60).map(|n| format!("set-{n}")).collect();
         let mut setting = Setting {

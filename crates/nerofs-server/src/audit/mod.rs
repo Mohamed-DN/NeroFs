@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use nerofs_core::audit::{AuditEvent, EventKind, EventName, NameContext};
-use nerofs_core::id::{DatasetId, InodeId};
+use nerofs_core::id::{DatasetId, DomainId, InodeId};
 use nerofs_core::principal::Principal;
 use nerofs_core::time::{Clock, MonoInstant, Timestamp};
 use nerofs_core::{Error, ErrorKind, Result};
@@ -33,7 +33,7 @@ use nerofs_vfs::{DirPage, FileType, Gone, SetAttr, Vfs};
 use tokio::sync::{Semaphore, watch};
 
 use self::known::{Known, Name};
-use self::tally::{Pauses, Same, Seen, Tally, Thing};
+use self::tally::{Counted, Pauses, Same, Seen, Tally, Thing};
 
 pub use self::read::{AuditLine, AuditPage, AuditQuery, ShownName};
 
@@ -55,6 +55,13 @@ pub enum Record {
 }
 
 impl Record {
+    const fn index(self) -> usize {
+        match self {
+            Self::Changes => 0,
+            Self::Rest => 1,
+        }
+    }
+
     /// The number in the files.
     const fn number(self) -> u64 {
         match self {
@@ -88,6 +95,8 @@ const WAITING: usize = 1024;
 const SLOW: Duration = Duration::from_secs(10);
 /// A disk that has not answered for so long is worth an alert.
 const HANGS: Duration = Duration::from_secs(60);
+/// The number of an event that will never be on disk.
+const NEVER: u64 = u64::MAX;
 /// So long the end of the server waits for the last events.
 const STOP_PATIENCE: Duration = Duration::from_secs(5);
 /// Most entries of a folder that are looked at for the name of one of them.
@@ -111,12 +120,16 @@ pub struct AuditSettings {
 /// The state of a record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuditSample {
+    /// Whether files can only be changed while the record can be written.
+    pub strict: bool,
     /// Since when nothing can be written, and why.
     pub broken: Option<(Timestamp, String)>,
     /// A part was damaged when the server started.
     pub damaged: bool,
     /// The size does not suffice for the days that were asked for.
     pub short: bool,
+    /// So much was deleted or replaced today that a part of it is only counted.
+    pub crowded: bool,
     /// Events that are only counted, because they came faster than the disk took them, or it took none.
     pub lost: u64,
 }
@@ -136,8 +149,8 @@ pub(crate) trait Names: Send + Sync {
     ) -> Result<Option<EventName>>;
     /// The name back; `None` if its key is gone.
     fn read_event_name(&self, name: &EventName, place: &NameContext) -> Result<Option<Vec<u8>>>;
-    /// Grows when an erase domain is closed.
-    fn closed_domains(&self) -> Result<usize>;
+    /// The erase domains that are closed. Their names must be kept nowhere.
+    fn closed_domains(&self) -> Result<Vec<DomainId>>;
 }
 
 impl<E: MetadataEngine, D: JournalDir, S: DataStore> Names for Vfs<E, D, S>
@@ -181,7 +194,7 @@ where
         Self::read_event_name(self, name, place)
     }
 
-    fn closed_domains(&self) -> Result<usize> {
+    fn closed_domains(&self) -> Result<Vec<DomainId>> {
         Self::closed_domains(self)
     }
 }
@@ -215,6 +228,8 @@ struct Pending {
 #[derive(Debug)]
 enum Entry {
     File(Box<Pending>),
+    /// Calls that were counted together.
+    Summary(Box<Counted>),
     /// One without names.
     Note(Box<AuditEvent>),
 }
@@ -223,7 +238,16 @@ impl Entry {
     const fn kind(&self) -> EventKind {
         match self {
             Self::File(p) => p.kind,
+            Self::Summary(c) => c.same.kind,
             Self::Note(e) => e.kind,
+        }
+    }
+
+    /// So many calls stand behind it.
+    const fn count(&self) -> u64 {
+        match self {
+            Self::Summary(c) => c.count,
+            _ => 1,
         }
     }
 }
@@ -278,7 +302,6 @@ const TIMING: Timing = Timing {
     again: (Duration::from_secs(1), Duration::from_secs(15)),
     pauses: Pauses {
         quiet: Duration::from_secs(300),
-        crowded: Duration::from_secs(30),
         longest: Duration::from_secs(3600),
     },
     clean: Duration::from_secs(300),
@@ -297,8 +320,8 @@ struct Shared {
     names: Weak<dyn Names>,
     queue: Mutex<Queue>,
     ready: Condvar,
-    /// Locked before `queue`, never after it.
-    tally: Mutex<Tally>,
+    /// One for each record, so that reads take no room from writes. Locked before `queue`, never after it.
+    tallies: [Mutex<Tally>; 2],
     known: Mutex<Known>,
     hasher: RandomState,
     progress: watch::Sender<Progress>,
@@ -330,9 +353,10 @@ impl Shared {
         let mut q = lock(&self.queue);
         if q.entries.len() >= most || q.ended {
             let now = self.clock.now();
-            q.lost.entry(entry.kind()).or_insert((0, now)).0 += 1;
+            let count = entry.count();
+            q.lost.entry(entry.kind()).or_insert((0, now)).0 += count;
             drop(q);
-            lock(&self.status).sample.lost += 1;
+            lock(&self.status).sample.lost += count;
             return 0;
         }
         q.entries.push_back(entry);
@@ -346,9 +370,22 @@ impl Shared {
         n
     }
 
-    /// Forgets every name that is not sealed yet, except those in the queue.
-    fn forget_names(&self) {
-        lock(&self.known).clear();
+    /// Takes the names of closed domains out of the queue, or of all domains with `None`.
+    fn forget_queued(&self, closed: Option<&[DomainId]>) {
+        let forget = |p: &mut Option<FullPlace>| {
+            if let Some(p) = p
+                && let Some(NamesOf::Domain(d, _)) = p.of
+                && closed.is_none_or(|c| c.contains(&d))
+            {
+                (p.of, p.name) = (None, Box::default());
+            }
+        };
+        for e in &mut lock(&self.queue).entries {
+            if let Entry::File(e) = e {
+                forget(&mut e.place);
+                forget(&mut e.to);
+            }
+        }
     }
 
     fn place(&self, p: Option<Place<'_>>) -> Option<FullPlace> {
@@ -410,7 +447,7 @@ impl Recorder {
             names,
             queue: Mutex::default(),
             ready: Condvar::new(),
-            tally: Mutex::default(),
+            tallies: Default::default(),
             known: Mutex::new(Known::new()),
             hasher: RandomState::new(),
             progress: watch::channel(Progress::default()).0,
@@ -435,6 +472,7 @@ impl Recorder {
     pub fn sample(&self) -> AuditSample {
         let s = lock(&self.shared.status);
         let mut out = s.sample.clone();
+        out.strict = self.shared.settings.strict;
         let now = self.shared.clock.monotonic();
         let hangs = s.busy.map(|b| now.saturating_duration_since(b));
         if let Some(d) = hangs.filter(|d| *d >= HANGS && out.broken.is_none()) {
@@ -517,6 +555,8 @@ impl FileAudit for Recorder {
         }
         // Refusals are not waited for: nothing was done.
         let important = s.settings.strict && e.kind != EventKind::Refused;
+        // Nobody is told that a change is done whose record is lost.
+        let number = |n| if important && n == 0 { NEVER } else { n };
         let pending = || {
             // Its name now: a moment later it may have another one, or none.
             let by_inode = || {
@@ -546,7 +586,7 @@ impl FileAudit for Recorder {
                 Thing::Inode(ino)
             }
             (EventKind::Refused, None, Some(p)) => Thing::Name(p.folder, s.hasher.hash_one(p.name)),
-            _ => return s.push(pending(), important),
+            _ => return number(s.push(pending(), important)),
         };
         let same = Same {
             kind: e.kind,
@@ -556,16 +596,18 @@ impl FileAudit for Recorder {
             thing,
         };
         // Asked before the lock, because it may read from a disk.
-        let ready = (!lock(&s.tally).has(&same)).then(&pending);
-        let mut tally = lock(&s.tally);
+        let tally = &s.tallies[Record::of(e.kind).index()];
+        let ready = (!lock(tally).has(&same)).then(&pending);
+        let mut tally = lock(tally);
         match tally.count(who, &same, e.reason, e.bytes, now) {
-            Seen::Again(n) => n,
-            Seen::Overflow if !important => 0,
-            Seen::Overflow => s.push(pending(), true),
-            Seen::First => {
+            Seen::Again(n) => number(n),
+            Seen::First(left) => {
+                if let Some(c) = left {
+                    s.push(Entry::Summary(Box::new(c)), false);
+                }
                 let n = s.push(ready.unwrap_or_else(&pending), important);
                 tally.began(&same, n);
-                n
+                number(n)
             }
         }
     }

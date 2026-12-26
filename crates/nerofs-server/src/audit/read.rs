@@ -173,7 +173,7 @@ impl Recorder {
         let began = Instant::now();
         let mut page = AuditPage::default();
         let mut after: Option<ChainHeader> = None;
-        let mut last_seen = query.before;
+        let mut last_seen = None;
         for n in numbers.into_iter().rev() {
             let Some(bytes) = read_segment(&dir, n)? else {
                 break;
@@ -203,7 +203,10 @@ impl Recorder {
                     if query.before.is_some_and(|b| number >= b) {
                         continue;
                     }
-                    if page.lines.len() >= query.limit || began.elapsed() >= LOOK {
+                    // One at least, so that the next look begins further back.
+                    if last_seen.is_some()
+                        && (page.lines.len() >= query.limit || began.elapsed() >= LOOK)
+                    {
                         page.next = last_seen;
                         return Ok(page);
                     }

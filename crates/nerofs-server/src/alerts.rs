@@ -25,6 +25,7 @@ use nerofs_core::space::HostRoom;
 use nerofs_vfs::FailureCause;
 use serde::{Deserialize, Serialize};
 
+use crate::audit::AuditSample;
 use crate::datasets::DATASET_ID_FILE;
 use crate::key_copies::{KeyCopySample, KeyCopyState};
 use crate::maintenance::SNAPSHOT_PATIENCE;
@@ -139,6 +140,16 @@ pub enum AlertCode {
     SnapshotsStopped,
     /// There is no copy of the keys that is sure to open.
     KeyCopyFailed,
+    /// Nothing is recorded of who changes what.
+    AuditBroken,
+    /// The same, where nothing may change without its record.
+    AuditStopsChanges,
+    /// A part of the record is damaged.
+    AuditDamaged,
+    /// The record does not reach back as far as asked for.
+    AuditShort,
+    /// So much was deleted today that the record only counts it.
+    AuditCrowded,
 }
 
 impl AlertCode {
@@ -159,6 +170,11 @@ impl AlertCode {
             Self::BackupUnknown => "backup-unknown",
             Self::SnapshotsStopped => "snapshots-stopped",
             Self::KeyCopyFailed => "key-copy-failed",
+            Self::AuditBroken => "audit-broken",
+            Self::AuditStopsChanges => "audit-stops-changes",
+            Self::AuditDamaged => "audit-damaged",
+            Self::AuditShort => "audit-short",
+            Self::AuditCrowded => "audit-crowded",
         }
     }
 
@@ -170,8 +186,11 @@ impl AlertCode {
             | Self::BackupLate
             | Self::BackupIncomplete
             | Self::SnapshotsStopped
-            | Self::KeyCopyFailed => Severity::Warning,
-            Self::BackupUnknown => Severity::Notice,
+            | Self::KeyCopyFailed
+            | Self::AuditBroken
+            | Self::AuditDamaged
+            | Self::AuditCrowded => Severity::Warning,
+            Self::BackupUnknown | Self::AuditShort => Severity::Notice,
             _ => Severity::Urgent,
         }
     }
@@ -252,6 +271,33 @@ impl AlertCode {
                  again by itself, within a day at the latest, or at once after: sudo systemctl restart nerofs. More: \
                  docs/OPERATIONS.md, section 6.2",
             ),
+            // The reason is in `AuditSample`.
+            Self::AuditBroken => (
+                "the record of who changes what cannot be written; files are served as usual",
+                "What cannot be kept for later is only counted. Look at the disk of the server's own directory \
+                 (/var/lib/nerofs) and its free space (df). The server tries again by itself.",
+            ),
+            Self::AuditStopsChanges => (
+                "the record of who changes what cannot be written, so changes wait, as strict = true asks for",
+                "Look at the disk of the server's own directory (/var/lib/nerofs) and its free space (df). The server \
+                 tries again by itself. To let people work without the record: strict = false in the table [audit] of the \
+                 server's configuration, then: sudo systemctl restart nerofs",
+            ),
+            Self::AuditDamaged => (
+                "a part of the record of who changed what is damaged",
+                "The files themselves are not touched by this, and recording goes on. A disk that is failing, or somebody \
+                 who changed the record, can be the cause. What is missing: sudo nerofs audit verify",
+            ),
+            Self::AuditShort => (
+                "the record of who changed what does not reach back as many days as it should",
+                "It is full. Raise max_size_mib in the table [audit] of the server's configuration, or ask for fewer days \
+                 with keep_days, then: sudo systemctl restart nerofs",
+            ),
+            Self::AuditCrowded => (
+                "so many files were deleted or replaced today that the record only counts some of them",
+                "See who does it: sudo nerofs audit list. If nobody means to, stop that device or its share: earlier versions \
+                 are in the snapshots, if the dataset has them. The alert ends with the day (UTC).",
+            ),
         }
     }
 
@@ -259,7 +305,12 @@ impl AlertCode {
     const fn flutters(self) -> bool {
         matches!(
             self,
-            Self::DiskHangs | Self::DiskErrors | Self::DiskFull | Self::DiskLow
+            Self::DiskHangs
+                | Self::DiskErrors
+                | Self::DiskFull
+                | Self::DiskLow
+                | Self::AuditBroken
+                | Self::AuditStopsChanges
         )
     }
 }
@@ -457,7 +508,7 @@ struct NoteFile {
 }
 
 /// The rules: what `seen` says about every code.
-fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 13] {
+fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 18] {
     let is = |yes: bool| if yes { Sign::On } else { Sign::Off };
     // The worst disk decides. One that cannot say keeps the alert it has.
     let worst = |of: fn(Space) -> Sign| {
@@ -473,6 +524,8 @@ fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 13] {
         late.1 = Sign::Off;
     }
     let failures = seen.health.map_or(&[][..], |h| h.failures.as_slice());
+    let audit = seen.health.and_then(|h| h.audit.as_ref());
+    let unwritten = |strict| is(audit.is_some_and(|a| a.broken.is_some() && a.strict == strict));
     let newer = failures.contains(&FailureCause::ReadOnlyFormat);
     let failed = failures.iter().any(|c| *c != FailureCause::ReadOnlyFormat);
     let silent = seen
@@ -505,6 +558,17 @@ fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 13] {
         unknown,
         (AlertCode::SnapshotsStopped, seen.snapshots),
         (AlertCode::KeyCopyFailed, judge_key_copy(seen.health)),
+        (AlertCode::AuditBroken, unwritten(false)),
+        (AlertCode::AuditStopsChanges, unwritten(true)),
+        (
+            AlertCode::AuditDamaged,
+            is(audit.is_some_and(|a| a.damaged)),
+        ),
+        (AlertCode::AuditShort, is(audit.is_some_and(|a| a.short))),
+        (
+            AlertCode::AuditCrowded,
+            is(audit.is_some_and(|a| a.crowded)),
+        ),
     ]
 }
 
@@ -903,7 +967,7 @@ impl Watched {
         up: Duration,
         wall: i64,
         backup: [(AlertCode, Sign); 3],
-    ) -> [(AlertCode, Sign); 13] {
+    ) -> [(AlertCode, Sign); 18] {
         let health = self.health.as_ref().and_then(|h| h.sample());
         let pieces = health.as_ref().map_or([None; 4], |h| {
             let [applying, changing, appending] = h.disk_work;
@@ -977,6 +1041,7 @@ pub(crate) struct Facts {
     pub(crate) snapshots: Option<SnapshotSample>,
     /// The copy of its keys, if it is open and has keys that can be copied.
     pub(crate) key_copy: Option<KeyCopySample>,
+    pub(crate) audit: Option<AuditSample>,
 }
 
 /// What the note of the backup tool says about a dataset, in seconds.
@@ -1255,6 +1320,7 @@ impl Watcher {
                 live_snapshots: sample.as_ref().map(|s| s.live_snapshots),
                 collects: sample.as_ref().and_then(|s| s.collects),
                 snapshots: sample.as_ref().and_then(|s| s.snapshots.clone()),
+                audit: sample.as_ref().and_then(|s| s.audit.clone()),
                 key_copy: sample.and_then(|s| s.key_copy),
             }
         });
@@ -1434,6 +1500,8 @@ impl Drop for Alerts {
 
 #[cfg(test)]
 mod tests {
+    use nerofs_core::time::Timestamp;
+
     use super::*;
 
     const S: fn(u64) -> Duration = Duration::from_secs;
@@ -1470,7 +1538,7 @@ mod tests {
         }
     }
 
-    fn on(signs: [(AlertCode, Sign); 13]) -> Vec<AlertCode> {
+    fn on(signs: [(AlertCode, Sign); 18]) -> Vec<AlertCode> {
         let on = signs.into_iter().filter(|(_, s)| *s == Sign::On);
         on.map(|(c, _)| c).collect()
     }
@@ -1493,6 +1561,43 @@ mod tests {
 
     fn codes(open: &OpenAlerts) -> Vec<AlertCode> {
         open.get().iter().map(|a| a.code).collect()
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_written_is_urgent_only_if_changes_wait_for_it() {
+        let at = |audit| {
+            let mut health = healthy();
+            health.audit = Some(audit);
+            on(judge(&seen(&health, &[])))
+        };
+        let good = AuditSample::default();
+        assert_eq!(at(good.clone()), []);
+        let broken = AuditSample {
+            broken: Some((Timestamp::UNIX_EPOCH, "full".to_owned())),
+            ..good.clone()
+        };
+        let strict = AuditSample {
+            strict: true,
+            ..broken.clone()
+        };
+        assert_eq!(at(broken), [AlertCode::AuditBroken]);
+        assert_eq!(at(strict), [AlertCode::AuditStopsChanges]);
+        assert!(AlertCode::AuditStopsChanges.severity() == Severity::Urgent);
+        assert!(AlertCode::AuditBroken.severity() == Severity::Warning);
+        let worn = AuditSample {
+            damaged: true,
+            short: true,
+            crowded: true,
+            ..good
+        };
+        assert_eq!(
+            at(worn),
+            [
+                AlertCode::AuditDamaged,
+                AlertCode::AuditShort,
+                AlertCode::AuditCrowded
+            ]
+        );
     }
 
     #[test]
