@@ -573,6 +573,42 @@ fn a_full_queue_counts_what_is_lost() {
 }
 
 #[test]
+fn a_strict_write_without_room_is_a_first_one_again() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let f = Fixture::new();
+    let audit = f.dir.path().join("audit");
+    std::fs::write(&audit, "in the way").unwrap();
+    let set = AuditSettings {
+        strict: true,
+        ..settings(f.dir.path())
+    };
+    let r = f.start(set, fast());
+    for _ in 0..QUEUE + QUEUE_KEPT {
+        r.note(EventKind::AdminStarted, None, None, String::new());
+    }
+    let write = || {
+        let e = FileEvent {
+            inode: Some(ino(5)),
+            ..FileEvent::new(EventKind::Written)
+        };
+        r.durable(r.record(&who(1), &e))
+    };
+    for _ in 0..3 {
+        assert!(!rt.block_on(write()), "told at once");
+    }
+    std::fs::remove_file(&audit).unwrap();
+    wait(&r);
+    assert!(rt.block_on(write()));
+    assert!(rt.block_on(write()), "counted with the one before");
+    r.stop();
+    let got = r.list(Record::Changes, &everything()).unwrap();
+    let kinds = got.lines.iter().map(|l| l.event.as_ref().unwrap().kind);
+    assert_eq!(kinds.filter(|k| *k == EventKind::Written).count(), 2);
+}
+
+#[test]
 fn a_start_says_whether_something_may_be_missing() {
     let f = Fixture::new();
     let started = |r: &Recorder| {

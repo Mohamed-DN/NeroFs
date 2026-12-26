@@ -613,6 +613,9 @@ impl FileAudit for Recorder {
     }
 
     fn durable(&self, number: u64) -> Durable {
+        if number == NEVER {
+            return Box::pin(std::future::ready(false));
+        }
         let mut progress = self.shared.progress.subscribe();
         Box::pin(async move {
             let done = progress.wait_for(|p| p.durable >= number || p.ended).await;

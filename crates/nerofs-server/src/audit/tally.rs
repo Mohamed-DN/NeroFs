@@ -171,9 +171,15 @@ impl Tally {
         self.open.remove(&same)
     }
 
+    /// The first event has this number, 0 if there was no room for it. Then the next call is a first one again.
     pub(super) fn began(&mut self, same: &Same, number: u64) {
-        if let Some(c) = self.open.get_mut(same) {
-            c.first = number;
+        let Some(c) = self.open.get_mut(same) else {
+            return;
+        };
+        c.first = number;
+        if number == 0 {
+            let turn = c.turn;
+            self.remove(turn);
         }
     }
 
