@@ -38,6 +38,10 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+# Written in C for ARM and built like the rest: without this a test hashes about 60 MB in a second there.
+[profile.dev.package.blake3]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
