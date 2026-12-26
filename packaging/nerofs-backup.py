@@ -292,6 +292,8 @@ def dataset_directory(path, server_user):
     Whoever may change the way to it could lead root elsewhere, for example with a symbolic link. So it is read with
     the rights of its owner, or of the user of the server if somebody else has a hand in the way.
     """
+    # The way that way_to() looks at: behind a link, ".." could lead elsewhere.
+    path = os.path.abspath(path)
     place = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         reader = None

@@ -596,7 +596,7 @@ impl<D: JournalDir> ChainLog<D> {
             found.cut |= !segment.rest.is_empty() || segment.frames.is_empty();
             found.last_events = segment.last_events(&bytes);
             if found.last_events.is_empty() {
-                found.last_events = log.last_events_before(&numbers, n)?;
+                found.last_events = log.last_events_before(&numbers, n);
             }
             log.log = h.log;
             log.end = segment.end();
@@ -608,17 +608,21 @@ impl<D: JournalDir> ChainLog<D> {
     }
 
     /// The events of the newest frame in the segments before `segment`, for a power cut can leave that one without any.
-    fn last_events_before(&self, numbers: &[u64], segment: u64) -> Result<Vec<Vec<u8>>> {
-        for &n in numbers.iter().rev().filter(|n| **n < segment) {
-            let bytes = self.dir.read_medium(&chain_name(n), 0, MAX_SEGMENT)?.bytes;
-            // One that is damaged is found by whoever checks the record.
-            let events =
-                Segment::read(&bytes).map_or_else(|_| Vec::new(), |s| s.last_events(&bytes));
-            if !events.is_empty() {
-                return Ok(events);
-            }
-        }
-        Ok(Vec::new())
+    ///
+    /// One that is damaged or cannot be read has none here: whoever checks the record finds it, and it must not keep the
+    /// record closed.
+    fn last_events_before(&self, numbers: &[u64], segment: u64) -> Vec<Vec<u8>> {
+        let events = |n: u64| {
+            let bytes = self
+                .dir
+                .read_medium(&chain_name(n), 0, MAX_SEGMENT)
+                .ok()?
+                .bytes;
+            let events = Segment::read(&bytes).ok()?.last_events(&bytes);
+            (!events.is_empty()).then_some(events)
+        };
+        let mut before = numbers.iter().rev().copied().filter(|n| *n < segment);
+        before.find_map(events).unwrap_or_default()
     }
 
     /// Where the chain has got to.

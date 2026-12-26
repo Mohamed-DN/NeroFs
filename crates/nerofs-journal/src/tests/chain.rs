@@ -309,6 +309,31 @@ fn what_was_begun_behind_the_last_frame_is_noticed() {
 }
 
 #[test]
+fn an_older_segment_that_cannot_be_read_does_not_keep_the_log_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let open = || {
+        let dir = crate::dir::FsDir::new(tmp.path()).unwrap();
+        ChainLog::open(dir, DATASET, 1, Box::new(SeededRng::new(7))).unwrap()
+    };
+    let (mut log, _) = open();
+    for n in 1..=3 {
+        log.append(&[event(n)]).unwrap();
+        log.end_segment();
+    }
+    drop(log);
+    // A power cut left the newest one without a frame, and reading the one before it gives an error, as a directory does.
+    let path = |n| tmp.path().join(chain_name(n));
+    let newest = std::fs::File::options().write(true).open(path(3)).unwrap();
+    newest.set_len(u64::try_from(HEADER_LEN).unwrap()).unwrap();
+    std::fs::remove_file(path(2)).unwrap();
+    std::fs::create_dir(path(2)).unwrap();
+    let (mut log, found) = open();
+    assert!(found.cut);
+    assert_eq!(found.last_events, [event(1)]);
+    log.append(&[event(4)]).unwrap();
+}
+
+#[test]
 fn a_damaged_last_frame_is_kept_and_named() {
     let dir = SimDir::new();
     let (mut log, _) = open(&dir);
