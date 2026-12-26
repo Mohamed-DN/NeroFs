@@ -112,6 +112,20 @@ A person can bring back a file of theirs without anybody's help (`versions` in `
   there without a question. The number that comes with a row goes back to the server unread, in a form; the server decides about it anew. What a search could not look at is said: "nothing" is never claimed for it.
 - **Names are shown, never trusted.** They can hold any byte. Signs that turn or hide text are replaced, and addresses carry them as the server writes them.
 
+### The log: who did what
+Owners can read the server's record of changes in the page (`audit` in `console.toml`, off without it). It holds the names of everybody's files, so it is the most private thing that the page shows.
+
+- **A socket of its own**, which shows the record and nothing else. The view socket still knows no names of files.
+- **Owners only, at home only.** Viewers and persons are refused before the server is asked anything. The public door says that it is only shown at home.
+- **Password and a new code open it,** for a quarter of an hour, in that browser only. An open browser or a stolen session of an owner does not show what the family did. The page's own log keeps each opening.
+- **The server records who read it.** The name is that of the signed-in owner; the browser cannot choose it. In the list it stands as "from this console, for NAME", because the server has only the word of the page for it.
+- **The first view is the usual question:** what was deleted in the last 7 days. Other kinds, a name, a person and a time are links and one short form; the address holds the whole question.
+- **One line for each deed, in words.** Four or more equal ones in a row are one line that opens. What may hide an answer (missing events, a hard stop, a damaged line, events that were only counted) stands in its place whatever was asked, and never counts as an answer: the page says that nothing was found and that something may be missing there.
+- **A number keeps its number.** The record holds user numbers. The page puts the name of today in front and leaves the number beside it, "Anna (1000)", because a number may have been somebody else's when the deed was done.
+- **A damaged record says so.** The server passes over a part that it cannot read without a line for it. While its alert `audit-damaged` is on, the page says above every answer from that dataset that something may be missing.
+- **Little is asked.** The server gives 240 pages an hour to all together, so a view asks once, up to four times where the server found nothing yet in what it read. If a later one of them fails, the search goes on from the place that was reached. When the limit is reached the page says so and does not try again by itself.
+- **Names are hostile text,** as above: signs that turn or hide text are replaced, and each name is kept apart from the words around it.
+
 ### Look
 The first page shows each dataset as a cloth. Its height is the disk, a coloured thread is a piece of somebody's space, time runs to the right, and the nightly backup weaves the threads
 together. A night without one leaves them loose. Orange dots mean "look here", with numbers that stand both in the text and on the cloth, and are used for nothing else. The colours are calm

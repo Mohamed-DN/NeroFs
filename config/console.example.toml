@@ -26,6 +26,8 @@ networks = ["192.168.1.0/24"]
 
 # Earlier versions of their own files, for whoever sees only their own space. The server must have `versions_socket`.
 # versions = "/run/nerofs-versions/versions.sock"
+# Who made, changed or deleted what, for owners. The server must have `[audit]` with `socket`.
+# audit = "/run/nerofs-audit/audit.sock"
 
 # A name on the internet, behind a Cloudflare tunnel and its sign-in. Read docs/OPERATIONS.md, section 5.9, first:
 # without that sign-in anybody in the world can try passwords here.

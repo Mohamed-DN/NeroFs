@@ -30,6 +30,7 @@ use tokio_rustls::TlsAcceptor;
 
 use nerofs_api::my::{FIND_LEAST, FIND_MOST};
 
+use crate::audit::{Question, Record};
 use crate::auth::{Arrived, Came, Denied, Door, Moment, Stay, Who, place};
 use crate::config::Config;
 use crate::forms::{self, Typed};
@@ -41,7 +42,8 @@ use crate::past::{self, Past};
 use crate::secret;
 use crate::source::Source;
 use crate::store::{Link, Refusal};
-use crate::text::{Lang, Theme, Words};
+use crate::text::{self, Lang, Theme, Words};
+use crate::trail::Trail;
 use crate::versions::{self, Versions, Way};
 
 /// Browsers at one time.
@@ -98,6 +100,8 @@ pub struct Site {
     source: Source,
     /// Old versions of the files of a person, if the configuration names the socket for them.
     versions: Option<Versions>,
+    /// The record of who changed what, if the configuration names the socket for it.
+    record: Option<Record>,
     /// The shared sign-in, if the configuration names one.
     iam: Option<Arc<Iam>>,
     /// The requests of each visitor from the internet.
@@ -338,7 +342,7 @@ impl Visit {
     fn why(&self, d: &Denied) -> (StatusCode, String) {
         let w = &self.words;
         let (status, text) = match d {
-            Denied::Wrong => (StatusCode::FORBIDDEN, w.t("Nome, password o codice non vanno bene.", "Name, password or code are wrong.")),
+            Denied::Wrong => (StatusCode::FORBIDDEN, w.t("Nome utente, password o codice sbagliati. Riprova.", "Wrong username, password or code. Try again.")),
             Denied::Wait(d) => {
                 let minutes = d.as_secs().div_ceil(60);
                 let text = if minutes <= 1 {
@@ -400,18 +404,8 @@ impl Visit {
         let w = &self.words;
         match (iam.connection(), iam.trouble()) {
             (_, Some(t @ Trouble::Files)) => self.trouble(t),
-            (None, _) => w
-                .t(
-                    "Un solo accesso per tutti i programmi della casa. È spento.",
-                    "One sign-in for all programs of the house. It is off.",
-                )
-                .to_owned(),
-            (Some(_), None) => w
-                .t(
-                    "Un solo accesso per tutti i programmi della casa. È acceso.",
-                    "One sign-in for all programs of the house. It is on.",
-                )
-                .to_owned(),
+            (None, _) => w.t("Spento", "Off").to_owned(),
+            (Some(_), None) => w.t("Acceso", "On").to_owned(),
             (Some(_), Some(t)) => self.trouble(t),
         }
     }
@@ -467,6 +461,22 @@ impl Visit {
                 w,
                 w.t("Solo da casa", "Only at home"),
                 w.t("Le versioni di prima dei tuoi file si aprono da casa o con NeroNet, non da internet.", "Earlier versions of your files open at home or through NeroNet, not from the internet."),
+                Some(("/", w.t("Torna all'inizio", "Back to the start"))),
+            ),
+        )
+    }
+
+    fn record_only_home(&self) -> Reply {
+        let w = &self.words;
+        page(
+            StatusCode::FORBIDDEN,
+            forms::message(
+                w,
+                w.t("Solo da casa", "Only at home"),
+                w.t(
+                    "Il registro si apre da casa o con NeroNet, non da internet.",
+                    "The log opens at home or through NeroNet, not from the internet.",
+                ),
                 Some(("/", w.t("Torna all'inizio", "Back to the start"))),
             ),
         )
@@ -630,6 +640,7 @@ impl Site {
     pub fn new(config: Config, door: Door, source: Source) -> Self {
         Self {
             versions: config.versions.clone().map(Versions::new),
+            record: config.audit.clone().map(Record::new),
             config,
             door: Arc::new(door),
             source,
@@ -1319,6 +1330,10 @@ impl Site {
             return self.past(v, &who, &me, path, fields(query)).await;
         }
         match path {
+            "/record" => {
+                let q = Question::read(&fields(query).unwrap_or_default());
+                self.record(v, &who, &me, q, None).await
+            }
             "/me" => self.mine(v, &who, path, StatusCode::OK, None),
             "/people/shared" if who.role == Role::Owner => match &self.iam {
                 Some(iam) => self.settings(v, iam, &who, false, None),
@@ -1405,8 +1420,7 @@ impl Site {
 
     /// The spaces to choose from in a form about `name`, and for whom they were chosen already.
     async fn spaces(&self, name: &str, mut typed: Typed) -> Typed {
-        typed.known = self.source.known().await;
-        typed.closed = self.source.closed().await;
+        (typed.known, typed.closed) = self.source.known().await;
         typed.chosen = self.door.chosen(name);
         for (uid, whose) in &typed.chosen {
             let n = typed.known.entry(*uid).or_default();
@@ -1507,7 +1521,7 @@ impl Site {
         };
         let Some(versions) = &self.versions else {
             // Without earlier versions there is still the bin of the SMB server.
-            return match past.files.bin(&v.words) {
+            return match past.files.bin(&v.words, false) {
                 Some(_) if path == "/past" => page(StatusCode::OK, past.days(&[])),
                 _ => v.missing(),
             };
@@ -1533,6 +1547,84 @@ impl Site {
                 page(StatusCode::BAD_GATEWAY, silent)
             }
         })
+    }
+
+    /// Who changed what, for owners at home. `form`: password and code, to open it.
+    async fn record(
+        &self,
+        v: &Visit,
+        who: &Who,
+        me: &Me,
+        q: Question,
+        form: Option<&Form>,
+    ) -> Reply {
+        if who.role != Role::Owner {
+            return v.refused(&Denied::NotAllowed);
+        }
+        if v.moment.public {
+            return v.record_only_home();
+        }
+        // Whoever has an account here has a name.
+        let known = self.spaces("", Typed::default()).await.known;
+        let trail = Trail {
+            w: &v.words,
+            me,
+            server: self.server(),
+            now: v.moment.now,
+            known: &known,
+            past: self.versions.is_some(),
+        };
+        let Some(record) = &self.record else {
+            return page(StatusCode::OK, trail.off());
+        };
+        let (door, by, m) = (Arc::clone(&self.door), who.clone(), v.moment);
+        let token = v.token.clone().unwrap_or_default();
+        if let Some(form) = form {
+            let typed = ["password", "code"].map(|name| field(form, name).to_owned());
+            let opened = apart(move || {
+                let [password, code] = typed.each_ref().map(String::as_str);
+                door.open_record(&by, &token, [password, code], &m)
+            });
+            return match opened.await {
+                Ok(()) => lead(&q.link()),
+                Err(d) => {
+                    let (status, text) = v.why(&d);
+                    page(status, trail.locked(&q, Some(&text)))
+                }
+            };
+        }
+        let open = apart(move || Ok(door.reads_record(&by, &token, &m))).await;
+        if !matches!(open, Ok(true)) {
+            return page(StatusCode::OK, trail.locked(&q, None));
+        }
+        let answer = async {
+            let all = record.datasets().await?;
+            let named = all.iter().find(|d| d.name == q.dataset);
+            let Some(dataset) = named.or_else(|| all.first()) else {
+                return Ok(trail.off());
+            };
+            // From the beginning of a day, so that the pages of one question stay one question.
+            let days = usize::from(q.days);
+            let since = text::days_back(m.now, &v.words.zone, days + 1);
+            let since = since.first().copied().filter(|_| days > 0);
+            let found = record.events(dataset, &q, since, &who.name).await?;
+            let view = self.source.view().await;
+            let damaged = view.is_ok_and(|v| {
+                let its = v.datasets.iter().filter(|d| d.name == dataset.name);
+                its.flat_map(|d| &d.alerts)
+                    .any(|a| a.code == "audit-damaged")
+            });
+            Ok(trail.events(&q, dataset, &all, &found, damaged))
+        };
+        match answer.await {
+            Ok(html) => page(StatusCode::OK, html),
+            Err(versions::Trouble::Said(e)) => page(StatusCode::CONFLICT, trail.refused(&q, &e)),
+            Err(t) => {
+                tracing::warn!("no answer about who changed what: {t:?}");
+                let silent = pages::silent(&v.words, me, self.server());
+                page(StatusCode::BAD_GATEWAY, silent)
+            }
+        }
     }
 
     async fn act(&self, v: &Visit, path: &str, form: Form) -> Reply {
@@ -1622,6 +1714,10 @@ impl Site {
         let done = match path {
             "/past/recover" | "/past/find/recover" => {
                 return self.past(v, &who, &me, path, Some(form)).await;
+            }
+            "/record/open" => {
+                let q = Question::read(&form);
+                return self.record(v, &who, &me, q, Some(&form)).await;
             }
             "/me/connect" => return self.connect(v, &who, &form).await,
             "/me/disconnect" => return self.disconnect(v, &who, &form).await,

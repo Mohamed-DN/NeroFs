@@ -67,13 +67,15 @@ fn answer(path: &str, marco: u128) -> String {
         space,
         quota_accounting: true,
         last_job: None,
-        alerts: vec![nerofs_api::Alert {
-            code: "from-the-future".into(),
-            severity: "warning".into(),
-            since: 5,
-            message: "<script>alert(1)</script>".into(),
-            next_step: "\"><img src=x>".into(),
-        }],
+        alerts: ["from-the-future", "audit-damaged"]
+            .map(|code| nerofs_api::Alert {
+                code: code.into(),
+                severity: "warning".into(),
+                since: 5,
+                message: "<script>alert(1)</script>".into(),
+                next_step: "\"><img src=x>".into(),
+            })
+            .to_vec(),
         key_copy: None,
     };
     let share = Share {
@@ -161,7 +163,7 @@ impl Home {
         Self::with(with_server, false)
     }
 
-    /// `past`: the console knows the socket for old versions.
+    /// `past`: the console knows the sockets for old versions and for the record of who changed what.
     fn with(with_server: bool, past: bool) -> Self {
         let dir = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -173,7 +175,11 @@ impl Home {
             server(&socket, &marco);
         }
         let versions = if past {
-            format!("versions = {:?}\n", dir.path().join("versions.sock"))
+            format!(
+                "versions = {:?}\naudit = {:?}\n",
+                dir.path().join("versions.sock"),
+                dir.path().join("audit.sock")
+            )
         } else {
             String::new()
         };
@@ -659,7 +665,7 @@ async fn a_dataset_without_a_backup_is_never_passed_over() {
     assert!(page.contains("No backup is known"), "{page}");
     let page = h.get("/copies", &ada).await.body;
     assert!(
-        page.contains("No proven backup") && !page.contains("on time"),
+        page.contains("No checked backup") && !page.contains("on time"),
         "{page}"
     );
 }
@@ -922,6 +928,7 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
         "/me/password",
         "/welcome",
         "/join",
+        "/record/open",
     ] {
         let got = ask("POST", path, &ada, &good, bob).await;
         assert!(
@@ -929,7 +936,7 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
             "{path}"
         );
     }
-    for path in ["/people/invite", "/welcome"] {
+    for path in ["/people/invite", "/welcome", "/record"] {
         assert_eq!(
             ask("GET", path, &ada, &good, "").await.status,
             403,
@@ -1090,9 +1097,13 @@ fn past_answer(address: &str) -> (u16, String) {
 }
 
 fn past_server(h: &Home) -> Asked {
+    answers(h, "versions.sock", past_answer)
+}
+
+fn answers(h: &Home, socket: &str, answer: fn(&str) -> (u16, String)) -> Asked {
     let asked = Asked::default();
     let all = Arc::clone(&asked);
-    let listener = UnixListener::bind(h.dir.path().join("versions.sock")).unwrap();
+    let listener = UnixListener::bind(h.dir.path().join(socket)).unwrap();
     tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
@@ -1104,7 +1115,7 @@ fn past_server(h: &Home) -> Asked {
                     let body = r.into_body().collect().await.unwrap().to_bytes();
                     let line = format!("{address} {}", String::from_utf8_lossy(&body));
                     all.lock().unwrap().push(line.trim_end().to_owned());
-                    let (status, text) = past_answer(&address);
+                    let (status, text) = answer(&address);
                     let r = Response::builder().status(status);
                     Ok::<_, Infallible>(r.body(Full::new(Bytes::from(text))).unwrap())
                 }
@@ -1227,7 +1238,7 @@ async fn a_person_finds_a_deleted_file_and_brings_it_back() {
     let more = "/past/find?share=space%2D1&amp;name=&amp;after=10";
     assert!(first.contains(more), "{first}");
     let rest = h.get(&more.replace("&amp;", "&"), &anna).await;
-    assert!(rest.status == 200 && rest.body.contains("Nothing."));
+    assert!(rest.status == 200 && rest.body.contains("No files"));
 
     // What is still there leads to its versions, and a path that leads out is left out and counted as such.
     let found = h
@@ -1413,4 +1424,179 @@ async fn old_versions_are_not_shown_to_the_internet() {
         assert_eq!(got.status, 403, "{method} {path}");
     }
     assert!(asked.lock().unwrap().is_empty());
+}
+
+/// A record in which Anna (1000) deleted something, and with names that would like to be more than names.
+fn audit_answer(address: &str) -> (u16, String) {
+    let first = "GET /v1/datasets/main%20disk/audit?limit=100&what=deleted&by=Ada&since=";
+    let text = if address == "GET /v1/audit" {
+        r#"{"datasets":[{"name":"main disk","opened":false,"strict":false,"keep_days":90},{"name":"family","opened":false,"strict":false,"keep_days":90}]}"#
+    } else if address.starts_with("GET /v1/datasets/family/audit?") {
+        r#"{"events":[],"next":null}"#
+    } else if address.starts_with(first) && address.ends_with("&uid=1001") {
+        return (
+            429,
+            r#"{"error":{"code":"too_many","message":"240 pages.","next_step":"Try again in 12 minutes.","request_id":"r"}}"#.to_owned(),
+        );
+    } else if address.starts_with(first) && address.ends_with("&path=/citt%C3%A0/%26by%3DEve") {
+        // Nothing yet, and still not the end.
+        r#"{"events":[],"next":"40"}"#
+    } else if address.starts_with(first) && address.ends_with("&before=40") {
+        r#"{"events":[],"next":null}"#
+    } else if address.starts_with(first) && address.ends_with("&path=/lungo") {
+        r#"{"events":[],"next":"30"}"#
+    } else if address.starts_with(first) && address.ends_with("&path=/lungo&before=30") {
+        return (
+            429,
+            r#"{"error":{"code":"too_many","message":"240 pages.","next_step":"Try again in 12 minutes.","request_id":"r"}}"#.to_owned(),
+        );
+    } else if address.starts_with(first) && address.ends_with("&path=/busta") {
+        // Nothing with that name, but the server says where it can be hidden.
+        r#"{"events":[
+{"number":"14","kind":"started","at":1700000500,"since":1700000400},
+{"number":"13","kind":"deleted","at":1700000300,"since":1700000000,"count":15000,"uid":1000,"address":"192.168.1.20","what":"deleted","path":{"known":"/Foto/1.jpg"},"to_path":{"known":"/Foto/9.jpg"}},
+{"number":"12","kind":"lost","at":1700000000,"since":1699999000,"count":12,"what":"deleted"},
+{"number":"11","kind":"painted"},
+{"number":"10","kind":"lost","at":1699998000,"since":1699997000},
+{"number":"9","kind":"lost","at":1699996000}],"next":null}"#
+    } else if address.starts_with(first) {
+        r#"{"events":[
+{"number":"9","kind":"renamed","at":1700000300,"uid":1000,"address":"192.168.1.20","path":{"known":"/Foto/%3Cb%3E%E2%80%AEgpj.exe"},"to_path":{"known":"/.bin/1"},"into_bin":true},
+{"number":"8","kind":"renamed","at":1700000200,"uid":1001,"claimed_uid":0,"path":{"known":"/Foto/.tmp1"},"to_path":{"known":"/Foto/conti.ods"},"replaced":true},
+{"number":"7","kind":"deleted","at":1700000100,"uid":4242,"path":"erased"}],"next":"7"}"#
+    } else if address.contains("&what=record&") {
+        r#"{"events":[
+{"number":"6","kind":"quiet","at":1700000100},
+{"number":"5","kind":"record_read","at":1700000050,"caller":"Ada","text":"changes what=deleted"},
+{"number":"4","kind":"lost","at":1700000000,"count":12,"what":"deleted"},
+{"number":"3","kind":"painted"}],"next":null}"#
+    } else {
+        return (400, "{}".to_owned());
+    };
+    (200, text.to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_sees_who_did_what_only_after_password_and_code() {
+    let h = Home::with(true, true);
+    let asked = answers(&h, "audit.sock", audit_answer);
+    let vera = h.invited("Vera", Role::Viewer, None).await;
+    let anna = h.invited("Anna", Role::Person, Some(1000)).await;
+    let ada = h.owner().await;
+    let shares = h.get("/shares", &ada).await.body;
+    assert!(shares.contains("href=\"/record\""), "{shares}");
+    assert!(!h.get("/shares", &vera).await.body.contains("/record"));
+    for other in [&vera, &anna] {
+        assert_eq!(h.get("/record", other).await.status, 403);
+        let got = h.post("/record/open", other, "password=x&code=0").await;
+        assert_eq!(got.status, 403);
+    }
+    // Closed, whatever is asked, and it keeps what they came for.
+    let to = "/record?what=deleted&days=7&uid=1000";
+    let got = h.get(to, &ada).await;
+    assert!(got.body.contains("action=\"/record/open\""), "{}", got.body);
+    assert!(got.body.contains("name=\"uid\" value=\"1000\""));
+    let got = h
+        .post("/record/open", &ada, "password=wrong&code=000000")
+        .await;
+    assert_eq!(got.status, 403, "{}", got.body);
+    assert!(h.get("/record", &ada).await.body.contains("/record/open"));
+    assert!(asked.lock().unwrap().is_empty(), "nobody was let in yet");
+
+    let form = format!("what=deleted&days=7&{}", h.proof(0));
+    let got = h.post("/record/open", &ada, &form).await;
+    assert_eq!(got.status, 303, "{}", got.body);
+    assert_eq!(got.location, "/record?what=deleted&days=7");
+    let page = h.get(&got.location, &ada).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    let text = page.body;
+    // Neither a name nor a sign that turns the words around does anything.
+    assert!(
+        text.contains("<bdi>&lt;b&gt;\u{fffd}gpj.exe</bdi>"),
+        "{text}"
+    );
+    assert!(!text.contains('\u{202e}') && !text.contains("<b>"));
+    assert!(
+        text.contains(">Anna (1000)</a></bdi> deleted <bdi>"),
+        "{text}"
+    );
+    assert!(text.contains("from <bdi>192.168.1.20</bdi>"));
+    // What is gone comes first, not the file that took its place.
+    assert!(
+        text.contains(
+            ">Marco (1001)</a></bdi> replaced <bdi>conti.ods</bdi> with <bdi>.tmp1</bdi>"
+        )
+    );
+    assert!(text.contains("the device said to be <bdi>user 0</bdi>"));
+    assert!(text.contains("user 4242") && text.contains("erased for good"));
+    assert!(text.contains("before=7"), "older ones");
+
+    // A name that looks like another question stays a name, and the page goes on by itself where nothing was found.
+    let got = h
+        .get("/record?name=citt%C3%A0%2F..%2F%26by%3DEve&days=0", &ada)
+        .await;
+    assert_eq!(
+        got.status, 502,
+        "without a day the fake server knows nothing"
+    );
+    let got = h
+        .get("/record?name=citt%C3%A0%2F..%2F%26by%3DEve", &ada)
+        .await;
+    assert!(got.body.contains("No results"), "{}", got.body);
+    let got = h.get("/record?uid=1001", &ada).await;
+    assert_eq!(got.status, 409);
+    assert!(got.body.contains("Try again in 12 minutes."));
+    let text = h.get("/record?what=record", &ada).await.body;
+    assert!(
+        text.contains("from this console, for <bdi>Ada</bdi>"),
+        "{text}"
+    );
+    assert!(text.contains("Missing here: 12 deletions") && text.contains("Event not readable"));
+
+    // A search that is stopped on its way goes on from there, and only then says why it cannot.
+    let text = h.get("/record?name=lungo", &ada).await.body;
+    assert!(
+        text.contains("Nothing so far") && text.contains("before=30"),
+        "{text}"
+    );
+    let got = h.get("/record?name=lungo&before=30", &ada).await;
+    assert_eq!(got.status, 409);
+    assert!(got.body.contains("Try again in 12 minutes.") && got.body.contains("before=30"));
+
+    // The server passes over a damaged part without a line, so the page says it, and only where it is so.
+    let damaged = "Log partly damaged";
+    let text = h.get("/record?dataset=family", &ada).await.body;
+    assert!(text.contains(damaged) && text.contains("No results"));
+    assert!(!h.get("/record", &ada).await.body.contains(damaged));
+
+    // What may hide an answer is no answer.
+    let text = h.get("/record?name=busta", &ada).await.body;
+    assert!(text.contains("No results") && !text.contains("Log partly damaged"));
+    assert!(
+        text.contains("deleted 15,000 files") && text.contains("Only counted"),
+        "{text}"
+    );
+    assert!(text.contains("Part not readable: something may be missing here"));
+    assert!(text.contains("Part not readable: something may be missing before this"));
+    assert!(!text.contains("Missing here: 0"), "nobody knows how many");
+    assert!(text.contains("The first: <bdi>1.jpg</bdi>. The last: <bdi>9.jpg</bdi>"));
+    assert!(text.contains("after a hard stop") && text.contains("Event not readable"));
+    for line in asked.lock().unwrap().iter() {
+        assert!(!line.contains("by=Eve"), "{line}");
+    }
+
+    // Another browser of hers is closed still, and nothing of it is there from outside.
+    let form = format!("name=Ada&{}", h.proof(1));
+    let other = token(&h.post("/sign-in", "", &form).await);
+    assert!(h.get("/record", &other).await.body.contains("/record/open"));
+    let log = h.get("/people", &ada).await.body;
+    assert!(log.contains("opened the log"), "{log}");
+}
+
+#[tokio::test]
+async fn without_a_record_the_page_says_how_to_begin() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let got = h.get("/record", &ada).await;
+    assert!(got.body.contains("[audit]") && got.body.contains("Tell the people"));
 }
