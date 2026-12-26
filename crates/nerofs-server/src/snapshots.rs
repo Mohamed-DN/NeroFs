@@ -481,14 +481,12 @@ impl Snapshots {
     /// Says at the start how many the present numbers do not need. None goes in the first hour, so there
     /// is time to correct a wrong number.
     fn announce(&self, dataset: &str, vfs: &ObjectVfs) -> Result<()> {
-        let counts = count(vfs)?;
-        let all: u64 = counts.iter().sum();
-        let mine: u64 = ORIGINS
-            .iter()
-            .zip(counts)
-            .filter(|((origin, _), _)| *origin == SnapshotOrigin::Schedule)
-            .map(|(_, n)| n)
-            .sum();
+        let mut live = vfs.list_snapshots()?;
+        live.retain(|s| s.state == SnapshotState::Live);
+        let all = live.len() as u64;
+        // One that somebody keeps takes a place for good, like those of others.
+        live.retain(|s| s.origin == SnapshotOrigin::Schedule && s.keep_until.is_none());
+        let mine = live.len() as u64;
         let not_needed = vfs.expired_snapshots(&self.schedule)?.len();
         let s = &self.schedule;
         tracing::info!(

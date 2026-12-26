@@ -392,6 +392,8 @@ sudo nerofs audit list main --kind deleted    # who deleted what (section 5.17)
   - In the dataset of the spaces (section 5.11), what is in a space comes back, not a whole space at once: only the server makes folders there.
   - One that you take stays until you delete it. It keeps the space of everything that is deleted or changed after it. A name has up to 64
     letters without accents, digits, `-`, `_` and `.`, and does not begin with `auto-`, as those of the schedule do.
+  - `keep` keeps one of the schedule in the same way, for example the one from before a mistake: `sudo nerofs snapshot keep main auto-2026-12-24-0800Z`.
+    It takes no place of those that the schedule keeps, but one of the 256. `release` gives it back, and then it may go at once.
   - `delete` removes any of them for good, also one of the schedule, and asks you to type its name; in a script, add `--confirm NAME`. `--yes` does not
     help here. Today's files stay as they are. If the newest one of the schedule goes, it soon takes another, two in an hour at most.
   - **The disk is nearly full:** `delete` works when even deleting a file is refused. Begin with the oldest, **then wait before you delete more**: with the

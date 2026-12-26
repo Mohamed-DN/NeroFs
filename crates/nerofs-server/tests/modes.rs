@@ -2436,6 +2436,24 @@ fn snapshots_are_listed_taken_and_deleted_by_command() {
         );
     }
     run("snapshot list tank", 0, "2 of at most 256");
+    // Kept from the schedule and given back; one by hand stays anyway.
+    run(
+        "snapshot keep tank before-update",
+        0,
+        "did not take snapshot",
+    );
+    run("snapshot keep tank before", 1, "no snapshot with that");
+    let text = run(&format!("snapshot keep tank {auto}"), 0, "is kept until");
+    assert!(text.contains(&format!("snapshot release tank {auto}")));
+    let text = run("snapshot list tank", 0, "is kept until you delete it");
+    assert_eq!(text.matches("is kept").count(), 1, "{text}");
+    run(
+        &format!("snapshot release tank {auto}"),
+        0,
+        "belongs to the schedule",
+    );
+    let text = run("snapshot list tank", 0, &auto);
+    assert!(!text.contains("is kept"), "{text}");
 
     run(
         "snapshot delete tank before-update --confirm before-update",

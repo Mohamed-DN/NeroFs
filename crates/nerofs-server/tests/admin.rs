@@ -1129,6 +1129,9 @@ impl AdminDataset for SlowDataset {
     fn delete_snapshot(&self, _: u64) -> Result<()> {
         panic!("a bug");
     }
+    fn keep_snapshot(&self, _: u64, _: bool) -> Result<(SnapshotRecord, bool)> {
+        panic!("not asked here")
+    }
     fn snapshot_folder(&self, _: u64, _: &[Vec<u8>], _: u64, _: u32) -> Result<FolderNow> {
         panic!("not asked here")
     }

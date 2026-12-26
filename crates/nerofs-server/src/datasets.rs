@@ -1500,6 +1500,12 @@ pub trait AdminDataset: Send + Sync + 'static {
     ///
     /// As there.
     fn delete_snapshot(&self, id: u64) -> Result<()>;
+    /// See [`Vfs::keep_snapshot`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn keep_snapshot(&self, id: u64, keep: bool) -> Result<(SnapshotRecord, bool)>;
     /// Up to `limit` entries of the folder at `path` in snapshot `id`, after the one that `after` came with,
     /// and what to give as `after` for more.
     ///
@@ -1732,6 +1738,10 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
 
     fn delete_snapshot(&self, id: u64) -> Result<()> {
         self.with(|vfs| vfs.delete_snapshot(id))
+    }
+
+    fn keep_snapshot(&self, id: u64, keep: bool) -> Result<(SnapshotRecord, bool)> {
+        self.with(|vfs| vfs.keep_snapshot(id, keep))
     }
 
     fn snapshot_folder(

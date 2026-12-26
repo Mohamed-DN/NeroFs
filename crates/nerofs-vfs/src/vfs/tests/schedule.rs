@@ -128,6 +128,36 @@ fn a_schedule_takes_and_removes_only_its_own() {
     v.close().unwrap();
 }
 
+/// What a person keeps stays, takes no place of the others, and still counts as the last one that was taken.
+#[test]
+fn a_kept_snapshot_stays_beside_what_the_schedule_keeps() {
+    let s = ObjStack::new(64 << 20, ChunkPolicy::TestSmallFastCdc);
+    let v = open(&s);
+    let two = hourly(2);
+    let take = |n: usize| {
+        let r = an_hour(&s, &v, n, &two);
+        let Taken::New(new) = r.taken else {
+            unreachable!("one for each hour");
+        };
+        new
+    };
+    let wanted = take(0);
+    v.keep_snapshot(wanted.snapshot_id, true).unwrap();
+    // The hour has its snapshot.
+    change(&v, 100);
+    assert!(matches!(run(&v, &two).taken, Taken::NotDue));
+    let taken: Vec<_> = (1..6).map(|n| take(n).name).collect();
+    assert_eq!(names(&v), [wanted.name.as_str(), &taken[3], &taken[4]]);
+    // Given back, it goes like any other.
+    v.keep_snapshot(wanted.snapshot_id, false).unwrap();
+    assert_eq!(v.expired_snapshots(&two).unwrap(), [wanted.snapshot_id]);
+    let last = take(6).name;
+    s.clock.advance(HOUR);
+    run(&v, &two);
+    assert_eq!(names(&v), [taken[4].as_str(), &last]);
+    v.close().unwrap();
+}
+
 #[test]
 fn an_unchanged_dataset_gets_no_new_snapshot_and_loses_none() {
     let s = ObjStack::new(64 << 20, ChunkPolicy::TestSmallFastCdc);
