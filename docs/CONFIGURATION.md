@@ -89,6 +89,8 @@ any user id; keep trusted zones to networks you control. The one exception is th
 |---|---|---|---|
 | `socket` | absolute path, at most 107 bytes | required | The Unix socket the server creates for the command `nerofs` (ADR-0020). Without the table there is none |
 | `view_socket` | absolute path, at most 107 bytes | none | A second socket that only shows, for the web console (ADR-0022). It answers `GET /v1/overview`, the status and the usage of each person, and refuses every other method |
+| `versions_socket` | absolute path, at most 107 bytes | none | A third socket, for the web console: people see and bring back their own old versions of files (`OPERATIONS.md` 5.14). In a directory of its own |
+| `versions_shares` | array of strings | empty | The shares that `versions_socket` answers for; required with it. Each is an `[[export]]` with `all_squash = true` and an `anon_uid` that no other export has. `"spaces"` stands for all spaces of `[spaces]` |
 
 The socket is never on the network, and only uid 0 and the account the server runs as get an answer; the kernel says who
 calls. Its directory must exist, belong to root or to that account, and not be writable by group or others: the packaged service
@@ -99,6 +101,9 @@ refused caller is `admin_refused`.
 Whoever may connect to `view_socket` reads the names of datasets and shares, the networks they are offered to, room on the disks, alerts and who uses how much; no
 file name, no file and no key. For a dataset that did not open it gives the reason, which can name a directory of the server. The permissions of its directory decide who that is: the packaged directory `/run/nerofs-view` belongs
 to the group `nerofs-view`, and only the user of the console is in it. The two sockets have connections of their own, so a console that takes all of its own does not keep `nerofs` out.
+
+Whoever may connect to `versions_socket` sees the names, sizes and dates of files in those shares, also of what was deleted while a snapshot has it, and can have copies of old versions made
+there. No content of a file goes through it. The server gives each share the rights of its `anon_uid` and never those of root; which person may use which share is for the console to check.
 
 ### `[[zone]]` (repeatable, at most 64)
 
@@ -230,11 +235,17 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 | `backup-unknown` | A notice: the check of the backups was never set up ([how](OPERATIONS.md)), so the server knows of none |
 | `snapshots-stopped` | The snapshot schedule has not done its work for a day, or the dataset has 256 snapshots and none of them may go, which is told at once. Also when new ones are taken and only the removal of old ones is stuck. `sudo nerofs status` names the reason: full list, wrong date, no room, an unfinished erase, or the log. It ends when the schedule has done all it had to |
 | `key-copy-failed` | An encrypted dataset has no copy of its keys in `copy_dir` that is sure to open: the disk is away, full or another one, the place was not prepared, or the dataset was restored. `sudo nerofs status` has the reason. The server tries again after a minute, then after longer and longer pauses up to a day. Old wrapping keys are kept meanwhile. Not raised without a `copy_dir` |
+| `audit-broken` | The record of who changes what ([`[audit]`](#audit)) cannot be written. Files are served; events that no longer fit into memory are only counted. The server tries again within 15 seconds |
+| `audit-stops-changes` | The same with `strict = true`: changes are answered with "try again later" until the record can be written |
+| `audit-damaged` | A part of the record was damaged when the server started. Until the next start. `sudo nerofs audit verify` says what is missing |
+| `audit-crowded` | So much was deleted or replaced today that the record lists only a part and counts the rest by folder and user. Until the end of the day (UTC) |
+| `audit-short` | A notice: `max_size_mib` does not suffice for `keep_days` |
+| `disk-worn` | A disk under the dataset says that it is failing, cannot read some of its sectors, is an SSD at the end of its life or spare memory, or has counted new errors in the last 30 days. Everything still works. `sudo nerofs-disks` says which disk and why. It ends when the disk is replaced, or after 30 days without a new error if that was all. Only if `nerofs-disks.timer` runs ([how](OPERATIONS.md)) |
 
 The backup codes need the note that the backup units of the package write to `/var/lib/nerofs-backup/status.json`. The unit of the server names that
-file in the environment variable `NEROFS_BACKUP_NOTE`. Without the variable these codes do not exist.
+file in the environment variable `NEROFS_BACKUP_NOTE`. Without the variable these codes do not exist. `disk-worn` needs the note of `nerofs-disks` in the same way, with `NEROFS_DISK_NOTE`.
 
-The list is looked at every 15 seconds, so when a disk fills very quickly the first refused write can come before the alert. The space alerts, `disk-hangs` and `disk-errors` stay for 5 minutes after the trouble is over, so that a disk
+The list is looked at every 15 seconds, so when a disk fills very quickly the first refused write can come before the alert. The space alerts, `disk-hangs`, `disk-errors`, `audit-broken` and `audit-stops-changes` stay for 5 minutes after the trouble is over, so that a disk
 around the limit does not report again and again. Under systemd the open alerts are kept in `/var/lib/nerofs/state/alerts.json`
 (with the names of the datasets, mode 600), so a restart does not report them as new. That file can be deleted at any time.
 
@@ -637,6 +648,34 @@ without watching the room on its disks.
 
 If the dataset holds anything that the server did not make, there are no spaces, and the log and `nerofs space list` say why. The rest of the server works.
 
+### `[audit]` (optional, one)
+
+The record of who changes what in the files, for each dataset by itself. Off without this table. Only what comes over NFS is recorded, and the administrative changes of
+the dataset. The SMB bridge comes over NFS too: a space is one person, but accounts that share a folder there are one user for the record.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `datasets` | list of names | required | The `[[dataset]]` tables that are recorded |
+| `opened` | bool | `false` | Record also what is only read. It tells who looked at what, so tell the people concerned |
+| `strict` | bool | `false` | A change is reported as done only when its record is on disk. While the record cannot be written, clients are told to try again later. The second and later writes of a file wait only for the record of the first, which says who and when: after a power cut their number and size can be missing. It makes many small changes slower |
+| `keep_days` | 1 to 3660 | `90` | How long events are kept, if there is room |
+| `max_size_mib` | 128 to 1048576 | `1024` | Largest size for each dataset: three quarters for changes, one quarter for reads and refusals. When it is full the oldest go first |
+| `socket` | absolute path, at most 107 bytes | none | A socket for the web console, in a directory of its own, for example `/run/nerofs-audit/audit.sock`. It shows the record and nothing else. Needs `[admin]` |
+
+How to read it: [OPERATIONS.md](OPERATIONS.md#517-who-changed-what), section 5.17.
+
+Whoever may connect to `socket` sees who changed what, with the names of all files in these datasets, also of deleted ones. The packaged directory `/run/nerofs-audit` belongs to the group
+`nerofs-audit`, and only the user of the web console is in it. Each question has to say for whom it is asked, and that is recorded; the server gives 240 pages of 200 events in an hour,
+so that somebody who took over the console does not get it all at once. Which person may read is for the console to check.
+
+The files are in `/var/lib/nerofs/state/audit`, not in the dataset, so going back to a snapshot does not change them. That directory is the server's own (`STATE_DIRECTORY`): a server
+started by hand without it refuses this table. A backup by `nerofs-backup` does not hold the record.
+
+Reads, writes and refusals of one file by one user are recorded once at the first, then together: when nothing came for 5 minutes, or once an hour. One day never fills
+more than half of the record, so the last two days are in it whatever happens: beyond a limit for each user and address, events are only counted, by folder, user and address. An export with
+`all_squash` makes one user of all people, also for the record: only the address tells them apart. In an encrypted dataset the names are encrypted with keys of the dataset, and gone after an erase; users,
+addresses and times stay readable. In any other dataset the names of deleted files stay in the record for `keep_days`.
+
 ### Not in schema 2 yet
 
 Nothing is reserved at the moment: every key of schema 2 is read by code.
@@ -661,6 +700,9 @@ example is `config/console.example.toml`.
 | `[login]` `server` | address and port | from the name | Where to connect, without asking a name server. The certificate must still be for the name |
 | `[login]` `name` | text | `NeroID` | How the page calls it |
 | `server` | absolute path | `/run/nerofs-view/view.sock` | The `view_socket` of the server |
+| `files` | `smb://host/share` | none | Where people open their files over SMB. Whoever sees only their own space is told how |
+| `deleted_days` | days, at least 1 | none | Set it, with `files`, if the SMB bridge keeps deleted files ([SMB_BRIDGE.md](SMB_BRIDGE.md#files-you-deleted)): 30, or what you gave to `keep-deleted`. People are then told where to find what they deleted. The page cannot know it by itself |
+| `versions` | absolute path | none | The `versions_socket` of the server. Whoever sees only their own space can then look at earlier versions of their files and bring them back ([OPERATIONS.md](OPERATIONS.md#58-the-web-console)) |
 | `state_dir` | absolute path | `/var/lib/nerofs-console` | Accounts, the log, the certificate and 400 days of history. It must belong to the user that runs the page, mode 0700 |
 | `certificate`, `key` | paths to PEM files | none | A certificate that browsers trust already. Without them the page makes its own |
 | `time_zone` | name such as `Europe/Rome` | that of the system | The clock of the page |

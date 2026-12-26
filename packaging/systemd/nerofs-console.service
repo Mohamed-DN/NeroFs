@@ -12,18 +12,21 @@ Wants=network-online.target
 # Not Requires=nerofs.service: the page says so when the server is down, and is needed most then.
 After=network-online.target nerofs.service
 ConditionPathExists=/etc/nerofs/console.toml
-StartLimitIntervalSec=60
-StartLimitBurst=5
+# After a power cut the address in `listen` can come back long after this machine: never give up.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
-# A user of its own. Its group opens the door that only shows; it reaches no file and no key of NeroFS.
+# A user of its own. Its groups open the door that only shows and the one for earlier versions, if there is one; it
+# reaches no content of a file and no key of NeroFS.
 User=nerofs-console
 Group=nerofs-console
-SupplementaryGroups=nerofs-view
+SupplementaryGroups=nerofs-view nerofs-versions
 ExecStart=/usr/bin/nerofs-console serve
 Restart=on-failure
 RestartSec=5s
+RestartSteps=6
+RestartMaxDelaySec=1min
 LimitNOFILE=1024
 # Memory holds the secrets of the sign-ins.
 LimitCORE=0

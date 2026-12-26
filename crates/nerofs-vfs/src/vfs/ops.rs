@@ -41,8 +41,8 @@ use super::overlay::{
 use super::read::Reader;
 use super::recovery::check_ids_unused;
 use super::{
-    Alloc, ApplierMode, Attr, CHANGE_BITS, Change, DirPage, FailureCause, ID_BLOCK, Limits,
-    MAX_PARENT_STEPS, MAX_READDIR, PathConf, SetAttr, SetTime, StatFs, Vfs, WriteReply,
+    Alloc, ApplierMode, Attr, CHANGE_BITS, Change, DirPage, FailureCause, Gone, ID_BLOCK, Limits,
+    MAX_PARENT_STEPS, MAX_READDIR, Moved, PathConf, SetAttr, SetTime, StatFs, Vfs, WriteReply,
     XattrBridge, perm, poisoned,
 };
 use crate::crypto::DatasetCrypto;
@@ -597,13 +597,12 @@ where
     /// As [`Self::begin`], for calls that may hold the lock for minutes on a healthy disk because they
     /// apply and checkpoint everything or read the whole dataset.
     pub(super) fn begin_long(&self) -> Result<Change<'_>> {
-        let max = self.inner.options.max_pending_bytes;
         loop {
             self.inner.failures.check_mutable()?;
             let room = self.wait_for_room()?;
             let lock = self.lock_mutation()?;
             self.inner.failures.check_mutable()?;
-            if !room || self.inner.pending_bytes.load(Ordering::SeqCst) <= max {
+            if !room || !self.inner.is_backlog_full() {
                 return Ok(Change {
                     _work: None,
                     alloc: lock,
@@ -612,14 +611,14 @@ where
         }
     }
 
-    /// Waits while the overlay holds more than `max_pending_bytes` (§4.2 back-pressure).
+    /// Waits while the overlay holds more than `max_pending_bytes` or `max_pending_records` (§4.2
+    /// back-pressure).
     /// Returns `false` when no room can be made (hand-driven applier with nothing left to
     /// apply); every wake-up re-checks the failure state, so a failed dataset never leaves a
     /// mutator waiting (R-1.5-23).
     fn wait_for_room(&self) -> Result<bool> {
-        let max = self.inner.options.max_pending_bytes;
         loop {
-            if self.inner.pending_bytes.load(Ordering::SeqCst) <= max {
+            if !self.inner.is_backlog_full() {
                 return Ok(true);
             }
             self.inner.failures.check_mutable()?;
@@ -738,6 +737,7 @@ where
             return Err(e);
         }
         self.inner.pending_bytes.store(ov.bytes(), Ordering::SeqCst);
+        self.inner.pending_records.store(ov.len(), Ordering::SeqCst);
         Ok(lsn)
     }
 
@@ -1671,13 +1671,13 @@ where
     }
 
     /// `unlink(p, dir, name)`: removes a name of a file or symlink. The inode and its host file
-    /// go with the last name (R-MB3-6).
+    /// go with the last name (R-MB3-6). Returns what the name led to.
     ///
     /// # Errors
     ///
     /// R-MB3-9 order: `ReadOnly`, `Stale`, `NotADirectory`, `PermissionDenied`, name errors,
     /// `NotFound`, `PermissionDenied` (w+x), `NotPermitted` (sticky), `IsADirectory`.
-    pub fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
+    pub fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Gone> {
         self.remove_entry(p, dir, name, false, None)
     }
 
@@ -1687,7 +1687,7 @@ where
     ///
     /// As [`Vfs::unlink`], with `NotADirectory` (target) and `DirectoryNotEmpty`. `NotPermitted` for
     /// a directory with an erase domain of its own.
-    pub fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
+    pub fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Gone> {
         self.remove_entry(p, dir, name, true, None)
     }
 
@@ -1699,7 +1699,7 @@ where
         name: &[u8],
         ino: InodeId,
     ) -> Result<()> {
-        self.remove_entry(p, dir, name, true, Some(ino))
+        self.remove_entry(p, dir, name, true, Some(ino)).map(drop)
     }
 
     fn remove_entry(
@@ -1709,8 +1709,8 @@ where
         name: &[u8],
         want_dir: bool,
         only: Option<InodeId>,
-    ) -> Result<()> {
-        {
+    ) -> Result<Gone> {
+        let gone = {
             let lock = self.begin()?;
             let crypto = self.inner.crypto.as_deref();
             let (parent, stored_name, entry, victim) = self.with_view(|v| {
@@ -1791,6 +1791,7 @@ where
                 }
                 Ok((parent, stored_name, e, victim))
             })?;
+            let gone = Gone::new(entry.child, &victim);
             let now = self.inner.clock.now();
             let mut parent_inode = parent;
             touch_dir(&mut parent_inode, now, -1, -i32::from(want_dir))?;
@@ -1846,9 +1847,10 @@ where
                     )?;
                 }
             }
-        }
+            gone
+        };
         self.make_durable()?;
-        Ok(())
+        Ok(gone)
     }
 
     /// Descendant check of §7.2: walks parent links from `ddir` to the root.
@@ -1882,7 +1884,7 @@ where
 
     /// `rename(p, sdir, sname, ddir, dname)`: one atomic record (PC-6). A non-directory replaces
     /// a non-directory, a directory an empty directory; a rename onto a name of the same inode
-    /// (two links) changes nothing and logs nothing (R-MB3-6). Acknowledged `local-durable`.
+    /// (two links) changes nothing, logs nothing (R-MB3-6) and gives `None`. Acknowledged `local-durable`.
     ///
     /// # Errors
     ///
@@ -1898,8 +1900,8 @@ where
         sname: &[u8],
         ddir: InodeId,
         dname: &[u8],
-    ) -> Result<()> {
-        self.rename_entry(p, (sdir, sname), (ddir, dname), true)
+    ) -> Result<Option<Moved>> {
+        self.rename_entry(p, (sdir, sname), (ddir, dname), true, None)
     }
 
     /// As [`Self::rename`], but `AlreadyExists` if the new name is taken.
@@ -1909,7 +1911,19 @@ where
         from: (InodeId, &[u8]),
         to: (InodeId, &[u8]),
     ) -> Result<()> {
-        self.rename_entry(p, from, to, false)
+        self.rename_entry(p, from, to, false, None).map(drop)
+    }
+
+    /// As [`Self::rename_new`], but `NotFound` unless the old name leads to this inode, which did not change since
+    /// it had this change counter.
+    pub(super) fn rename_new_of(
+        &self,
+        p: &Principal,
+        from: (InodeId, &[u8]),
+        to: (InodeId, &[u8]),
+        what: (InodeId, u64),
+    ) -> Result<()> {
+        self.rename_entry(p, from, to, false, Some(what)).map(drop)
     }
 
     fn rename_entry(
@@ -1918,7 +1932,9 @@ where
         (sdir, sname): (InodeId, &[u8]),
         (ddir, dname): (InodeId, &[u8]),
         replace: bool,
-    ) -> Result<()> {
+        expected: Option<(InodeId, u64)>,
+    ) -> Result<Option<Moved>> {
+        let mut told = None;
         {
             let lock = self.begin()?;
             let crypto = self.inner.crypto.as_deref();
@@ -1994,6 +2010,9 @@ where
                 }
                 let dst_replace = if case_only_rename { None } else { dst };
                 let moved = named_inode(v, src.child, crypto)?;
+                if expected.is_some_and(|what| what != (src.child, moved.change)) {
+                    return Err(Error::new(ErrorKind::NotFound, "no such entry"));
+                }
                 // The entry of a domain root belongs to the domain around it, so the directory can
                 // move within that domain although it has another one itself.
                 if moved.domain_id != dst_dir.domain_id
@@ -2130,6 +2149,10 @@ where
                 Ok(Some((src_dir, dst_dir, src_stored, src, moved, replaced)))
             })?;
             if let Some((src_dir, dst_dir, src_stored, src, moved, replaced)) = plan {
+                told = Some(Moved {
+                    moved: Gone::new(src.child, &moved),
+                    replaced: replaced.as_ref().map(|(_, d, t)| Gone::new(d.child, t)),
+                });
                 let now = self.inner.clock.now();
                 let moved_is_dir = moved.file_type == FileType::Directory;
                 let entry_type = moved.file_type;
@@ -2203,7 +2226,7 @@ where
             }
         }
         self.make_durable()?;
-        Ok(())
+        Ok(told)
     }
 
     /// `readdir(p, dir, cookie, verifier, limit)`: up to `limit` entries whose cookie is above

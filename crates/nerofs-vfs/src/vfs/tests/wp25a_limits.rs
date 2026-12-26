@@ -1290,8 +1290,8 @@ where
                     let found = v.lookup(&p, ROOT, &a).map(|x| x.ino);
                     let done = match (r % 8, found) {
                         (0, _) => v.create(&p, ROOT, &a, 0o666).map(drop),
-                        (1, _) => v.unlink(&p, ROOT, &a),
-                        (2, _) => v.rename(&p, ROOT, &a, ROOT, &b),
+                        (1, _) => v.unlink(&p, ROOT, &a).map(drop),
+                        (2, _) => v.rename(&p, ROOT, &a, ROOT, &b).map(drop),
                         (3, Ok(f)) => v.setattr(&p, f, size((r >> 32) % 9_000)).map(drop),
                         (4, Ok(f)) => {
                             let set = give(1 + (r >> 32) as u32 % 4, 100);

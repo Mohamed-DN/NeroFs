@@ -46,8 +46,11 @@ mod applier;
 mod apply;
 mod erase;
 mod erase_keys;
+mod event_names;
 mod ext;
+mod find;
 mod gc;
+mod my_versions;
 mod ops;
 mod overlay;
 mod perm;
@@ -67,7 +70,7 @@ mod tests;
 use std::collections::BTreeSet;
 use std::error::Error as _;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -88,9 +91,12 @@ pub use erase::{
     DomainInfo, EraseCapability, EraseFailure, EraseOptions, EraseProgress, KeyStoreHandle,
 };
 pub use erase_keys::{EraseGap, EraseReceipt};
+pub use event_names::NamesOf;
 pub use ext::{
     MAX_XATTR_COUNT_PER_INODE, PreallocPolicy, SetXattrFlags, SpecialFileKind, XattrBridge,
 };
+pub use find::{Found, FoundIn, FoundList, InBin};
+pub use my_versions::{Person, Shown};
 pub use nerofs_metadata::acl::{
     Ace, AceFlags, AceMask, AceType, AceWho, Acl, AclFidelity, AclFlags, AclRefusalReason,
     WindowsAce,
@@ -148,6 +154,9 @@ pub struct VfsOptions {
     pub journal: JournalOptions,
     /// Logged but unapplied payload bytes above which mutators wait (256 MiB).
     pub max_pending_bytes: u64,
+    /// The same bound as a number of records (50 000). What is logged and not applied has to be replayed
+    /// after a crash, on top of [`Self::checkpoint_records`].
+    pub max_pending_records: usize,
     /// The applier syncs the journal when the oldest unapplied record is older than this (1 s).
     pub flush_interval: Duration,
     /// Records per applier batch (1 000).
@@ -156,6 +165,9 @@ pub struct VfsOptions {
     pub batch_bytes: u64,
     /// Applied payload bytes after which a checkpoint runs (64 MiB).
     pub checkpoint_bytes: u64,
+    /// Applied records after which a checkpoint runs (50 000). It bounds the work of the replay after a
+    /// crash: small changes, such as file creations, take long to replay and hold few bytes.
+    pub checkpoint_records: u64,
     /// Time after which a checkpoint runs if anything was applied (30 s).
     pub checkpoint_interval: Duration,
     /// Records per lazy engine commit during recovery replay (bounds the write transaction).
@@ -208,10 +220,12 @@ impl Default for VfsOptions {
         Self {
             journal: JournalOptions::default(),
             max_pending_bytes: 256 * 1024 * 1024,
+            max_pending_records: 50_000,
             flush_interval: Duration::from_secs(1),
             batch_records: 1000,
             batch_bytes: 8 * 1024 * 1024,
             checkpoint_bytes: 64 * 1024 * 1024,
+            checkpoint_records: 50_000,
             checkpoint_interval: Duration::from_secs(30),
             recovery_commit_records: 4096,
             allow_create: true,
@@ -455,6 +469,39 @@ pub struct SetAttr {
     pub mtime: Option<SetTime>,
 }
 
+/// What a name led to before it was deleted or changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gone {
+    /// Inode id.
+    pub ino: InodeId,
+    /// Regular file, directory or symbolic link.
+    pub file_type: FileType,
+    /// Owner.
+    pub uid: u32,
+    /// Birth time.
+    pub btime: Timestamp,
+}
+
+impl Gone {
+    fn new(ino: InodeId, r: &InodeRecord) -> Self {
+        Self {
+            ino,
+            file_type: r.file_type,
+            uid: r.uid,
+            btime: r.btime,
+        }
+    }
+}
+
+/// What a rename did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moved {
+    /// What has the new name.
+    pub moved: Gone,
+    /// What had it before.
+    pub replaced: Option<Gone>,
+}
+
 /// One entry of a directory page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
@@ -603,6 +650,8 @@ struct Inner<E, D: JournalDir, S> {
     overlay: RwLock<Overlay>,
     /// Mirror of the overlay's pending bytes, read without the overlay lock.
     pending_bytes: AtomicU64,
+    /// Mirror of the number of records in the overlay, stored with `pending_bytes`.
+    pending_records: AtomicUsize,
     /// Room set aside for copies of packs ([`Vfs::hold_space`]), read without the lock of the budget.
     held_bytes: AtomicU64,
     /// How often this dataset was restored from a snapshot (`WP-2.5c` §7.1). A restore closes the
@@ -752,6 +801,12 @@ where
         pending
             .saturating_add(held)
             .saturating_add(self.options.min_free_bytes)
+    }
+
+    /// Whether more is logged and not applied than the options allow (back-pressure).
+    fn is_backlog_full(&self) -> bool {
+        self.pending_bytes.load(Ordering::SeqCst) > self.options.max_pending_bytes
+            || self.pending_records.load(Ordering::SeqCst) > self.options.max_pending_records
     }
 
     fn lock_applier(&self) -> Result<MutexGuard<'_, ApplierState>> {

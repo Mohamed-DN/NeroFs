@@ -239,10 +239,12 @@ pub struct DomainSubkeys {
     pub data: SecretKey,
     /// Computes keyed plaintext tags (`BLAKE3-keyed(tag, plaintext)`).
     pub tag: SecretKey,
-    /// Hashes directory entry names; encrypts audit names and the names sealed before `name_rows`.
+    /// Hashes directory entry names; encrypts the names sealed before `name_rows`.
     pub name: SecretKey,
     /// Encrypts directory entry names.
     pub name_rows: RowKey,
+    /// Encrypts names in the audit record (`WP-3-AUDIT`).
+    pub audit: RowKey,
     /// Seeds FastCDC gear tables for content-defined chunking.
     pub cdc: SecretKey,
 }
@@ -287,9 +289,9 @@ fn derive_32(salt: &[u8], ikm: &SecretKey, info: &[u8]) -> Result<SecretKey> {
     Ok(key)
 }
 
-/// Derives all four subkeys for `(domain_id, key_epoch)` from `domain_key`.
+/// Derives all subkeys for `(domain_id, key_epoch)` from `domain_key`.
 ///
-/// Per ADR-0014 D2, `data` and `name` bind `key_epoch` so key rotation re-keys content and names,
+/// Per ADR-0014 D2, `data`, `name` and `audit` bind `key_epoch` so key rotation re-keys content and names,
 /// whereas `tag` and `cdc` bind `domain_id` only so dedup tags and chunk boundaries remain stable
 /// across key epochs.
 ///
@@ -311,6 +313,7 @@ pub fn derive_domain_subkeys(
         tag: derive_32(&id_salt, ikm, b"nerofs-domain-tag-v1")?,
         name: derive_32(&epoch_salt, ikm, b"nerofs-domain-name-v1")?,
         name_rows: RowKey::new(&derive_32(&epoch_salt, ikm, b"nerofs-domain-name-xaes-v1")?)?,
+        audit: RowKey::new(&derive_32(&epoch_salt, ikm, b"nerofs-domain-audit-v1")?)?,
         cdc: derive_32(&id_salt, ikm, b"nerofs-domain-cdc-v1")?,
     })
 }

@@ -90,6 +90,8 @@ const MAX_INTERFACE_BYTES: usize = 15;
 pub const MAX_SPACES: u32 = 1024;
 /// What the names of the exports of the spaces begin with. No `[[export]]` may be called so.
 pub const SPACE_EXPORT_PREFIX: &str = "space-";
+/// The word in `versions_shares` for the spaces of `[spaces]`, all of them.
+pub const ALL_SPACES: &str = "spaces";
 /// Default `first_id` of `[spaces]`: a range that neither accounts nor containers get from Linux and systemd.
 pub const DEFAULT_FIRST_SPACE_ID: u32 = 1_900_000_000;
 /// Smallest accepted `first_id`: the ids below belong to accounts, and 65534 is `nobody`.
@@ -167,6 +169,9 @@ pub struct Config {
     /// Spaces that are made while the server runs (`[spaces]`), schema 2. Off when absent.
     #[serde(default)]
     pub spaces: Option<SpacesConfig>,
+    /// The records of who changed what (`[audit]`), schema 2. None when absent.
+    #[serde(default)]
+    pub audit: Option<AuditConfig>,
 }
 
 impl Default for Config {
@@ -183,6 +188,7 @@ impl Default for Config {
             s3: Vec::new(),
             neronet: None,
             spaces: None,
+            audit: None,
         }
     }
 }
@@ -234,7 +240,54 @@ pub struct AdminConfig {
     /// page (ADR-0022). None by default.
     #[serde(default)]
     pub view_socket: Option<PathBuf>,
+    /// A third socket, for the group of its directory: people see and get back their own old versions of files
+    /// through it, each with the rights that their share gives them. None by default.
+    #[serde(default)]
+    pub versions_socket: Option<PathBuf>,
+    /// The shares that `versions_socket` answers for: names of `[[export]]` tables with one person behind each, or
+    /// [`ALL_SPACES`].
+    #[serde(default)]
+    pub versions_shares: Vec<String>,
 }
+
+/// The `[audit]` table: which datasets keep a record of who changed and deleted what (`plan/phase-3/WP-3-AUDIT.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AuditConfig {
+    /// The `[[dataset]]` tables that are recorded.
+    pub datasets: Vec<String>,
+    /// Whether it is also recorded who only opened a file.
+    #[serde(default)]
+    pub opened: bool,
+    /// Whether a change is reported as done only when its record is on disk, and refused while none can be written.
+    #[serde(default)]
+    pub strict: bool,
+    /// How many days the record is kept, if there is room.
+    #[serde(default = "default_audit_days")]
+    pub keep_days: u32,
+    /// Largest size of the record of one dataset in MiB.
+    #[serde(default = "default_audit_size")]
+    pub max_size_mib: u64,
+    /// A socket for the group of its directory, through which the web console reads the records. None by default.
+    #[serde(default)]
+    pub socket: Option<PathBuf>,
+}
+
+const fn default_audit_days() -> u32 {
+    90
+}
+
+const fn default_audit_size() -> u64 {
+    1024
+}
+
+/// Most days that a record is kept.
+const MAX_AUDIT_DAYS: u32 = 3660;
+/// Smallest size of a record in MiB: each of its two halves needs some segments.
+const MIN_AUDIT_MIB: u64 = 128;
+/// Largest size of a record in MiB.
+const MAX_AUDIT_MIB: u64 = 1 << 20;
 
 /// The `[spaces]` table: file spaces of one person each, made and closed while the server runs (ADR-0023). The
 /// limits here hold for every request, whoever sends it.
@@ -1014,6 +1067,7 @@ struct V2Tables {
     s3: Option<toml::Value>,
     neronet: Option<toml::Value>,
     spaces: Option<toml::Value>,
+    audit: Option<toml::Value>,
 }
 
 /// Only `config_version`, read leniently so a newer file gets the upgrade message.
@@ -1103,12 +1157,13 @@ impl Config {
                         || t.key_holder.is_some()
                         || t.s3.is_some()
                         || t.neronet.is_some()
-                        || t.spaces.is_some())
+                        || t.spaces.is_some()
+                        || t.audit.is_some())
                 {
                     return Err(ConfigError::at(
                         text,
                         at,
-                        "[admin], [[zone]], [[listener]], [[dataset]], [[export]], [[key_holder]], [[s3]], [neronet] and [spaces] need config_version = 2",
+                        "[admin], [[zone]], [[listener]], [[dataset]], [[export]], [[key_holder]], [[s3]], [neronet], [spaces] and [audit] need config_version = 2",
                     ));
                 }
                 Err(from_toml_error(text, &e))
@@ -1140,6 +1195,8 @@ impl Config {
         validate_scrub(self)?;
         validate_exports(&self.exports, &self.zones, &self.datasets)?;
         validate_spaces(self)?;
+        validate_audit(self)?;
+        validate_versions(self)?;
         match &self.neronet {
             Some(n) => validate_neronet(n, &self.zones, &self.listeners),
             None => Ok(()),
@@ -1879,6 +1936,54 @@ fn validate_exports(
     Ok(())
 }
 
+fn validate_audit(config: &Config) -> Result<(), ConfigError> {
+    let Some(audit) = &config.audit else {
+        return Ok(());
+    };
+    let refuse = |why: String| Err(ConfigError::new(format!("[audit] {why}")));
+    if audit.datasets.is_empty() {
+        return refuse("datasets must name at least one dataset".to_owned());
+    }
+    let mut seen = BTreeSet::new();
+    for name in &audit.datasets {
+        if !config.datasets.iter().any(|d| d.name == *name) {
+            return refuse(format!(
+                "names unknown dataset \"{name}\" (define it with [[dataset]])"
+            ));
+        }
+        if !seen.insert(name) {
+            return refuse(format!("names dataset \"{name}\" twice"));
+        }
+    }
+    if !(1..=MAX_AUDIT_DAYS).contains(&audit.keep_days) {
+        return refuse(format!("keep_days must be 1 to {MAX_AUDIT_DAYS}"));
+    }
+    if !(MIN_AUDIT_MIB..=MAX_AUDIT_MIB).contains(&audit.max_size_mib) {
+        return refuse(format!(
+            "max_size_mib must be {MIN_AUDIT_MIB} to {MAX_AUDIT_MIB}"
+        ));
+    }
+    let Some(socket) = &audit.socket else {
+        return Ok(());
+    };
+    validate_socket("[audit] socket", socket)?;
+    let Some(admin) = &config.admin else {
+        return refuse("socket needs the table [admin]".to_owned());
+    };
+    // The directory of each socket decides who may connect.
+    let others = [
+        Some(&admin.socket),
+        admin.view_socket.as_ref(),
+        admin.versions_socket.as_ref(),
+        config.spaces.as_ref().and_then(|s| s.socket.as_ref()),
+    ];
+    let mut others = others.into_iter().flatten();
+    if others.any(|other| other.parent() == socket.parent()) {
+        return refuse("socket must be in another directory than the other sockets".to_owned());
+    }
+    Ok(())
+}
+
 fn validate_spaces(config: &Config) -> Result<(), ConfigError> {
     let Some(spaces) = &config.spaces else {
         return Ok(());
@@ -1977,6 +2082,77 @@ fn validate_spaces(config: &Config) -> Result<(), ConfigError> {
     {
         if other.parent() == socket.parent() {
             return refuse("socket must be in another directory than those of [admin]".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Old versions belong to one person, so there must be exactly one behind each share.
+fn validate_versions(config: &Config) -> Result<(), ConfigError> {
+    let Some(admin) = &config.admin else {
+        return Ok(());
+    };
+    let refuse = |why: String| Err(ConfigError::new(format!("[admin] {why}")));
+    let Some(socket) = &admin.versions_socket else {
+        if admin.versions_shares.is_empty() {
+            return Ok(());
+        }
+        return refuse("versions_shares needs versions_socket".to_owned());
+    };
+    validate_socket("[admin] versions_socket", socket)?;
+    let spaces = config.spaces.as_ref().and_then(|s| s.socket.as_ref());
+    let others = [Some(&admin.socket), admin.view_socket.as_ref(), spaces];
+    // The directory of each socket decides who may connect.
+    if others
+        .into_iter()
+        .flatten()
+        .any(|other| other.parent() == socket.parent())
+    {
+        return refuse(
+            "versions_socket must be in another directory than the other sockets".to_owned(),
+        );
+    }
+    if admin.versions_shares.is_empty() {
+        return refuse("versions_socket needs versions_shares, the shares it is for".to_owned());
+    }
+    let mut seen = BTreeSet::new();
+    for name in &admin.versions_shares {
+        if !seen.insert(name) {
+            return refuse(format!("versions_shares lists \"{name}\" twice"));
+        }
+        let export = config.exports.iter().find(|e| e.name == *name);
+        if name == ALL_SPACES {
+            if config.spaces.is_none() {
+                return refuse(format!(
+                    "versions_shares lists \"{ALL_SPACES}\", but there is no [spaces] table"
+                ));
+            }
+            if export.is_some() {
+                return refuse(format!(
+                    "versions_shares lists \"{ALL_SPACES}\", which means the spaces: give the export of that name another one"
+                ));
+            }
+            continue;
+        }
+        let Some(export) = export else {
+            return refuse(format!(
+                "versions_shares names unknown export \"{name}\" (define it with [[export]])"
+            ));
+        };
+        if !export.all_squash {
+            return refuse(format!(
+                "versions_shares lists \"{name}\", which has no single person behind it: that needs all_squash = true and an anon_uid of its own"
+            ));
+        }
+        let same = config
+            .exports
+            .iter()
+            .find(|e| e.anon_uid == export.anon_uid && e.name != export.name);
+        if let Some(other) = same {
+            return refuse(format!(
+                "versions_shares lists \"{name}\", but export \"{}\" has the same anon_uid {}, so it is not clear whose files they are",
+                other.name, export.anon_uid
+            ));
         }
     }
     Ok(())
@@ -3164,6 +3340,113 @@ cidrs = [\"{cidr}\"]
         ] {
             let e = decode(mode, &table).unwrap_err();
             assert!(e.message().contains(why), "{table}: {e}");
+        }
+    }
+
+    #[test]
+    fn old_versions_need_one_person_behind_each_share() {
+        let text = |admin: &str, more: &str| {
+            format!(
+                "config_version = 2\n[admin]\nsocket = \"/run/a/admin.sock\"\nview_socket = \"/run/v/view.sock\"\n{admin}\n\
+                 [[zone]]\nname = \"here\"\ntrusted = true\ncidrs = [\"127.0.0.1/32\"]\n\
+                 [[dataset]]\nname = \"main\"\njournal_dir = \"/d/j\"\nmetadata_dir = \"/d/m\"\ndata_dir = \"/d/d\"\n\
+                 [[export]]\nname = \"anna\"\ndataset = \"main\"\nzones = [\"here\"]\nall_squash = true\nanon_uid = 1000\n\
+                 [[export]]\nname = \"all\"\ndataset = \"main\"\nzones = [\"here\"]\n{more}"
+            )
+        };
+        let socket = "versions_socket = \"/run/m/my.sock\"\n";
+        let shares = |names: &str| format!("{socket}versions_shares = [{names}]");
+        let good = Config::from_toml_str(&text(&shares("\"anna\""), "")).unwrap();
+        let admin = good.admin.unwrap();
+        assert_eq!(admin.versions_shares, ["anna"]);
+        assert!(admin.versions_socket.is_some());
+        let none = Config::from_toml_str(&text("", "")).unwrap().admin.unwrap();
+        assert_eq!((none.versions_socket, none.versions_shares), (None, vec![]));
+
+        let twin = "[[export]]\nname = \"twin\"\ndataset = \"main\"\nzones = [\"here\"]\nanon_uid = 1000\n";
+        let spaces = "[[dataset]]\nname = \"people\"\njournal_dir = \"/p/j\"\nmetadata_dir = \"/p/m\"\ndata_dir = \"/p/d\"\n\
+             [spaces]\ndataset = \"people\"\nzones = [\"here\"]\nmax_spaces = 3\nmax_space_gib = 1\nmax_total_gib = 2\n";
+        let named_so = twin.replace("twin", "spaces").replace("1000", "1001");
+        let beside = spaces.to_owned() + "socket = \"/run/m/spaces.sock\"\n";
+        assert!(Config::from_toml_str(&text(&shares("\"spaces\", \"anna\""), spaces)).is_ok());
+        for (admin, more, why) in [
+            (socket.to_owned(), "", "needs versions_shares"),
+            (
+                "versions_shares = [\"anna\"]".to_owned(),
+                "",
+                "needs versions_socket",
+            ),
+            (shares("\"anna\", \"anna\""), "", "twice"),
+            (shares("\"bruno\""), "", "unknown export"),
+            (shares("\"all\""), "", "no single person"),
+            (shares("\"anna\""), twin, "the same anon_uid"),
+            (shares("\"spaces\""), "", "no [spaces] table"),
+            (
+                shares("\"spaces\""),
+                &(spaces.to_owned() + &named_so),
+                "another one",
+            ),
+            (shares("\"anna\""), &beside, "another directory"),
+            (
+                shares("\"anna\"").replace("/run/m", "/run/v"),
+                "",
+                "another directory",
+            ),
+            (
+                shares("\"anna\"").replace("/run/m", "/run/a"),
+                "",
+                "another directory",
+            ),
+            (shares("\"anna\"").replace("/run/m", "m"), "", "absolute"),
+        ] {
+            let e = Config::from_toml_str(&text(&admin, more)).unwrap_err();
+            assert!(e.message().contains(why), "{admin} {more}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_record_of_changes_is_of_known_datasets_and_has_limits() {
+        let text = |audit: &str, admin: &str| {
+            format!(
+                "config_version = 2\n{admin}\n\
+                 [[dataset]]\nname = \"main\"\njournal_dir = \"/d/j\"\nmetadata_dir = \"/d/m\"\ndata_dir = \"/d/d\"\n\
+                 [audit]\n{audit}\n"
+            )
+        };
+        let admin = "[admin]\nsocket = \"/run/a/admin.sock\"\nview_socket = \"/run/v/view.sock\"";
+        let main = "datasets = [\"main\"]\n";
+        let audit = |text: &str| Config::from_toml_str(text).map(|c| c.audit.unwrap());
+        let least = audit(&text(main, "")).unwrap();
+        assert_eq!((least.keep_days, least.max_size_mib), (90, 1024));
+        assert!(!least.opened && !least.strict && least.socket.is_none());
+        let socket = main.to_owned() + "socket = \"/run/r/audit.sock\"";
+        assert!(audit(&text(&socket, admin)).unwrap().socket.is_some());
+        for (keys, admin, why) in [
+            ("datasets = []", "", "at least one"),
+            ("datasets = [\"other\"]", "", "unknown dataset"),
+            ("datasets = [\"main\", \"main\"]", "", "twice"),
+            (&(main.to_owned() + "keep_days = 0"), "", "keep_days"),
+            (
+                &(main.to_owned() + "max_size_mib = 127"),
+                "",
+                "max_size_mib",
+            ),
+            (&(main.to_owned() + "colour = 1"), "", "unknown field"),
+            (&socket, "", "needs the table [admin]"),
+            (
+                &socket.replace("/run/r", "/run/a"),
+                admin,
+                "another directory",
+            ),
+            (
+                &socket.replace("/run/r", "/run/v"),
+                admin,
+                "another directory",
+            ),
+            (&socket.replace("/run/r", "r"), admin, "absolute"),
+        ] {
+            let e = audit(&text(keys, admin)).unwrap_err();
+            assert!(e.message().contains(why), "{keys}: {e}");
         }
     }
 

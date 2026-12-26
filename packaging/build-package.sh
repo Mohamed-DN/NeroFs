@@ -53,8 +53,9 @@ install -D -m 0755 "$binary" "$tree/usr/bin/nerofs-server"
 install -D -m 0755 "$command" "$tree/usr/bin/nerofs"
 install -D -m 0755 "$console" "$tree/usr/bin/nerofs-console"
 install -D -m 0755 "$root/packaging/nerofs-backup.py" "$tree/usr/sbin/nerofs-backup"
+install -D -m 0755 "$root/packaging/nerofs-disks.py" "$tree/usr/sbin/nerofs-disks"
 install -D -m 0755 "$root/packaging/spaces/nerofs-spaces" "$tree/usr/sbin/nerofs-spaces"
-for unit in nerofs.service nerofs-spaces.service nerofs-console.service nerofs-backup.service nerofs-backup.timer nerofs-backup-check.service nerofs-backup-check.timer; do
+for unit in nerofs.service nerofs-spaces.service nerofs-spaces-alerts.socket nerofs-console.service nerofs-backup.service nerofs-backup.timer nerofs-backup-check.service nerofs-backup-check.timer nerofs-disks.service nerofs-disks.timer; do
     install -D -m 0644 "$root/packaging/systemd/$unit" "$tree/usr/lib/systemd/system/$unit"
 done
 install -D -m 0644 "$root/packaging/backup.env" "$tree/etc/nerofs/backup.env"

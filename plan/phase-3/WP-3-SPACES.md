@@ -105,4 +105,8 @@ Every change writes the two audit lines of ADR-0020. `[spaces] socket` is off un
 4. **NeroNet's page** for the person and for the administrator.
 5. Joint test: ask, approve, connect with an SMB client, fill to the limit, close, ask again. Then the lab, then a real iPhone.
 
+**Added on 2026-12-25: the alerts of NeroFS for a machine without a NeroNet node.** `nerofs-spaces` takes them on a socket that systemd makes for the server alone (0600), in the form that a node takes
+them (`ALERTS.md`, section 5), and sends them with its token: `PUT /api/spaces/provider/storage`, `{"spaces": true, "storage": [...]}`. Root turns it on here; NeroNet cannot. Whoever has the token
+could then also hide or invent alerts of this one server, in NeroNet only. It has threads of its own, because an order can take minutes, and it ends after `nerofs`, so that an orderly stop is told.
+
 Not in it: a space shared by several people, deleting by command, NFS for people, a dataset or key for each person, moving existing files into a space.

@@ -416,6 +416,34 @@ def part_bridge(_):
                + "\n".join(line for line in again.stdout.splitlines() if "kept" in line) + rules.stdout[-300:])
 
 
+def part_audit(_):
+    """The record of who changed what goes on after a cut: whole, and without what is older than a moment."""
+    back_to(READY)
+    configure(CONFIG + '[audit]\ndatasets = ["main"]\n')
+    inside("systemctl restart nerofs", check=True)
+    serves()
+    inside("nerofs quota on main --yes; sync", check=True)
+    changes = "nerofs quota set main --user $i --files 9 >/dev/null && echo change $(date +%s) $i"
+    heads = "journalctl --boot --unit=nerofs --output=cat | grep -o 'head=[0-9a-f:]*' | sed -n '1,2p;$p'"
+    done = 0
+    for i in range(ROUNDS):
+        said, _ = cut_during(f"{heads}; i={done + 1}; while true; do {changes}; i=$((i + 1)); done", 2, 6)
+        up = serves()
+        told = [line.split()[1:] for line in said if line.startswith("change ") and len(line.split()) == 3]
+        ends = [line.removeprefix("head=") for line in said if line.startswith("head=")]
+        last = max((int(at) for at, _ in told), default=0)
+        there = inside("nerofs audit list main --kind admin --count 1000000 --output json").stdout
+        # What is told is written within a second.
+        lost = [n for at, n in told if int(at) < last - 1 and f"user-{n} " not in there]
+        checks = [inside(f"nerofs audit verify main --head {end} 2>&1") for end in ends]
+        begins = inside("nerofs audit list main --kind record 2>&1").stdout
+        result(f"record of changes, cut {i + 1}: up, whole, none of {len(told)} lost, and it says that it was cut",
+               up and told and ends and not lost and all(c.returncode == 0 for c in checks)
+               and "after a hard stop" in begins,
+               f"lost: {lost[:9]}\n" + "".join(c.stdout for c in checks) + begins + ("" if up else why()))
+        done += len(told) + 1
+
+
 def part_boot(_):
     """The power comes and goes while the machine starts."""
     back_to(READY)

@@ -938,8 +938,9 @@ fn gc_pause<S: DataStore + 'static>(a: &Args, vfs: &BenchVfs<S>) -> Res<()> {
 // --- recovery (T-B5) -----------------------------------------------------------------------------
 
 /// Leaves one checkpoint interval in the journal, applied but not checkpointed, and aborts the
-/// process: `data` = 64 MiB of 64 KiB overwrites, `meta` = file creations for `--secs` (the
-/// default interval is 30 s) or 64 MiB of journal payload, whichever comes first.
+/// process: `data` = 64 MiB of 64 KiB overwrites, `meta` = the most a crash can leave to replay in file
+/// creations: what `--secs` allow (the default interval is 30 s), 64 MiB of journal payload, or the
+/// records of one checkpoint and of a full backlog, whichever comes first.
 fn crash<S: DataStore + 'static>(a: &Args, vfs: &BenchVfs<S>) -> Res<()> {
     let p = Principal::root();
     let t = Tree::open(a, vfs)?;
@@ -963,7 +964,9 @@ fn crash<S: DataStore + 'static>(a: &Args, vfs: &BenchVfs<S>) -> Res<()> {
             let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
             // A create record holds two inode images (121 bytes and more each) and a name, so it
             // is a little above 256 bytes and the journal ends slightly above one interval.
-            let limit = CHECKPOINT_BYTES / 256;
+            let most = VfsOptions::default();
+            let records = most.checkpoint_records + most.max_pending_records as u64;
+            let limit = records.min(CHECKPOINT_BYTES / 256);
             load(32, limit, Some(Duration::from_secs(a.secs)), |_, n| {
                 vfs.create(
                     &p,
@@ -1029,6 +1032,8 @@ fn options(a: &Args, crypto: Option<Arc<DatasetCrypto>>) -> VfsOptions {
     if a.job == "crash" {
         // The interval is filled by hand; no checkpoint may run before the abort.
         o.checkpoint_bytes = u64::MAX;
+        o.checkpoint_records = u64::MAX;
+        o.max_pending_records = usize::MAX;
         o.checkpoint_interval = Duration::from_secs(24 * 3600);
     }
     o

@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use http_body_util::{BodyExt, Empty, Limited};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
-use hyper::{Request, StatusCode};
+use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -272,6 +272,10 @@ impl Source {
         View {
             server: self.server.clone(),
             now,
+            started_at: Time::try_from(o.status.uptime_seconds)
+                .ok()
+                .and_then(|up| now.checked_sub(up))
+                .filter(|t| *t > 0),
             alerts_checked_at: o.status.alerts_checked_at.filter(|t| *t > 0),
             datasets: datasets.collect(),
             shares: o
@@ -339,6 +343,20 @@ async fn quotas_of(socket: &Path, dataset: &str) -> Result<Vec<Quota>, String> {
 }
 
 async fn get<T: DeserializeOwned>(socket: &Path, path: &str) -> Result<T, String> {
+    let (status, body) = ask(socket, Method::GET, path, Bytes::new()).await?;
+    if status != StatusCode::OK {
+        return Err(format!("the server answered {status} to {path}"));
+    }
+    serde_json::from_slice(&body).map_err(|e| format!("{path}: {e}"))
+}
+
+/// One question to a socket of the server. A `body` is JSON.
+pub(crate) async fn ask(
+    socket: &Path,
+    method: Method,
+    path: &str,
+    body: Bytes,
+) -> Result<(StatusCode, Bytes), String> {
     let stream = UnixStream::connect(socket)
         .await
         .map_err(|e| format!("the server is not there: {e}"))?;
@@ -346,26 +364,23 @@ async fn get<T: DeserializeOwned>(socket: &Path, path: &str) -> Result<T, String
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(text)?;
-    let running = tokio::spawn(connection);
-    let request = Request::get(path)
+    // Ends with this question, also if nobody waits for the answer any more.
+    let mut running = JoinSet::new();
+    running.spawn(connection);
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
         .header("host", "localhost")
-        .body(Empty::<Bytes>::new())
+        .header("content-type", "application/json")
+        .body(Full::new(body))
         .map_err(|e| e.to_string())?;
-    let answer = async {
-        let response = sender.send_request(request).await.map_err(text)?;
-        let status = response.status();
-        let body = Limited::new(response.into_body(), MAX_ANSWER)
-            .collect()
-            .await
-            .map_err(|e| e.to_string())?;
-        if status != StatusCode::OK {
-            return Err(format!("the server answered {status} to {path}"));
-        }
-        serde_json::from_slice(&body.to_bytes()).map_err(|e| format!("{path}: {e}"))
-    }
-    .await;
-    running.abort();
-    answer
+    let response = sender.send_request(request).await.map_err(text)?;
+    let status = response.status();
+    let body = Limited::new(response.into_body(), MAX_ANSWER)
+        .collect()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((status, body.to_bytes()))
 }
 
 fn number(n: u128) -> u64 {

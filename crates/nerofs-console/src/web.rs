@@ -27,17 +27,21 @@ use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
+use nerofs_api::my::{FIND_LEAST, FIND_MOST};
+
 use crate::auth::{Arrived, Came, Denied, Door, Moment, Stay, Who, place};
 use crate::config::Config;
 use crate::forms::{self, Typed};
 use crate::iam::{self, Attempt, CODES, Iam, NoKeys, Purpose, Refused, Trouble};
 use crate::model::{Reason, Role, View};
 use crate::oidc::{self, Secrets};
-use crate::pages::{self, Me, called};
+use crate::pages::{self, Files, Me, called};
+use crate::past::{self, Past};
 use crate::secret;
 use crate::source::Source;
 use crate::store::{Link, Refusal};
 use crate::text::{Lang, Theme, Words};
+use crate::versions::{self, Versions, Way};
 
 /// Browsers at one time.
 const MAX_CONNECTIONS: usize = 256;
@@ -53,6 +57,10 @@ const LONGEST: Duration = Duration::from_secs(300);
 const MAX_HEAD: usize = 16 * 1024;
 /// Largest form.
 const MAX_FORM: usize = 8 * 1024;
+/// Deleted files on the first page of the earlier versions.
+const LATELY: usize = 10;
+/// Rows of a search on one page.
+const FOUND: usize = 50;
 /// Requests through the public door at one time; the others wait. They have seats of their own, so nobody on
 /// the internet takes those of home.
 const MAX_PUBLIC: usize = 64;
@@ -87,6 +95,8 @@ pub struct Site {
     config: Config,
     door: Arc<Door>,
     source: Source,
+    /// Old versions of the files of a person, if the configuration names the socket for them.
+    versions: Option<Versions>,
     /// The shared sign-in, if the configuration names one.
     iam: Option<Arc<Iam>>,
     /// The requests of each visitor from the internet.
@@ -345,6 +355,7 @@ impl Visit {
             Denied::OnlyLocal => (StatusCode::FORBIDDEN, w.t("Sei entrato con NeroID. Per questo esci ed entra con la password di NeroFS.", "You signed in with NeroID. For this, sign out and sign in with your NeroFS password.")),
             Denied::NoRole => (StatusCode::FORBIDDEN, w.t("NeroID ti conosce, ma lì nessuno ti ha dato un ruolo per questa console. Chiedilo a chi gestisce NeroID.", "NeroID knows you, but nobody gave you a role for this console there. Ask whoever manages NeroID.")),
             Denied::NameTaken => (StatusCode::CONFLICT, w.t("Qui c'è già una persona con il tuo nome. Se sei tu, entra con la password di NeroFS, poi collega NeroID nella tua pagina.", "Somebody with your name is here already. If that is you, sign in with your NeroFS password, then connect NeroID on your own page.")),
+            Denied::Closed => (StatusCode::FORBIDDEN, w.t("Per te c'è un nuovo accesso da usare: entra con quel codice. Se non ce l'hai, chiedilo a un proprietario.", "A new access is waiting for you: come in with that code. If you do not have it, ask an owner.")),
             Denied::NewKey => (StatusCode::BAD_GATEWAY, w.t("NeroID si presenta con una chiave nuova. Un proprietario deve prima controllarla, entrando con la password di NeroFS.", "NeroID comes with a new key. An owner has to check it first, signed in with the NeroFS password.")),
             Denied::NotValid => (StatusCode::BAD_REQUEST, w.t("Questo tentativo non vale più. Ricomincia da qui.", "This attempt no longer counts. Begin again here.")),
             Denied::Away => (StatusCode::BAD_GATEWAY, w.t("NeroID non risponde. Chi ha una password di NeroFS può usarla.", "NeroID does not answer. Whoever has a NeroFS password can use it.")),
@@ -447,6 +458,32 @@ impl Visit {
         )
     }
 
+    fn past_only_home(&self) -> Reply {
+        let w = &self.words;
+        page(
+            StatusCode::FORBIDDEN,
+            forms::message(
+                w,
+                w.t("Solo da casa", "Only at home"),
+                w.t("Le versioni di prima dei tuoi file si aprono da casa o con NeroNet, non da internet.", "Earlier versions of your files open at home or through NeroNet, not from the internet."),
+                Some(("/", w.t("Torna all'inizio", "Back to the start"))),
+            ),
+        )
+    }
+
+    fn not_theirs(&self) -> Reply {
+        let w = &self.words;
+        page(
+            StatusCode::NOT_FOUND,
+            forms::message(
+                w,
+                w.t("Non trovato", "Not found"),
+                w.t("Non c'è, non c'è più, o non è tuo. I momenti più vecchi se ne vanno con il tempo.", "It is not there, not there any more, or not yours. The oldest moments go away with time."),
+                Some(("/past", w.t("Torna a tutti i giorni", "Back to all days"))),
+            ),
+        )
+    }
+
     fn missing(&self) -> Reply {
         let w = &self.words;
         let text = w.t("Questa pagina non esiste.", "This page does not exist.");
@@ -481,6 +518,98 @@ fn role_and_uid(form: &Form) -> Result<(Role, Option<u32>), Denied> {
     Ok((role, uid))
 }
 
+/// One page about old versions. Whose share it is, is asked again each time.
+async fn past_page(
+    versions: &Versions,
+    past: Past<'_>,
+    uid: u32,
+    path: &str,
+    asked: &Form,
+) -> Result<Reply, versions::Trouble> {
+    let ok = |html| Ok(page(StatusCode::OK, html));
+    if path == "/past" {
+        let mut all = Vec::new();
+        for share in versions.shares(uid).await? {
+            let days = if share.keeps_versions {
+                Some(versions.days(&share).await?)
+            } else {
+                None
+            };
+            // The rest of the page is worth showing without it.
+            let gone = match versions.find(&share, "", None, LATELY).await {
+                Ok(hits) => Some(hits),
+                Err(t) => {
+                    tracing::warn!("the deleted files are not known: {t:?}");
+                    None
+                }
+            };
+            all.push(past::Kept {
+                share: share.name,
+                days,
+                gone,
+            });
+        }
+        return ok(past.days(&all));
+    }
+    let share = versions.share(uid, field(asked, "share")).await?;
+    if path == "/past/job" {
+        let job = versions.job(&share, field(asked, "job")).await?;
+        return ok(past.job(&share.name, &job));
+    }
+    if path == "/past/find" {
+        // Somebody may paste a whole path; the server looks for one name.
+        let name = field(asked, "name").trim();
+        let name = name.rsplit('/').next().unwrap_or_default().trim();
+        let after = asked.get("after").map(String::as_str);
+        let long = name.is_empty()
+            || (name.chars().count() >= FIND_LEAST && name.len() <= FIND_MOST && name != "..");
+        let hits = if long {
+            Some(versions.find(&share, name, after, FOUND).await?)
+        } else {
+            None
+        };
+        let there = hits
+            .iter()
+            .flat_map(|h| &h.all)
+            .any(|h| h.gone_at.is_none());
+        let days = if there && share.keeps_versions {
+            versions.days(&share).await?
+        } else {
+            Vec::new()
+        };
+        return ok(past.found(&past::Search {
+            share: &share.name,
+            name,
+            hits: hits.as_ref(),
+            day: days.first().map(|d| &*d.id),
+        }));
+    }
+    if path == "/past/find/recover" {
+        let job = versions.bring_back(&share, field(asked, "id")).await?;
+        return Ok(lead(&past::job_link(&share.name, &job.id)));
+    }
+    let at = Way::read(field(asked, "path")).ok_or(versions::Trouble::NotThere)?;
+    let day = field(asked, "day");
+    match path {
+        "/past/folder" => {
+            let after = asked.get("after").map(String::as_str);
+            let day = versions.day(&share, day).await?;
+            let held = versions.folder(&share, &day.id, &at, after).await?;
+            ok(past.folder(&share.name, &day, &at, &held, after.is_some()))
+        }
+        "/past/file" if !at.is_top() => {
+            let day = versions.day(&share, day).await?;
+            let all = versions.versions(&share, &at).await?;
+            ok(past.file(&share.name, &day, &at, &all))
+        }
+        "/past/recover" => {
+            let job = versions.recover(&share, day, &at).await?;
+            Ok(lead(&past::job_link(&share.name, &job.id)))
+        }
+        _ => Err(versions::Trouble::NotThere),
+    }
+}
+
 /// Runs what hashes or waits for the disk where that is allowed.
 async fn apart<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, Denied> + Send + 'static,
@@ -499,6 +628,7 @@ impl Site {
     #[must_use]
     pub fn new(config: Config, door: Door, source: Source) -> Self {
         Self {
+            versions: config.versions.clone().map(Versions::new),
             config,
             door: Arc::new(door),
             source,
@@ -1159,8 +1289,8 @@ impl Site {
             "/welcome" => return page(StatusCode::OK, forms::welcome(w, self.server(), None)),
             _ => {}
         }
-        // `look`: the script loads the page again (console.js).
-        let active = path != "/pulse" && query != "look";
+        // `look`: the script loads the page again (console.js). The page of a recovery does that by itself.
+        let active = !matches!(path, "/pulse" | "/past/job") && query != "look";
         let Some(who) = self.who(v, active).await else {
             return if path == "/pulse" {
                 plain(StatusCode::FORBIDDEN, "")
@@ -1173,6 +1303,13 @@ impl Site {
             role: who.role,
         };
         let seen = |all: bool| who.role != Role::Person || !all;
+        // Nothing begins with a link.
+        if matches!(
+            path,
+            "/past" | "/past/find" | "/past/folder" | "/past/file" | "/past/job"
+        ) {
+            return self.past(v, &who, &me, path, fields(query)).await;
+        }
         match path {
             "/me" => self.mine(v, &who, path, StatusCode::OK, None),
             "/people/shared" if who.role == Role::Owner => match &self.iam {
@@ -1218,6 +1355,7 @@ impl Site {
                 v.refused(&Denied::NotAllowed)
             }
             "/" | "/space" | "/shares" | "/copies" | "/pulse" => {
+                let files = self.files(v);
                 let view = self.source.view().await;
                 if path == "/pulse" {
                     return pulse(view.ok().map(|v| {
@@ -1225,8 +1363,7 @@ impl Site {
                             news(&v)
                         } else {
                             // Not a word about others, not even that something changed.
-                            pages::own(w, &me, &v, who.uid, self.config.files.as_deref())
-                                .into_string()
+                            pages::own(w, &me, &v, who.uid, &files).into_string()
                         }
                     }));
                 }
@@ -1243,10 +1380,7 @@ impl Site {
                 if !seen(true) {
                     // Only ever their own numbers, whatever they ask for.
                     return if path == "/" {
-                        page(
-                            StatusCode::OK,
-                            pages::own(w, &me, &view, who.uid, self.config.files.as_deref()),
-                        )
+                        page(StatusCode::OK, pages::own(w, &me, &view, who.uid, &files))
                     } else {
                         v.refused(&Denied::NotAllowed)
                     };
@@ -1295,6 +1429,61 @@ impl Site {
             }
             None => v.refused(&Denied::Refused(Refusal::Unknown)),
         }
+    }
+
+    fn files(&self, v: &Visit) -> Files<'_> {
+        Files {
+            address: self.config.files.as_deref(),
+            deleted_days: self.config.deleted_days,
+            past: self.versions.is_some(),
+            home: !v.moment.public,
+        }
+    }
+
+    /// Old versions, for a person and their own files. Nobody else is asked for here: not an owner either, who has
+    /// the command on the server, and nobody from the internet.
+    async fn past(&self, v: &Visit, who: &Who, me: &Me, path: &str, asked: Option<Form>) -> Reply {
+        if v.moment.public {
+            return v.past_only_home();
+        }
+        let (Role::Person, Some(uid)) = (who.role, who.uid) else {
+            return v.missing();
+        };
+        let past = Past {
+            w: &v.words,
+            me,
+            server: self.server(),
+            now: v.moment.now,
+            files: self.files(v),
+        };
+        let Some(versions) = &self.versions else {
+            // Without earlier versions there is still the bin of the SMB server.
+            return match past.files.bin(&v.words) {
+                Some(_) if path == "/past" => page(StatusCode::OK, past.days(&[])),
+                _ => v.missing(),
+            };
+        };
+        let answer = match asked {
+            Some(asked) => past_page(versions, past, uid, path, &asked).await,
+            None => Err(versions::Trouble::NotThere),
+        };
+        // After the server's yes: it allows a few in an hour, so nobody can fill the log with this.
+        if matches!(path, "/past/recover" | "/past/find/recover") && answer.is_ok() {
+            let (door, name, m) = (Arc::clone(&self.door), who.name.clone(), v.moment);
+            // It has begun by now, so the person sees it even if the log cannot take it.
+            if apart(move || door.brings_back(&name, &m)).await.is_err() {
+                tracing::error!("not in the log: {} brings back a file of theirs", who.name);
+            }
+        }
+        answer.unwrap_or_else(|t| match t {
+            versions::Trouble::NotThere => v.not_theirs(),
+            versions::Trouble::Said(e) => page(StatusCode::CONFLICT, past.refused(&e)),
+            versions::Trouble::Silent(e) => {
+                tracing::warn!("no answer about old versions: {e}");
+                let silent = pages::silent(&v.words, me, self.server());
+                page(StatusCode::BAD_GATEWAY, silent)
+            }
+        })
     }
 
     async fn act(&self, v: &Visit, path: &str, form: Form) -> Reply {
@@ -1382,6 +1571,9 @@ impl Site {
         };
         let ended = ended.unwrap_or_default();
         let done = match path {
+            "/past/recover" | "/past/find/recover" => {
+                return self.past(v, &who, &me, path, Some(form)).await;
+            }
             "/me/connect" => return self.connect(v, &who, &form).await,
             "/me/disconnect" => return self.disconnect(v, &who, &form).await,
             "/me/password" => return self.change_password(v, &who, &form).await,
@@ -1571,6 +1763,8 @@ fn news(v: &View) -> String {
     let mut v = v.clone();
     let looks = v.alerts_checked_at.is_some_and(|at| v.now - at < 120);
     v.alerts_checked_at = looks.then_some(0);
+    // It moves by a second between two looks.
+    v.started_at = None;
     v.now = 0;
     for d in &mut v.datasets {
         if let Some(last) = d.history.last_mut() {

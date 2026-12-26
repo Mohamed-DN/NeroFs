@@ -20,6 +20,8 @@ RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f /etc/nerosmb/firewall.nft
 # nft takes an empty file without an error. Samba must not run without the rules.
 ExecStart=/usr/sbin/nft list chain inet nerosmb output
-ExecReload=/usr/sbin/nft -f /etc/nerosmb/firewall.nft
-ExecReload=/usr/sbin/nft list chain inet nerosmb output
+# When nftables.service has started again, the rules are gone. If they cannot be loaded, this unit stops, and with it
+# the bridge, which requires it.
+ExecReload=/bin/sh -c '{ /usr/sbin/nft -f /etc/nerosmb/firewall.nft && /usr/sbin/nft list chain inet nerosmb output; } \
+    || { systemctl stop --no-block nerosmb-firewall.service; exit 1; }'
 ExecStop=/usr/sbin/nft delete table inet nerosmb

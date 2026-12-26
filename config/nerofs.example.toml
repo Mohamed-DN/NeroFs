@@ -20,6 +20,9 @@ format = "text"
 socket = "/run/nerofs/admin.sock"
 # A second socket that only shows, for the web console (docs/OPERATIONS.md section 5.8).
 # view_socket = "/run/nerofs-view/view.sock"
+# A third one, for people's own old versions of files (docs/OPERATIONS.md section 5.14), and the shares it is for.
+# versions_socket = "/run/nerofs-versions/versions.sock"
+# versions_shares = ["spaces"]
 
 # --- Network gate (ADR-0008): deny by default -------------------------------------------------
 # A connection is accepted only from a zone that is bound to the listener it reached. The peer is

@@ -41,6 +41,7 @@ use nerofs_metadata::schema::{
 };
 use nerofs_nfs::export::CREATE_VERIFIER_LEN;
 use nerofs_nfs::handle::{HandleKeys, KEY_FILE_NAME, load_keys, load_or_create_keys};
+use nerofs_nfs::recorded::FileAudit;
 use nerofs_nfs::secure_file::{
     Created, check_private_dir, create_private_file, read_private_file, remove_stale_temp_files,
 };
@@ -55,14 +56,15 @@ use nerofs_vfs::data::DataStore;
 use nerofs_vfs::data_native::NativeData;
 use nerofs_vfs::data_object::{DEFAULT_OBJECT_MAX_FILE_SIZE, ObjectData};
 use nerofs_vfs::vfs::{
-    PathVersion, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered, SnapshotRecord,
-    SnapshotSchedule, SnapshotState,
+    FoundList, InBin, PathVersion, Person, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered,
+    SnapshotRecord, SnapshotSchedule, SnapshotState,
 };
 use nerofs_vfs::{
-    Attr, DirPage, FailureCause, FileType, Limits, PathConf, SetAttr, StatFs, Vfs, VfsOptions,
-    WriteReply,
+    Attr, DirPage, FailureCause, FileType, Gone, Limits, Moved, PathConf, SetAttr, StatFs, Vfs,
+    VfsOptions, WriteReply,
 };
 
+use crate::audit::{AuditSettings, Names, Recorder};
 use crate::key_copies::{self, KeyCopyShown};
 use crate::maintenance::{Maintenance, Schedule};
 use crate::metrics::{DatasetSample, HealthSource};
@@ -108,6 +110,9 @@ pub struct OpenDataset {
     key_copy: Option<KeyCopyShown>,
     /// `None` for offline commands.
     scrub: Option<ScrubThread>,
+    /// The record of who changed what, if one is kept.
+    audit: Option<Arc<Recorder>>,
+    encrypted: bool,
     /// Keeps other processes out of the directories while anything uses the dataset.
     locks: Arc<DirLocks>,
 }
@@ -1018,8 +1023,33 @@ impl OpenDataset {
             maintenance,
             key_copy,
             scrub,
+            audit: None,
+            encrypted: cfg.encrypted(),
             locks,
         })
+    }
+
+    /// Records from now on who changes what, also through views that are asked for later.
+    ///
+    /// # Errors
+    ///
+    /// The thread that writes does not start. A record that cannot be written is no error: its state says so.
+    pub fn record(&mut self, settings: AuditSettings) -> Result<()> {
+        let names: Weak<dyn Names> = match &self.plane {
+            Plane::Native(vfs) => Arc::downgrade(&(Arc::clone(vfs) as Arc<dyn Names>)),
+            Plane::Object(vfs) => Arc::downgrade(&(Arc::clone(vfs) as Arc<dyn Names>)),
+        };
+        let clock = Arc::new(SystemClock::new());
+        let recorder = Recorder::start(&self.name, self.id, settings, names, clock)
+            .map_err(|e| with_dataset(&self.name, e))?;
+        self.audit = Some(recorder);
+        Ok(())
+    }
+
+    /// The record of who changed what, if one is kept.
+    #[must_use]
+    pub fn recorder(&self) -> Option<&Arc<Recorder>> {
+        self.audit.as_ref()
     }
 
     fn open_object(
@@ -1140,11 +1170,13 @@ impl OpenDataset {
             Plane::Native(vfs) => Arc::new(RealDataset {
                 id: self.id,
                 vfs: Arc::clone(vfs),
+                audit: self.audit.clone(),
                 _locks: Arc::clone(&self.locks),
             }),
             Plane::Object(vfs) => Arc::new(RealDataset {
                 id: self.id,
                 vfs: Arc::clone(vfs),
+                audit: self.audit.clone(),
                 _locks: Arc::clone(&self.locks),
             }),
         }
@@ -1173,6 +1205,9 @@ impl OpenDataset {
         if let Some(s) = &self.scrub {
             s.0.request_stop();
         }
+        if let Some(a) = &self.audit {
+            a.request_stop();
+        }
     }
 
     /// The health view of the dataset (the metrics endpoint).
@@ -1186,6 +1221,7 @@ impl OpenDataset {
                 scrub,
                 snapshots: None,
                 key_copy: None,
+                audit: self.audit.clone(),
                 collects: None,
             }),
             Plane::Object(vfs) => Arc::new(RealHealth {
@@ -1195,6 +1231,7 @@ impl OpenDataset {
                 snapshots: self.maintenance.as_ref().and_then(Maintenance::snapshots),
                 collects: self.maintenance.as_ref().map(Maintenance::collects),
                 key_copy: self.key_copy.clone(),
+                audit: self.audit.clone(),
             }),
         }
     }
@@ -1225,6 +1262,8 @@ impl OpenDataset {
             collects: self.maintenance.as_ref().is_some_and(Maintenance::collects),
             scrub: self.scrub.as_ref().map(|s| Arc::clone(&s.0)),
             contents: matches!(self.plane, Plane::Object(_)),
+            audit: self.audit.clone(),
+            encrypted: self.encrypted,
         })
     }
 
@@ -1241,6 +1280,10 @@ impl OpenDataset {
         }
         if let Some(s) = self.scrub.take() {
             s.0.stop();
+        }
+        // After them: what they still do belongs into it. Before the dataset: it asks for names.
+        if let Some(a) = self.audit.take() {
+            a.stop();
         }
         match self.plane {
             Plane::Native(vfs) => close(&self.name, vfs),
@@ -1299,6 +1342,7 @@ struct RealHealth<S: DataStore + 'static> {
     snapshots: Option<Shown>,
     collects: Option<bool>,
     key_copy: Option<KeyCopyShown>,
+    audit: Option<Arc<Recorder>>,
 }
 
 impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
@@ -1325,6 +1369,7 @@ impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
             scrub: self.scrub.as_ref().and_then(|s| s.sample()),
             snapshots: self.snapshots.as_ref().map(Shown::get),
             key_copy: self.key_copy.as_ref().map(KeyCopyShown::get),
+            audit: self.audit.as_ref().map(|a| a.sample()),
         })
     }
 }
@@ -1402,6 +1447,14 @@ pub trait AdminDataset: Send + Sync + 'static {
     ///
     /// `Unavailable`.
     fn pause_scrub(&self) -> Result<()>;
+    /// The record of who changed what, if one is kept.
+    fn recorder(&self) -> Option<&Recorder> {
+        None
+    }
+    /// Whether names of files are encrypted on the disk, so that they belong in no log.
+    fn encrypted(&self) -> bool {
+        false
+    }
     /// The usable snapshots, and what the schedule makes of them.
     ///
     /// # Errors
@@ -1445,6 +1498,72 @@ pub trait AdminDataset: Send + Sync + 'static {
     ///
     /// As there.
     fn recover(&self, request: RecoverRequest<'_>, stop: &dyn Fn() -> bool) -> Result<Recovered>;
+    /// Whether it can have snapshots at all.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable`; engine errors.
+    fn keeps_snapshots(&self) -> Result<bool>;
+    /// See [`Vfs::days_for`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn days_for(&self, person: &Person) -> Result<Vec<SnapshotRecord>>;
+    /// As [`Self::snapshot_folder`], for a person: see [`SnapshotView::folder_for`].
+    ///
+    /// # Errors
+    ///
+    /// As there and as [`Vfs::snapshot_view`].
+    fn folder_for(
+        &self,
+        person: &Person,
+        id: u64,
+        path: &[Vec<u8>],
+        after: u64,
+        limit: u32,
+    ) -> Result<FolderNow>;
+    /// See [`Vfs::versions_for`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn versions_for(&self, person: &Person, path: &[Vec<u8>]) -> Result<Vec<PathVersion>>;
+    /// See [`Vfs::recover_for`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn recover_for(
+        &self,
+        person: &Person,
+        request: RecoverRequest<'_>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Recovered>;
+    /// See [`Vfs::find_for`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn find_for(
+        &self,
+        person: &Person,
+        bin: Option<&[u8]>,
+        name: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<FoundList>;
+    /// See [`Vfs::take_from_bin`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn take_from_bin(
+        &self,
+        person: &Person,
+        bin: &[u8],
+        what: &InBin,
+        label: &str,
+    ) -> Result<Vec<Vec<u8>>>;
 }
 
 /// The answer of [`AdminDataset::snapshot_folder`]: names with what they name, and where the next page begins.
@@ -1485,6 +1604,8 @@ struct VfsAdmin<S: DataStore + 'static> {
     scrub: Option<Arc<Scrub>>,
     /// Whether file data has checksums.
     contents: bool,
+    audit: Option<Arc<Recorder>>,
+    encrypted: bool,
 }
 
 impl<S: DataStore + 'static> VfsAdmin<S> {
@@ -1613,6 +1734,64 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
         self.with(|vfs| vfs.recover_path(request, stop))
     }
 
+    fn keeps_snapshots(&self) -> Result<bool> {
+        self.with(|vfs| match vfs.list_snapshots() {
+            Err(e) if e.kind() == ErrorKind::Unsupported => Ok(false),
+            found => found.map(|_| true),
+        })
+    }
+
+    fn days_for(&self, person: &Person) -> Result<Vec<SnapshotRecord>> {
+        self.with(|vfs| vfs.days_for(person))
+    }
+
+    fn folder_for(
+        &self,
+        person: &Person,
+        id: u64,
+        path: &[Vec<u8>],
+        after: u64,
+        limit: u32,
+    ) -> Result<FolderNow> {
+        self.with(|vfs| {
+            vfs.snapshot_view(id)?
+                .folder_for(person, path, after, limit)
+        })
+    }
+
+    fn versions_for(&self, person: &Person, path: &[Vec<u8>]) -> Result<Vec<PathVersion>> {
+        self.with(|vfs| vfs.versions_for(person, path))
+    }
+
+    fn recover_for(
+        &self,
+        person: &Person,
+        request: RecoverRequest<'_>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Recovered> {
+        self.with(|vfs| vfs.recover_for(person, request, stop))
+    }
+
+    fn find_for(
+        &self,
+        person: &Person,
+        bin: Option<&[u8]>,
+        name: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<FoundList> {
+        self.with(|vfs| vfs.find_for(person, bin, name, stop))
+    }
+
+    fn take_from_bin(
+        &self,
+        person: &Person,
+        bin: &[u8],
+        what: &InBin,
+        label: &str,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.with(|vfs| vfs.take_from_bin(person, bin, what, label))
+    }
+
     fn scrub(&self) -> Result<ScrubView> {
         self.with_scrub(|vfs, scrub| scrub.view(vfs, self.contents))
     }
@@ -1624,12 +1803,21 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
     fn pause_scrub(&self) -> Result<()> {
         self.with_scrub(|vfs, scrub| scrub.pause(vfs))
     }
+
+    fn recorder(&self) -> Option<&Recorder> {
+        self.audit.as_deref()
+    }
+
+    fn encrypted(&self) -> bool {
+        self.encrypted
+    }
 }
 
 /// `Dataset` over a VFS with either data plane.
 struct RealDataset<S: DataStore + 'static> {
     id: DatasetId,
     vfs: Arc<AnyVfs<S>>,
+    audit: Option<Arc<Recorder>>,
     _locks: Arc<DirLocks>,
 }
 
@@ -1736,11 +1924,11 @@ impl<S: DataStore + 'static> Dataset for RealDataset<S> {
         self.vfs.setattr_with(p, ino, set, flags)
     }
 
-    fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
+    fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Gone> {
         self.vfs.unlink(p, dir, name)
     }
 
-    fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<()> {
+    fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Gone> {
         self.vfs.rmdir(p, dir, name)
     }
 
@@ -1751,7 +1939,7 @@ impl<S: DataStore + 'static> Dataset for RealDataset<S> {
         sname: &[u8],
         ddir: InodeId,
         dname: &[u8],
-    ) -> Result<()> {
+    ) -> Result<Option<Moved>> {
         self.vfs.rename(p, sdir, sname, ddir, dname)
     }
 
@@ -1803,5 +1991,11 @@ impl<S: DataStore + 'static> Dataset for RealDataset<S> {
 
     fn sync(&self) -> Result<()> {
         self.vfs.sync().map(|_| ())
+    }
+
+    fn audit(&self) -> Option<Arc<dyn FileAudit>> {
+        self.audit
+            .as_ref()
+            .map(|a| Arc::clone(a) as Arc<dyn FileAudit>)
     }
 }

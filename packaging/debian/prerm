@@ -9,8 +9,10 @@ if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     # The backup first: it would start the server again when it ends.
     systemctl --no-reload disable --now nerofs-backup.timer nerofs-backup-check.timer
     systemctl stop nerofs-backup.service nerofs-backup-check.service
-    # It would order from the two below.
-    systemctl --no-reload disable --now nerofs-spaces.service
+    systemctl --no-reload disable --now nerofs-disks.timer
+    systemctl stop nerofs-disks.service
+    # It would order from the two below. The socket would start it again.
+    systemctl --no-reload disable --now nerofs-spaces-alerts.socket nerofs-spaces.service
     # The SMB bridge is installed on request, not by this package, but cannot work without it.
     if [ -e /etc/systemd/system/nerosmb.service ]; then
         systemctl --no-reload disable --now nerosmb.service nerosmb-deleted.timer || true

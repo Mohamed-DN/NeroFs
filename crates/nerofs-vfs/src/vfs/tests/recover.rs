@@ -26,10 +26,10 @@ use crate::vfs::{
     SnapshotOrigin, SnapshotSchedule, SpecialFileKind, XattrNamespace,
 };
 
-const ROOT: InodeId = InodeId::ROOT;
-const LABEL: &str = "2026-12-24 1005";
+pub(super) const ROOT: InodeId = InodeId::ROOT;
+pub(super) const LABEL: &str = "2026-12-24 1005";
 
-fn path(text: &str) -> Vec<Vec<u8>> {
+pub(super) fn path(text: &str) -> Vec<Vec<u8>> {
     let names = text.split('/').filter(|n| !n.is_empty());
     names.map(|n| n.as_bytes().to_vec()).collect()
 }
@@ -60,18 +60,18 @@ fn recover(
     recover_until(v, snapshot, from, to, &|| false)
 }
 
-fn snap(v: &ObjVfs, name: &str) -> u64 {
+pub(super) fn snap(v: &ObjVfs, name: &str) -> u64 {
     v.create_snapshot(name).unwrap().snapshot_id
 }
 
-fn find(v: &ObjVfs, at: &str) -> InodeId {
+pub(super) fn find(v: &ObjVfs, at: &str) -> InodeId {
     let names = path(at);
     names
         .iter()
         .fold(ROOT, |dir, name| v.lookup(&root(), dir, name).unwrap().ino)
 }
 
-fn names(v: &ObjVfs, dir: InodeId) -> Vec<String> {
+pub(super) fn names(v: &ObjVfs, dir: InodeId) -> Vec<String> {
     let page = v.readdir(&root(), dir, 0, 0, 1000).unwrap();
     let text = |n: Vec<u8>| String::from_utf8(n).unwrap();
     let mut all: Vec<_> = page.entries.into_iter().map(|e| text(e.name)).collect();
@@ -79,11 +79,11 @@ fn names(v: &ObjVfs, dir: InodeId) -> Vec<String> {
     all
 }
 
-fn body(v: &ObjVfs, at: &str) -> Vec<u8> {
+pub(super) fn body(v: &ObjVfs, at: &str) -> Vec<u8> {
     v.read(&root(), find(v, at), 0, 1 << 20).unwrap()
 }
 
-fn owned(uid: u32, gid: u32, mode: u32) -> SetAttr {
+pub(super) fn owned(uid: u32, gid: u32, mode: u32) -> SetAttr {
     SetAttr {
         uid: Some(uid),
         gid: Some(gid),

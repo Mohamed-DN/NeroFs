@@ -297,6 +297,31 @@ wait_alerts none
 same_tree first
 systemctl enable --now nerofs-backup.timer nerofs-backup-check.timer
 ok "the timer's backup passes its drill, and the check fails without one"
+
+step "a disk that warns"
+[[ ! -e /var/lib/nerofs-disks ]] || die "somebody asked the disks without being told to"
+systemctl enable --now nerofs-disks.timer
+ask_disks() { systemctl start nerofs-disks.service || { journalctl -u nerofs-disks --no-pager -n 20; die "the look at the disks failed"; }; }
+ask_disks
+[[ "$(stat -c '%a %U %G' /var/lib/nerofs-disks/status.json)" == "640 root nerofs" ]] || die "the note about the disks has other rights"
+wait_alerts none
+if [[ -e /usr/sbin/smartctl ]]; then
+    echo "smartctl is installed: the answer of a failing disk is not tried"
+else
+    # The disks here are virtual and say nothing, so this one answers for them.
+    printf '#!/bin/sh\necho '"'"'{"model_name":"Test","serial_number":"1","smart_status":{"passed":%s}}'"'"'\n' false > /usr/sbin/smartctl
+    chmod 0755 /usr/sbin/smartctl
+    ask_disks
+    wait_alerts disk-worn
+    sed -i 's/false/true/' /usr/sbin/smartctl
+    ask_disks
+    wait_alerts none
+    rm /usr/sbin/smartctl
+    ask_disks
+    grep -q '"quiet": 0' /var/lib/nerofs-disks/status.json || die "a disk that says nothing counts as one that answered"
+fi
+ok "a disk that expects to fail becomes an alert, and one that says nothing is unknown"
+
 # A slow tar keeps the copy running while it is interrupted.
 mkdir "$work/slow"
 printf '#!/bin/sh\nsleep 5\nexec /usr/bin/tar "$@"\n' > "$work/slow/tar"
@@ -480,6 +505,10 @@ done
 runuser -u nerofs-console -- test -w /run/nerofs-view/view.sock || die "the user of the console cannot use the view"
 ! client curl -sS --unix-socket /run/nerofs-view/view.sock http://localhost/v1/overview 2>/dev/null || die "anybody can use the view"
 [[ "$(stat -c '%U:%G %a' /run/nerofs-spaces)" == "nerofs:nerofs-spaces 2750" ]] || die "wrong rights on the directory of the socket for spaces"
+[[ "$(stat -c '%U:%G %a' /run/nerofs-versions)" == "nerofs:nerofs-versions 2750" ]] || die "wrong rights on the directory of the socket for old versions"
+[[ -z "$(ls -A /run/nerofs-versions)" ]] || die "the socket for old versions is open without being asked for"
+[[ "$(stat -c '%U:%G %a' /run/nerofs-audit)" == "nerofs:nerofs-audit 2750" ]] || die "wrong rights on the directory of the socket for the record of changes"
+[[ -z "$(ls -A /run/nerofs-audit)" ]] || die "the socket for the record of changes is open without being asked for"
 [[ "$(stat -c '%U:%G %a' /run/nerofs-public)" == "nerofs-console:nerofs-public 2750" ]] || die "wrong rights on the directory of the tunnel"
 [[ -z "$(ls -A /run/nerofs-public)" ]] || die "the public door is open without being asked for"
 printf '\n[public]\nhost = "nerofs.example.org"\n' >> /etc/nerofs/console.toml
@@ -495,6 +524,57 @@ tunnel() { runuser -u nobody -g nerofs-public -- curl -sS -o /dev/null -w '%{htt
 same_tree first
 ok "the web console runs as its own user, reaches only what the server shows, and lets nobody in without an invitation"
 
+step "alerts to NeroNet without a node"
+cat > "$work/neronet.py" <<'PY'
+import http.server
+import json
+import sys
+
+
+class NeroNet(http.server.BaseHTTPRequestHandler):
+    def do_PUT(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        known = self.path == "/api/spaces/provider/storage" and self.headers["Authorization"] == "Bearer nfs_" + "a" * 43
+        if known:
+            with open(sys.argv[1], "a") as f:
+                f.write(json.dumps(body) + "\n")
+        self.send_response(204 if known else 401)
+        self.end_headers()
+
+
+http.server.HTTPServer(("127.0.0.1", 9471), NeroNet).serve_forever()
+PY
+systemd-run --quiet --collect --unit=stand-in-neronet python3 "$work/neronet.py" "$work/lists"
+for (( i = 0; i < 100; i++ )); do
+    if curl -sS -o /dev/null http://127.0.0.1:9471/ 2>/dev/null; then break; fi
+    sleep 0.1
+done
+bring_alerts() { nerofs-spaces connect http://127.0.0.1:9471 --alerts-only; }
+refused 'does not know this token' bring_alerts <<< "nfs_$(printf 'b%.0s' {1..43})"
+[[ ! -e /etc/nerofs-spaces/token ]] || die "a refused token was kept"
+bring_alerts <<< "nfs_$(printf 'a%.0s' {1..43})"
+door=/run/nerofs-alerts/neronet.sock
+[[ "$(stat -c '%U:%G %a' $door)" == "nerofs:nerofs 600" ]] || die "wrong rights on the socket for alerts"
+! runuser -u nerofs-console -- test -w $door || die "the web console can speak for the server"
+grep -q 'It took the last list' <<< "$(nerofs alerts neronet)" || die "NeroFS does not say that the list was taken"
+id="$(nerofs --output json alerts neronet | python3 -c 'import json, sys; print(json.load(sys.stdin)["server"])')"
+last() { tail -n 1 "$work/lists"; }
+grep -q "\"spaces\": false, .*\"server\": \"$id\"" <<< "$(last)" || die "the list did not arrive: $(last)"
+systemctl stop nerofs
+for (( i = 0; i < 100; i++ )); do
+    if grep -q '"ends": "stopped"' <<< "$(last)"; then break; fi
+    sleep 0.1
+done
+(( i < 100 )) || die "NeroNet does not hear of an orderly stop: $(last)"
+start_service
+wait_ready
+nerofs-spaces disconnect
+grep -q '"ends": "off"' <<< "$(last)" || die "NeroNet does not hear that it was turned off: $(last)"
+[[ ! -e $door && ! -e /etc/nerofs-spaces/token ]] || die "disconnect left something"
+grep -q 'do not go to NeroNet' <<< "$(nerofs alerts neronet)" || die "NeroFS still sends"
+bring_alerts <<< "nfs_$(printf 'a%.0s' {1..43})"
+ok "NeroNet gets the alerts from a machine without a node, and hears of a stop and of the end"
+
 step "upgrade"
 old_pid="$(systemctl show --property=MainPID --value nerofs)"
 apt-get install -y "$newer"
@@ -509,8 +589,12 @@ step "remove and purge"
 apt-get remove -y nerofs
 ! systemctl is-active --quiet nerofs-backup.timer || die "remove left the backup timer running"
 [[ ! -e /var/lib/nerofs-backup ]] || die "remove left the note about the backups"
+! systemctl is-active --quiet nerofs-disks.timer || die "remove left the timer for the disks running"
+[[ ! -e /var/lib/nerofs-disks ]] || die "remove left the note about the disks"
 ! systemctl is-active --quiet nerofs || die "still running after removal"
 ! systemctl is-active --quiet nerofs-console || die "remove left the web console running"
+! systemctl is-active --quiet nerofs-spaces nerofs-spaces-alerts.socket || die "remove left the program for NeroNet running"
+systemctl stop stand-in-neronet
 [[ -s /var/lib/nerofs/metadata/main/metadata.redb ]] || die "removal deleted the dataset"
 apt-get install -y "$newer"
 systemctl enable --now nerofs

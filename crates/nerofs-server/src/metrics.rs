@@ -95,6 +95,8 @@ pub struct DatasetSample {
     pub snapshots: Option<SnapshotSample>,
     /// The copy of its keys; `None` if it has none that could be copied.
     pub key_copy: Option<crate::KeyCopySample>,
+    /// The record of who changed what; `None` if none is kept.
+    pub audit: Option<crate::AuditSample>,
 }
 
 /// Something with a dataset's health. `sample` runs on the network runtime: it must not block.

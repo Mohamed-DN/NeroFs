@@ -23,8 +23,29 @@ nerofs-nfs = { path = "../crates/nerofs-nfs" }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "time", "sync", "macros"] }
 
 [[bin]]
+name = "audit_chain"
+path = "fuzz_targets/audit_chain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audit_event"
+path = "fuzz_targets/audit_event.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "backup_note"
 path = "fuzz_targets/backup_note.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "disk_note"
+path = "fuzz_targets/disk_note.rs"
 test = false
 doc = false
 bench = false

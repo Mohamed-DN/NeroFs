@@ -22,6 +22,10 @@ networks = ["192.168.1.0/24"]
 
 # Where people open their files, if they do it over SMB. Whoever sees only their own space is then told how.
 # files = "smb://nero.local/NeroFS"
+# deleted_days = 30                    # if the SMB bridge keeps deleted files that long; people are told where
+
+# Earlier versions of their own files, for whoever sees only their own space. The server must have `versions_socket`.
+# versions = "/run/nerofs-versions/versions.sock"
 
 # A name on the internet, behind a Cloudflare tunnel and its sign-in. Read docs/OPERATIONS.md, section 5.9, first:
 # without that sign-in anybody in the world can try passwords here.
