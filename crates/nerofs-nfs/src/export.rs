@@ -402,6 +402,12 @@ impl ExportTable {
         })
     }
 
+    /// All of them.
+    #[must_use]
+    pub fn exports(&self) -> &[Arc<Export>] {
+        &self.exports
+    }
+
     /// The same table with `dataset` among the unlisted or not, for [`SharedExports::set_unlisted`].
     fn with_unlisted(&self, dataset: DatasetId, unlisted: bool) -> Self {
         let mut table = self.copy();

@@ -46,8 +46,7 @@ answers nor the path in the result of a job.
 
 1. The library. Done.
 2. Channel and command. Done.
-3. In the console, and each person for their own files: needs a person who is logged in, and `recover_path` with the rights of that person
-   instead of those of root (what they may not read in the snapshot and today, they do not get).
+3. Each person for their own files: the server's part is in `plan/phase-3/WP-3-MY-VERSIONS.md`; the pages in the web console come after it.
 
 ## 5. Tests
 

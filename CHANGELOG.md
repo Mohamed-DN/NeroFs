@@ -671,3 +671,7 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   leave empty files; the guide now ends it with `sync`.
 - 2026-12-25 — **Fixed** (SMB bridge): a file that was taken back from the deleted ones in the moment in which its time was over could lose its tags. And
   when the firewall rules are lost while the bridge runs and cannot be loaded again, the bridge stops.
+- 2026-12-25 — Old versions for each person (`nerofs-server`, `nerofs-vfs`, `nerofs-api`, `nerofs-core`), Experimental and off by default: with `[admin] versions_socket` the
+  web console can let people see and bring back their own files as they were, for spaces and other shares with one person behind them. They get only what was
+  theirs and open to them then, and still is (`plan/phase-3/WP-3-MY-VERSIONS.md`). One search covers the snapshots and, for a space, the deleted files of the
+  SMB bridge, which are moved back without needing room. The pages come later.

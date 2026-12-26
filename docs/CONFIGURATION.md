@@ -89,6 +89,8 @@ any user id; keep trusted zones to networks you control. The one exception is th
 |---|---|---|---|
 | `socket` | absolute path, at most 107 bytes | required | The Unix socket the server creates for the command `nerofs` (ADR-0020). Without the table there is none |
 | `view_socket` | absolute path, at most 107 bytes | none | A second socket that only shows, for the web console (ADR-0022). It answers `GET /v1/overview`, the status and the usage of each person, and refuses every other method |
+| `versions_socket` | absolute path, at most 107 bytes | none | A third socket, for the web console: people see and bring back their own old versions of files (`OPERATIONS.md` 5.14). In a directory of its own |
+| `versions_shares` | array of strings | empty | The shares that `versions_socket` answers for; required with it. Each is an `[[export]]` with `all_squash = true` and an `anon_uid` that no other export has. `"spaces"` stands for all spaces of `[spaces]` |
 
 The socket is never on the network, and only uid 0 and the account the server runs as get an answer; the kernel says who
 calls. Its directory must exist, belong to root or to that account, and not be writable by group or others: the packaged service
@@ -99,6 +101,9 @@ refused caller is `admin_refused`.
 Whoever may connect to `view_socket` reads the names of datasets and shares, the networks they are offered to, room on the disks, alerts and who uses how much; no
 file name, no file and no key. For a dataset that did not open it gives the reason, which can name a directory of the server. The permissions of its directory decide who that is: the packaged directory `/run/nerofs-view` belongs
 to the group `nerofs-view`, and only the user of the console is in it. The two sockets have connections of their own, so a console that takes all of its own does not keep `nerofs` out.
+
+Whoever may connect to `versions_socket` sees the names, sizes and dates of files in those shares, also of what was deleted while a snapshot has it, and can have copies of old versions made
+there. No content of a file goes through it. The server gives each share the rights of its `anon_uid` and never those of root; which person may use which share is for the console to check.
 
 ### `[[zone]]` (repeatable, at most 64)
 

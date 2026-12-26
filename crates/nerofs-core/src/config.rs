@@ -90,6 +90,8 @@ const MAX_INTERFACE_BYTES: usize = 15;
 pub const MAX_SPACES: u32 = 1024;
 /// What the names of the exports of the spaces begin with. No `[[export]]` may be called so.
 pub const SPACE_EXPORT_PREFIX: &str = "space-";
+/// The word in `versions_shares` for the spaces of `[spaces]`, all of them.
+pub const ALL_SPACES: &str = "spaces";
 /// Default `first_id` of `[spaces]`: a range that neither accounts nor containers get from Linux and systemd.
 pub const DEFAULT_FIRST_SPACE_ID: u32 = 1_900_000_000;
 /// Smallest accepted `first_id`: the ids below belong to accounts, and 65534 is `nobody`.
@@ -234,6 +236,14 @@ pub struct AdminConfig {
     /// page (ADR-0022). None by default.
     #[serde(default)]
     pub view_socket: Option<PathBuf>,
+    /// A third socket, for the group of its directory: people see and get back their own old versions of files
+    /// through it, each with the rights that their share gives them. None by default.
+    #[serde(default)]
+    pub versions_socket: Option<PathBuf>,
+    /// The shares that `versions_socket` answers for: names of `[[export]]` tables with one person behind each, or
+    /// [`ALL_SPACES`].
+    #[serde(default)]
+    pub versions_shares: Vec<String>,
 }
 
 /// The `[spaces]` table: file spaces of one person each, made and closed while the server runs (ADR-0023). The
@@ -1140,6 +1150,7 @@ impl Config {
         validate_scrub(self)?;
         validate_exports(&self.exports, &self.zones, &self.datasets)?;
         validate_spaces(self)?;
+        validate_versions(self)?;
         match &self.neronet {
             Some(n) => validate_neronet(n, &self.zones, &self.listeners),
             None => Ok(()),
@@ -1977,6 +1988,77 @@ fn validate_spaces(config: &Config) -> Result<(), ConfigError> {
     {
         if other.parent() == socket.parent() {
             return refuse("socket must be in another directory than those of [admin]".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Old versions belong to one person, so there must be exactly one behind each share.
+fn validate_versions(config: &Config) -> Result<(), ConfigError> {
+    let Some(admin) = &config.admin else {
+        return Ok(());
+    };
+    let refuse = |why: String| Err(ConfigError::new(format!("[admin] {why}")));
+    let Some(socket) = &admin.versions_socket else {
+        if admin.versions_shares.is_empty() {
+            return Ok(());
+        }
+        return refuse("versions_shares needs versions_socket".to_owned());
+    };
+    validate_socket("[admin] versions_socket", socket)?;
+    let spaces = config.spaces.as_ref().and_then(|s| s.socket.as_ref());
+    let others = [Some(&admin.socket), admin.view_socket.as_ref(), spaces];
+    // The directory of each socket decides who may connect.
+    if others
+        .into_iter()
+        .flatten()
+        .any(|other| other.parent() == socket.parent())
+    {
+        return refuse(
+            "versions_socket must be in another directory than the other sockets".to_owned(),
+        );
+    }
+    if admin.versions_shares.is_empty() {
+        return refuse("versions_socket needs versions_shares, the shares it is for".to_owned());
+    }
+    let mut seen = BTreeSet::new();
+    for name in &admin.versions_shares {
+        if !seen.insert(name) {
+            return refuse(format!("versions_shares lists \"{name}\" twice"));
+        }
+        let export = config.exports.iter().find(|e| e.name == *name);
+        if name == ALL_SPACES {
+            if config.spaces.is_none() {
+                return refuse(format!(
+                    "versions_shares lists \"{ALL_SPACES}\", but there is no [spaces] table"
+                ));
+            }
+            if export.is_some() {
+                return refuse(format!(
+                    "versions_shares lists \"{ALL_SPACES}\", which means the spaces: give the export of that name another one"
+                ));
+            }
+            continue;
+        }
+        let Some(export) = export else {
+            return refuse(format!(
+                "versions_shares names unknown export \"{name}\" (define it with [[export]])"
+            ));
+        };
+        if !export.all_squash {
+            return refuse(format!(
+                "versions_shares lists \"{name}\", which has no single person behind it: that needs all_squash = true and an anon_uid of its own"
+            ));
+        }
+        let same = config
+            .exports
+            .iter()
+            .find(|e| e.anon_uid == export.anon_uid && e.name != export.name);
+        if let Some(other) = same {
+            return refuse(format!(
+                "versions_shares lists \"{name}\", but export \"{}\" has the same anon_uid {}, so it is not clear whose files they are",
+                other.name, export.anon_uid
+            ));
         }
     }
     Ok(())
@@ -3164,6 +3246,67 @@ cidrs = [\"{cidr}\"]
         ] {
             let e = decode(mode, &table).unwrap_err();
             assert!(e.message().contains(why), "{table}: {e}");
+        }
+    }
+
+    #[test]
+    fn old_versions_need_one_person_behind_each_share() {
+        let text = |admin: &str, more: &str| {
+            format!(
+                "config_version = 2\n[admin]\nsocket = \"/run/a/admin.sock\"\nview_socket = \"/run/v/view.sock\"\n{admin}\n\
+                 [[zone]]\nname = \"here\"\ntrusted = true\ncidrs = [\"127.0.0.1/32\"]\n\
+                 [[dataset]]\nname = \"main\"\njournal_dir = \"/d/j\"\nmetadata_dir = \"/d/m\"\ndata_dir = \"/d/d\"\n\
+                 [[export]]\nname = \"anna\"\ndataset = \"main\"\nzones = [\"here\"]\nall_squash = true\nanon_uid = 1000\n\
+                 [[export]]\nname = \"all\"\ndataset = \"main\"\nzones = [\"here\"]\n{more}"
+            )
+        };
+        let socket = "versions_socket = \"/run/m/my.sock\"\n";
+        let shares = |names: &str| format!("{socket}versions_shares = [{names}]");
+        let good = Config::from_toml_str(&text(&shares("\"anna\""), "")).unwrap();
+        let admin = good.admin.unwrap();
+        assert_eq!(admin.versions_shares, ["anna"]);
+        assert!(admin.versions_socket.is_some());
+        let none = Config::from_toml_str(&text("", "")).unwrap().admin.unwrap();
+        assert_eq!((none.versions_socket, none.versions_shares), (None, vec![]));
+
+        let twin = "[[export]]\nname = \"twin\"\ndataset = \"main\"\nzones = [\"here\"]\nanon_uid = 1000\n";
+        let spaces = "[[dataset]]\nname = \"people\"\njournal_dir = \"/p/j\"\nmetadata_dir = \"/p/m\"\ndata_dir = \"/p/d\"\n\
+             [spaces]\ndataset = \"people\"\nzones = [\"here\"]\nmax_spaces = 3\nmax_space_gib = 1\nmax_total_gib = 2\n";
+        let named_so = twin.replace("twin", "spaces").replace("1000", "1001");
+        let beside = spaces.to_owned() + "socket = \"/run/m/spaces.sock\"\n";
+        assert!(Config::from_toml_str(&text(&shares("\"spaces\", \"anna\""), spaces)).is_ok());
+        for (admin, more, why) in [
+            (socket.to_owned(), "", "needs versions_shares"),
+            (
+                "versions_shares = [\"anna\"]".to_owned(),
+                "",
+                "needs versions_socket",
+            ),
+            (shares("\"anna\", \"anna\""), "", "twice"),
+            (shares("\"bruno\""), "", "unknown export"),
+            (shares("\"all\""), "", "no single person"),
+            (shares("\"anna\""), twin, "the same anon_uid"),
+            (shares("\"spaces\""), "", "no [spaces] table"),
+            (
+                shares("\"spaces\""),
+                &(spaces.to_owned() + &named_so),
+                "another one",
+            ),
+            (shares("\"anna\""), &beside, "another directory"),
+            (
+                shares("\"anna\"").replace("/run/m", "/run/v"),
+                "",
+                "another directory",
+            ),
+            (
+                shares("\"anna\"").replace("/run/m", "/run/a"),
+                "",
+                "another directory",
+            ),
+            (shares("\"anna\"").replace("/run/m", "m"), "", "absolute"),
+        ] {
+            let e = Config::from_toml_str(&text(&admin, more)).unwrap_err();
+            assert!(e.message().contains(why), "{admin} {more}: {e}");
         }
     }
 
