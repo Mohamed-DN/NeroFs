@@ -14,7 +14,19 @@ use crate::dir::{JournalDir, JournalFile};
 use crate::sim::{CrashMode, Damage, SimDir};
 
 fn open(dir: &SimDir) -> (ChainLog<SimDir>, Found) {
-    ChainLog::open(dir.clone(), DATASET, 1).unwrap()
+    ChainLog::open(dir.clone(), DATASET, 1, Box::new(SeededRng::new(7))).unwrap()
+}
+
+fn salt(dir: &SimDir, segment: u64) -> Salt {
+    let bytes = dir.open(&chain_name(segment)).unwrap().read_all().unwrap();
+    ChainHeader::decode(&bytes).unwrap().0.salt
+}
+
+/// Bytes that somebody without the random bytes of the segment can prepare, with a whole frame in them.
+fn forged(first: u64) -> Vec<u8> {
+    let before = [0x41; 32];
+    let (frame, _) = encode_frame(&[0; 16], &before, first, &[b"invented".to_vec()]).unwrap();
+    [before.to_vec(), frame].concat()
 }
 
 /// The event with this number: its bytes follow from it, so any copy can be checked.
@@ -144,7 +156,9 @@ fn a_power_cut_loses_nothing_that_was_reported_and_invents_nothing() {
                 && let Some((n, len)) = log.current()
             {
                 let e = events(&log, 1 + below(200));
-                let (bytes, _) = encode_frame(&log.head().hash, log.head().next_event, &e).unwrap();
+                let (bytes, _) =
+                    encode_frame(&salt(&dir, n), &log.head().hash, log.head().next_event, &e)
+                        .unwrap();
                 let mut f = dir.open(&chain_name(n)).unwrap();
                 // The failure that was asked for may hit this write.
                 let _ = f.write_at(len, &bytes);
@@ -337,7 +351,8 @@ fn old_segments_go_and_the_newest_stays() {
 fn a_segment_of_another_log_is_refused() {
     let (dir, _, _) = three();
     for (dataset, stream) in [(DATASET, 2), (DatasetId::from_bytes([9; 16]), 1)] {
-        let e = ChainLog::open(dir.clone(), dataset, stream).unwrap_err();
+        let rng = Box::new(SeededRng::new(7));
+        let e = ChainLog::open(dir.clone(), dataset, stream, rng).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Corrupt);
     }
 }
@@ -355,4 +370,114 @@ fn a_made_up_file_does_not_cost_much() {
     let start = std::time::Instant::now();
     assert!(Segment::read(&bytes).unwrap().frames.is_empty());
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+#[test]
+fn text_that_looks_like_a_frame_is_none() {
+    // In a frame that a power cut stopped.
+    let dir = SimDir::new();
+    let (mut log, _) = open(&dir);
+    log.append(&events(&log, 3)).unwrap();
+    let (n, len) = log.current().unwrap();
+    let under_way = [forged(1_000_000), vec![7; 9000]];
+    let (bytes, _) = encode_frame(&salt(&dir, n), &log.head().hash, 4, &under_way).unwrap();
+    let mut f = dir.open(&chain_name(n)).unwrap();
+    f.write_at(len, &bytes[..5000]).unwrap();
+    f.sync_data().unwrap();
+    drop(log);
+    let (mut log, found) = open(&dir);
+    assert_eq!((log.head().next_event, found.damaged), (4, false));
+    assert_eq!(found.last_events, vec![event(1), event(2), event(3)]);
+    log.append(&events(&log, 1)).unwrap();
+    assert!(is_all_until(&read(&dir).0, 5));
+
+    // In a frame that was damaged later: what is behind it is still read.
+    let dir = SimDir::new();
+    let (mut log, _) = open(&dir);
+    log.append(&[event(1), forged(1_000_000)]).unwrap();
+    for _ in 0..5 {
+        log.append(&events(&log, 3)).unwrap();
+    }
+    drop(log);
+    let hit = Damage::BitFlip {
+        offset: HEADER_LEN + 22,
+        bit: 1,
+    };
+    dir.damage_media(&chain_name(1), &hit).unwrap();
+    dir.drop_caches().unwrap();
+    let (got, report) = read(&dir);
+    // The frame behind it stands on the hash that the damaged one still carries.
+    assert_eq!(
+        got.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+        (3..18).collect::<Vec<_>>()
+    );
+    assert!(matches!(
+        report.faults[..],
+        [Fault::Damaged { .. }, Fault::Missing { .. }]
+    ));
+}
+
+#[test]
+fn after_damage_in_the_newest_header_the_log_goes_on_and_no_number_comes_twice() {
+    for segments in [1, 2] {
+        for offset in 0..HEADER_LEN {
+            let dir = SimDir::new();
+            let (mut log, _) = open(&dir);
+            for _ in 0..segments {
+                log.append(&events(&log, 3)).unwrap();
+                log.end_segment();
+            }
+            drop(log);
+            let hit = Damage::BitFlip { offset, bit: 1 };
+            dir.damage_media(&chain_name(segments), &hit).unwrap();
+            dir.drop_caches().unwrap();
+            let (mut log, found) = open(&dir);
+            assert!(found.damaged, "byte {offset}");
+            let first = log.head().next_event;
+            assert!(first > 3 * segments, "byte {offset}");
+            log.append(&events(&log, 1)).unwrap();
+            let (got, report) = read(&dir);
+            assert_eq!(got.last(), Some(&(first, event(first))));
+            assert_eq!(
+                report.faults,
+                vec![
+                    Fault::NoHeader { segment: segments },
+                    Fault::Missing {
+                        events: 3 * segments - 2..first
+                    },
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn power_cuts_in_two_headers_in_a_row_are_no_damage() {
+    let dir = SimDir::new();
+    let (mut log, _) = open(&dir);
+    log.append(&events(&log, 3)).unwrap();
+    drop(log);
+    dir.put_durable(&chain_name(2), vec![]).unwrap();
+    dir.put_durable(&chain_name(3), vec![0; HEADER_LEN])
+        .unwrap();
+    let (mut log, found) = open(&dir);
+    assert_eq!((found.damaged, log.head().next_event), (false, 4));
+    log.append(&events(&log, 1)).unwrap();
+    let (got, report) = read(&dir);
+    assert!(is_all_until(&got, 5));
+    assert_eq!(report.faults, vec![]);
+}
+
+#[test]
+fn a_file_that_is_too_large_is_damage_and_not_read_whole() {
+    let dir = SimDir::new();
+    let (mut log, _) = open(&dir);
+    log.append(&events(&log, 3)).unwrap();
+    let (n, _) = log.current().unwrap();
+    drop(log);
+    let mut bytes = dir.durable_bytes(&chain_name(n)).unwrap().unwrap();
+    bytes.resize(MAX_SEGMENT + 1, 0);
+    dir.put_durable(&chain_name(n), bytes).unwrap();
+    let (log, found) = open(&dir);
+    assert_eq!((found.damaged, log.head().next_event), (true, 4));
 }

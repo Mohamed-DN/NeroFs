@@ -66,8 +66,9 @@ record has the inode and the name alone and says that the path is not known. It 
 
 `/var/lib/nerofs/state/audit/<dataset id>/<number>.nfal`, mode 0600, directory 0700. Not inside the dataset: going back to a snapshot or restoring a backup must not take back the record of it.
 
-- One directory for each of the two records below it. A segment starts with magic, version, dataset, record, its number, the number of its first event, and the end of the segment before: number, length, hash, and how many bytes behind that could not be read.
-- A frame is `length ‖ number of its first event ‖ count ‖ events ‖ BLAKE3(label ‖ hash before ‖ all that)`: one frame for each sync, up to 1 MiB. The hash serves as checksum and as chain.
+- One directory for each of the two records below it. A segment starts with magic, version, dataset, record, its number, the number of its first event, and the end of the segment before: number, length, hash, and how many bytes behind that could not be read; and 16 random bytes.
+- A frame is `length ‖ number of its first event ‖ count ‖ events ‖ BLAKE3(label ‖ random bytes of the segment ‖ hash before ‖ all that)`: one frame for each sync, up to 1 MiB. The hash serves as checksum and as chain. Without the random bytes a client could have a name recorded that a reader behind damage takes for a frame.
+- The hash of a header is looked at before its version, so a flipped bit is damage and not "a newer NeroFS". Behind a segment whose header is lost the numbers go on with a gap: none stands for two events.
 - **Nothing written is changed or cut.** Every start, every failed write, each day and 8 MiB begin a new segment. A frame that a power cut stopped and one that was damaged later look the same, so the bytes stay and the next header names them. Behind damage the reader goes on at the next good frame.
 - The start asks the disk and not the page cache what is there: after a failed sync and a killed program the cache shows a frame that the next power cut takes away (found by the test with simulated cuts).
 - After a start without an orderly end the first event says "after HH:MM:SS, the last event, something may be missing". A minute without any event gets a sign of life, so that this time is never old.

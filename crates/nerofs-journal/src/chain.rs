@@ -13,12 +13,17 @@
 //!   many bytes behind it could not be read: a frame that was being written, or a damaged one. The two look the
 //!   same, so those bytes stay.
 //! - The hash finds damage, and edits by somebody who cannot write everything anew. It has no key.
+//! - Each segment has random bytes that go into the hash of its frames. So nobody can have text recorded that a reader
+//!   behind damage takes for a frame.
+//! - A number never stands for two events that were both reported as written: behind a segment without a readable header
+//!   the numbers go on with a gap.
 
 use std::ops::Range;
 
 use nerofs_core::crypto::envelope::UnkeyedHasher;
 use nerofs_core::format::{FormatStamp, FormatSupport};
 use nerofs_core::id::DatasetId;
+use nerofs_core::rand::Rng;
 use nerofs_core::{Error, ErrorKind, Result};
 
 use crate::dir::{JournalDir, JournalFile};
@@ -33,9 +38,12 @@ pub const HEADER_LEN: usize = HEADER_WITH_PREVIOUS + HASH;
 pub const MAX_FRAME: usize = 1 << 20;
 /// Most bytes of one event.
 pub const MAX_EVENT: usize = 64 * 1024;
+/// Most bytes of a segment. A reader looks at no more.
+pub const MAX_SEGMENT: usize = 64 << 20;
 
 const HASH: usize = 32;
-const HEADER_BODY: usize = 8 + FormatStamp::ENCODED_LEN + 16 + 8 * 6;
+const SALT: usize = 16;
+const HEADER_BODY: usize = 8 + FormatStamp::ENCODED_LEN + 16 + 8 * 6 + SALT;
 const HEADER_WITH_PREVIOUS: usize = HEADER_BODY + HASH;
 /// Length, number of the first event, number of events.
 const FRAME_HEAD: usize = 4 + 8 + 4;
@@ -46,7 +54,8 @@ const MOST_TRIES: usize = 4096;
 /// A frame behind damage is believed if its number is at most so much higher.
 const FURTHEST: u64 = 1 << 32;
 
-/// Versions of the format that this program reads.
+/// Versions of the format that this program reads. The magic, the size of the header and the place of its hash stay the
+/// same in all of them: the hash is looked at first.
 pub const CHAIN_SUPPORT: FormatSupport = FormatSupport {
     min_version: 1,
     max_version: 1,
@@ -56,6 +65,9 @@ pub const CHAIN_SUPPORT: FormatSupport = FormatSupport {
 
 /// A place in the chain: the hash of everything up to it.
 pub type ChainHash = [u8; HASH];
+
+/// The random bytes of a segment.
+pub type Salt = [u8; SALT];
 
 /// Where a chain has got to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,26 +114,29 @@ pub struct ChainHeader {
     pub first_event: u64,
     /// Where the chain comes from.
     pub previous: Previous,
+    /// Goes into the hash of every frame.
+    pub salt: Salt,
 }
 
 fn corrupt(what: &'static str) -> Error {
     Error::new(ErrorKind::Corrupt, what)
 }
 
-fn hash_of(label: &[u8], before: &ChainHash, bytes: &[u8]) -> ChainHash {
+fn header_hash(bytes: &[u8], previous: &ChainHash) -> ChainHash {
     let mut h = UnkeyedHasher::new();
-    h.update(label);
-    h.update(before);
+    h.update(b"nerofs-audit-segment-v1");
+    h.update(previous);
     h.update(bytes);
     h.finalize()
 }
 
-fn header_hash(bytes: &[u8], previous: &ChainHash) -> ChainHash {
-    hash_of(b"nerofs-audit-segment-v1", previous, bytes)
-}
-
-fn frame_hash(before: &ChainHash, bytes: &[u8]) -> ChainHash {
-    hash_of(b"nerofs-audit-frame-v1", before, bytes)
+fn frame_hash(salt: &Salt, before: &ChainHash, bytes: &[u8]) -> ChainHash {
+    let mut h = UnkeyedHasher::new();
+    h.update(b"nerofs-audit-frame-v1");
+    h.update(salt);
+    h.update(before);
+    h.update(bytes);
+    h.finalize()
 }
 
 fn array<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
@@ -158,6 +173,7 @@ impl ChainHeader {
         ] {
             out.extend_from_slice(&n.to_be_bytes());
         }
+        out.extend_from_slice(&self.salt);
         let hash = header_hash(&out, &self.previous.hash);
         out.extend_from_slice(&self.previous.hash);
         out.extend_from_slice(&hash);
@@ -174,16 +190,17 @@ impl ChainHeader {
         if array(bytes, 0) != Some(CHAIN_MAGIC) {
             return Err(corrupt("this is no segment of a record"));
         }
-        let stamp = bytes
-            .get(8..8 + FormatStamp::ENCODED_LEN)
-            .ok_or_else(short)?;
-        FormatStamp::decode(stamp)?.check(CHAIN_SUPPORT)?;
         let body = bytes.get(..HEADER_BODY).ok_or_else(short)?;
         let previous = array(bytes, HEADER_BODY).ok_or_else(short)?;
         let stored: ChainHash = array(bytes, HEADER_WITH_PREVIOUS).ok_or_else(short)?;
         if header_hash(body, &previous) != stored {
             return Err(corrupt("the header of a segment is damaged"));
         }
+        // Only now: a flipped bit in the stamp is damage, and no newer program.
+        let stamp = body
+            .get(8..8 + FormatStamp::ENCODED_LEN)
+            .ok_or_else(short)?;
+        FormatStamp::decode(stamp)?.check(CHAIN_SUPPORT)?;
         let at = 8 + FormatStamp::ENCODED_LEN;
         let number = |i: usize| be_u64(body, at + 16 + 8 * i).ok_or_else(short);
         let header = Self {
@@ -197,6 +214,7 @@ impl ChainHeader {
                 unread: number(5)?,
                 hash: previous,
             },
+            salt: array(body, HEADER_BODY - SALT).ok_or_else(short)?,
         };
         if header.segment == 0 || header.first_event == 0 {
             return Err(corrupt("the header of a segment has a number 0"));
@@ -205,12 +223,14 @@ impl ChainHeader {
     }
 }
 
-/// A frame with `events`, the first of which has the number `first`, and the hash at its end.
+/// A frame with `events`, the first of which has the number `first`, and the hash at its end. `salt` is that of its
+/// segment.
 ///
 /// # Errors
 ///
 /// [`ErrorKind::InvalidArgument`] without events, or if they are too large.
 pub fn encode_frame(
+    salt: &Salt,
     before: &ChainHash,
     first: u64,
     events: &[Vec<u8>],
@@ -235,7 +255,7 @@ pub fn encode_frame(
         out.extend_from_slice(&n.to_be_bytes());
         out.extend_from_slice(e);
     }
-    let hash = frame_hash(before, &out);
+    let hash = frame_hash(salt, before, &out);
     out.extend_from_slice(&hash);
     Ok((out, hash))
 }
@@ -269,7 +289,7 @@ impl Frame {
     }
 
     /// Reads the frame at `at` if it is whole and follows `before`.
-    fn read(bytes: &[u8], at: usize, before: &ChainHash) -> Option<Self> {
+    fn read(bytes: &[u8], at: usize, salt: &Salt, before: &ChainHash) -> Option<Self> {
         let len = usize::try_from(be_u32(bytes, at)?).ok()?;
         if !(MIN_FRAME..=MAX_FRAME).contains(&len) {
             return None;
@@ -277,7 +297,7 @@ impl Frame {
         let end = at.checked_add(len)?;
         let body = bytes.get(at..end - HASH)?;
         let hash = array(bytes, end - HASH)?;
-        if frame_hash(before, body) != hash {
+        if frame_hash(salt, before, body) != hash {
             return None;
         }
         let first_event = be_u64(bytes, at + 4)?;
@@ -339,10 +359,10 @@ impl Segment {
         };
         let mut at = HEADER_LEN;
         while at < bytes.len() {
-            let good = Frame::read(bytes, at, &head.hash)
+            let good = Frame::read(bytes, at, &header.salt, &head.hash)
                 .filter(|f| f.first_event == head.next_event)
                 .or_else(|| {
-                    let next = Self::after_damage(bytes, at, head.next_event)?;
+                    let next = Self::after_damage(bytes, at, &header.salt, head.next_event)?;
                     out.damaged.push(at..next.bytes.start);
                     Some(next)
                 });
@@ -361,7 +381,7 @@ impl Segment {
     }
 
     /// The first good frame behind `from`. The hash that it follows lies just before it.
-    fn after_damage(bytes: &[u8], from: usize, expected: u64) -> Option<Frame> {
+    fn after_damage(bytes: &[u8], from: usize, salt: &Salt, expected: u64) -> Option<Frame> {
         let last = bytes.len().checked_sub(MIN_FRAME)?;
         (from + HASH..=last)
             .filter(|&at| {
@@ -371,7 +391,7 @@ impl Segment {
                     })
             })
             .take(MOST_TRIES)
-            .find_map(|at| Frame::read(bytes, at, &array(bytes, at - HASH)?))
+            .find_map(|at| Frame::read(bytes, at, salt, &array(bytes, at - HASH)?))
     }
 
     /// Where its last good frame ends, or its header.
@@ -470,6 +490,9 @@ pub struct ChainLog<D: JournalDir> {
     next_event: u64,
     /// The highest number that a file has or may have.
     highest: u64,
+    rng: Box<dyn Rng>,
+    /// That of the segment being written.
+    salt: Salt,
 }
 
 impl<D: JournalDir> ChainLog<D> {
@@ -478,7 +501,12 @@ impl<D: JournalDir> ChainLog<D> {
     /// # Errors
     ///
     /// The directory or the newest segment cannot be read, or belongs to another log or a newer program.
-    pub fn open(dir: D, dataset: DatasetId, stream: u64) -> Result<(Self, Found)> {
+    pub fn open(
+        dir: D,
+        dataset: DatasetId,
+        stream: u64,
+        rng: Box<dyn Rng>,
+    ) -> Result<(Self, Found)> {
         let numbers = chain_segments(&dir)?;
         let mut found = Found::default();
         let mut log = Self {
@@ -489,20 +517,28 @@ impl<D: JournalDir> ChainLog<D> {
             end: Previous::NONE,
             next_event: 1,
             highest: numbers.last().copied().unwrap_or(0),
+            rng,
+            salt: [0; SALT],
         };
+        // More than the events that segments without a header can have had.
+        let mut gap = 0u64;
         for &n in numbers.iter().rev() {
             let name = chain_name(n);
             // A program that was killed may have written the last frame and not synced it. And if that sync had failed,
             // the page cache still shows the frame and the disk does not have it: so ask the disk.
             let mut file = log.dir.open(&name)?;
             file.sync_data()?;
-            let len = usize::try_from(file.len()?).unwrap_or(usize::MAX);
+            let size = file.len()?;
+            found.damaged |= size > wide(MAX_SEGMENT);
+            let len = usize::try_from(size).map_or(MAX_SEGMENT, |n| n.min(MAX_SEGMENT));
             let bytes = log.dir.read_medium(&name, 0, len)?.bytes;
             let segment = match Segment::read(&bytes) {
                 Ok(s) => s,
                 Err(e) if e.kind() == ErrorKind::Corrupt => {
-                    // A power cut leaves only the newest one without its header, and not longer than that.
-                    found.damaged |= n != log.highest || bytes.len() > HEADER_LEN;
+                    // A power cut leaves a new one without its header, and not longer than that.
+                    found.damaged |= bytes.len() > HEADER_LEN;
+                    // Each event has a length of 4 bytes.
+                    gap = gap.saturating_add(size.saturating_sub(wide(HEADER_LEN)).div_ceil(4));
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -525,6 +561,7 @@ impl<D: JournalDir> ChainLog<D> {
             log.next_event = segment.head().next_event;
             break;
         }
+        log.next_event = log.next_event.saturating_add(gap);
         Ok((log, found))
     }
 
@@ -558,6 +595,8 @@ impl<D: JournalDir> ChainLog<D> {
             .highest
             .checked_add(1)
             .ok_or_else(|| corrupt("there is no number left for a segment"))?;
+        let mut salt = [0; SALT];
+        self.rng.fill_bytes(&mut salt)?;
         // Also when it fails: a file with this number may be there.
         self.highest = segment;
         let (bytes, hash) = ChainHeader {
@@ -566,6 +605,7 @@ impl<D: JournalDir> ChainLog<D> {
             segment,
             first_event: self.next_event,
             previous: self.end,
+            salt,
         }
         .encode();
         let name = chain_name(segment);
@@ -585,6 +625,7 @@ impl<D: JournalDir> ChainLog<D> {
             unread: 0,
             hash,
         };
+        self.salt = salt;
         Ok(file)
     }
 
@@ -596,12 +637,17 @@ impl<D: JournalDir> ChainLog<D> {
     /// As [`encode_frame`], or the disk's.
     pub fn append(&mut self, events: &[Vec<u8>]) -> Result<Head> {
         // Before anything is created.
-        encode_frame(&self.end.hash, self.next_event, events)?;
+        let len = encode_frame(&self.salt, &self.end.hash, self.next_event, events)?
+            .0
+            .len();
+        if self.end.len.saturating_add(wide(len)) > wide(MAX_SEGMENT) {
+            self.end_segment();
+        }
         let mut file = match self.file.take() {
             Some(f) => f,
             None => self.begin_segment()?,
         };
-        let (bytes, hash) = encode_frame(&self.end.hash, self.next_event, events)?;
+        let (bytes, hash) = encode_frame(&self.salt, &self.end.hash, self.next_event, events)?;
         // On an error the file is not taken up again: nobody knows what is in it now.
         self.end.unread = wide(bytes.len());
         file.write_at(self.end.len, &bytes)?;
@@ -707,7 +753,7 @@ impl ChainReader {
                     // The rest was given up when the next segment began.
                     b.damaged.retain(|d| d.start < end);
                     b.rest = end..end;
-                    linked &= segment.header.first_event == head.next_event;
+                    linked &= segment.header.first_event >= head.next_event;
                     if from.unread > 0 {
                         self.faults.push(Fault::Unread {
                             segment: from.segment,
@@ -727,6 +773,11 @@ impl ChainReader {
             b
         });
         if done.is_none() && self.first_event.is_none() {
+            if from == Previous::NONE && segment.header.first_event > 1 {
+                self.faults.push(Fault::Missing {
+                    events: 1..segment.header.first_event,
+                });
+            }
             self.first_event = Some(segment.header.first_event);
         }
         if !linked {

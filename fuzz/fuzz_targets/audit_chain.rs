@@ -35,12 +35,13 @@ fuzz_target!(|data: &[u8]| {
         segment: 1,
         first_event: 1,
         previous: Previous::NONE,
+        salt: [2; 16],
     }
     .encode();
-    let Ok((frame, hash)) = encode_frame(&hash, 1, &[first.to_vec()]) else { return };
+    let Ok((frame, hash)) = encode_frame(&[2; 16], &hash, 1, &[first.to_vec()]) else { return };
     one.extend_from_slice(&frame);
     one.extend_from_slice(second);
-    let Ok((last, end)) = encode_frame(&hash, 2, &[b"last".to_vec()]) else { return };
+    let Ok((last, end)) = encode_frame(&[2; 16], &hash, 2, &[b"last".to_vec()]) else { return };
     if second.is_empty() {
         one.extend_from_slice(&last);
         assert_eq!(Segment::read(&one).map(|s| s.head().hash).ok(), Some(end));
