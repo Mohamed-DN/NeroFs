@@ -683,18 +683,9 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   SMB bridge, which are moved back without needing room.
 - 2026-12-25 — Web console (`nerofs-console`): a new access closes the old one at once. Before, a lost phone that knew the password could sign in again
   until the code was used. Now password, app and the way through NeroID end when an owner makes the code, and stay closed if it is cancelled or never used.
-- 2026-12-25 — The disks say when they expect to fail (`packaging/nerofs-disks.py`, `nerofs-server`), off until its timer is turned on: a small program asks the disks under the
-  datasets four times a day and the server raises the alert `disk-worn`. A disk that does not answer, for example in a virtual machine, is "unknown" and never good. Not tried with a real disk yet.
-- 2026-12-26 — A record of who changes what (`nerofs-server`, new table `[audit]`, off without it; `plan/phase-3/WP-3-AUDIT.md`): files and folders that are made,
-  written, renamed, changed or deleted over NFS, by which user and from which address, and the administrative changes of the dataset. Reads too with
-  `opened = true`. `nerofs audit list` searches it by kind, name, user and time; `nerofs audit verify` says whether it is whole. It survives power cuts: at
-  most the last second is missing, and with `strict = true` a change is reported as done only when its record is on disk. Nobody hides a deletion by making noise:
-  users and addresses have shares of the room. In an encrypted dataset names are sealed and go with a secure erase. Five new alerts (`audit-...`). `docs/OPERATIONS.md`, section 5.17.
 - 2026-12-26 — Web console (`nerofs-console`): titles, labels and buttons are names and verbs instead of sentences, in Italian and English, and use the words of NeroNet and NeroID. The theme is chosen as light, dark or like the device.
 - 2026-12-26 — Web console (`nerofs-console`), page "Log", off without `audit` in `console.toml`: owners see who deleted, made, changed or renamed what, first of all what was
   deleted in the last 7 days, and search by name, person and time. At home or through NeroNet only, after the password and a new code, for a quarter of an hour. The server records who looked.
-- 2026-12-26 — Fix (`nerofs`): a line break in the name of a file could begin a line of its own in `snapshot files` and `snapshot versions`. It is now shown as `\u{a}`.
-- 2026-12-26 — Fix (`nerofs-server`): bringing a file back from a snapshot of an encrypted dataset wrote its path into the system log, where a secure erase does not reach it. The path is now left out there.
 - 2026-12-26 — Web console: turning NeroID off, and disconnecting one's own account, now also give the renewal tokens of the sessions that end back to it; the page of the connection says
   that a block there leaves the password for the files. A space shows the name of whoever has it, to owners, and says when it is chosen for somebody else already. A second
   `nerofs-console` on the same `state_dir` does not start: it would have written old accounts back.
@@ -703,3 +694,15 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-26 — **Fixed** (`nerofs-spaces`): an order that took long could use up the only first password of another person, who had stopped waiting.
   A password now goes before all other orders, is made only while somebody waits, and is told for as long. A limit that is not whole GiB is told to
   NeroNet too. `nerofs alerts neronet` names `nerofs-spaces`, not a NeroNet node, where that program brings the alerts.
+- 2026-12-25 — **Security** (NFS): large requests, above all writes, have one memory bound for all connections (256 MiB, and 64 MiB for one client
+  address), as the replies have. Over it the server reads more slowly and refuses nothing; each connection can always have one large request running.
+- 2026-12-25 — **Security** (NFS): a repeated request gets the remembered answer only if its groups are the same too, not only user, main group and content.
+- 2026-12-25 — The disks say when they expect to fail (`packaging/nerofs-disks.py`, `nerofs-server`), off until its timer is turned on: a small program asks the disks under the
+  datasets four times a day and the server raises the alert `disk-worn`. A disk that does not answer, for example in a virtual machine, is "unknown" and never good. Not tried with a real disk yet.
+- 2026-12-26 — A record of who changes what (`nerofs-server`, new table `[audit]`, off without it; `plan/phase-3/WP-3-AUDIT.md`): files and folders that are made,
+  written, renamed, changed or deleted over NFS, by which user and from which address, and the administrative changes of the dataset. Reads too with
+  `opened = true`. `nerofs audit list` searches it by kind, name, user and time; `nerofs audit verify` says whether it is whole. It survives power cuts: at
+  most the last second is missing, and with `strict = true` a change is reported as done only when its record is on disk. Nobody hides a deletion by making noise:
+  users and addresses have shares of the room. In an encrypted dataset names are sealed and go with a secure erase. Five new alerts (`audit-...`). `docs/OPERATIONS.md`, section 5.17.
+- 2026-12-26 — Fix (`nerofs`): a line break in the name of a file could begin a line of its own in `snapshot files` and `snapshot versions`. It is now shown as `\u{a}`.
+- 2026-12-26 — Fix (`nerofs-server`): bringing a file back from a snapshot of an encrypted dataset wrote its path into the system log, where a secure erase does not reach it. The path is now left out there.

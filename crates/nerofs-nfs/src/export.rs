@@ -24,8 +24,8 @@ use crate::audit::LogLimiter;
 use crate::handle::{FileHandle, HandleError, HandleRegistry, export_id};
 use crate::nfs3::ShownOwner;
 use crate::recorded::FileAudit;
-use crate::replies::{ConnReplies, Replies};
 use crate::rpc::{AuthSys, Credential, SquashPolicy};
+use crate::waiting::{ConnWaiting, Waiting};
 
 /// An inode and its generation: what a handle names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1054,7 +1054,7 @@ pub struct ConnContext {
     authenticated: AtomicBool,
     auth_wake: Notify,
     lanes: Lanes,
-    replies: OnceLock<Arc<ConnReplies>>,
+    replies: OnceLock<Arc<ConnWaiting>>,
     on_authenticated: AuthHook,
     identity: Option<Credential>,
     caller: Option<Arc<str>>,
@@ -1151,13 +1151,13 @@ impl ConnContext {
     /// The replies of this connection that wait to be written, among those of `all`. A call
     /// runs for long after `long`. The first call here decides (the driver makes it before any request
     /// runs).
-    pub(crate) fn count_replies(&self, all: &Arc<Replies>, long: Duration) -> &Arc<ConnReplies> {
+    pub(crate) fn count_replies(&self, all: &Arc<Waiting>, long: Duration) -> &Arc<ConnWaiting> {
         self.replies
             .get_or_init(|| all.of_connection(self.peer_ip(), long))
     }
 
     /// The same for a program; `None` without a driver.
-    pub(crate) fn replies(&self) -> Option<&Arc<ConnReplies>> {
+    pub(crate) fn replies(&self) -> Option<&Arc<ConnWaiting>> {
         self.replies.get()
     }
 

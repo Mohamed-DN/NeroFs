@@ -9,8 +9,8 @@
 //! `REMOVE` or `RENAME` returns the first reply instead of failing with `EXIST` or `NOENT`.
 //!
 //! The key is the client address (no port), the transaction id, program, version, procedure, a
-//! 64-bit SipHash of the argument bytes (keyed per process, so a client cannot aim at a
-//! collision) and the identity after squash. An entry is `InProgress` while the first execution
+//! 64-bit SipHash of the argument bytes and the supplementary groups (keyed per process, so a client
+//! cannot aim at a collision) and the identity after squash. An entry is `InProgress` while the first execution
 //! runs (a duplicate is dropped: the client retransmits again) and `Done` with the reply after.
 //!
 //! Bounds: 4096 entries, 16 MiB of reply bytes, 256 entries per client address; a reply over
@@ -48,7 +48,7 @@ pub struct Key {
     pub version: u32,
     /// Procedure number.
     pub procedure: u32,
-    /// Keyed hash of the argument bytes.
+    /// Keyed hash of the argument bytes and the supplementary groups.
     pub args: u64,
     /// Effective uid after squash.
     pub uid: u32,
@@ -200,10 +200,11 @@ impl Drc {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The keyed 64-bit hash of the argument bytes.
+    /// The keyed 64-bit hash of the argument bytes and the caller's supplementary groups, which decide
+    /// about its rights too.
     #[must_use]
-    pub fn hash_args(&self, args: &[u8]) -> u64 {
-        self.hasher.hash_one(args)
+    pub fn hash_args(&self, args: &[u8], groups: &[u32]) -> u64 {
+        self.hasher.hash_one((args, groups))
     }
 
     /// Entries now (for tests and metrics).
@@ -430,8 +431,9 @@ mod tests {
         assert!(matches!(drc.begin(key(2, 1)), Begin::Execute(_)));
         assert!(matches!(drc.begin(key(1, 2)), Begin::Execute(_)));
         // The argument hash depends on the bytes and on the per-process key.
-        assert_eq!(drc.hash_args(b"x"), drc.hash_args(b"x"));
-        assert_ne!(drc.hash_args(b"x"), drc.hash_args(b"y"));
+        assert_eq!(drc.hash_args(b"x", &[1]), drc.hash_args(b"x", &[1]));
+        assert_ne!(drc.hash_args(b"x", &[1]), drc.hash_args(b"y", &[1]));
+        assert_ne!(drc.hash_args(b"x", &[1]), drc.hash_args(b"x", &[1, 2]));
     }
 
     #[test]
