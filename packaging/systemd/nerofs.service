@@ -54,6 +54,8 @@ ReadWritePaths=-/run/nerofs-view
 ReadWritePaths=-/run/nerofs-spaces
 # The same for `versions_socket`.
 ReadWritePaths=-/run/nerofs-versions
+# The same for the socket of `[audit]`.
+ReadWritePaths=-/run/nerofs-audit
 
 # Ports 2049 and above need no capability. The optional rpcbind listener on port 111 does; see
 # docs/OPERATIONS.md for the drop-in.

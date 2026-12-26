@@ -721,6 +721,96 @@ fn the_record_of_changes_is_read_and_checked() {
     assert_eq!(server.stop(), 0);
 }
 
+/// The socket for the page: it shows the record, asks for whom, and has an end.
+#[test]
+fn the_socket_for_the_record_shows_it_page_by_page() {
+    let (dir, other) = (private_dir(), private_dir());
+    let socket = other.path().join("audit.sock");
+    let audit = format!(
+        "[audit]\ndatasets = [\"main\"]\nkeep_days = 30\nsocket = \"{}\"\n",
+        socket.display()
+    );
+    let server = Server::start_with(dir.path(), "unlimited", &audit);
+    server.run("quota on main --yes", 0);
+    let get = |path: &str| call(&socket, "GET", path, "");
+    assert_eq!(
+        get("/v1/audit"),
+        (
+            200,
+            json!({"datasets": [{"name": "main", "opened": false, "strict": false, "keep_days": 30}]})
+        )
+    );
+    for (method, path) in [
+        ("GET", "/v1/status"),
+        ("GET", "/v1/overview"),
+        ("GET", "/v1/datasets/main/quotas"),
+        ("GET", "/v1/datasets/main/versions?path=/"),
+        ("GET", "/v1/my/anna/days"),
+        ("GET", "/v1/spaces"),
+        ("POST", "/v1/datasets/main/audit"),
+        ("POST", "/v1/datasets/main/audit/verify"),
+    ] {
+        let (status, e) = call(&socket, method, path, "");
+        assert_eq!(
+            (status, &e["error"]["code"]),
+            (403, &json!("audit_only")),
+            "{path}"
+        );
+    }
+    let page = |query: &str| get(&format!("/v1/datasets/main/audit?{query}"));
+    for bad in [
+        "",
+        "by=",
+        "by=%20",
+        "by=a%0Ab",
+        "by=%FF",
+        &format!("by={}", "a".repeat(101)),
+        "by=a&by=b",
+    ] {
+        assert_eq!(page(bad).0, 400, "{bad}");
+    }
+    // The other sockets do not take the word of anybody for a name.
+    assert_eq!(
+        call(&server.socket, "GET", "/v1/datasets/main/audit?by=Anna", "").0,
+        400
+    );
+    assert_eq!(call(&server.socket, "GET", "/v1/audit", "").0, 404);
+
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut asked = 0;
+    let reader = loop {
+        let (status, all) = page("by=Anna%20Neri&limit=1000");
+        asked += 1;
+        assert_eq!(status, 200, "{all}");
+        let events = all["events"].as_array().unwrap();
+        if let Some(e) = events.iter().find(|e| e["kind"] == "record_read") {
+            break e.clone();
+        }
+        assert!(Instant::now() < end, "{all}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(
+        (&reader["caller"], &reader["uid"]),
+        (&json!("Anna Neri"), &Value::Null)
+    );
+    assert_eq!(reader["text"], "changes");
+    let refused = loop {
+        let (status, e) = page("by=Anna%20Neri&limit=1");
+        asked += 1;
+        if status != 200 {
+            break e;
+        }
+        assert!(asked <= 240, "{asked}");
+    };
+    assert_eq!(
+        (asked, &refused["error"]["code"]),
+        (241, &json!("too_many"))
+    );
+    // The command goes on.
+    server.run("audit list main", 0);
+    assert_eq!(server.stop(), 0);
+}
+
 fn scrub_of(server: &Server, exit: i32) -> Value {
     server.json("scrub status main", exit)["datasets"]["main"].clone()
 }

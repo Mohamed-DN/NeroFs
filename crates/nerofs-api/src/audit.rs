@@ -115,11 +115,35 @@ pub fn groups(text: &str) -> Result<Vec<AuditGroup>, BadGroup> {
     }
 }
 
+/// Most bytes of `by`, the name of who asks.
+pub const MAX_BY: usize = 100;
+
+/// `GET /v1/audit`, on the socket of `[audit]`: which datasets are recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditedList {
+    /// The datasets that are open.
+    pub datasets: Vec<Audited>,
+}
+
+/// One dataset of an [`AuditedList`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Audited {
+    /// Its name in the configuration.
+    pub name: String,
+    /// Whether reads are recorded too.
+    pub opened: bool,
+    /// Whether nothing changes without its record.
+    pub strict: bool,
+    /// How many days are kept, if there is room.
+    pub keep_days: u32,
+}
+
 /// `GET /v1/datasets/{name}/audit`: some events of one record, the newest first.
 ///
 /// The question: `what` ([`groups`]; without it all of the changes), `since` and `until` (Unix seconds, both included),
 /// `uid`, `path` (a part of a path, as [`crate::path`] writes it), `limit` (up to [`MAX_EVENTS`]), and `before`, which
-/// is [`AuditPage::next`] of the page before.
+/// is [`AuditPage::next`] of the page before. On the socket of `[audit]` also `by`, which that socket needs: the person who asks,
+/// as [`crate::path::encode_name`] writes a name of up to [`MAX_BY`] bytes. It goes into the record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditPage {
     /// The events. There can be none although more follow: the server looks for a few seconds only.

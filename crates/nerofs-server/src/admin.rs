@@ -111,7 +111,7 @@ struct Slot {
     busy: Arc<Semaphore>,
     /// One reading at a time for each socket. A disk that hangs keeps its thread for ever, also after whoever
     /// asked has gone, and the files are served from the same threads.
-    reading: [Arc<Semaphore>; 4],
+    reading: [Arc<Semaphore>; 5],
     /// One question about free space at a time, because a disk that hangs never answers. Everybody
     /// who asks meanwhile gets the same answer.
     asking_space: Arc<Semaphore>,
@@ -128,7 +128,7 @@ impl Slot {
         Self {
             dataset,
             busy: Arc::new(Semaphore::new(1)),
-            reading: [(); 4].map(|()| Arc::new(Semaphore::new(1))),
+            reading: [(); 5].map(|()| Arc::new(Semaphore::new(1))),
             asking_space: Arc::new(Semaphore::new(1)),
             asked_space_at: Mutex::new(tokio::time::Instant::now()),
             space: watch::channel(None).0,
@@ -172,6 +172,8 @@ struct State {
     run: u32,
     requests: AtomicU64,
     refusals: LogLimiter,
+    /// When the socket of `[audit]` gave a page.
+    audit_pages: Mutex<VecDeque<Instant>>,
     /// Set once somebody looks for alerts.
     alerts: OnceLock<OpenAlerts>,
     /// Set once they can go to NeroNet.
@@ -197,6 +199,8 @@ enum Door {
     Spaces,
     /// For the page on which people get back their own old versions: `/v1/my` and nothing else.
     Versions,
+    /// For the page with the record of who changed what (`[audit] socket`): it reads that, and nothing else.
+    Audit,
 }
 
 /// Who asked, for the log.
@@ -439,6 +443,7 @@ impl AdminChannel {
             run,
             requests: AtomicU64::new(0),
             refusals: LogLimiter::new(),
+            audit_pages: Mutex::default(),
             alerts: OnceLock::new(),
             neronet: OnceLock::new(),
             shares: OnceLock::new(),
@@ -534,6 +539,26 @@ impl AdminChannel {
         self.tasks.push(tokio::spawn(accept_loop(
             Arc::clone(&self.state),
             Door::Versions,
+            socket,
+            listener,
+            self.stop.subscribe(),
+        )));
+        Ok(())
+    }
+
+    /// Opens a socket at `path` for the page that shows the records of who changed what. Whoever may open the file sees
+    /// the names of all files in them, and nothing else. It has connections of its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub fn open_audit(&mut self, path: &Path) -> Result<()> {
+        let (socket, listener) = AdminSocket::bind_for_group(path)?;
+        let listener = in_runtime(listener)?;
+        tracing::info!(socket = %socket.path().display(), "socket for the record of changes open, read only");
+        self.tasks.push(tokio::spawn(accept_loop(
+            Arc::clone(&self.state),
+            Door::Audit,
             socket,
             listener,
             self.stop.subscribe(),
@@ -754,6 +779,18 @@ impl State {
                 "Everything else is done with the command `nerofs`, as root.",
             ));
         }
+        let reads = matches!(
+            path.as_slice(),
+            ["v1", "audit"] | ["v1", "datasets", _, "audit"]
+        );
+        if door == Door::Audit && !(reads && head.method == Method::GET) {
+            return Err(caller.refuse(
+                StatusCode::FORBIDDEN,
+                "audit_only",
+                "this socket only shows the record of who changed what",
+                "Everything else is done with the command `nerofs`, as root.",
+            ));
+        }
         let query = head.uri.query();
         let method = &head.method;
         let only = |allowed: Method| {
@@ -874,6 +911,7 @@ impl State {
                 }
                 _ => Err(not_found(caller)),
             },
+            ["v1", "audit"] if door == Door::Audit => Ok(json(StatusCode::OK, &self.audited())),
             ["v1", "my", rest @ ..] if door == Door::Versions => match rest {
                 [] => {
                     only(Method::GET)?;
@@ -1006,7 +1044,7 @@ impl State {
                         let job = self.recover(caller, &slot, id, wanted).await?;
                         Ok(job_answer(&job))
                     }
-                    ["audit"] if door == Door::Admin => {
+                    ["audit"] if matches!(door, Door::Admin | Door::Audit) => {
                         only(Method::GET)?;
                         let asked = audit::question(caller, query)?;
                         let page = self.audit(caller, &slot, asked).await?;
@@ -1241,12 +1279,13 @@ impl State {
         slot: &Arc<Slot>,
         f: impl FnOnce(&dyn AdminDataset) -> Result<T> + Send + 'static,
     ) -> Answer<T> {
-        let [admin, view, spaces, versions] = &slot.reading;
+        let [admin, view, spaces, versions, audit] = &slot.reading;
         let reading = match caller.door {
             Door::Admin => admin,
             Door::View => view,
             Door::Spaces => spaces,
             Door::Versions => versions,
+            Door::Audit => audit,
         };
         let turn = tokio::time::timeout(READ_TURN, Arc::clone(reading).acquire_owned()).await;
         let Ok(Ok(turn)) = turn else {

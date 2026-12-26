@@ -507,6 +507,8 @@ runuser -u nerofs-console -- test -w /run/nerofs-view/view.sock || die "the user
 [[ "$(stat -c '%U:%G %a' /run/nerofs-spaces)" == "nerofs:nerofs-spaces 2750" ]] || die "wrong rights on the directory of the socket for spaces"
 [[ "$(stat -c '%U:%G %a' /run/nerofs-versions)" == "nerofs:nerofs-versions 2750" ]] || die "wrong rights on the directory of the socket for old versions"
 [[ -z "$(ls -A /run/nerofs-versions)" ]] || die "the socket for old versions is open without being asked for"
+[[ "$(stat -c '%U:%G %a' /run/nerofs-audit)" == "nerofs:nerofs-audit 2750" ]] || die "wrong rights on the directory of the socket for the record of changes"
+[[ -z "$(ls -A /run/nerofs-audit)" ]] || die "the socket for the record of changes is open without being asked for"
 [[ "$(stat -c '%U:%G %a' /run/nerofs-public)" == "nerofs-console:nerofs-public 2750" ]] || die "wrong rights on the directory of the tunnel"
 [[ -z "$(ls -A /run/nerofs-public)" ]] || die "the public door is open without being asked for"
 printf '\n[public]\nhost = "nerofs.example.org"\n' >> /etc/nerofs/console.toml

@@ -660,8 +660,13 @@ the dataset. The SMB bridge comes over NFS too: a space is one person, but accou
 | `strict` | bool | `false` | A change is reported as done only when its record is on disk. While the record cannot be written, clients are told to try again later. The second and later writes of a file wait only for the record of the first, which says who and when: after a power cut their number and size can be missing. It makes many small changes slower |
 | `keep_days` | 1 to 3660 | `90` | How long events are kept, if there is room |
 | `max_size_mib` | 128 to 1048576 | `1024` | Largest size for each dataset: three quarters for changes, one quarter for reads and refusals. When it is full the oldest go first |
+| `socket` | absolute path, at most 107 bytes | none | A socket for the web console, in a directory of its own, for example `/run/nerofs-audit/audit.sock`. It shows the record and nothing else. Needs `[admin]` |
 
 How to read it: [OPERATIONS.md](OPERATIONS.md#517-who-changed-what), section 5.17.
+
+Whoever may connect to `socket` sees who changed what, with the names of all files in these datasets, also of deleted ones. The packaged directory `/run/nerofs-audit` belongs to the group
+`nerofs-audit`, and only the user of the web console is in it. Each question has to say for whom it is asked, and that is recorded; the server gives 240 pages of 200 events in an hour,
+so that somebody who took over the console does not get it all at once. Which person may read is for the console to check.
 
 The files are in `/var/lib/nerofs/state/audit`, not in the dataset, so going back to a snapshot does not change them. That directory is the server's own (`STATE_DIRECTORY`): a server
 started by hand without it refuses this table. A backup by `nerofs-backup` does not hold the record.

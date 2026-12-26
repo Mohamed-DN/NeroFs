@@ -3,7 +3,8 @@
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
 //! The record of who changed what over the admin channel (`plan/phase-3/WP-3-AUDIT.md`, section 7). Only for the
-//! administrator, because it names files; and who reads it is in it.
+//! administrator, because it names files; and who reads it is in it. `[audit] socket` opens it to the web console, which
+//! says for whom it asks: every page of a question is counted, so that who takes over the console cannot take it all at once.
 
 use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
@@ -13,24 +14,31 @@ use std::time::{Duration, Instant};
 use hyper::StatusCode;
 use nerofs_api::audit::{
     AuditCheck, AuditEntry, AuditFault, AuditFaultKind, AuditGroup, AuditKind, AuditName,
-    AuditPage, AuditVerify, MAX_EVENTS, groups,
+    AuditPage, AuditVerify, Audited, AuditedList, MAX_BY, MAX_EVENTS, groups,
 };
 use nerofs_api::{Bytes, Job, JobAction, JobResult, path};
 use nerofs_core::audit::EventKind;
 use nerofs_core::time::Timestamp;
 use nerofs_journal::chain::{ChainReport, Fault, Head};
 
-use super::{Answer, Caller, Change, Slot, State, new_job};
+use super::{Answer, Caller, Change, Door, Slot, State, new_job};
 use crate::audit::{AuditLine, AuditQuery, Record, ShownName};
 use crate::datasets::AdminDataset;
 
 /// Whoever goes on with the same question within this time is recorded once.
 const SAME_READING: Duration = Duration::from_secs(600);
 
+/// Pages that the socket for the web console gives in [`PAGES_TIME`], for all datasets together, and the longest one.
+const PAGES: usize = 240;
+const PAGES_TIME: Duration = Duration::from_secs(3600);
+const PAGE_OF_CONSOLE: usize = 200;
+
 /// A question, and how the record itself tells it.
 pub(super) struct Asked {
     record: Record,
     query: AuditQuery,
+    /// Who asks, as the web console says.
+    by: Option<String>,
     /// Everything but the place in the pages.
     same: String,
     /// The same without the path: names of files are sealed in an encrypted dataset, texts are not.
@@ -68,6 +76,7 @@ pub(super) fn question(caller: &Caller, query: Option<&str>) -> Answer<Asked> {
             limit: 200,
             ..AuditQuery::default()
         },
+        by: None,
         same: String::new(),
         told: String::new(),
     };
@@ -106,6 +115,16 @@ pub(super) fn question(caller: &Caller, query: Option<&str>) -> Answer<Asked> {
                 let limit = value.parse().ok().filter(|n| (1..=MAX_EVENTS).contains(n));
                 q.limit = limit.ok_or_else(|| bad("limit is a number from 1 to 1000"))?;
             }
+            "by" if caller.door == Door::Audit => {
+                let by = path::decode_name(value)
+                    .ok()
+                    .and_then(|n| String::from_utf8(n).ok());
+                let fits = |by: &String| {
+                    !by.trim().is_empty() && by.len() <= MAX_BY && !by.contains(char::is_control)
+                };
+                let by = by.filter(fits);
+                asked.by = Some(by.ok_or_else(|| bad("by is the name of a person"))?);
+            }
             _ => {
                 return Err(bad(
                     "the parameters are what, since, until, uid, path, before and limit",
@@ -116,8 +135,18 @@ pub(super) fn question(caller: &Caller, query: Option<&str>) -> Answer<Asked> {
         if !matches!(name, "before" | "limit") {
             let _ = write!(asked.same, " {pair}");
             let shown = if name == "path" { "path=..." } else { pair };
-            let _ = write!(asked.told, " {shown}");
+            if name != "by" {
+                let _ = write!(asked.told, " {shown}");
+            }
         }
+    }
+    if caller.door == Door::Audit {
+        if asked.by.is_none() {
+            return Err(bad(
+                "the parameter by is missing: who reads the record is in it",
+            ));
+        }
+        asked.query.limit = asked.query.limit.min(PAGE_OF_CONSOLE);
     }
     Ok(asked)
 }
@@ -292,14 +321,18 @@ impl State {
         asked: Asked,
     ) -> Answer<AuditPage> {
         has_record(caller, slot)?;
-        let uid = caller.uid;
+        if caller.door == Door::Audit {
+            self.take_page(caller, Instant::now())?;
+        }
+        // A person of the console is no user of the file server.
+        let uid = asked.by.is_none().then_some(caller.uid);
         let (last, now) = (Arc::clone(&slot.audit_read), Instant::now());
         let page = self
             .read(caller, slot, move |dataset| {
                 let Some(record) = dataset.recorder() else {
                     return Ok(crate::audit::AuditPage::default());
                 };
-                let same = format!("{uid}{}", asked.same);
+                let same = format!("{uid:?}{}", asked.same);
                 let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
                 let again = last
                     .as_ref()
@@ -311,7 +344,7 @@ impl State {
                         "changes"
                     };
                     let text = format!("{what}{}", asked.told);
-                    record.note(EventKind::RecordRead, Some(uid), None, text);
+                    record.note(EventKind::RecordRead, uid, asked.by, text);
                     *last = Some((same, now));
                 }
                 drop(last);
@@ -322,6 +355,48 @@ impl State {
             events: page.lines.into_iter().map(entry).collect(),
             next: page.next.map(|n| n.to_string()),
         })
+    }
+
+    /// One of the pages that the console has in an hour.
+    fn take_page(&self, caller: &Caller, now: Instant) -> Answer<()> {
+        let mut given = self
+            .audit_pages
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let left = |at: Instant| PAGES_TIME.saturating_sub(now.saturating_duration_since(at));
+        given.retain(|at| !left(*at).is_zero());
+        match given.front() {
+            Some(first) if given.len() >= PAGES => {
+                let minutes = left(*first).as_secs().div_ceil(60).max(1);
+                Err(caller.refuse(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many",
+                    format!("the web console has read {PAGES} pages of the record in an hour, and gets no more for now"),
+                    format!(
+                        "Try again in {minutes} minutes, or read it on the file server: sudo nerofs audit list DATASET"
+                    ),
+                ))
+            }
+            _ => {
+                given.push_back(now);
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn audited(&self) -> AuditedList {
+        let of = |slot: &Arc<Slot>| {
+            let record = slot.dataset.recorder()?.settings();
+            Some(Audited {
+                name: slot.dataset.name().to_owned(),
+                opened: record.opened,
+                strict: record.strict,
+                keep_days: record.keep_days,
+            })
+        };
+        AuditedList {
+            datasets: self.slots.iter().filter_map(of).collect(),
+        }
     }
 
     pub(super) fn verify_audit(

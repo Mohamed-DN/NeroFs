@@ -344,6 +344,9 @@ async fn serve_async(config: Config) -> Result<(), String> {
                     let shares = a.versions_shares.clone();
                     channel.open_versions(socket, shares, stack.exports())?;
                 }
+                if let Some(socket) = config.audit.as_ref().and_then(|a| a.socket.as_ref()) {
+                    channel.open_audit(socket)?;
+                }
                 Ok::<_, nerofs_core::Error>(channel)
             })
             .transpose()?;

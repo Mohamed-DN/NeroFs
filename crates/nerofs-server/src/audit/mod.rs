@@ -486,6 +486,12 @@ impl Recorder {
         out
     }
 
+    /// How it records.
+    #[must_use]
+    pub fn settings(&self) -> &AuditSettings {
+        &self.shared.settings
+    }
+
     /// Records an administrative change of the dataset, or that somebody read the record. `text` must not hold the
     /// name of a file.
     pub fn note(&self, kind: EventKind, uid: Option<u32>, caller: Option<String>, text: String) {

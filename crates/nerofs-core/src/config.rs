@@ -269,6 +269,9 @@ pub struct AuditConfig {
     /// Largest size of the record of one dataset in MiB.
     #[serde(default = "default_audit_size")]
     pub max_size_mib: u64,
+    /// A socket for the group of its directory, through which the web console reads the records. None by default.
+    #[serde(default)]
+    pub socket: Option<PathBuf>,
 }
 
 const fn default_audit_days() -> u32 {
@@ -1960,6 +1963,24 @@ fn validate_audit(config: &Config) -> Result<(), ConfigError> {
             "max_size_mib must be {MIN_AUDIT_MIB} to {MAX_AUDIT_MIB}"
         ));
     }
+    let Some(socket) = &audit.socket else {
+        return Ok(());
+    };
+    validate_socket("[audit] socket", socket)?;
+    let Some(admin) = &config.admin else {
+        return refuse("socket needs the table [admin]".to_owned());
+    };
+    // The directory of each socket decides who may connect.
+    let others = [
+        Some(&admin.socket),
+        admin.view_socket.as_ref(),
+        admin.versions_socket.as_ref(),
+        config.spaces.as_ref().and_then(|s| s.socket.as_ref()),
+    ];
+    let mut others = others.into_iter().flatten();
+    if others.any(|other| other.parent() == socket.parent()) {
+        return refuse("socket must be in another directory than the other sockets".to_owned());
+    }
     Ok(())
 }
 
@@ -3380,6 +3401,52 @@ cidrs = [\"{cidr}\"]
         ] {
             let e = Config::from_toml_str(&text(&admin, more)).unwrap_err();
             assert!(e.message().contains(why), "{admin} {more}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_record_of_changes_is_of_known_datasets_and_has_limits() {
+        let text = |audit: &str, admin: &str| {
+            format!(
+                "config_version = 2\n{admin}\n\
+                 [[dataset]]\nname = \"main\"\njournal_dir = \"/d/j\"\nmetadata_dir = \"/d/m\"\ndata_dir = \"/d/d\"\n\
+                 [audit]\n{audit}\n"
+            )
+        };
+        let admin = "[admin]\nsocket = \"/run/a/admin.sock\"\nview_socket = \"/run/v/view.sock\"";
+        let main = "datasets = [\"main\"]\n";
+        let audit = |text: &str| Config::from_toml_str(text).map(|c| c.audit.unwrap());
+        let least = audit(&text(main, "")).unwrap();
+        assert_eq!((least.keep_days, least.max_size_mib), (90, 1024));
+        assert!(!least.opened && !least.strict && least.socket.is_none());
+        let socket = main.to_owned() + "socket = \"/run/r/audit.sock\"";
+        assert!(audit(&text(&socket, admin)).unwrap().socket.is_some());
+        for (keys, admin, why) in [
+            ("datasets = []", "", "at least one"),
+            ("datasets = [\"other\"]", "", "unknown dataset"),
+            ("datasets = [\"main\", \"main\"]", "", "twice"),
+            (&(main.to_owned() + "keep_days = 0"), "", "keep_days"),
+            (
+                &(main.to_owned() + "max_size_mib = 127"),
+                "",
+                "max_size_mib",
+            ),
+            (&(main.to_owned() + "colour = 1"), "", "unknown field"),
+            (&socket, "", "needs the table [admin]"),
+            (
+                &socket.replace("/run/r", "/run/a"),
+                admin,
+                "another directory",
+            ),
+            (
+                &socket.replace("/run/r", "/run/v"),
+                admin,
+                "another directory",
+            ),
+            (&socket.replace("/run/r", "r"), admin, "absolute"),
+        ] {
+            let e = audit(&text(keys, admin)).unwrap_err();
+            assert!(e.message().contains(why), "{keys}: {e}");
         }
     }
 
