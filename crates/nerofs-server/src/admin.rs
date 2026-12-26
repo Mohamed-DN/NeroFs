@@ -1268,6 +1268,7 @@ impl State {
             status,
             places: places.collect(),
             shares: self.shares.get().cloned().unwrap_or_default(),
+            spaces: self.spaces.get().map(|s| s.names()).unwrap_or_default(),
         }
     }
 

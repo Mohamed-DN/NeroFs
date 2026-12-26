@@ -130,6 +130,8 @@ impl Source {
                 .iter()
                 .filter_map(|d| d.people.as_ref())
                 .flatten()
+                // Nobody's space.
+                .filter(|p| p.uid != 0)
             {
                 all.entry(p.uid).or_insert_with(|| p.name.clone());
             }
@@ -210,13 +212,6 @@ impl Source {
         Ok((overview, quotas))
     }
 
-    fn name(&self, uid: u32) -> String {
-        self.names
-            .get(&uid)
-            .cloned()
-            .unwrap_or_else(|| uid.to_string())
-    }
-
     fn build(
         &self,
         o: Overview,
@@ -224,6 +219,10 @@ impl Source {
         history: &mut History,
         now: Time,
     ) -> View {
+        // What the owner wrote down counts before what a space is called.
+        let mut names: BTreeMap<u32, String> =
+            o.spaces.into_iter().map(|s| (s.id, s.name)).collect();
+        names.extend(self.names.clone());
         let datasets = o.status.datasets.into_iter().map(|d| {
             let places = o.places.iter().find(|p| p.dataset == d.name);
             let data = places.and_then(|p| p.data).or(d.space).map(room);
@@ -236,7 +235,7 @@ impl Source {
             if let Some(checked) = backup.and_then(|b| Time::try_from(b.checked_at).ok()) {
                 past.note_backup(proven, checked, &self.zone);
             }
-            let people = quotas.get(&d.name).map(|q| self.people(q));
+            let people = quotas.get(&d.name).map(|q| Self::people(&names, q));
             if let Some(people) = &people {
                 past.note_people(people, now, &self.zone);
             }
@@ -293,7 +292,7 @@ impl Source {
                             addresses: z.addresses,
                             people: z
                                 .neronet_uids
-                                .map(|uids| uids.into_iter().map(|u| self.name(u)).collect()),
+                                .map(|uids| uids.into_iter().map(|u| name(&names, u)).collect()),
                             port: z.port,
                         })
                         .collect(),
@@ -305,7 +304,7 @@ impl Source {
     }
 
     /// Those who have files or a limit, the largest first.
-    fn people(&self, quotas: &[Quota]) -> Vec<PersonUse> {
+    fn people(names: &BTreeMap<u32, String>, quotas: &[Quota]) -> Vec<PersonUse> {
         let mut people: Vec<PersonUse> = quotas
             .iter()
             .filter_map(|q| {
@@ -314,7 +313,7 @@ impl Source {
                 };
                 (q.space_used.0 > 0 || q.files_used > 0 || q.space_limit.is_some()).then(|| {
                     PersonUse {
-                        name: self.name(uid),
+                        name: name(names, uid),
                         uid,
                         space: number(q.space_used.0),
                         limit: q.space_limit.map(|l| number(l.0)),
@@ -326,6 +325,15 @@ impl Source {
         people.sort_by(|a, b| b.space.cmp(&a.space).then(a.uid.cmp(&b.uid)));
         people
     }
+}
+
+fn name(names: &BTreeMap<u32, String>, uid: u32) -> String {
+    let known = names.get(&uid).cloned();
+    known.unwrap_or_else(|| match uid {
+        // The folders of the server itself.
+        0 => "root".to_owned(),
+        _ => uid.to_string(),
+    })
 }
 
 async fn quotas_of(socket: &Path, dataset: &str) -> Result<Vec<Quota>, String> {
@@ -620,13 +628,16 @@ mod tests {
             files_used: 0,
             files_limit: None,
         };
-        let got = s.people(&[
-            q(Subject::Dataset, 99, None),
-            q(Subject::User(0), 0, None),
-            q(Subject::User(1000), 5, None),
-            q(Subject::User(1001), u128::MAX, Some(7)),
-            q(Subject::Group(1000), 5, None),
-        ]);
+        let got = Source::people(
+            &s.names,
+            &[
+                q(Subject::Dataset, 99, None),
+                q(Subject::User(0), 0, None),
+                q(Subject::User(1000), 5, None),
+                q(Subject::User(1001), u128::MAX, Some(7)),
+                q(Subject::Group(1000), 5, None),
+            ],
+        );
         let got: Vec<_> = got
             .iter()
             .map(|p| (p.name.as_str(), p.space, p.limit))

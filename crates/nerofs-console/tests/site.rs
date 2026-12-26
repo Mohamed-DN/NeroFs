@@ -19,8 +19,8 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use nerofs_api::{
-    Bytes as Size, DatasetState, DatasetStatus, Overview, Quota, QuotaPage, Share, Space, Status,
-    Subject,
+    Bytes as Size, DatasetState, DatasetStatus, Overview, Quota, QuotaPage, Share, Space,
+    SpaceName, Status, Subject,
 };
 use nerofs_console::auth::{Door, invitation};
 use nerofs_console::config::Config;
@@ -50,6 +50,7 @@ fn answer(path: &str, marco: u128) -> String {
             quota(1000, 5_000_000_000),
             quota(1001, marco),
             quota(4300, 1000),
+            quota(4301, 1000),
         ];
         return serde_json::to_string(&QuotaPage { quotas, next: None }).unwrap();
     }
@@ -92,6 +93,11 @@ fn answer(path: &str, marco: u128) -> String {
         status,
         places: vec![],
         shares: vec![share],
+        spaces: vec![SpaceName {
+            name: "bruno".into(),
+            id: 4301,
+            open: true,
+        }],
     })
     .unwrap()
 }
@@ -528,6 +534,8 @@ async fn a_space_is_chosen_by_name() {
     assert!(h.get("/space", &ada).await.body.contains("Leo, Mia"));
     let page = h.get("/space", &vera).await.body;
     assert!(page.contains("4300") && !page.contains("Leo"));
+    // A space has the name that the server gives it.
+    assert!(page.contains("bruno") && !page.contains("4301"), "{page}");
     // Somebody who is not in the list, and a mistake elsewhere: the number is still there.
     let form = "name=Eva&role=person&uid=1000&other=4242&password=x&code=1";
     let got = h.post("/people/invite", &ada, form).await;

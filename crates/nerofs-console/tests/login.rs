@@ -363,6 +363,7 @@ fn storage(path: &str) -> String {
         status,
         places: vec![],
         shares: vec![],
+        spaces: vec![],
     };
     serde_json::to_string(&overview).unwrap()
 }
