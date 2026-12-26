@@ -666,3 +666,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   failed starts, for example when the network came back later than the server; it now goes on trying, with pauses up to a minute. `nerofs-backup`
   left its unfinished copy, as large as the data, on the disk for ever; the next run now removes it. The installation from the archive could
   leave empty files; the guide now ends it with `sync`.
+- 2026-12-25 — **Fixed** (SMB bridge): a file that was taken back from the deleted ones in the moment in which its time was over could lose its tags. And
+  when the firewall rules are lost while the bridge runs and cannot be loaded again, the bridge stops.
