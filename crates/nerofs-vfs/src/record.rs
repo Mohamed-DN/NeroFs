@@ -44,8 +44,8 @@ use nerofs_metadata::schema::{
     seal_domain_xattr, seal_meta_value,
 };
 use nerofs_metadata::snapshot::{
-    HoldMode, KEPT_FOR_GOOD, MAX_SNAPSHOT_NAME, SNAPSHOT_DOMAIN_LEN, SNAPSHOT_RECORD_LEN,
-    SnapshotDomainRoot, SnapshotGlobal, SnapshotOrigin, SnapshotRecord, SnapshotState,
+    HoldMode, MAX_SNAPSHOT_NAME, SNAPSHOT_DOMAIN_LEN, SNAPSHOT_RECORD_LEN, SnapshotDomainRoot,
+    SnapshotGlobal, SnapshotOrigin, SnapshotRecord, SnapshotState,
 };
 
 use crate::crypto::DatasetCrypto;
@@ -3560,7 +3560,7 @@ mod tests {
     use nerofs_core::rand::{Rng, SeededRng};
     use nerofs_core::time::Timestamp;
     use nerofs_metadata::schema::{FormatRecord, Mode};
-    use nerofs_metadata::snapshot::SnapshotRoot;
+    use nerofs_metadata::snapshot::{KEPT_FOR_GOOD, SnapshotRoot};
 
     use super::*;
 
