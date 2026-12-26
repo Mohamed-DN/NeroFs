@@ -713,3 +713,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   The journal has a new record for it, `0x0155`; the rows on disk have no new form. `docs/OPERATIONS.md`, section 5.7.
   **The way back:** a power cut in the middle of one of these commands can leave the record in the journal. An older server then does not open the dataset ("unknown VFS record kind") and changes nothing.
   Start this version once and stop it in order. After a command that ended, or an orderly stop, nothing is in the way.
+- 2026-12-26 — Fix (record of who changed what): a power cut just after a start could be written down as an orderly end. Reads and refusals take at most half of the room that events have in
+  memory, so they cannot crowd out a change; until now a flood of them could, without `strict`, and the change was then only counted.

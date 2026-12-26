@@ -281,6 +281,34 @@ fn a_removed_or_exchanged_part_is_found() {
 }
 
 #[test]
+fn what_was_begun_behind_the_last_frame_is_noticed() {
+    let whole = |dir: &SimDir| {
+        let (mut log, _) = open(dir);
+        log.append(&events(&log, 3)).unwrap();
+        log.end_segment();
+        log.append(&events(&log, 2)).unwrap();
+    };
+    let dir = SimDir::new();
+    whole(&dir);
+    assert!(!open(&dir).1.cut);
+    let second = usize::try_from(dir.open(&chain_name(2)).unwrap().len().unwrap()).unwrap();
+    // A power cut in the second segment: nothing, a part of its header, the header, and a part of the frame.
+    for keep in [0, HEADER_LEN - 1, HEADER_LEN, HEADER_LEN + 1, second - 1] {
+        let dir = SimDir::new();
+        whole(&dir);
+        let mut f = dir.open(&chain_name(2)).unwrap();
+        f.truncate(u64::try_from(keep).unwrap()).unwrap();
+        f.sync_data().unwrap();
+        let (mut log, found) = open(&dir);
+        assert!(found.cut, "{keep}");
+        assert!(!found.damaged, "{keep}");
+        assert_eq!(found.last_events, [event(1), event(2), event(3)], "{keep}");
+        log.append(&events(&log, 1)).unwrap();
+        assert!(!open(&dir).1.cut, "{keep}: said once");
+    }
+}
+
+#[test]
 fn a_damaged_last_frame_is_kept_and_named() {
     let dir = SimDir::new();
     let (mut log, _) = open(&dir);

@@ -394,6 +394,15 @@ impl Segment {
         Ok(out)
     }
 
+    /// The bytes of the events in the last good frame; `bytes` are those of the segment.
+    fn last_events(&self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        let events = self.frames.last().into_iter().flat_map(|f| &f.events);
+        events
+            .filter_map(|e| bytes.get(e.clone()))
+            .map(<[u8]>::to_vec)
+            .collect()
+    }
+
     /// The first good frame behind `from`. The hash that it follows lies just before it.
     fn after_damage(bytes: &[u8], from: usize, salt: &Salt, expected: u64) -> Option<Frame> {
         let last = bytes.len().checked_sub(MIN_FRAME)?;
@@ -499,7 +508,9 @@ pub fn chain_segments(dir: &impl JournalDir) -> Result<Vec<u64>> {
 pub struct Found {
     /// The events of the newest frame, with the bytes they lie in. Empty if there was no log.
     pub last_events: Vec<Vec<u8>>,
-    /// So many bytes behind it could not be read.
+    /// Behind that frame something was begun, a frame or a segment, and it is not there.
+    pub cut: bool,
+    /// So many bytes at the end of the newest segment could not be read.
     pub unread: u64,
     /// The newest segment is damaged in a way that no power cut explains.
     pub damaged: bool,
@@ -569,6 +580,7 @@ impl<D: JournalDir> ChainLog<D> {
                 Err(e) if e.kind() == ErrorKind::Corrupt => {
                     // A power cut leaves a new one without its header, and not longer than that.
                     found.damaged |= bytes.len() > HEADER_LEN;
+                    found.cut = true;
                     // Each event has a length of 4 bytes.
                     gap = gap.saturating_add(size.saturating_sub(wide(HEADER_LEN)).div_ceil(4));
                     continue;
@@ -581,14 +593,11 @@ impl<D: JournalDir> ChainLog<D> {
             }
             found.damaged |= !segment.damaged.is_empty() || segment.rest.len() > MAX_FRAME;
             found.unread = wide(segment.rest.len());
-            found.last_events = segment
-                .frames
-                .last()
-                .map(|f| f.events.iter().filter_map(|e| bytes.get(e.clone())))
-                .into_iter()
-                .flatten()
-                .map(<[u8]>::to_vec)
-                .collect();
+            found.cut |= !segment.rest.is_empty() || segment.frames.is_empty();
+            found.last_events = segment.last_events(&bytes);
+            if found.last_events.is_empty() {
+                found.last_events = log.last_events_before(&numbers, n)?;
+            }
             log.log = h.log;
             log.end = segment.end();
             log.next_event = segment.head().next_event;
@@ -596,6 +605,20 @@ impl<D: JournalDir> ChainLog<D> {
         }
         log.next_event = log.next_event.saturating_add(gap);
         Ok((log, found))
+    }
+
+    /// The events of the newest frame in the segments before `segment`, for a power cut can leave that one without any.
+    fn last_events_before(&self, numbers: &[u64], segment: u64) -> Result<Vec<Vec<u8>>> {
+        for &n in numbers.iter().rev().filter(|n| **n < segment) {
+            let bytes = self.dir.read_medium(&chain_name(n), 0, MAX_SEGMENT)?.bytes;
+            // One that is damaged is found by whoever checks the record.
+            let events =
+                Segment::read(&bytes).map_or_else(|_| Vec::new(), |s| s.last_events(&bytes));
+            if !events.is_empty() {
+                return Ok(events);
+            }
+        }
+        Ok(Vec::new())
     }
 
     /// Where the chain has got to.

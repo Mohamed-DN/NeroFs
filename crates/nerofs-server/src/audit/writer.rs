@@ -263,7 +263,7 @@ impl<'a> Writer<'a> {
             newest.is_some_and(|t| now.secs().saturating_sub(t.secs()).abs() > CLOCK_JUMP);
         for (i, ((log, f), last)) in logs.into_iter().zip(&found).zip(&last).enumerate() {
             let orderly = f.last_events.is_empty()
-                || last.as_ref().is_some_and(|e| e.kind == EventKind::Ended);
+                || (!f.cut && last.as_ref().is_some_and(|e| e.kind == EventKind::Ended));
             self.streams[i].log = Some(log);
             self.streams[i].last_before = newest;
             if f.damaged {
