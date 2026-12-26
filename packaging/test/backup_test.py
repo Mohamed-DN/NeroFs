@@ -899,6 +899,87 @@ class BackupTest(unittest.TestCase):
             tool.restore_into(backup, {"datasets": {"main": parts}}, [dataset], None)
         self.assertEqual(list(target.iterdir()), [])
 
+    ORDERS = json.dumps({"address": "https://neronet.example", "orders": {}, "spaces": {"1900000000": "anna"}})
+
+    def test_the_record_of_the_orders_comes_back_only_where_there_is_none(self):
+        orders = self.work / "orders" / "orders.json"
+        orders.parent.mkdir(mode=0o700)
+        orders.write_text(self.ORDERS)
+        backup = self.create("--orders", orders)
+        self.assertEqual((backup / "neronet-orders.json").read_text(), self.ORDERS)
+        self.assertEqual(stat.S_IMODE((backup / "neronet-orders.json").stat().st_mode), 0o600)
+        self.assertEqual(self.drill(backup).returncode, 0)
+
+        # Where the program ran before, the directory is its own, and a newer record stays.
+        if os.geteuid() == 0:
+            os.chown(orders.parent, 1234, 1234)
+        for before, after in ((None, self.ORDERS), ("newer", "newer")):
+            orders.unlink() if before is None else orders.write_text(before)
+            shutil.rmtree(self.work / "restored", ignore_errors=True)
+            result = self.restore(backup, "--orders", orders)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(orders.read_text(), after)
+            self.assertEqual("stays as it is" in result.stdout, before is not None)
+            self.assertEqual(orders.stat().st_uid, orders.parent.stat().st_uid)
+            self.assertEqual(stat.S_IMODE(orders.stat().st_mode), 0o600)
+            self.assertEqual(os.listdir(orders.parent), ["orders.json"])
+        # A new machine has no directory yet.
+        shutil.rmtree(self.work / "restored")
+        new = self.work / "new" / "orders.json"
+        self.assertEqual(self.restore(backup, "--orders", new).returncode, 0)
+        self.assertEqual((new.read_text(), stat.S_IMODE(new.parent.stat().st_mode)), (self.ORDERS, 0o700))
+
+    def test_a_bad_record_of_orders_costs_no_dataset(self):
+        """The program that writes it is not trusted: its file goes into a backup, and one day back to it."""
+        secret = self.work / "secret"
+        secret.write_text(self.ORDERS)
+        orders = self.work / "orders.json"
+        cases = {
+            "Too many levels": lambda: orders.symlink_to(secret),
+            "not a plain file": lambda: os.link(secret, orders),
+            "is damaged": lambda: orders.write_text("{"),
+            "no record of orders": lambda: orders.write_text('{"orders": [], "spaces": {}}'),
+            "too large": lambda: orders.write_text(" " * (17 << 20)),
+        }
+        for reason, make in cases.items():
+            with self.subTest(reason):
+                make()
+                result = self.tool("create", "--to", self.work / "backups", "--config", self.config, "--orders", orders)
+                self.refused(result, reason)
+                backup = next((self.work / "backups").iterdir())
+                self.assertFalse((backup / "neronet-orders.json").exists())
+                result = self.restore(backup, "--orders", self.work / "none" / "orders.json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse((self.work / "none").exists())
+                orders.unlink()
+                shutil.rmtree(backup)
+                shutil.rmtree(self.work / "restored")
+                self.write_config("main")
+
+        def pipe():
+            os.mkfifo(orders)
+        pipe()
+        self.refused(
+            self.tool("create", "--to", self.work / "backups", "--config", self.config, "--orders", orders),
+            "not a plain file",
+        )
+
+    def test_a_changed_record_of_orders_in_a_backup_is_refused(self):
+        orders = self.work / "orders.json"
+        orders.write_text(self.ORDERS)
+        backup = self.create("--orders", orders)
+        copy = backup / "neronet-orders.json"
+        orders.unlink()
+        copy.write_text(self.ORDERS.replace("anna", "otto"))
+        self.refused(self.restore(backup, "--orders", orders), "does not match its checksum")
+        self.nothing_restored()
+        copy.unlink()
+        self.refused(self.restore(backup, "--orders", orders), "neronet-orders.json")
+        for entry in ([], {"file": "../x", "sha256": "0" * 64, "bytes": 1}, {"file": copy.name, "sha256": "0" * 64}):
+            self.change_manifest(backup, lambda m, e=entry: m.update(orders=e))
+            self.refused(self.restore(backup, "--orders", orders), "no valid entry for the orders")
+        self.assertFalse(orders.exists())
+
     def test_create_leaves_out_a_dataset_that_could_not_be_restored(self):
         (self.directory("main", "data") / "stray").symlink_to("/etc/passwd")
         result = self.tool("create", "--to", self.work / "backups", "--config", self.config)

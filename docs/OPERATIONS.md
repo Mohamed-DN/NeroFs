@@ -1049,7 +1049,8 @@ What this cannot do:
 
 ### 6.3 What the backup does not hold
 
-`nerofs-backup` saves the datasets and `nerofs.toml`. Save the rest yourself if you want it back, as root and to a place that only root can read: some of it are secrets.
+`nerofs-backup` saves the datasets, `nerofs.toml` and, if there is one, the record of the orders from NeroNet: which spaces NeroNet made (`/var/lib/nerofs-orders/orders.json`). A restore puts
+that record back where there is none, and never over a newer one. It holds the names of the spaces in clear text, also when the dataset is encrypted. Save the rest yourself if you want it back, as root and to a place that only root can read: some of it are secrets.
 
 | What | Where | Without it |
 |---|---|---|
@@ -1057,9 +1058,8 @@ What this cannot do:
 | The record of who changed what, silenced alerts | `/var/lib/nerofs/state` | the record begins anew |
 | The other settings | `/etc/nerofs/console.toml`, `/etc/nerofs/backup.env`, what you added with `systemctl edit` | set them again |
 | The people of the web console, its certificate | `/var/lib/nerofs-console` | invite them again |
-| Names, passwords and settings of the SMB bridge | `/etc/nerosmb` | add the users again, with new passwords |
+| Names, passwords and settings of the SMB bridge | `/etc/nerosmb`, whole: with its `private/spaces.json` alone, nobody whose account is gone could get a first password again | add the users again, with new passwords |
 | **The number of the user `nerosmb`** | `id nerosmb`; also `anon_uid` in `nerofs.toml` if you added the bridge as it printed | **all files from phones belong to this number** |
-| Which orders of NeroNet were done, which spaces are its own | `/var/lib/nerofs-orders/orders.json` | NeroNet does not manage the spaces that it had made |
 | The token for NeroNet | `/etc/nerofs-spaces` | make a new one: that is better than a copy |
 
 The files that people deleted on the bridge and the old versions of snapshots are in the dataset, so the backup has them.
