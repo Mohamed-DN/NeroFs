@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+// Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+
+//! The page "Permissions", for owners: who may open a folder or file, through which share, and what stops the others. The
+//! server decides each line as it does for a client. What it cannot know, because only the client says in which groups
+//! somebody is, stands here as that.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+
+use maud::{Html, html};
+use nerofs_api::ApiError;
+use nerofs_api::path;
+use nerofs_api::permissions::{
+    Known, MAX_USERS, May, Permissions, SharePermissions, Step, Thing, UserPermissions,
+};
+
+use crate::pages::{Me, Page, beside, document, info, menu, top};
+use crate::past::shown;
+use crate::text::Words;
+use crate::trail;
+use crate::versions::Way;
+
+/// What somebody wants to see.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Place {
+    /// The dataset; empty for the first one.
+    pub dataset: String,
+    /// The folder or file in it.
+    pub at: Way,
+}
+
+impl Place {
+    /// Reads the fields of an address or a form: `at` as a link of ours has it, or `path` as somebody typed it. What makes
+    /// no sense is the top.
+    #[must_use]
+    pub fn read(asked: &HashMap<String, String>) -> Self {
+        let field = |name: &str| asked.get(name).map(String::as_str);
+        let typed = field("path").map(|text| {
+            let names = text.trim().split('/');
+            let names = names.filter(|n| !matches!(*n, "" | "." | ".."));
+            names.fold(Way::default(), |at, n| at.with(n.as_bytes().to_vec()))
+        });
+        // As a link has it, so that a path that the server would refuse is none here.
+        let at = typed.map_or_else(
+            || field("at").and_then(Way::read),
+            |typed| Way::read(&typed.text()),
+        );
+        Self {
+            dataset: field("dataset").unwrap_or_default().to_owned(),
+            at: at.unwrap_or_default(),
+        }
+    }
+
+    /// The fields that say it again.
+    #[must_use]
+    pub fn fields(&self) -> Vec<(&'static str, String)> {
+        let mut all = vec![("at", self.at.text())];
+        if !self.dataset.is_empty() {
+            all.push(("dataset", self.dataset.clone()));
+        }
+        all
+    }
+
+    /// Its address.
+    #[must_use]
+    pub fn link(&self) -> String {
+        let mut link = "/permissions".to_owned();
+        for (i, (name, value)) in self.fields().into_iter().enumerate() {
+            let sign = if i == 0 { '?' } else { '&' };
+            // Writing to a String cannot fail.
+            let _ = write!(link, "{sign}{name}={}", path::encode_name(value.as_bytes()));
+        }
+        link
+    }
+
+    fn to(&self, at: Way) -> Self {
+        Self {
+            dataset: self.dataset.clone(),
+            at,
+        }
+    }
+}
+
+/// What somebody can do there, from nothing to everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Level {
+    Nothing,
+    /// The names in a folder, and nothing behind them.
+    Names,
+    /// Through a folder to something whose name one knows.
+    Through,
+    /// Put into a folder, without seeing what is in it; write a file without reading it.
+    Write,
+    Read,
+    Both,
+}
+
+/// What `u` can do, if `depends` says what the groups decide.
+fn level(thing: Thing, u: &UserPermissions, depends: impl Fn(May) -> bool) -> Level {
+    let is = |m: May| m == May::Yes || (m != May::No && depends(m));
+    let folder = thing == Thing::Folder;
+    match (is(u.read), is(u.change), !folder || is(u.enter)) {
+        _ if !is(u.reach) => Level::Nothing,
+        (true, true, true) => Level::Both,
+        (true, false, true) => Level::Read,
+        (_, true, true) => Level::Write,
+        (false, false, true) if folder => Level::Through,
+        (true, _, false) => Level::Names,
+        _ => Level::Nothing,
+    }
+}
+
+/// What somebody can do for sure, or what decides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Sure(Level),
+    /// In the one group that decides, and outside it.
+    Group {
+        inside: Level,
+        outside: Level,
+    },
+    /// Several groups decide, and this is the most that they can give.
+    Groups(Level),
+    /// The server said something that this version does not know.
+    Unknown,
+}
+
+impl Verdict {
+    fn of(thing: Thing, u: &UserPermissions) -> Self {
+        if strange(u) {
+            return Self::Unknown;
+        }
+        let most = level(thing, u, |_| true);
+        if most == level(thing, u, |_| false) {
+            return Self::Sure(most);
+        }
+        if u.groups.len() != 1 || u.reach == May::ByGroups {
+            return Self::Groups(most);
+        }
+        let inside = level(thing, u, |m| m == May::InGroup);
+        let outside = level(thing, u, |m| m == May::OutOfGroup);
+        if inside == outside {
+            Self::Sure(inside)
+        } else {
+            Self::Group { inside, outside }
+        }
+    }
+
+    fn most(self) -> Level {
+        match self {
+            Self::Sure(level) | Self::Groups(level) => level,
+            Self::Group { inside, outside } => inside.max(outside),
+            Self::Unknown => Level::Nothing,
+        }
+    }
+}
+
+/// Whether the server said something that this version does not know.
+fn strange(u: &UserPermissions) -> bool {
+    [u.reach, u.read, u.change, u.enter].contains(&May::Unknown) || u.known == Known::Unknown
+}
+
+fn list(groups: &[u32]) -> String {
+    let groups: Vec<String> = groups.iter().map(u32::to_string).collect();
+    groups.join(", ")
+}
+
+/// What the page needs.
+#[derive(Debug, Clone, Copy)]
+pub struct View<'a> {
+    /// The words.
+    pub w: &'a Words,
+    /// Who is looking.
+    pub me: &'a Me,
+    /// The name of the machine.
+    pub server: &'a str,
+    /// The people whom this page can name.
+    pub known: &'a BTreeMap<u32, String>,
+    /// Every dataset.
+    pub datasets: &'a [String],
+}
+
+impl View<'_> {
+    const fn title(&self) -> &'static str {
+        self.w.t("Permessi", "Permissions")
+    }
+
+    fn page(&self, head: Html, body: Html) -> Html {
+        let w = self.w;
+        let body = html! {
+            (top(w, self.me, self.server, Some(Page::Shares), &menu(w)))
+            main #main { div.head { (head) } div.body { (body) } }
+        };
+        document(w, self.title(), "permissions", body)
+    }
+
+    fn plain(&self, body: Html) -> Html {
+        self.page(html! { h1 { (self.title()) } }, body)
+    }
+
+    /// The door of the server is not open: how to open it.
+    #[must_use]
+    pub fn off(&self) -> Html {
+        let w = self.w;
+        self.plain(html! { section {
+            p { (w.t("Spento. Si accende insieme al registro, che scrive chi cancella, crea, cambia o rinomina i file.", "Off. It is turned on together with the log, which writes who deletes, makes, changes or renames files.")) }
+            p.lead { strong { (w.t("Prima dillo a chi usa i file.", "Tell the people who use the files first.")) } }
+            (trail::begin(w))
+        } })
+    }
+
+    /// Password and code before anything is shown. `to`: what they came for.
+    #[must_use]
+    pub fn locked(&self, to: &Place, trouble: Option<&str>) -> Html {
+        let about = self.w.t(
+            "Mostra i nomi delle cartelle di tutti. Resta aperto 15 minuti, e il server scrive che hai guardato.",
+            "It shows the names of everybody's folders. It stays open for 15 minutes, and the server notes that you looked.",
+        );
+        self.plain(trail::locked(
+            self.w,
+            "/permissions/open",
+            &to.fields(),
+            about,
+            trouble,
+        ))
+    }
+
+    /// Who may do what at `to`.
+    #[must_use]
+    pub fn answer(&self, to: &Place, found: &Permissions) -> Html {
+        let w = self.w;
+        let about = w.t(
+            "Per chi arriva con NFS. Con NFS il dispositivo dice da solo chi è, tranne quelli riconosciuti da NeroNet. iPhone e Windows passano dal ponte SMB: lì decide la password, e poi contano tutti come la persona della condivisione.\nI file dentro una cartella hanno permessi propri, e il proprietario può cambiare i suoi.",
+            "For whoever comes over NFS. Over NFS the device says by itself who it is, except those that NeroNet recognises. iPhone and Windows go through the SMB bridge: there the password decides, and then everybody counts as the person of the share.\nThe files in a folder have permissions of their own, and an owner can change theirs.",
+        );
+        let head = beside(
+            html! { h1 { (self.title()) } },
+            info(w, "permissions", self.title(), about),
+        );
+        let decides = matches!(found.thing, Thing::Folder | Thing::File);
+        let left_out = self.known.len().saturating_sub(MAX_USERS);
+        let body = html! {
+            section {
+                (self.asks(to, None))
+                (self.way(to))
+                @if let Some(end) = found.steps.last().filter(|_| decides) { (self.facts(end)) }
+            }
+            @if !decides {
+                section { p { @if found.thing == Thing::Link { (w.t("Collegamento: contano i permessi del posto a cui porta.", "Link: the permissions of the place where it leads count.")) } @else { (w.t("Né file né cartella", "Neither file nor folder")) } } }
+            } @else if found.shares.is_empty() {
+                section { p { (w.t("Nessuna condivisione", "No share")) } }
+            } @else {
+                @for s in &found.shares { (self.share(found, s)) }
+                @if left_out > 0 { section { p.note { (w.t("Persone non mostrate:", "People not shown:")) " " (left_out) } } }
+            }
+            @if !found.folders.is_empty() || found.more_folders { (self.folders(to, found)) }
+        };
+        self.page(head, body)
+    }
+
+    fn asks(&self, to: &Place, trouble: Option<&str>) -> Html {
+        let w = self.w;
+        let names = to.at.steps();
+        let names: Vec<String> = names.iter().filter_map(|s| s.name().map(shown)).collect();
+        html! { form.find method="get" action="/permissions" role="search" {
+            @if let Some(t) = trouble { p.trouble role="alert" { (t) } }
+            label for="path" { (w.t("Cartella o file", "Folder or file")) }
+            div.ask {
+                input #path type="search" name="path" value={ "/" (names.join("/")) } maxlength="4000" autocomplete="off" autocapitalize="none" spellcheck="false";
+                button.go type="submit" { (w.t("Mostra", "Show")) }
+            }
+            @if self.datasets.len() > 1 { div.choices {
+                label { (w.t("Dove", "Where")) select name="dataset" { @for d in self.datasets { option value=(d) selected[*d == to.dataset] { (d) } } } }
+            } }
+        } }
+    }
+
+    fn way(&self, to: &Place) -> Html {
+        let steps = to.at.steps();
+        let top = if to.dataset.is_empty() {
+            "/"
+        } else {
+            &to.dataset
+        };
+        html! { nav.way aria-label=(self.w.t("Percorso", "Path")) { ol {
+            li { @if steps.is_empty() { span aria-current="page" { bdi { (top) } } } @else { a href=(to.to(Way::default()).link()) { bdi { (top) } } } }
+            @for (i, step) in steps.iter().enumerate() {
+                @let name = shown(step.name().unwrap_or_default());
+                li { @if i + 1 < steps.len() { a href=(to.to(step.clone()).link()) { bdi { (name) } } } @else { span aria-current="page" { bdi { (name) } } } }
+            }
+        } } }
+    }
+
+    fn person(&self, uid: u32) -> String {
+        if uid == 0 {
+            return self.w.t("sistema (0)", "system (0)").to_owned();
+        }
+        self.known.get(&uid).map_or_else(
+            || format!("{} {uid}", self.w.t("utente", "user")),
+            |name| format!("{} ({uid})", shown(name.as_bytes())),
+        )
+    }
+
+    fn facts(&self, end: &Step) -> Html {
+        let w = self.w;
+        html! { dl.facts {
+            div { dt { (w.t("Proprietario", "Owner")) } dd { bdi { (self.person(end.uid)) } } }
+            div { dt { (w.t("Gruppo", "Group")) } dd { (end.gid) } }
+            div { dt { (w.t("Permessi", "Permissions")) } dd { (format!("{:04o}", end.mode)) } }
+        } }
+    }
+
+    fn share(&self, found: &Permissions, s: &SharePermissions) -> Html {
+        let w = self.w;
+        // Who can do most stands first, and everybody else at the end.
+        let mut users: Vec<&UserPermissions> = s.users.iter().collect();
+        users.sort_by_key(|u| {
+            let most = Verdict::of(found.thing, u).most();
+            (u.known == Known::Others, std::cmp::Reverse(most), u.uid)
+        });
+        html! { section {
+            div.top {
+                h2 { (w.t("Condivisione", "Share")) " " bdi { (shown(s.name.as_bytes())) } }
+                @if !s.zones.is_empty() { p { (w.t("Reti:", "Networks:")) " " bdi { (shown(s.zones.join(", ").as_bytes())) } } }
+            }
+            @if s.zones.is_empty() {
+                p { (w.t("Non raggiungibile", "Not reachable")) }
+            } @else {
+                ul.may {
+                    @if s.root { li.bad {
+                        div { strong { (w.t("Root di ogni dispositivo", "Root of every device")) } }
+                        div { strong { (self.word(found.thing, Level::Both)) } }
+                    } }
+                    @for u in &users {
+                        // Somebody whom NeroNet knows can come from another network too, where nobody vouches for them.
+                        @let twice = u.known == Known::Claimed && users.iter().any(|x| x.uid == u.uid && x.known == Known::NeroNet);
+                        (self.user(found, u, twice))
+                    }
+                }
+            }
+        } }
+    }
+
+    fn user(&self, found: &Permissions, u: &UserPermissions, elsewhere: bool) -> Html {
+        let w = self.w;
+        let verdict = Verdict::of(found.thing, u);
+        let small = |level: Level| self.word(found.thing, level).to_lowercase();
+        html! { li.no[verdict == Verdict::Sure(Level::Nothing)] {
+            div {
+                strong { bdi { @match u.known {
+                    Known::Others => (w.t("Tutti gli altri", "Everybody else")),
+                    Known::Everybody => { (w.t("Tutti, come", "Everybody, as")) " " (self.person(u.uid)) },
+                    _ => (self.person(u.uid)),
+                } } }
+                @if u.known == Known::NeroNet { span { (w.t("da NeroNet", "from NeroNet")) } }
+                @if elsewhere { span { (w.t("da altre reti", "from other networks")) } }
+            }
+            div {
+                @match verdict {
+                    Verdict::Unknown => { strong { (w.t("Sconosciuto", "Unknown")) } },
+                    Verdict::Sure(level) => {
+                        strong { (self.word(found.thing, level)) }
+                        @if let Some(step) = u.stopped_at.and_then(|i| found.steps.get(i)) { span { (self.stop(step)) } }
+                    },
+                    Verdict::Group { inside, outside } => {
+                        strong { (w.t("Dipende dal gruppo", "Depends on group")) " " (list(&u.groups)) }
+                        span { (w.t("Nel gruppo:", "In the group:")) " " (small(inside)) ". " (w.t("Fuori:", "Outside:")) " " (small(outside)) "." }
+                    },
+                    Verdict::Groups(most) => {
+                        strong { (w.t("Dipende dai gruppi", "Depends on groups")) " " (list(&u.groups)) }
+                        span { (w.t("Al massimo:", "At most:")) " " (small(most)) }
+                    },
+                }
+            }
+        } }
+    }
+
+    /// Which folder is in the way.
+    fn stop(&self, step: &Step) -> Html {
+        let w = self.w;
+        let name = path::decode_name(&step.name).unwrap_or_default();
+        html! {
+            (w.t("Cartella chiusa:", "Closed folder:")) " "
+            bdi { @if name.is_empty() { "/" } @else { (shown(&name)) } } ", "
+            (w.t("di", "owned by")) " " bdi { (self.person(step.uid)) }
+        }
+    }
+
+    const fn word(&self, thing: Thing, level: Level) -> &'static str {
+        let w = self.w;
+        match level {
+            Level::Both => w.t("Lettura e modifica", "Read and change"),
+            Level::Read => w.t("Sola lettura", "Read only"),
+            Level::Write if matches!(thing, Thing::Folder) => w.t("Sola aggiunta", "Add only"),
+            Level::Write => w.t("Sola scrittura", "Write only"),
+            Level::Through => w.t("Solo passaggio", "Pass through only"),
+            Level::Names => w.t("Solo i nomi", "Names only"),
+            Level::Nothing => w.t("Nessun accesso", "No access"),
+        }
+    }
+
+    fn folders(&self, to: &Place, found: &Permissions) -> Html {
+        let w = self.w;
+        let mut names: Vec<Vec<u8>> = found
+            .folders
+            .iter()
+            .filter_map(|n| path::decode_name(n).ok())
+            .collect();
+        names.sort_by_cached_key(|n| (shown(n).to_lowercase(), n.clone()));
+        html! { section {
+            h2 { (w.t("Cartelle", "Folders")) }
+            ul.inside { @for n in names { li { a href=(to.to(to.at.with(n.clone())).link()) { bdi { (shown(&n)) } } } } }
+            @if found.more_folders { p.note { (w.t("Elenco non completo. Le altre si aprono scrivendo il percorso.", "The list is not complete. Type the path of the others.")) } }
+        } }
+    }
+
+    /// The server said no.
+    #[must_use]
+    pub fn refused(&self, to: &Place, e: &ApiError) -> Html {
+        let w = self.w;
+        let ours = match e.code.as_str() {
+            "no_such_path" => Some(w.t(
+                "Percorso non trovato. Maiuscole e minuscole contano.",
+                "Path not found. Capital and small letters count.",
+            )),
+            "too_many" => Some(w.t(
+                "Limite di quest'ora raggiunto. Riprova più tardi.",
+                "The limit of this hour is reached. Try again later.",
+            )),
+            "busy" | "starting" => Some(w.t(
+                "Il server è occupato. Riprova tra poco.",
+                "The server is busy. Try again soon.",
+            )),
+            _ => None,
+        };
+        let other = w.t("Il server ha rifiutato:", "The server refused:");
+        let body = html! { section {
+            (self.asks(to, Some(ours.unwrap_or(other))))
+            @if e.code != "no_such_path" { p.note lang="en" { bdi { (shown(e.message.as_bytes())) " " (shown(e.next_step.as_bytes())) } } }
+        } };
+        self.plain(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked(name: &str, value: &str) -> Place {
+        Place::read(&HashMap::from([(name.to_owned(), value.to_owned())]))
+    }
+
+    #[test]
+    fn a_path_is_read_as_it_was_typed_and_as_a_link_has_it() {
+        let typed = asked("path", " /Foto/../città 1/100%25/./ ");
+        assert_eq!(typed.at.text(), "/Foto/citt%C3%A0%201/100%2525");
+        let link = typed.link();
+        assert!(link.is_ascii() && !link.contains(' '), "{link}");
+        assert_eq!(asked("at", &typed.at.text()), typed);
+        // A name that is no text comes back whole.
+        let odd = asked("at", "/%FF%2F");
+        assert_eq!(odd, Place::default(), "a slash is in no name");
+        assert_eq!(asked("at", "/%FF").at.text(), "/%FF");
+        for bad in ["/a/..", "%", "/%00"] {
+            assert_eq!(asked("at", bad), Place::default(), "{bad}");
+        }
+        assert_eq!(asked("path", &"a/".repeat(5000)), Place::default());
+        assert_eq!(asked("path", "a\0b"), Place::default());
+    }
+
+    #[test]
+    fn nothing_uncertain_is_said_for_sure() {
+        let all = [May::Yes, May::No, May::InGroup, May::OutOfGroup];
+        let known = |m: May| matches!(m, May::Yes | May::No);
+        for case in 0..256_usize {
+            let [reach, read, change, enter] = [0, 2, 4, 6].map(|n| all[case >> n & 3]);
+            let mut u = UserPermissions {
+                uid: 1,
+                known: Known::Claimed,
+                reach,
+                read,
+                change,
+                enter,
+                stopped_at: None,
+                groups: vec![50],
+            };
+            for thing in [Thing::Folder, Thing::File] {
+                match Verdict::of(thing, &u) {
+                    Verdict::Sure(Level::Both) => {
+                        assert_eq!((reach, read, change), (May::Yes, May::Yes, May::Yes));
+                    }
+                    Verdict::Sure(_) => {}
+                    Verdict::Group { inside, outside } => {
+                        assert_ne!(inside, outside);
+                        assert!(![reach, read, change, enter].into_iter().all(known));
+                    }
+                    other => assert_eq!(other, Verdict::Unknown, "one group decides"),
+                }
+                if reach == May::No {
+                    assert_eq!(Verdict::of(thing, &u), Verdict::Sure(Level::Nothing));
+                }
+            }
+            // Of two groups nobody can say from here which one somebody is in.
+            u.groups.push(60);
+            let two = Verdict::of(Thing::File, &u);
+            assert!(!matches!(two, Verdict::Group { .. }));
+            u.read = May::Unknown;
+            assert_eq!(Verdict::of(Thing::File, &u), Verdict::Unknown);
+        }
+        let mut u = UserPermissions {
+            uid: 1,
+            known: Known::Claimed,
+            reach: May::Yes,
+            read: May::OutOfGroup,
+            change: May::InGroup,
+            enter: May::No,
+            stopped_at: None,
+            groups: vec![50],
+        };
+        let (inside, outside) = (Level::Write, Level::Read);
+        let split = Verdict::Group { inside, outside };
+        assert_eq!(Verdict::of(Thing::File, &u), split);
+        u.reach = May::ByGroups;
+        assert_eq!(
+            Verdict::of(Thing::File, &u),
+            Verdict::Groups(Level::Both),
+            "at most"
+        );
+    }
+}

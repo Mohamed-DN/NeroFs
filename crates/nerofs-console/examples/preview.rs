@@ -7,8 +7,12 @@
 
 use std::collections::BTreeMap;
 
+use nerofs_api::ApiError;
 use nerofs_api::audit::{AuditPage, Audited};
 use nerofs_api::my::{MyDay, MyJob, MyVersion};
+use nerofs_api::permissions::{
+    Known, May, Permissions, SharePermissions, Step, Thing, UserPermissions,
+};
 use nerofs_api::{Bytes, DatasetState, FileKind, JobState, RecoveredPath};
 use nerofs_console::audit::Question;
 use nerofs_console::auth::People;
@@ -16,6 +20,7 @@ use nerofs_console::forms;
 use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
 use nerofs_console::past::{Kept, Past, Search};
+use nerofs_console::permissions::{self, Place as Spot};
 use nerofs_console::text::{Lang, Theme, Words};
 use nerofs_console::trail::Trail;
 use nerofs_console::versions::{Folder, Hit, Hits, Item, Way as Place};
@@ -465,6 +470,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             name: "busta paga".into(),
             ..Question::default()
         };
+        let datasets = ["casa".to_owned()];
+        let may = permissions::View {
+            w: &w,
+            me: &me,
+            server: "nero",
+            known: &known,
+            datasets: &datasets,
+        };
+        let spot = Spot {
+            dataset: "casa".into(),
+            at: Place::read("/Foto/Vacanze%202026").unwrap_or_default(),
+        };
+        let [rights, at_top, closed] = rights();
+        let shut = Spot::read(&std::collections::HashMap::from([(
+            "path".to_owned(),
+            "/Privato/Lettere".to_owned(),
+        )]));
+        let nothing = ApiError {
+            code: "no_such_path".into(),
+            message: "there is nothing at that path".into(),
+            next_step: String::new(),
+            request_id: "r".into(),
+        };
         for (name, page) in [
             ("past", past.days(&[kept])),
             (
@@ -498,6 +526,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
             ("record-locked", trail.locked(&asked, None)),
             ("record-off", trail.off()),
+            ("permissions", may.answer(&spot, &rights)),
+            ("permissions-top", may.answer(&Spot::default(), &at_top)),
+            ("permissions-closed", may.answer(&shut, &closed)),
+            ("permissions-locked", may.locked(&spot, None)),
+            ("permissions-off", may.off()),
+            ("permissions-nothing", may.refused(&spot, &nothing)),
             ("today", pages::today(&w, &me, &v)),
             ("calm", pages::today(&w, &me, &calm)),
             ("space", pages::space(&w, &me, &v)),
@@ -615,4 +649,106 @@ fn deeds() -> AuditPage {
         events: all.into_iter().filter_map(Result::ok).collect(),
         next: Some("12".into()),
     }
+}
+
+/// A folder that two shares lead to, and the top of the dataset.
+fn rights() -> [Permissions; 3] {
+    use May::{InGroup, No, Yes};
+    let step = |name: &str, uid, gid, mode| Step {
+        name: name.into(),
+        uid,
+        gid,
+        mode,
+    };
+    let user = |uid, known, [reach, read, change, enter]: [May; 4], stopped_at| UserPermissions {
+        uid,
+        known,
+        reach,
+        read,
+        change,
+        enter,
+        stopped_at,
+        groups: if reach == InGroup {
+            vec![50]
+        } else {
+            Vec::new()
+        },
+    };
+    let share = |name: &str, from, zones: &[&str], root, users| SharePermissions {
+        name: name.into(),
+        from,
+        zones: zones.iter().map(|z| (*z).to_owned()).collect(),
+        root,
+        users,
+    };
+    let steps = vec![
+        step("", 0, 0, 0o755),
+        step("Foto", 1000, 50, 0o750),
+        step("Vacanze%202026", 1000, 50, 0o770),
+    ];
+    let all = [Yes; 4];
+    let deep = Permissions {
+        thing: Thing::Folder,
+        shares: vec![
+            share(
+                "casa",
+                0,
+                &["lan", "neronet"],
+                false,
+                vec![
+                    user(1000, Known::NeroNet, all, None),
+                    user(1001, Known::Claimed, [InGroup; 4], None),
+                    user(1000, Known::Claimed, all, None),
+                    user(u32::MAX, Known::Others, [InGroup; 4], None),
+                ],
+            ),
+            share(
+                "telefono",
+                1,
+                &["ponte"],
+                false,
+                vec![user(1000, Known::Everybody, all, None)],
+            ),
+            share(
+                "lavoro",
+                0,
+                &["ufficio"],
+                true,
+                vec![user(1001, Known::Claimed, [InGroup; 4], None)],
+            ),
+            share("vecchia", 0, &[], false, Vec::new()),
+        ],
+        folders: ["Sardegna", "Alpi", "%3Cb%3E"].map(str::to_owned).to_vec(),
+        more_folders: false,
+        steps: steps.clone(),
+    };
+    let top = Permissions {
+        thing: Thing::Folder,
+        steps: steps.into_iter().take(1).collect(),
+        shares: vec![share(
+            "casa",
+            0,
+            &["lan"],
+            false,
+            vec![
+                user(1000, Known::Claimed, [Yes, Yes, No, Yes], None),
+                user(u32::MAX, Known::Others, [Yes, Yes, No, Yes], None),
+            ],
+        )],
+        folders: ["Foto", "Documenti", "Musica"].map(str::to_owned).to_vec(),
+        more_folders: true,
+    };
+    let mut closed = top.clone();
+    closed.steps.push(step("Privato", 1000, 1000, 0o700));
+    closed.steps.push(step("Lettere", 1000, 1000, 0o755));
+    closed.folders.clear();
+    closed.more_folders = false;
+    if let Some(s) = closed.shares.first_mut() {
+        s.users = vec![
+            user(1000, Known::Claimed, all, None),
+            user(1001, Known::Claimed, [No, Yes, No, Yes], Some(1)),
+            user(u32::MAX, Known::Others, [No, Yes, No, Yes], Some(1)),
+        ];
+    }
+    [deep, top, closed]
 }

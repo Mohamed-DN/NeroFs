@@ -67,6 +67,17 @@ const fn kinds(group: AuditGroup) -> &'static [EventKind] {
     }
 }
 
+/// The person for whom the web console asks.
+pub(super) fn asker(caller: &Caller, value: &str) -> Answer<String> {
+    let by = path::decode_name(value)
+        .ok()
+        .and_then(|n| String::from_utf8(n).ok());
+    let fits =
+        |by: &String| !by.trim().is_empty() && by.len() <= MAX_BY && !by.contains(char::is_control);
+    by.filter(fits)
+        .ok_or_else(|| caller.bad_request("by is the name of a person"))
+}
+
 /// The parameters, each at most once.
 pub(super) fn question(caller: &Caller, query: Option<&str>) -> Answer<Asked> {
     let bad = |why: &str| caller.bad_request(why);
@@ -119,16 +130,7 @@ pub(super) fn question(caller: &Caller, query: Option<&str>) -> Answer<Asked> {
                 let limit = value.parse().ok().filter(|n| (1..=MAX_EVENTS).contains(n));
                 q.limit = limit.ok_or_else(|| bad("limit is a number from 1 to 1000"))?;
             }
-            "by" if caller.door == Door::Audit => {
-                let by = path::decode_name(value)
-                    .ok()
-                    .and_then(|n| String::from_utf8(n).ok());
-                let fits = |by: &String| {
-                    !by.trim().is_empty() && by.len() <= MAX_BY && !by.contains(char::is_control)
-                };
-                let by = by.filter(fits);
-                asked.by = Some(by.ok_or_else(|| bad("by is the name of a person"))?);
-            }
+            "by" if caller.door == Door::Audit => asked.by = Some(asker(caller, value)?),
             _ => {
                 return Err(bad(
                     "the parameters are what, since, until, uid, path, before and limit",
@@ -369,7 +371,7 @@ impl State {
     }
 
     /// One of the pages that the console has in an hour.
-    fn take_page(&self, caller: &Caller, now: Instant) -> Answer<()> {
+    pub(super) fn take_page(&self, caller: &Caller, now: Instant) -> Answer<()> {
         let mut given = self
             .audit_pages
             .lock()

@@ -686,6 +686,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-26 — Web console (`nerofs-console`): titles, labels and buttons are names and verbs instead of sentences, in Italian and English, and use the words of NeroNet and NeroID. The theme is chosen as light, dark or like the device.
 - 2026-12-26 — Web console (`nerofs-console`), page "Log", off without `audit` in `console.toml`: owners see who deleted, made, changed or renamed what, first of all what was
   deleted in the last 7 days, and search by name, person and time. At home or through NeroNet only, after the password and a new code, for a quarter of an hour. The server records who looked.
+- 2026-12-26 — Web console (`nerofs-console`), page "Permissions", beside "Log" and behind the same door: for a folder or file, who can read and change it through which share, and which folder on the way is
+  closed to the others. The server answers with the check that a client meets (`GET /v1/datasets/{name}/permissions`), and says so where the groups of a user decide that only the client knows.
 - 2026-12-26 — Web console: turning NeroID off, and disconnecting one's own account, now also give the renewal tokens of the sessions that end back to it; the page of the connection says
   that a block there leaves the password for the files. A space shows the name of whoever has it, to owners, and says when it is chosen for somebody else already. A second
   `nerofs-console` on the same `state_dir` does not start: it would have written old accounts back.

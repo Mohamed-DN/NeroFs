@@ -17,6 +17,7 @@ pub mod model;
 pub mod oidc;
 pub mod pages;
 pub mod past;
+pub mod permissions;
 pub mod secret;
 pub mod source;
 pub mod store;

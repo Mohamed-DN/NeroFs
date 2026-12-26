@@ -13,6 +13,7 @@
 
 mod audit;
 mod my;
+mod permissions;
 mod recover;
 
 use std::collections::VecDeque;
@@ -186,6 +187,8 @@ struct State {
     spaces_dataset: OnceLock<String>,
     /// Set with the socket for old versions.
     my: OnceLock<my::My>,
+    /// What clients can mount, and whom NeroNet can name. Set once the shares are there.
+    offered: OnceLock<permissions::Offered>,
 }
 
 /// Which socket a request came through.
@@ -199,7 +202,8 @@ enum Door {
     Spaces,
     /// For the page on which people get back their own old versions: `/v1/my` and nothing else.
     Versions,
-    /// For the page with the record of who changed what (`[audit] socket`): it reads that, and nothing else.
+    /// For the page with the record of who changed what (`[audit] socket`): it reads that and who may open
+    /// what, and nothing else.
     Audit,
 }
 
@@ -450,6 +454,7 @@ impl AdminChannel {
             spaces: OnceLock::new(),
             spaces_dataset: OnceLock::new(),
             my: OnceLock::new(),
+            offered: OnceLock::new(),
         });
         tracing::info!(socket = %socket.path().display(), "admin channel open for root");
         let (stop, stopping) = watch::channel(false);
@@ -547,7 +552,7 @@ impl AdminChannel {
     }
 
     /// Opens a socket at `path` for the page that shows the records of who changed what. Whoever may open the file sees
-    /// the names of all files in them, and nothing else. It has connections of its own.
+    /// the names of all files in them, and can ask who may open what, and nothing else. It has connections of its own.
     ///
     /// # Errors
     ///
@@ -564,6 +569,12 @@ impl AdminChannel {
             self.stop.subscribe(),
         )));
         Ok(())
+    }
+
+    /// Lets questions about permissions look at `exports`, as `config` has them. Only the first call counts.
+    pub fn publish_exports(&self, config: &Config, exports: Weak<SharedExports>) {
+        let offered = permissions::Offered::new(config, exports);
+        let _ = self.state.offered.set(offered);
     }
 
     /// Shows `alerts` in the status. Only the first call counts.
@@ -781,13 +792,13 @@ impl State {
         }
         let reads = matches!(
             path.as_slice(),
-            ["v1", "audit"] | ["v1", "datasets", _, "audit"]
+            ["v1", "audit"] | ["v1", "datasets", _, "audit" | "permissions"]
         );
         if door == Door::Audit && !(reads && head.method == Method::GET) {
             return Err(caller.refuse(
                 StatusCode::FORBIDDEN,
                 "audit_only",
-                "this socket only shows the record of who changed what",
+                "this socket only shows the record of who changed what, and permissions",
                 "Everything else is done with the command `nerofs`, as root.",
             ));
         }
@@ -807,8 +818,12 @@ impl State {
         };
         let takes_query = matches!(
             path.as_slice(),
-            ["v1", "datasets", _, "quotas" | "versions" | "audit"]
-                | ["v1", "datasets", _, "snapshots", _, "folder"]
+            [
+                "v1",
+                "datasets",
+                _,
+                "quotas" | "versions" | "audit" | "permissions"
+            ] | ["v1", "datasets", _, "snapshots", _, "folder"]
                 | ["v1", "my", _, "versions" | "find"]
                 | ["v1", "my", _, "days", _, "folder"]
         );
@@ -1049,6 +1064,12 @@ impl State {
                         let asked = audit::question(caller, query)?;
                         let page = self.audit(caller, &slot, asked).await?;
                         Ok(json(StatusCode::OK, &page))
+                    }
+                    ["permissions"] if matches!(door, Door::Admin | Door::Audit) => {
+                        only(Method::GET)?;
+                        let asked = permissions::question(caller, query)?;
+                        let found = self.permissions(caller, &slot, asked).await?;
+                        Ok(json(StatusCode::OK, &found))
                     }
                     ["audit", "verify"] => {
                         only(Method::POST)?;

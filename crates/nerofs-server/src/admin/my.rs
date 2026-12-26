@@ -513,7 +513,7 @@ mod find;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a failure is a failed test")]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashSet;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -577,7 +577,12 @@ mod tests {
     }
 
     /// One request; the status and the body as JSON.
-    pub(super) async fn call(socket: &Path, method: &str, path: &str, body: &str) -> (u16, Value) {
+    pub(in crate::admin) async fn call(
+        socket: &Path,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (u16, Value) {
         let mut stream = UnixStream::connect(socket).await.unwrap();
         let length = body.len();
         let request = format!(

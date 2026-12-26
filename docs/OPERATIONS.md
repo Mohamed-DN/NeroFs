@@ -868,6 +868,10 @@ audit = "/run/nerofs-audit/audit.sock"
 Owners then find the *Log* under *Shares*. It opens with what was deleted in the last 7 days. It asks for the password and a new code, stays open for a quarter of an hour in that browser, and
 works only at home or through NeroNet. Your viewers never see it. All owners together have 240 pages an hour.
 
+*Permissions* stands beside it and opens the same way. Type a folder or a file, or go down from the top: for each share that leads there you see who can read and change it, and for those without access which folder on the way is
+closed. "Depends on group 50" means that the device says in which groups its user is, and this server cannot know that before. It is about NFS. Whoever comes through the SMB bridge
+counts as the one user of that share. The page changes nothing.
+
 - **Who** is a user number and the address of the machine. A client can claim any number that the rules of the share let it have, so the address stands beside it. People who
   share a folder of the SMB bridge are one user here; each space has its own.
   In the console a name stands before the number, "Anna (1000)". It is the name of today: the number may have been somebody else's before.

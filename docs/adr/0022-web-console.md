@@ -115,7 +115,7 @@ A person can bring back a file of theirs without anybody's help (`versions` in `
 ### The log: who did what
 Owners can read the server's record of changes in the page (`audit` in `console.toml`, off without it). It holds the names of everybody's files, so it is the most private thing that the page shows.
 
-- **A socket of its own**, which shows the record and nothing else. The view socket still knows no names of files.
+- **A socket of its own**, which shows the record and, since the page "Permissions", who may open a folder. The view socket still knows no names of files.
 - **Owners only, at home only.** Viewers and persons are refused before the server is asked anything. The public door says that it is only shown at home.
 - **Password and a new code open it,** for a quarter of an hour, in that browser only. An open browser or a stolen session of an owner does not show what the family did. The page's own log keeps each opening.
 - **The server records who read it.** The name is that of the signed-in owner; the browser cannot choose it. In the list it stands as "from this console, for NAME", because the server has only the word of the page for it.
@@ -125,6 +125,22 @@ Owners can read the server's record of changes in the page (`audit` in `console.
 - **A damaged record says so.** The server passes over a part that it cannot read without a line for it. While its alert `audit-damaged` is on, the page says above every answer from that dataset that something may be missing.
 - **Little is asked.** The server gives 240 pages an hour to all together, so a view asks once, up to four times where the server found nothing yet in what it read. If a later one of them fails, the search goes on from the place that was reached. When the limit is reached the page says so and does not try again by itself.
 - **Names are hostile text,** as above: signs that turn or hide text are replaced, and each name is kept apart from the words around it.
+
+### Permissions: who may open a folder
+Owners can ask who may open a folder or file, through which share, and what stops the others (`GET /v1/datasets/{name}/permissions`).
+
+- **The server answers, with the check that a client meets.** Neither the page nor the endpoint reads permission bits to decide: the endpoint asks the same `access` as NFS, for each
+  folder on the way and for its end. A second copy of the rules would be wrong one day. A test compares the answer with what a client gets, for every kind of user and mode.
+- **What only the client knows is not guessed.** Over NFS a device says by itself in which groups its user is, so the answer is then "Depends on group 50", with what holds in that group and
+  outside it: a group can also have less than everybody else. If several groups decide, the page says only what is the most.
+  People whom NeroNet recognises have the groups of the configuration, so for them the answer is exact.
+- **The same door as the log.** It shows names of folders, so it uses the socket of `[audit]`, the same quarter of an hour after password and code, home only, owners only, and the same 240 questions an hour. Each look is in the record,
+  without the path. Without `[audit]` there is no such page.
+- **One look, not a promise.** The path and its permissions are read again at the end, and the question begins anew if they changed. The next change can come a moment later.
+- **It changes nothing.** Permissions are changed by the owner of a file, from their own device.
+- **Access control lists.** No protocol can set one today. The check of the server knows them, but the endpoint tries only the file's own group: whoever makes them settable must also try the groups that a
+  list names.
+- **One machine, ready for several.** Nothing is kept: every answer comes from the dataset and the shares of the server that is asked. With several servers, the one that has the dataset answers.
 
 ### Look
 The first page shows each dataset as a cloth. Its height is the disk, a coloured thread is a piece of somebody's space, time runs to the right, and the nightly backup weaves the threads

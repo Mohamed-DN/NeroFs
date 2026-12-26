@@ -39,6 +39,7 @@ use crate::model::{Reason, Role, View};
 use crate::oidc::{self, Connection, Secrets};
 use crate::pages::{self, Files, Me, called};
 use crate::past::{self, Past};
+use crate::permissions::{self, Place};
 use crate::secret;
 use crate::source::Source;
 use crate::store::{Link, Refusal};
@@ -474,8 +475,8 @@ impl Visit {
                 w,
                 w.t("Solo da casa", "Only at home"),
                 w.t(
-                    "Il registro si apre da casa o con NeroNet, non da internet.",
-                    "The log opens at home or through NeroNet, not from the internet.",
+                    "Questa pagina si apre da casa o con NeroNet, non da internet.",
+                    "This page opens at home or through NeroNet, not from the internet.",
                 ),
                 Some(("/", w.t("Torna all'inizio", "Back to the start"))),
             ),
@@ -632,6 +633,15 @@ async fn apart<T: Send + 'static>(
         tracing::error!("the state cannot be saved: {e}");
     }
     done
+}
+
+/// The door in front of the names of everybody's files.
+enum Gate {
+    Open,
+    /// Now, with password and code.
+    JustOpened,
+    /// Closed, and what was wrong with what they typed.
+    Shut(StatusCode, Option<String>),
 }
 
 impl Site {
@@ -1334,6 +1344,10 @@ impl Site {
                 let q = Question::read(&fields(query).unwrap_or_default());
                 self.record(v, &who, &me, q, None).await
             }
+            "/permissions" => {
+                let to = Place::read(&fields(query).unwrap_or_default());
+                self.permissions(v, &who, &me, to, None).await
+            }
             "/me" => self.mine(v, &who, path, StatusCode::OK, None),
             "/people/shared" if who.role == Role::Owner => match &self.iam {
                 Some(iam) => self.settings(v, iam, &who, false, None),
@@ -1549,6 +1563,95 @@ impl Site {
         })
     }
 
+    /// The door in front of names of everybody's files. `form`: password and code, to open it.
+    async fn behind(&self, v: &Visit, who: &Who, form: Option<&Form>) -> Gate {
+        let (door, by, m) = (Arc::clone(&self.door), who.clone(), v.moment);
+        let token = v.token.clone().unwrap_or_default();
+        let Some(form) = form else {
+            let open = apart(move || Ok(door.reads_record(&by, &token, &m))).await;
+            return if matches!(open, Ok(true)) {
+                Gate::Open
+            } else {
+                Gate::Shut(StatusCode::OK, None)
+            };
+        };
+        let typed = ["password", "code"].map(|name| field(form, name).to_owned());
+        let opened = apart(move || {
+            let [password, code] = typed.each_ref().map(String::as_str);
+            door.open_record(&by, &token, [password, code], &m)
+        });
+        match opened.await {
+            Ok(()) => Gate::JustOpened,
+            Err(d) => {
+                let (status, text) = v.why(&d);
+                Gate::Shut(status, Some(text))
+            }
+        }
+    }
+
+    /// Who may open a folder, for owners at home, behind the same door as the record.
+    async fn permissions(
+        &self,
+        v: &Visit,
+        who: &Who,
+        me: &Me,
+        mut to: Place,
+        form: Option<&Form>,
+    ) -> Reply {
+        if who.role != Role::Owner {
+            return v.refused(&Denied::NotAllowed);
+        }
+        if v.moment.public {
+            return v.record_only_home();
+        }
+        let known = self.spaces("", Typed::default()).await.known;
+        let now = self.source.view().await;
+        let datasets = now.iter().flat_map(|v| &v.datasets);
+        let datasets: Vec<String> = datasets.map(|d| d.name.clone()).collect();
+        let view = permissions::View {
+            w: &v.words,
+            me,
+            server: self.server(),
+            known: &known,
+            datasets: &datasets,
+        };
+        let Some(record) = &self.record else {
+            return page(StatusCode::OK, view.off());
+        };
+        match self.behind(v, who, form).await {
+            Gate::Open => {}
+            Gate::JustOpened => return lead(&to.link()),
+            Gate::Shut(status, why) => return page(status, view.locked(&to, why.as_deref())),
+        }
+        if !datasets.contains(&to.dataset) {
+            let Some(first) = datasets.first() else {
+                let silent = pages::silent(&v.words, me, self.server());
+                return page(StatusCode::BAD_GATEWAY, silent);
+            };
+            to.dataset.clone_from(first);
+        }
+        let users = known.keys().copied().filter(|uid| *uid != 0);
+        match record
+            .permissions(&to.dataset, &to.at, users, &who.name)
+            .await
+        {
+            Ok(found) => page(StatusCode::OK, view.answer(&to, &found)),
+            Err(versions::Trouble::Said(e)) => {
+                let status = if e.code == "no_such_path" {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::CONFLICT
+                };
+                page(status, view.refused(&to, &e))
+            }
+            Err(t) => {
+                tracing::warn!("no answer about permissions: {t:?}");
+                let silent = pages::silent(&v.words, me, self.server());
+                page(StatusCode::BAD_GATEWAY, silent)
+            }
+        }
+    }
+
     /// Who changed what, for owners at home. `form`: password and code, to open it.
     async fn record(
         &self,
@@ -1577,25 +1680,10 @@ impl Site {
         let Some(record) = &self.record else {
             return page(StatusCode::OK, trail.off());
         };
-        let (door, by, m) = (Arc::clone(&self.door), who.clone(), v.moment);
-        let token = v.token.clone().unwrap_or_default();
-        if let Some(form) = form {
-            let typed = ["password", "code"].map(|name| field(form, name).to_owned());
-            let opened = apart(move || {
-                let [password, code] = typed.each_ref().map(String::as_str);
-                door.open_record(&by, &token, [password, code], &m)
-            });
-            return match opened.await {
-                Ok(()) => lead(&q.link()),
-                Err(d) => {
-                    let (status, text) = v.why(&d);
-                    page(status, trail.locked(&q, Some(&text)))
-                }
-            };
-        }
-        let open = apart(move || Ok(door.reads_record(&by, &token, &m))).await;
-        if !matches!(open, Ok(true)) {
-            return page(StatusCode::OK, trail.locked(&q, None));
+        match self.behind(v, who, form).await {
+            Gate::Open => {}
+            Gate::JustOpened => return lead(&q.link()),
+            Gate::Shut(status, why) => return page(status, trail.locked(&q, why.as_deref())),
         }
         let answer = async {
             let all = record.datasets().await?;
@@ -1605,7 +1693,7 @@ impl Site {
             };
             // From the beginning of a day, so that the pages of one question stay one question.
             let days = usize::from(q.days);
-            let since = text::days_back(m.now, &v.words.zone, days + 1);
+            let since = text::days_back(v.moment.now, &v.words.zone, days + 1);
             let since = since.first().copied().filter(|_| days > 0);
             let found = record.events(dataset, &q, since, &who.name).await?;
             let view = self.source.view().await;
@@ -1718,6 +1806,10 @@ impl Site {
             "/record/open" => {
                 let q = Question::read(&form);
                 return self.record(v, &who, &me, q, Some(&form)).await;
+            }
+            "/permissions/open" => {
+                let to = Place::read(&form);
+                return self.permissions(v, &who, &me, to, Some(&form)).await;
             }
             "/me/connect" => return self.connect(v, &who, &form).await,
             "/me/disconnect" => return self.disconnect(v, &who, &form).await,

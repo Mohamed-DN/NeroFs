@@ -929,6 +929,7 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
         "/welcome",
         "/join",
         "/record/open",
+        "/permissions/open",
     ] {
         let got = ask("POST", path, &ada, &good, bob).await;
         assert!(
@@ -936,7 +937,7 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
             "{path}"
         );
     }
-    for path in ["/people/invite", "/welcome", "/record"] {
+    for path in ["/people/invite", "/welcome", "/record", "/permissions"] {
         assert_eq!(
             ask("GET", path, &ada, &good, "").await.status,
             403,
@@ -1598,5 +1599,127 @@ async fn without_a_record_the_page_says_how_to_begin() {
     let h = Home::new(true);
     let ada = h.owner().await;
     let got = h.get("/record", &ada).await;
+    assert!(got.body.contains("[audit]") && got.body.contains("Tell the people"));
+}
+
+/// A folder of Anna's (1000), with names that would like to be more than names.
+fn permissions_answer(address: &str) -> (u16, String) {
+    let first = "GET /v1/datasets/family/permissions?path=/Foto/%3Cb%3E%E2%80%AEx&uids=";
+    if address.starts_with(first) && address.ends_with("&by=Ada") {
+        let text = r#"{"thing":"folder","steps":[
+{"name":"","uid":0,"gid":0,"mode":493},{"name":"Foto","uid":1000,"gid":50,"mode":488},{"name":"%3Cb%3E%E2%80%AEx","uid":4242,"gid":60,"mode":448}],
+"shares":[{"name":"casa","from":0,"zones":["lan"],"root":true,"users":[
+{"uid":1000,"known":"claimed","reach":"yes","read":"yes","change":"no","enter":"yes","stopped_at":null,"groups":[]},
+{"uid":1001,"known":"claimed","reach":"in_group","read":"yes","change":"yes","enter":"yes","stopped_at":null,"groups":[50]},
+{"uid":1002,"known":"vouched","reach":"yes","read":"yes","change":"yes","enter":"yes","stopped_at":null,"groups":[]},
+{"uid":4294967295,"known":"others","reach":"no","read":"yes","change":"yes","enter":"yes","stopped_at":1,"groups":[]},
+{"uid":1003,"known":"claimed","reach":"in_group","read":"no","change":"no","enter":"no","stopped_at":null,"groups":[50]}]},
+{"name":"old","from":0,"zones":[],"root":false,"users":[]}],
+"folders":["%22onclick%3D%22x"],"more_folders":false}"#;
+        return (200, text.to_owned());
+    }
+    if address.contains("/permissions?path=/nowhere&") {
+        return (404, r#"{"error":{"code":"no_such_path","message":"there is nothing at that path","next_step":"","request_id":"r"}}"#.to_owned());
+    }
+    (400, "{}".to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_sees_who_may_open_a_folder_only_after_password_and_code() {
+    let h = Home::with(true, true);
+    let asked = answers(&h, "audit.sock", permissions_answer);
+    let vera = h.invited("Vera", Role::Viewer, None).await;
+    let anna = h.invited("Anna", Role::Person, Some(1000)).await;
+    let ada = h.owner().await;
+    assert!(
+        h.get("/shares", &ada)
+            .await
+            .body
+            .contains("href=\"/permissions\"")
+    );
+    assert!(!h.get("/shares", &vera).await.body.contains("/permissions"));
+    for other in [&vera, &anna] {
+        assert_eq!(h.get("/permissions", other).await.status, 403);
+        let got = h
+            .post("/permissions/open", other, "password=x&code=0")
+            .await;
+        assert_eq!(got.status, 403);
+    }
+    let to = "/permissions?at=%2FFoto%2F%253Cb%253E%25E2%2580%25AEx&dataset=family";
+    let got = h.get(to, &ada).await;
+    assert!(
+        got.body.contains("action=\"/permissions/open\""),
+        "{}",
+        got.body
+    );
+    let got = h
+        .post("/permissions/open", &ada, "password=wrong&code=000000")
+        .await;
+    assert_eq!(got.status, 403, "{}", got.body);
+    assert!(asked.lock().unwrap().is_empty(), "nobody was let in yet");
+    let form = format!(
+        "at=%2FFoto%2F%253Cb%253E%25E2%2580%25AEx&dataset=family&{}",
+        h.proof(0)
+    );
+    let got = h.post("/permissions/open", &ada, &form).await;
+    assert_eq!(
+        (got.status, got.location.as_str()),
+        (303, to),
+        "{}",
+        got.body
+    );
+
+    let got = h.get(to, &ada).await;
+    assert_eq!(got.status, 200, "{}", got.body);
+    let text = got.body;
+    assert!(text.contains("<bdi>&lt;b&gt;\u{fffd}x</bdi>"), "{text}");
+    assert!(!text.contains('\u{202e}') && !text.contains("<b>") && !text.contains("\"onclick"));
+    let row = |who: &str| {
+        let from = text.find(&format!("<bdi>{who}")).unwrap();
+        let rest = text.get(from..).unwrap();
+        rest.split("</li>").next().unwrap().to_owned()
+    };
+    assert!(row("Anna (1000)</bdi></strong>").contains("Read only"));
+    assert!(
+        row("Marco (1001)").contains("Depends on group 50"),
+        "{text}"
+    );
+    assert!(row("Marco (1001)").contains("In the group: read and change. Outside: no access."));
+    // Something newer than this console is not shown as good or bad.
+    assert!(row("user 1002").contains("Unknown") && !row("user 1002").contains("change"));
+    // A folder that a group may open is not what stops somebody whom the last one stops anyhow.
+    let last = row("user 1003");
+    assert!(last.contains("No access") && !last.contains("Closed folder"));
+    let others = row("Everybody else");
+    assert!(others.contains("No access") && others.contains("Closed folder: <bdi>Foto</bdi>"));
+    assert!(text.contains("Root of every device") && text.contains("Not reachable"));
+
+    let got = h
+        .get("/permissions?path=nowhere%2F..&dataset=family", &ada)
+        .await;
+    assert_eq!(got.status, 404);
+    assert!(got.body.contains("Path not found"), "{}", got.body);
+    // What somebody types leads to no other question.
+    let before = asked.lock().unwrap().len();
+    h.get("/permissions?path=%2Fa%26by%3DEve%3F&dataset=..%2Fx", &ada)
+        .await;
+    let line = asked.lock().unwrap().get(before).unwrap().clone();
+    assert!(
+        line.starts_with("GET /v1/datasets/family/permissions?path=/a%26by%3DEve%3F&uids="),
+        "{line}"
+    );
+    // The same door as the log, and closed in another browser.
+    assert!(!h.get("/record", &ada).await.body.contains("/record/open"));
+    let form = format!("name=Ada&{}", h.proof(1));
+    let other = token(&h.post("/sign-in", "", &form).await);
+    let got = h.get("/permissions", &other).await;
+    assert!(got.body.contains("/permissions/open"));
+}
+
+#[tokio::test]
+async fn without_its_door_the_page_of_permissions_says_how_to_open_it() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let got = h.get("/permissions", &ada).await;
     assert!(got.body.contains("[audit]") && got.body.contains("Tell the people"));
 }
