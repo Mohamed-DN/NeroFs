@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use nerofs_api::{Job, JobState, Status};
 use nerofs_core::config::Config;
 use nerofs_core::id::{DatasetId, InodeId};
-use nerofs_core::principal::{AccessMask, Principal};
+use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::SemanticProfile;
@@ -1037,7 +1037,13 @@ impl AdminDataset for SlowDataset {
     fn folders(&self, _: InodeId, _: u32) -> Result<(Vec<Vec<u8>>, bool)> {
         Err(Error::new(ErrorKind::Unsupported, "not here"))
     }
-    fn access(&self, _: &Principal, _: InodeId, _: AccessMask) -> Result<AccessMask> {
+    fn access_with(
+        &self,
+        _: &Principal,
+        _: InodeId,
+        _: AccessMask,
+        _: AccessFlags,
+    ) -> Result<AccessMask> {
         Err(Error::new(ErrorKind::Unsupported, "not here"))
     }
     fn space(&self) -> Result<StatFs> {

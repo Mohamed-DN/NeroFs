@@ -835,6 +835,15 @@ async fn an_account_is_connected_only_by_whoever_is_signed_in_to_it() {
     let r = h.post(&mut ada, "/people/role", &form).await;
     assert_eq!(r.status, 303, "{}", r.body);
     assert_eq!(h.get(&mut again, "/people").await.location, "/sign-in");
+    // What this session held is given back, as before what connecting needed.
+    let returned = || h.iam.theirs.lock().unwrap().given_back.len();
+    for _ in 0..100 {
+        if returned() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(returned(), 2);
 
     // Nobody else can be connected with the same person there.
     let mut carl = h.local("Carl", Role::Viewer, None).await;

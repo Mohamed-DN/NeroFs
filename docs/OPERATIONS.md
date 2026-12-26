@@ -871,6 +871,7 @@ works only at home or through NeroNet. Your viewers never see it. All owners tog
 *Permissions* stands beside it and opens the same way. Type a folder or a file, or go down from the top: for each share that leads there you see who can read and change it, and for those without access which folder on the way is
 closed. "Depends on group 50" means that the device says in which groups its user is, and this server cannot know that before. It is about NFS. Whoever comes through the SMB bridge
 counts as the one user of that share. The page changes nothing.
+"Deletion of the file: yes" stands beside somebody who may not change a file but may write in its folder: they can delete it, or put another one in its place.
 
 - **Who** is a user number and the address of the machine. A client can claim any number that the rules of the share let it have, so the address stands beside it. People who
   share a folder of the SMB bridge are one user here; each space has its own.

@@ -1605,15 +1605,12 @@ impl Site {
             return v.record_only_home();
         }
         let known = self.spaces("", Typed::default()).await.known;
-        let now = self.source.view().await;
-        let datasets = now.iter().flat_map(|v| &v.datasets);
-        let datasets: Vec<String> = datasets.map(|d| d.name.clone()).collect();
-        let view = permissions::View {
+        let mut view = permissions::View {
             w: &v.words,
             me,
             server: self.server(),
             known: &known,
-            datasets: &datasets,
+            datasets: &[],
         };
         let Some(record) = &self.record else {
             return page(StatusCode::OK, view.off());
@@ -1623,19 +1620,25 @@ impl Site {
             Gate::JustOpened => return lead(&to.link()),
             Gate::Shut(status, why) => return page(status, view.locked(&to, why.as_deref())),
         }
-        if !datasets.contains(&to.dataset) {
+        // The server answers only where it writes down that somebody looked.
+        let recorded = record.datasets().await;
+        let datasets = recorded.as_ref().map(Vec::as_slice).unwrap_or_default();
+        let datasets: Vec<String> = datasets.iter().map(|d| d.name.clone()).collect();
+        view.datasets = &datasets;
+        let answer = async {
+            recorded?;
             let Some(first) = datasets.first() else {
-                let silent = pages::silent(&v.words, me, self.server());
-                return page(StatusCode::BAD_GATEWAY, silent);
+                return Ok(view.off());
             };
-            to.dataset.clone_from(first);
-        }
-        let users = known.keys().copied().filter(|uid| *uid != 0);
-        match record
-            .permissions(&to.dataset, &to.at, users, &who.name)
-            .await
-        {
-            Ok(found) => page(StatusCode::OK, view.answer(&to, &found)),
+            if !datasets.contains(&to.dataset) {
+                to.dataset.clone_from(first);
+            }
+            let users = known.keys().copied().filter(|uid| *uid != 0);
+            let found = record.permissions(&to.dataset, &to.at, users, &who.name);
+            Ok(view.answer(&to, &found.await?))
+        };
+        match answer.await {
+            Ok(html) => page(StatusCode::OK, html),
             Err(versions::Trouble::Said(e)) => {
                 let status = if e.code == "no_such_path" {
                     StatusCode::NOT_FOUND
@@ -1899,7 +1902,9 @@ impl Site {
                 Ok((role, uid)) => {
                     let ready = self.ready(v, &who, &about, Some(role), &form).await;
                     match ready {
-                        Ok(()) => apart(move || door.set_role(&by, &about, role, uid, &m)).await,
+                        Ok(()) => apart(move || door.set_role(&by, &about, role, uid, &m))
+                            .await
+                            .map(|ended| self.give_back(ended)),
                         Err(d) => Err(d),
                     }
                 }

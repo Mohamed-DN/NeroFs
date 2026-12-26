@@ -1604,17 +1604,21 @@ async fn without_a_record_the_page_says_how_to_begin() {
 
 /// A folder of Anna's (1000), with names that would like to be more than names.
 fn permissions_answer(address: &str) -> (u16, String) {
+    if address == "GET /v1/audit" {
+        return audit_answer(address);
+    }
     let first = "GET /v1/datasets/family/permissions?path=/Foto/%3Cb%3E%E2%80%AEx&uids=";
     if address.starts_with(first) && address.ends_with("&by=Ada") {
         let text = r#"{"thing":"folder","steps":[
 {"name":"","uid":0,"gid":0,"mode":493},{"name":"Foto","uid":1000,"gid":50,"mode":488},{"name":"%3Cb%3E%E2%80%AEx","uid":4242,"gid":60,"mode":448}],
 "shares":[{"name":"casa","from":0,"zones":["lan"],"root":true,"users":[
-{"uid":1000,"known":"claimed","reach":"yes","read":"yes","change":"no","enter":"yes","stopped_at":null,"groups":[]},
-{"uid":1001,"known":"claimed","reach":"in_group","read":"yes","change":"yes","enter":"yes","stopped_at":null,"groups":[50]},
-{"uid":1002,"known":"vouched","reach":"yes","read":"yes","change":"yes","enter":"yes","stopped_at":null,"groups":[]},
-{"uid":4294967295,"known":"others","reach":"no","read":"yes","change":"yes","enter":"yes","stopped_at":1,"groups":[]},
-{"uid":1003,"known":"claimed","reach":"in_group","read":"no","change":"no","enter":"no","stopped_at":null,"groups":[50]}]},
-{"name":"old","from":0,"zones":[],"root":false,"users":[]}],
+{"uid":1000,"known":"claimed","reach":"yes","read":"yes","change":"no","enter":"yes","stopped_at":null,"groups":[],"remove":"in_group"},
+{"uid":1001,"known":"claimed","reach":"in_group","read":"yes","change":"yes","enter":"yes","stopped_at":null,"groups":[50],"remove":"no"},
+{"uid":1002,"known":"vouched","reach":"yes","read":"yes","change":"yes","enter":"yes","stopped_at":null,"groups":[],"remove":"no"},
+{"uid":4294967295,"known":"others","reach":"no","read":"yes","change":"yes","enter":"yes","stopped_at":1,"groups":[],"remove":"no"},
+{"uid":1003,"known":"claimed","reach":"in_group","read":"no","change":"no","enter":"no","stopped_at":null,"groups":[50],"remove":"no"}],"more_users":7},
+{"name":"old","from":0,"zones":[],"root":false,"users":[],"more_users":0},
+{"name":"mesh","from":0,"zones":["neronet"],"root":false,"users":[],"more_users":0}],
 "folders":["%22onclick%3D%22x"],"more_folders":false}"#;
         return (200, text.to_owned());
     }
@@ -1685,6 +1689,8 @@ async fn an_owner_sees_who_may_open_a_folder_only_after_password_and_code() {
         "{text}"
     );
     assert!(row("Marco (1001)").contains("In the group: read and change. Outside: no access."));
+    assert!(row("Anna (1000)</bdi></strong>").contains("Deletion of the folder: in group 50"));
+    assert!(text.contains("Nobody") && text.contains("People of NeroNet not shown: 7"));
     // Something newer than this console is not shown as good or bad.
     assert!(row("user 1002").contains("Unknown") && !row("user 1002").contains("change"));
     // A folder that a group may open is not what stops somebody whom the last one stops anyhow.
@@ -1703,9 +1709,9 @@ async fn an_owner_sees_who_may_open_a_folder_only_after_password_and_code() {
     let before = asked.lock().unwrap().len();
     h.get("/permissions?path=%2Fa%26by%3DEve%3F&dataset=..%2Fx", &ada)
         .await;
-    let line = asked.lock().unwrap().get(before).unwrap().clone();
+    let line = asked.lock().unwrap().get(before + 1).unwrap().clone();
     assert!(
-        line.starts_with("GET /v1/datasets/family/permissions?path=/a%26by%3DEve%3F&uids="),
+        line.starts_with("GET /v1/datasets/main%20disk/permissions?path=/a%26by%3DEve%3F&uids="),
         "{line}"
     );
     // The same door as the log, and closed in another browser.

@@ -310,7 +310,7 @@ fn check(record: Record, report: &ChainReport, head: Option<HeadSeen>) -> AuditC
     }
 }
 
-fn has_record(caller: &Caller, slot: &Slot) -> Answer<()> {
+pub(super) fn has_record(caller: &Caller, slot: &Slot) -> Answer<()> {
     if slot.dataset.recorder().is_some() {
         return Ok(());
     }

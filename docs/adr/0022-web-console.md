@@ -129,14 +129,18 @@ Owners can read the server's record of changes in the page (`audit` in `console.
 ### Permissions: who may open a folder
 Owners can ask who may open a folder or file, through which share, and what stops the others (`GET /v1/datasets/{name}/permissions`).
 
-- **The server answers, with the check that a client meets.** Neither the page nor the endpoint reads permission bits to decide: the endpoint asks the same `access` as NFS, for each
-  folder on the way and for its end. A second copy of the rules would be wrong one day. A test compares the answer with what a client gets, for every kind of user and mode.
+- **The server answers, with the check that a client meets.** The endpoint asks the file system for each folder on the way and for its end, as the users that a client could be, instead of keeping a copy of the
+  rules. Only two rules of NFS are added: the owner of a file always reads it, and whoever may run a file reads it too, although the request ACCESS says no. A test reads, writes and deletes as each kind of
+  user, in each combination of modes, and compares.
+- **Nobody is left out silently.** A share names whoever was asked for, every person of NeroNet in the configuration (100, and the number of the rest), the owners on the way, and everybody else.
+- **Deletion stands apart.** Whoever may write in a folder can delete and replace what is in it, also what they may not change. The page says so where it surprises.
 - **What only the client knows is not guessed.** Over NFS a device says by itself in which groups its user is, so the answer is then "Depends on group 50", with what holds in that group and
   outside it: a group can also have less than everybody else. If several groups decide, the page says only what is the most.
   People whom NeroNet recognises have the groups of the configuration, so for them the answer is exact.
 - **The same door as the log.** It shows names of folders, so it uses the socket of `[audit]`, the same quarter of an hour after password and code, home only, owners only, and the same 240 questions an hour. Each look is in the record,
-  without the path. Without `[audit]` there is no such page.
-- **One look, not a promise.** The path and its permissions are read again at the end, and the question begins anew if they changed. The next change can come a moment later.
+  without the path. A dataset that is not recorded is refused there, and without `[audit]` there is no such page.
+- **One look, not a promise.** The path and its permissions are read again at the end, and the question begins anew if they changed. The next change can come a moment later. A file can have a second name (hard link)
+  in another folder, which the answer does not know, and a device that opened a file before a folder was closed can go on with it.
 - **It changes nothing.** Permissions are changed by the owner of a file, from their own device.
 - **Access control lists.** No protocol can set one today. The check of the server knows them, but the endpoint tries only the file's own group: whoever makes them settable must also try the groups that a
   list names.

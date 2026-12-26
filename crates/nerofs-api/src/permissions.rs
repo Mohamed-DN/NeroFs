@@ -75,7 +75,7 @@ pub enum Known {
     NeroNet,
     /// The device says it by itself.
     Claimed,
-    /// Somebody who owns nothing on the way: what is open to everybody. Their uid means nothing.
+    /// Anybody else: they own nothing on the way. Their uid means nothing.
     Others,
     /// Something a newer server knows. A server never sends it.
     #[serde(other)]
@@ -99,6 +99,9 @@ pub struct UserPermissions {
     pub enter: May,
     /// If they never get there: the folder on the way that is shut, as its place in [`Permissions::steps`].
     pub stopped_at: Option<usize>,
+    /// Take it out of the folder in which it stands, or put something else in its place. The group is that of this
+    /// folder and not among [`Self::groups`]. `No` for the top of a share.
+    pub remove: May,
     /// The groups that decide something above: the one of a folder on the way, or of what stands at the end.
     pub groups: Vec<u32>,
 }
@@ -114,8 +117,11 @@ pub struct SharePermissions {
     pub zones: Vec<String>,
     /// Whether root of a client may do everything.
     pub root: bool,
-    /// The users that were asked for and the owner of what stands at the path, or the one that everybody is.
+    /// The one that everybody is, or: the people of NeroNet, the users that were asked for, and whoever owns something
+    /// on the way from where it begins.
     pub users: Vec<UserPermissions>,
+    /// How many people of NeroNet are left out because there are too many.
+    pub more_users: usize,
 }
 
 /// The answer to `GET /v1/datasets/{name}/permissions`.

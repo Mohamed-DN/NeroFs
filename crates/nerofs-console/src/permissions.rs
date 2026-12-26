@@ -159,7 +159,8 @@ impl Verdict {
 
 /// Whether the server said something that this version does not know.
 fn strange(u: &UserPermissions) -> bool {
-    [u.reach, u.read, u.change, u.enter].contains(&May::Unknown) || u.known == Known::Unknown
+    [u.reach, u.read, u.change, u.enter, u.remove].contains(&May::Unknown)
+        || u.known == Known::Unknown
 }
 
 fn list(groups: &[u32]) -> String {
@@ -333,12 +334,14 @@ impl View<'_> {
                         div { strong { (w.t("Root di ogni dispositivo", "Root of every device")) } }
                         div { strong { (self.word(found.thing, Level::Both)) } }
                     } }
+                    @if users.is_empty() { li.no { div { strong { (w.t("Nessuno", "Nobody")) } } } }
                     @for u in &users {
                         // Somebody whom NeroNet knows can come from another network too, where nobody vouches for them.
                         @let twice = u.known == Known::Claimed && users.iter().any(|x| x.uid == u.uid && x.known == Known::NeroNet);
                         (self.user(found, u, twice))
                     }
                 }
+                @if s.more_users > 0 { p.note { (w.t("Persone di NeroNet non mostrate:", "People of NeroNet not shown:")) " " (s.more_users) } }
             }
         } }
     }
@@ -373,8 +376,30 @@ impl View<'_> {
                         span { (w.t("Al massimo:", "At most:")) " " (small(most)) }
                     },
                 }
+                @if verdict != Verdict::Sure(Level::Both) { (self.removes(found, u)) }
             }
         } }
+    }
+
+    /// Whoever may write in a folder can throw out what is in it, also what they may not change.
+    fn removes(&self, found: &Permissions, u: &UserPermissions) -> Html {
+        let w = self.w;
+        let parent = found.steps.len().checked_sub(2);
+        let group = parent.and_then(|i| found.steps.get(i)).map(|s| s.gid);
+        let who = match (u.remove, group) {
+            (May::Yes, _) => w.t("sì", "yes").to_owned(),
+            (May::InGroup, Some(g)) => format!("{} {g}", w.t("nel gruppo", "in group")),
+            (May::OutOfGroup, Some(g)) => {
+                format!("{} {g}", w.t("fuori dal gruppo", "outside group"))
+            }
+            _ => return html! {},
+        };
+        let what = if found.thing == Thing::Folder {
+            w.t("Eliminazione della cartella:", "Deletion of the folder:")
+        } else {
+            w.t("Eliminazione del file:", "Deletion of the file:")
+        };
+        html! { span { (what) " " (who) } }
     }
 
     /// Which folder is in the way.
@@ -485,6 +510,7 @@ mod tests {
                 enter,
                 stopped_at: None,
                 groups: vec![50],
+                remove: May::No,
             };
             for thing in [Thing::Folder, Thing::File] {
                 match Verdict::of(thing, &u) {
@@ -518,6 +544,7 @@ mod tests {
             enter: May::No,
             stopped_at: None,
             groups: vec![50],
+            remove: May::No,
         };
         let (inside, outside) = (Level::Write, Level::Read);
         let split = Verdict::Group { inside, outside };

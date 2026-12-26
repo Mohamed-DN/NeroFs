@@ -1498,12 +1498,18 @@ pub trait AdminDataset: Send + Sync + 'static {
     ///
     /// As [`Vfs::readdir`].
     fn folders(&self, folder: InodeId, limit: u32) -> Result<(Vec<Vec<u8>>, bool)>;
-    /// See [`Vfs::access`]: the same decision that a client gets.
+    /// See [`Vfs::access_with`].
     ///
     /// # Errors
     ///
     /// As there.
-    fn access(&self, p: &Principal, ino: InodeId, requested: AccessMask) -> Result<AccessMask>;
+    fn access_with(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        requested: AccessMask,
+        flags: AccessFlags,
+    ) -> Result<AccessMask>;
     /// See [`Vfs::path_versions`].
     ///
     /// # Errors
@@ -1779,8 +1785,14 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
         })
     }
 
-    fn access(&self, p: &Principal, ino: InodeId, requested: AccessMask) -> Result<AccessMask> {
-        self.with(|vfs| vfs.access(p, ino, requested))
+    fn access_with(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        requested: AccessMask,
+        flags: AccessFlags,
+    ) -> Result<AccessMask> {
+        self.with(|vfs| vfs.access_with(p, ino, requested, flags))
     }
 
     fn path_versions(&self, path: &[Vec<u8>]) -> Result<Vec<PathVersion>> {

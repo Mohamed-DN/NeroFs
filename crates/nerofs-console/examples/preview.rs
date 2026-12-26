@@ -668,6 +668,7 @@ fn rights() -> [Permissions; 3] {
         change,
         enter,
         stopped_at,
+        remove: if uid == 1001 && reach == Yes { Yes } else { No },
         groups: if reach == InGroup {
             vec![50]
         } else {
@@ -680,6 +681,7 @@ fn rights() -> [Permissions; 3] {
         zones: zones.iter().map(|z| (*z).to_owned()).collect(),
         root,
         users,
+        more_users: 0,
     };
     let steps = vec![
         step("", 0, 0, 0o755),
@@ -732,6 +734,7 @@ fn rights() -> [Permissions; 3] {
             false,
             vec![
                 user(1000, Known::Claimed, [Yes, Yes, No, Yes], None),
+                user(1001, Known::Claimed, [Yes, Yes, No, Yes], None),
                 user(u32::MAX, Known::Others, [Yes, Yes, No, Yes], None),
             ],
         )],

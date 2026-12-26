@@ -6,7 +6,8 @@
 //! system for the user that a client would be, so it cannot differ from what the client gets. It names files, so it
 //! stands beside the record of who changed what: the same socket, the same pages in an hour, and a note in the record.
 
-use std::collections::BTreeSet;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -19,17 +20,21 @@ use nerofs_api::permissions::{
 use nerofs_core::audit::EventKind;
 use nerofs_core::config::{Config, PersonConfig, Protocol};
 use nerofs_core::id::InodeId;
-use nerofs_core::principal::{AccessMask, Principal};
+use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::{ErrorKind, Result};
 use nerofs_nfs::SharedExports;
 use nerofs_vfs::{Attr, FileType};
 
+use super::audit::has_record;
 use super::{Answer, Caller, Door, Slot, State, audit, recover};
 use crate::datasets::AdminDataset;
 use crate::logging::AUDIT_TARGET;
 
-/// No client is this user or in this group: the protocol turns the number into the anonymous one.
+/// No client is this user or in this group: the protocol turns the number into the anonymous one. A file can have it.
 const NOBODY: u32 = u32::MAX;
+
+/// The bit of a folder in which everybody may only remove what is theirs.
+const STICKY: u32 = 0o1000;
 
 /// Names of a folder that are looked at for the folders in it.
 const NAMES: u32 = 8192;
@@ -138,18 +143,21 @@ impl User {
     ) -> Result<[May; N]> {
         let all = wanted.iter().fold(AccessMask::NONE, |a, b| a.union(*b));
         let asked = |p: &Principal| -> Result<[bool; N]> {
-            let given = dataset.access(p, it.ino, all)?;
-            Ok(wanted.map(|w| given.contains(w)))
+            // As the requests READ and WRITE of NFS are decided, which allow more than its request ACCESS says.
+            let given = dataset.access_with(p, it.ino, all, AccessFlags::OWNER_OVERRIDE)?;
+            Ok(wanted.map(|w| !given.intersection(w).is_empty()))
         };
         if let Some(p) = &self.exact {
             let sure = |yes| if yes { May::Yes } else { May::No };
             return Ok(asked(p)?.map(sure));
         }
-        let alone = asked(&Principal::new(self.uid, NOBODY, &[])?.with_incomplete_groups())?;
+        // A group that is not the one of the file.
+        let none = NOBODY - u32::from(it.gid == NOBODY);
+        let alone = asked(&Principal::new(self.uid, none, &[])?.with_incomplete_groups())?;
         let member = if it.gid == NOBODY || (it.gid == 0 && root_squash) {
             alone
         } else {
-            asked(&Principal::new(self.uid, NOBODY, &[it.gid])?.with_incomplete_groups())?
+            asked(&Principal::new(self.uid, none, &[it.gid])?.with_incomplete_groups())?
         };
         Ok(std::array::from_fn(|i| {
             match (alone.get(i), member.get(i)) {
@@ -177,6 +185,7 @@ impl User {
             enter: May::No,
             stopped_at: None,
             groups: Vec::new(),
+            remove: May::No,
         };
         let Some((end, before)) = way.split_last() else {
             return Ok(found);
@@ -202,15 +211,23 @@ impl User {
             }
         }
         let folder = end.file_type == FileType::Directory;
-        let (change, enter) = if folder {
-            (AccessMask::EXTEND, AccessMask::LOOKUP)
+        let wanted = if folder {
+            [AccessMask::READ, AccessMask::EXTEND, AccessMask::LOOKUP]
         } else {
-            (AccessMask::MODIFY, AccessMask::NONE)
+            // Whoever may run a file gets its content.
+            let read = AccessMask::READ.union(AccessMask::EXECUTE);
+            [read, AccessMask::MODIFY, AccessMask::NONE]
         };
-        let wanted = [AccessMask::READ, change, enter];
         [found.read, found.change, found.enter] = self.may(dataset, end, root_squash, wanted)?;
-        if !folder {
-            found.enter = May::No;
+        if end.file_type == FileType::Regular && self.uid == end.uid {
+            // Whatever the mode says.
+            found.read = May::Yes;
+        }
+        if let Some(parent) = before.get(from..).and_then(<[Attr]>::last) {
+            let theirs = self.uid == parent.uid || self.uid == end.uid;
+            if found.reach != May::No && (theirs || parent.mode & STICKY == 0) {
+                [found.remove] = self.may(dataset, parent, root_squash, [AccessMask::DELETE])?;
+            }
         }
         let decides = |m: May| matches!(m, May::InGroup | May::OutOfGroup);
         if found.reach != May::No
@@ -234,6 +251,37 @@ const fn thing(t: FileType) -> Thing {
     }
 }
 
+/// The users of a share, and how many are left out. `squashed`: the one that everybody is. `claims`: whether some come
+/// who say by themselves who they are. `way`: from its beginning on.
+fn who(
+    squashed: Option<(u32, u32)>,
+    people: &[PersonConfig],
+    claims: bool,
+    asked: &BTreeSet<u32>,
+    way: Option<&[Attr]>,
+) -> Result<(Vec<User>, usize)> {
+    if let Some((uid, gid)) = squashed {
+        let all = User::exactly(uid, gid, &[], Known::Everybody)?;
+        return Ok((vec![all], 0));
+    }
+    let all = people.len();
+    // Whoever was asked for is not left out.
+    let (first, then): (Vec<_>, Vec<_>) = people.iter().partition(|p| asked.contains(&p.uid));
+    let people = first.into_iter().chain(then).take(MAX_USERS);
+    let mut users = people
+        .map(|p| User::exactly(p.uid, p.gid, &p.groups, Known::NeroNet))
+        .collect::<Result<Vec<_>>>()?;
+    if claims {
+        let mut uids = asked.clone();
+        uids.extend(way.unwrap_or_default().iter().map(|a| a.uid));
+        let other = (0..NOBODY).rev().find(|u| !uids.contains(u));
+        let claimed = uids.iter().filter(|u| **u != NOBODY && **u != 0);
+        users.extend(claimed.map(|u| User::claimed(*u, Known::Claimed)));
+        users.extend(other.map(|u| User::claimed(u, Known::Others)));
+    }
+    Ok((users, all.saturating_sub(MAX_USERS)))
+}
+
 /// Every share that leads to the end of `way`.
 fn shares(
     dataset: &dyn AdminDataset,
@@ -246,13 +294,16 @@ fn shares(
     };
     let table = exports.load();
     let mut found = Vec::new();
+    // Many shares can be the same one under other names.
+    let mut known = HashMap::new();
     for e in table.exports() {
         if e.dataset.id() != dataset.id() {
             continue;
         }
         let top: InodeId = match e.dataset.resolve(&e.components) {
-            Ok(top) => top.node.ino,
+            Ok(top) if top.is_dir => top.node.ino,
             // Nobody can mount it.
+            Ok(_) => continue,
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                 continue;
             }
@@ -265,30 +316,32 @@ fn shares(
         let zones: Vec<String> = zones.cloned().collect();
         let neronet = offered.neronet.as_ref();
         let neronet = neronet.filter(|(zone, _)| zones.contains(zone));
-        let mut users = Vec::new();
-        if e.policy.all_squash {
-            let (uid, gid) = (e.policy.anon_uid, e.policy.anon_gid);
-            users.push(User::exactly(uid, gid, &[], Known::Everybody)?);
-        } else {
-            for p in neronet.iter().flat_map(|(_, people)| people) {
-                if uids.contains(&p.uid) {
-                    users.push(User::exactly(p.uid, p.gid, &p.groups, Known::NeroNet)?);
-                }
-            }
-            if zones.len() > usize::from(neronet.is_some()) {
-                let claimed = uids.iter().filter(|u| **u != NOBODY && **u != 0);
-                users.extend(claimed.map(|u| User::claimed(*u, Known::Claimed)));
-                users.push(User::claimed(NOBODY, Known::Others));
+        let squashed = (e.policy.anon_uid, e.policy.anon_gid);
+        let squashed = e.policy.all_squash.then_some(squashed);
+        let claims = zones.len() > usize::from(neronet.is_some());
+        let same = (
+            from,
+            squashed,
+            neronet.is_some(),
+            claims,
+            e.policy.root_squash,
+        );
+        let (users, more_users) = match known.entry(same) {
+            Entry::Occupied(done) => done.into_mut(),
+            Entry::Vacant(new) => {
+                let people = neronet.map_or(&[][..], |(_, people)| people);
+                let (users, more) = who(squashed, people, claims, uids, way.get(from..))?;
+                let on = |u: &User| u.on(dataset, (from, way), e.policy.root_squash);
+                new.insert((users.iter().map(on).collect::<Result<Vec<_>>>()?, more))
             }
         }
-        let on = |u: &User| u.on(dataset, (from, way), e.policy.root_squash);
+        .clone();
         found.push(SharePermissions {
             name: e.name.clone(),
             from,
-            root: !e.policy.root_squash
-                && !e.policy.all_squash
-                && zones.len() > usize::from(neronet.is_some()),
-            users: users.iter().map(on).collect::<Result<_>>()?,
+            root: !e.policy.root_squash && squashed.is_none() && claims,
+            users,
+            more_users,
             zones,
         });
     }
@@ -313,9 +366,11 @@ fn look(
         let Some(end) = way.last() else {
             return Ok(None);
         };
-        let mut uids = uids.clone();
-        uids.insert(end.uid);
-        let shares = shares(dataset, offered, &way, &uids)?;
+        let shares = match shares(dataset, offered, &way, uids) {
+            // Somebody took it away meanwhile.
+            Err(e) if e.kind() == ErrorKind::Stale => continue,
+            shares => shares?,
+        };
         let folders = if end.file_type == FileType::Directory {
             dataset.folders(end.ino, NAMES)?
         } else {
@@ -363,6 +418,8 @@ impl State {
             ));
         }
         if caller.door == Door::Audit {
+            // Whoever comes in here is written down.
+            has_record(caller, slot)?;
             self.take_page(caller, Instant::now())?;
         }
         // Without the path: names of files are sealed in an encrypted dataset, texts are not.
@@ -384,7 +441,12 @@ impl State {
             };
             match look(dataset, offered, &asked.path, &asked.uids) {
                 // No fault of the dataset.
-                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::NameTooLong
+                    ) =>
+                {
                     Ok(Err(e))
                 }
                 other => other.map(Ok),
@@ -414,7 +476,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    use nerofs_core::principal::AccessFlags;
+    use nerofs_core::durability::Durability;
     use nerofs_nfs::Dataset;
     use nerofs_vfs::SetAttr;
     use serde_json::{Value, json};
@@ -458,17 +520,34 @@ mod tests {
         ds.setattr(&root, ino, set, AccessFlags::NONE).unwrap();
     }
 
-    /// Whether a client that is `p` reads, and changes, what is at the end.
-    fn tries(ds: &dyn Dataset, p: &Principal, folder: InodeId, name: &[u8]) -> (bool, bool) {
-        let all = AccessMask::READ.union(AccessMask::MODIFY);
-        let Ok(it) = ds.lookup(p, folder, name) else {
-            return (false, false);
+    /// Whether a client that is `p` really reads, writes and removes the file `x`, which is also `y`.
+    fn tries(ds: &dyn Dataset, p: &Principal, folder: InodeId) -> (bool, bool, bool) {
+        let owner = AccessFlags::OWNER_OVERRIDE;
+        let Ok(it) = ds.lookup(p, folder, b"x") else {
+            assert!(ds.unlink(p, folder, b"y").is_err());
+            return (false, false, false);
         };
-        let given = ds.access(p, it.ino, all).unwrap();
-        (
-            given.contains(AccessMask::READ),
-            given.contains(AccessMask::MODIFY),
-        )
+        let reads = ds.read(p, it.ino, 0, 1, owner).is_ok();
+        let writes = ds.write(p, it.ino, 0, b"1", Durability::Volatile, owner);
+        let removes = ds.unlink(p, folder, b"y").is_ok();
+        if removes {
+            ds.link(&Principal::root(), it.ino, folder, b"y").unwrap();
+        }
+        (reads, writes.is_ok(), removes)
+    }
+
+    #[test]
+    fn whoever_was_asked_for_is_not_left_out_of_many_people() {
+        let mut more = "[[zone]]\nname = \"mesh\"\ntrusted = true\ncidrs = [\"100.64.0.0/10\"]\n\
+             [neronet]\nsocket = \"/run/none.sock\"\nzone = \"mesh\"\ninterface = \"nero0\"\n"
+            .to_owned();
+        for i in 1..=150 {
+            more += &format!("[[neronet.person]]\nid = \"usr-{i}\"\nuid = {i}\ngid = {i}\n");
+        }
+        let people = config(Path::new("/srv"), &more).neronet.unwrap().people;
+        let (users, more) = who(None, &people, false, &BTreeSet::from([149]), None).unwrap();
+        assert_eq!((users.len(), more), (MAX_USERS, 50));
+        assert_eq!(users.first().unwrap().uid, 149);
     }
 
     /// What an answer means for somebody who is, or is not, in the group that decides there.
@@ -502,13 +581,15 @@ mod tests {
         let path = [b"f".to_vec(), b"x".to_vec()];
         let uids = BTreeSet::from([1000, 1001, 1002]);
         let (mut sure, mut open) = (0, 0);
-        for through in 0..8_u32 {
-            let folder_mode =
-                0o444 | (through >> 2 & 1) << 6 | (through >> 1 & 1) << 3 | through & 1;
+        ds.link(&root, file, folder, b"y").unwrap();
+        let through = (0..8_u32).map(|n| 0o444 | (n >> 2 & 1) << 6 | (n >> 1 & 1) << 3 | n & 1);
+        let write = [0o755, 0o775, 0o757, 0o1777, 0o1775, 0o777];
+        for folder_mode in through.chain(write) {
             set(ds.as_ref(), folder, (1000, 50, folder_mode));
             for (gid, mode) in [50, 60].into_iter().flat_map(|gid| {
                 let modes = [
-                    0o600, 0o640, 0o604, 0o466, 0o660, 0o066, 0o064, 0o624, 0o000, 0o777,
+                    0o600, 0o640, 0o604, 0o466, 0o660, 0o066, 0o064, 0o624, 0o000, 0o777, 0o711,
+                    0o710, 0o701,
                 ];
                 modes.map(|mode| (gid, mode))
             }) {
@@ -529,12 +610,13 @@ mod tests {
                     *(if depends { &mut open } else { &mut sure }) += 1;
                     for groups in [&[][..], &[50], &[60], &[50, 60], &[7]] {
                         let p = Principal::new(uid, 99, groups).unwrap();
-                        let got = tries(ds.as_ref(), &p, folder, b"x");
+                        let got = tries(ds.as_ref(), &p, folder);
                         let there = holds(u.reach, groups.contains(&50));
                         let of_file = groups.contains(&gid);
                         let said = (
                             there && holds(u.read, of_file),
                             there && holds(u.change, of_file),
+                            there && holds(u.remove, groups.contains(&50)),
                         );
                         assert_eq!(said, got, "{folder_mode:o} {gid} {mode:o} {uid} {groups:?}");
                     }
@@ -561,6 +643,7 @@ mod tests {
             &export("root", "zones = [\"here\"]\nroot_squash = false"),
             &export("nas", "path = \"/f/in\"\nzones = [\"away\"]\nall_squash = true\nanon_uid = 1000\nanon_gid = 1000"),
             &export("other", "path = \"/g\"\nzones = [\"here\"]"),
+            &export("file", "path = \"/f/file\"\nzones = [\"here\"]"),
             &export("gone", "path = \"/nothing\"\nzones = [\"here\"]"),
         ]
         .concat();
@@ -577,7 +660,9 @@ mod tests {
         set(ds.as_ref(), folder, (0, 50, 0o750));
         set(ds.as_ref(), inside, (1000, 1000, 0o700));
 
-        let channel = AdminChannel::start(
+        ds.create(&root, folder, b"file", 0o644).unwrap();
+
+        let mut channel = AdminChannel::start(
             &dir.path().join("admin.sock"),
             stack.admin_datasets(),
             stack.failed(),
@@ -681,9 +766,33 @@ mod tests {
             set(ds.as_ref(), deep.unwrap().ino, (0, 0, 0o755));
             let (_, found) = ask("path=/f/in/deep&uids=1001").await;
             let users = short(&found["shares"][0]);
-            assert_eq!(users[0], format!("1001 claimed {said}"), "{gid} {mode:o}");
+            let said = format!("1001 claimed {said}");
+            assert!(users.contains(&said), "{gid} {mode:o} {users:?}");
         }
         set(ds.as_ref(), inside, (1000, 1000, 0o700));
+
+        // Whoever owns a folder on the way gets through, also if nobody asked for them.
+        set(ds.as_ref(), inside, (77, 1000, 0o700));
+        let (_, found) = ask("path=/f/in/deep").await;
+        let users = short(&found["shares"][0]);
+        let them = "77 claimed in_group yes no yes null [50]".to_owned();
+        assert!(users.contains(&them), "{users:?}");
+        set(ds.as_ref(), inside, (1000, 1000, 0o700));
+
+        // A file can belong to the number that no client is, and to the group in which none is.
+        for owner in [(u32::MAX, 50, 0o600), (0, u32::MAX, 0o640)] {
+            set(ds.as_ref(), many, owner);
+            let (_, found) = ask("path=/g&uids=7").await;
+            let users = short(&found["shares"][0]);
+            let nothing = [
+                "7 claimed yes no no no null []",
+                "0 others yes no no no null []",
+            ];
+            assert!(
+                nothing.iter().all(|n| users.iter().any(|u| u == n)),
+                "{users:?}"
+            );
+        }
 
         // A link is not followed, and a name is a name.
         let (_, link) = ask("path=/f/in/%C3%A8%20%3Cb%3E").await;
@@ -691,7 +800,20 @@ mod tests {
             (&link["thing"], &link["steps"][3]["name"]),
             (&json!("link"), &json!("%C3%A8%20%3Cb%3E"))
         );
-        for nothing in ["path=/x", "path=/f/in/%C3%A8%20%3Cb%3E/y"] {
+        let long = format!("path=/{}", "a".repeat(300));
+        // The page gets nothing about a dataset whose record would not say that somebody looked.
+        let audit = private();
+        let audit = audit.path().join("audit.sock");
+        channel.open_audit(&audit).unwrap();
+        let (status, e) = call(
+            &audit,
+            "GET",
+            "/v1/datasets/main/permissions?path=/&by=Ada",
+            "",
+        )
+        .await;
+        assert_eq!((status, &e["error"]["code"]), (409, &json!("not_recorded")));
+        for nothing in [long.as_str(), "path=/x", "path=/f/in/%C3%A8%20%3Cb%3E/y"] {
             let (status, e) = ask(nothing).await;
             assert_eq!((status, &e["error"]["code"]), (404, &json!("no_such_path")));
         }
