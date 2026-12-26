@@ -50,6 +50,7 @@ fn answer(path: &str, marco: u128) -> String {
             quota(1000, 5_000_000_000),
             quota(1001, marco),
             quota(4300, 1000),
+            quota(0, 1000),
             quota(4301, 1000),
         ];
         return serde_json::to_string(&QuotaPage { quotas, next: None }).unwrap();
@@ -518,6 +519,10 @@ async fn a_space_is_chosen_by_name() {
     assert!(
         page.contains("value=\"4300\">4300<"),
         "nobody gave it a name: {page}"
+    );
+    assert!(
+        !page.contains("value=\"0\""),
+        "the server has no space: {page}"
     );
     // Whoever has it here gives it one, for owners only, and nobody chooses it twice without seeing that.
     let vera = h.invited("Vera", Role::Viewer, None).await;
