@@ -1077,8 +1077,9 @@ out again, and an old handle could reach a different file. If you go back in tim
 
 For a dead or a new machine. Each step is one that this guide has elsewhere; **the whole way was not tried yet**, so keep the backup and the old disks until you are happy.
 
-1. **The old machine never runs again** with these datasets: take it off the network, or delete the virtual machine. Two servers for one dataset, one bucket or one set of keys destroy each
-   other's data.
+1. **The old machine never runs again** with these datasets: two servers for one dataset, one bucket or one set of keys destroy each other's data. Turn it off, and take away its automatic start and its
+   network. **Do not delete it yet**, neither a virtual machine nor its disks: the next steps need what section 6.3 lists, and perhaps the disks. If it still starts, read that without a network and with
+   the service off. Delete it only when everything works here and a new backup has passed its drill.
 2. **The old numbers, before you install anything.** With the SMB bridge: `sudo groupadd --system --gid OLD nerosmb` and `sudo useradd --system --uid OLD --gid nerosmb --no-create-home --home-dir
    /var/lib/nerosmb --shell /usr/sbin/nologin nerosmb`. If you connect the old disks instead of restoring a backup, do the same for `nerofs`, whose home is `/var/lib/nerofs`: the files on them belong to its
    number. If a number is taken, use a system where it is not.
