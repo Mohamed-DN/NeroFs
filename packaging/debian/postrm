@@ -11,6 +11,8 @@ if [ "$1" = remove ] || [ "$1" = purge ]; then
     # Nobody checks the backups any more. The backups themselves stay.
     rm -f /var/lib/nerofs-backup/status.json
     rmdir /var/lib/nerofs-backup 2>/dev/null || true
+    # Nor asks anybody the disks.
+    rm -rf /var/lib/nerofs-disks
 fi
 if [ "$1" = purge ]; then
     # The token for NeroNet, and what it ordered.

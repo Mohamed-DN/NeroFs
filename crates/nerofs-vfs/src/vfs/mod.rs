@@ -48,7 +48,9 @@ mod erase;
 mod erase_keys;
 mod event_names;
 mod ext;
+mod find;
 mod gc;
+mod my_versions;
 mod ops;
 mod overlay;
 mod perm;
@@ -93,6 +95,8 @@ pub use event_names::NamesOf;
 pub use ext::{
     MAX_XATTR_COUNT_PER_INODE, PreallocPolicy, SetXattrFlags, SpecialFileKind, XattrBridge,
 };
+pub use find::{Found, FoundIn, FoundList, InBin};
+pub use my_versions::{Person, Shown};
 pub use nerofs_metadata::acl::{
     Ace, AceFlags, AceMask, AceType, AceWho, Acl, AclFidelity, AclFlags, AclRefusalReason,
     WindowsAce,

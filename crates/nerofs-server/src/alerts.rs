@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nerofs_api::DiskHealth;
 use nerofs_api::backup::{BackupNote, MAX_NOTE_BYTES};
+use nerofs_api::disks::{DiskCount, DiskNote};
 use nerofs_core::config::Config;
 use nerofs_core::id::DatasetId;
 use nerofs_core::space::HostRoom;
@@ -59,6 +61,8 @@ const MAX_STATE_BYTES: u64 = 256 * 1024;
 const BACKUP_MARGIN: i64 = 6 * 3600;
 /// Without a new note for this long nobody checks the backups any more.
 const NOTE_TOO_OLD: i64 = 48 * 3600;
+/// The disks are asked four times a day. After three days without a word nobody knows how they are.
+const DISKS_TOO_OLD: i64 = 3 * 86_400;
 /// Times of a note may be ahead by this much.
 const CLOCK_SLACK: i64 = 300;
 /// A machine that was off makes the backup it missed after the start, and may not know the time at once.
@@ -150,6 +154,8 @@ pub enum AlertCode {
     AuditShort,
     /// So much was deleted today that the record only counts it.
     AuditCrowded,
+    /// A disk says that it expects to fail, or counts new errors.
+    DiskWorn,
 }
 
 impl AlertCode {
@@ -175,6 +181,7 @@ impl AlertCode {
             Self::AuditDamaged => "audit-damaged",
             Self::AuditShort => "audit-short",
             Self::AuditCrowded => "audit-crowded",
+            Self::DiskWorn => "disk-worn",
         }
     }
 
@@ -187,6 +194,7 @@ impl AlertCode {
             | Self::BackupIncomplete
             | Self::SnapshotsStopped
             | Self::KeyCopyFailed
+            | Self::DiskWorn
             | Self::AuditBroken
             | Self::AuditDamaged
             | Self::AuditCrowded => Severity::Warning,
@@ -270,6 +278,11 @@ impl AlertCode {
                  old copy and the root key. If the disk of copy_dir is away or full, see to that first. The server tries \
                  again by itself, within a day at the latest, or at once after: sudo systemctl restart nerofs. More: \
                  docs/OPERATIONS.md, section 6.2",
+            ),
+            Self::DiskWorn => (
+                "one of its disks says that it may fail soon",
+                "Everything still works. Check that you have a backup that passed its drill, and plan a new disk. This says \
+                 which disk it is and why: sudo nerofs-disks",
             ),
             // The reason is in `AuditSample`.
             Self::AuditBroken => (
@@ -426,6 +439,52 @@ struct Seen<'a> {
     space: &'a [SpaceAnswer],
     backup: [(AlertCode, Sign); 3],
     snapshots: Sign,
+    worn: Sign,
+}
+
+/// What the file of `nerofs-disks` says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Disks {
+    /// The disk has not given the file yet.
+    NotYet,
+    /// There is no file, or the server was not told where it is.
+    NoNote,
+    /// The file cannot be read or is not a note.
+    BadNote,
+    Note(DiskNote),
+}
+
+impl Disks {
+    /// The disks of `dataset`, if somebody asked them lately.
+    fn of(&self, dataset: &str, wall: i64) -> Option<(u64, DiskCount)> {
+        let Self::Note(note) = self else { return None };
+        let checked = i64::try_from(note.checked).unwrap_or(i64::MAX);
+        let is_fresh = checked <= wall.saturating_add(CLOCK_SLACK)
+            && wall.saturating_sub(checked) <= DISKS_TOO_OLD;
+        let count = note.datasets.get(dataset).filter(|_| is_fresh)?;
+        Some((note.checked, *count))
+    }
+
+    /// A disk that nobody asks any more keeps the alert it has: it has not become better.
+    fn judge(&self, dataset: &str, wall: i64) -> Sign {
+        match (self, self.of(dataset, wall)) {
+            (Self::NoNote, _) => Sign::Off,
+            (_, None) => Sign::Between,
+            (_, Some((_, count))) if count.warns > 0 => Sign::On,
+            // The silent one may be the one that warned.
+            (_, Some((_, count))) if count.unknown > 0 => Sign::Between,
+            _ => Sign::Off,
+        }
+    }
+}
+
+fn read_disks(path: &Path) -> Disks {
+    let max = u64::try_from(nerofs_api::disks::MAX_NOTE_BYTES).unwrap_or(u64::MAX);
+    match read_small(path, max.saturating_add(1)) {
+        Ok(bytes) => DiskNote::parse(&bytes).map_or(Disks::BadNote, Disks::Note),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Disks::NoNote,
+        Err(_) => Disks::BadNote,
+    }
 }
 
 /// What the file of the backup tool says.
@@ -500,15 +559,32 @@ fn read_note(path: &Path) -> Backups {
     }
 }
 
-/// The file with what is known about the backups.
+/// A file in which another program says what it found.
 #[derive(Debug)]
-struct NoteFile {
+struct NoteFile<T> {
     path: PathBuf,
-    question: Aside<Backups>,
+    question: Aside<T>,
+}
+
+impl<T: Send + 'static> NoteFile<T> {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            question: Aside::new(),
+        }
+    }
+
+    /// Asks again, and gives the answer to the question before if it came late.
+    fn ask(&mut self, now: Duration, read: fn(&Path) -> T) -> Option<T> {
+        let late = self.question.take();
+        let path = self.path.clone();
+        self.question.start(now, move || read(&path));
+        late
+    }
 }
 
 /// The rules: what `seen` says about every code.
-fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 18] {
+fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 19] {
     let is = |yes: bool| if yes { Sign::On } else { Sign::Off };
     // The worst disk decides. One that cannot say keeps the alert it has.
     let worst = |of: fn(Space) -> Sign| {
@@ -569,6 +645,7 @@ fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 18] {
             AlertCode::AuditCrowded,
             is(audit.is_some_and(|a| a.crowded)),
         ),
+        (AlertCode::DiskWorn, seen.worn),
     ]
 }
 
@@ -967,7 +1044,8 @@ impl Watched {
         up: Duration,
         wall: i64,
         backup: [(AlertCode, Sign); 3],
-    ) -> [(AlertCode, Sign); 18] {
+        worn: Sign,
+    ) -> [(AlertCode, Sign); 19] {
         let health = self.health.as_ref().and_then(|h| h.sample());
         let pieces = health.as_ref().map_or([None; 4], |h| {
             let [applying, changing, appending] = h.disk_work;
@@ -1004,6 +1082,7 @@ impl Watched {
             stuck: begun.map_or(Duration::ZERO, |b| now.saturating_sub(b)),
             space: &space,
             backup,
+            worn,
         })
     }
 }
@@ -1042,6 +1121,8 @@ pub(crate) struct Facts {
     /// The copy of its keys, if it is open and has keys that can be copied.
     pub(crate) key_copy: Option<KeyCopySample>,
     pub(crate) audit: Option<AuditSample>,
+    /// What its disks say about themselves, if somebody asked them lately.
+    pub(crate) disks: Option<DiskHealth>,
 }
 
 /// What the note of the backup tool says about a dataset, in seconds.
@@ -1112,8 +1193,10 @@ impl OpenAlerts {
 struct Watcher {
     datasets: Vec<Watched>,
     /// `None` if the server was not told about backups.
-    note: Option<NoteFile>,
+    note: Option<NoteFile<Backups>>,
     backups: Backups,
+    disk_note: Option<NoteFile<Disks>>,
+    disks: Disks,
     /// The last look by both clocks, and when the machine started or woke up.
     last: Option<(Duration, i64)>,
     awake: Duration,
@@ -1138,6 +1221,8 @@ impl Watcher {
             datasets,
             note: None,
             backups: Backups::NotAsked,
+            disk_note: None,
+            disks: Disks::NoNote,
             last: None,
             awake: Duration::ZERO,
             list: List::default(),
@@ -1157,10 +1242,16 @@ impl Watcher {
     fn with_note(mut self, path: Option<PathBuf>) -> Self {
         if let Some(path) = path {
             self.backups = Backups::NotYet;
-            self.note = Some(NoteFile {
-                path,
-                question: Aside::new(),
-            });
+            self.note = Some(NoteFile::new(path));
+        }
+        self
+    }
+
+    /// Also looks at the file at `path`, where `nerofs-disks` says what it found.
+    fn with_disk_note(mut self, path: Option<PathBuf>) -> Self {
+        if let Some(path) = path {
+            self.disks = Disks::NotYet;
+            self.disk_note = Some(NoteFile::new(path));
         }
         self
     }
@@ -1211,13 +1302,12 @@ impl Watcher {
         for dir in self.datasets.iter_mut().flat_map(|d| &mut d.dirs) {
             dir.ask(now);
         }
-        if let Some(note) = &mut self.note {
-            let late = note.question.take();
-            let path = note.path.clone();
-            note.question.start(now, move || read_note(&path));
-            if let Some(backups) = late {
-                self.hear(backups);
-            }
+        if let Some(backups) = self.note.as_mut().and_then(|n| n.ask(now, read_note)) {
+            self.hear(backups);
+        }
+        let disks = self.disk_note.as_mut();
+        if let Some(disks) = disks.and_then(|n| n.ask(now, read_disks)) {
+            self.hear_disks(disks);
         }
         let deadline = Instant::now() + SPACE_WAIT;
         for dir in self.datasets.iter_mut().flat_map(|d| &mut d.dirs) {
@@ -1231,11 +1321,17 @@ impl Watcher {
         if let Some(backups) = answer {
             self.hear(backups);
         }
+        let most = deadline.saturating_duration_since(Instant::now());
+        let disks = self.disk_note.as_mut();
+        if let Some(disks) = disks.and_then(|n| n.question.take_within(most)) {
+            self.hear_disks(disks);
+        }
         let up = now.saturating_sub(self.awake);
         for d in &mut self.datasets {
             let backup = self.backups.judge(&d.name, d.created, up, wall);
             let stalled = d.stalled;
-            let signs = d.look(now, up, wall, backup);
+            let worn = self.disks.judge(&d.name, wall);
+            let signs = d.look(now, up, wall, backup, worn);
             self.unsaved |= d.stalled != stalled;
             for (code, sign) in signs {
                 let began = match code {
@@ -1265,12 +1361,20 @@ impl Watcher {
         self.backups = backups;
     }
 
+    fn hear_disks(&mut self, disks: Disks) {
+        if disks == Disks::BadNote && self.disks != disks {
+            tracing::warn!("the file with what the disks say cannot be read or understood");
+        }
+        self.disks = disks;
+    }
+
     /// Whether something was not asked yet. A disk that does not answer is waited for only so long.
     fn early(&self, now: Duration) -> bool {
         let mut dirs = self.datasets.iter().flat_map(|d| &d.dirs);
         now < SETTLE
             && (self.earlier.running.is_some()
                 || self.backups == Backups::NotYet
+                || self.disks == Disks::NotYet
                 || dirs.any(|d| !d.answered))
     }
 
@@ -1322,6 +1426,15 @@ impl Watcher {
                 snapshots: sample.as_ref().and_then(|s| s.snapshots.clone()),
                 audit: sample.as_ref().and_then(|s| s.audit.clone()),
                 key_copy: sample.and_then(|s| s.key_copy),
+                disks: self
+                    .disks
+                    .of(&d.name, wall)
+                    .map(|(checked_at, c)| DiskHealth {
+                        checked_at,
+                        warns: c.warns,
+                        quiet: c.quiet,
+                        unknown: c.unknown,
+                    }),
             }
         });
         self.open
@@ -1395,6 +1508,8 @@ pub struct AlertFiles {
     pub state_dir: Option<PathBuf>,
     /// Where `nerofs-backup status --note` says what it found.
     pub backup_note: Option<PathBuf>,
+    /// Where `nerofs-disks --save` says what it found.
+    pub disk_note: Option<PathBuf>,
 }
 
 /// The running thread.
@@ -1461,7 +1576,9 @@ impl Alerts {
         let thread = std::thread::Builder::new()
             .name("alerts".to_owned())
             .spawn(move || {
-                let mut watcher = Watcher::new(datasets, file, handle).with_note(files.backup_note);
+                let mut watcher = Watcher::new(datasets, file, handle)
+                    .with_note(files.backup_note)
+                    .with_disk_note(files.disk_note);
                 let start = Instant::now();
                 loop {
                     watcher.tick(start.elapsed(), unix_time(SystemTime::now()));
@@ -1534,11 +1651,12 @@ mod tests {
             errors: Sign::Off,
             space,
             backup: Backups::NotAsked.judge("d", None, Duration::ZERO, 0),
+            worn: Sign::Off,
             snapshots: Sign::Off,
         }
     }
 
-    fn on(signs: [(AlertCode, Sign); 18]) -> Vec<AlertCode> {
+    fn on(signs: [(AlertCode, Sign); 19]) -> Vec<AlertCode> {
         let on = signs.into_iter().filter(|(_, s)| *s == Sign::On);
         on.map(|(c, _)| c).collect()
     }
@@ -1655,6 +1773,7 @@ mod tests {
         assert_eq!(on(judge(&seen(&h, &[]))), [NewFilesRefused]);
         let and_no_backup = Seen {
             backup: Backups::BadNote.judge("d", None, S(900_000), 0),
+            worn: Sign::Off,
             ..seen(&h, &[])
         };
         assert_eq!(on(judge(&and_no_backup)), [NewFilesRefused]);
@@ -1665,6 +1784,7 @@ mod tests {
             errors: Sign::Off,
             space: &[],
             backup: Backups::NotAsked.judge("d", None, Duration::ZERO, 0),
+            worn: Sign::Off,
             snapshots: Sign::Between,
         };
         assert_eq!(on(judge(&closed)), [DatasetClosed]);
@@ -1894,6 +2014,51 @@ mod tests {
             std::os::unix::fs::symlink(dir.path().join("other"), &path).unwrap();
             look(&[AlertCode::BackupLate, AlertCode::BackupIncomplete]);
         }
+    }
+
+    #[test]
+    fn a_disk_that_warns_is_told_and_silence_ends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        let (d, _fake) = watched("d");
+        let mut w =
+            Watcher::new(vec![d], None, OpenAlerts::default()).with_disk_note(Some(path.clone()));
+        let now = 1_800_000_000;
+        let mut look = |wall: i64, want: &[AlertCode], seen: Option<[u32; 3]>| {
+            let is_so = |w: &Watcher| {
+                let disks = w.open.facts()[0].disks;
+                codes(&w.open) == want && disks.map(|c| [c.warns, c.quiet, c.unknown]) == seen
+            };
+            let found = (0..200).any(|_| {
+                w.tick(S(9000), wall);
+                std::thread::sleep(Duration::from_millis(5));
+                is_so(&w)
+            });
+            assert!(found, "{:?} {:?}", codes(&w.open), w.open.facts());
+        };
+        let note = |count: [u32; 3]| {
+            let [warns, quiet, unknown] = count;
+            let text = format!(
+                r#"{{"version":1,"checked":{now},"datasets":{{"d":{{"warns":{warns},"quiet":{quiet},"unknown":{unknown}}}}}}}"#
+            );
+            std::fs::write(&path, text).unwrap();
+        };
+        look(now, &[], None);
+        note([0, 0, 2]);
+        look(now, &[], Some([0, 0, 2]));
+        note([1, 1, 0]);
+        look(now, &[AlertCode::DiskWorn], Some([1, 1, 0]));
+        // Nobody asks any more, a clock that was wrong, or a damaged file.
+        look(now + DISKS_TOO_OLD + 1, &[AlertCode::DiskWorn], None);
+        look(now - 3600, &[AlertCode::DiskWorn], None);
+        std::fs::write(&path, "{}").unwrap();
+        look(now, &[AlertCode::DiskWorn], None);
+        // A disk that warned does not even answer any more.
+        note([0, 1, 1]);
+        look(now, &[AlertCode::DiskWorn], Some([0, 1, 1]));
+        // Replaced.
+        note([0, 1, 0]);
+        look(now, &[], Some([0, 1, 0]));
     }
 
     #[test]

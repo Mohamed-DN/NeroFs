@@ -340,6 +340,10 @@ async fn serve_async(config: Config) -> Result<(), String> {
                         channel.open_spaces(socket)?;
                     }
                 }
+                if let Some(socket) = &a.versions_socket {
+                    let shares = a.versions_shares.clone();
+                    channel.open_versions(socket, shares, stack.exports())?;
+                }
                 Ok::<_, nerofs_core::Error>(channel)
             })
             .transpose()?;
@@ -362,12 +366,16 @@ async fn serve_async(config: Config) -> Result<(), String> {
     stack.publish_ports(&server.local_addrs());
     metrics.publish_gate_stats(server.stats());
     // systemd names the directory; started by hand, the list is not kept over a restart.
+    let note = |variable: &str| {
+        std::env::var_os(variable)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
     let files = AlertFiles {
         state_dir: state_dir(),
-        // The unit of the package names it, where the units for the backup write it.
-        backup_note: std::env::var_os("NEROFS_BACKUP_NOTE")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute()),
+        // The unit of the package names them, where the units for the backup and for the disks write them.
+        backup_note: note("NEROFS_BACKUP_NOTE"),
+        disk_note: note("NEROFS_DISK_NOTE"),
     };
     let state_dir = files.state_dir.clone();
     let alerts = Alerts::start(&config, &stack, files)

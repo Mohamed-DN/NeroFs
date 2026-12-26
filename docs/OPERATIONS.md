@@ -754,6 +754,52 @@ one owner with a password here: that is the way in when the shared sign-in is do
 - **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of
   `/var/lib/nerofs-console` that you made before.
 
+### 5.14 Old versions for everybody, without commands
+Experimental, off by default. The server can let the web console show people their own files as they were on a day, and bring one back. This section sets up the server; the pages come with a later version of the
+console.
+
+It works for shares with one person behind them, in a dataset in object mode that has snapshots (section 5.7):
+
+- every space (section 5.11), and
+- an `[[export]]` with `all_squash = true` and an `anon_uid` that no other export has.
+
+Under `[admin]` in `/etc/nerofs/nerofs.toml`, then restart the server at a quiet time:
+
+```toml
+versions_socket = "/run/nerofs-versions/versions.sock"
+versions_shares = ["spaces"]        # all spaces; or the names of exports, such as ["anna"]
+```
+
+- **What a person gets** is what was theirs in the snapshot, is still theirs, and is open to them today. If you closed a file or a folder since, or gave it to somebody else, they do not find it, also not under its old name. What
+  was deleted, they find.
+- **To take a file away from somebody, change its owner or its rights.** Moving it into a folder that is closed to them is not enough: as long as the file is theirs, its old versions are too.
+- The old version lies beside the file of today, which is never replaced. It counts against their limit.
+- **One search for everything that is gone**: in a space it also finds what the SMB bridge still has among the deleted files. Those are moved back to where they were, which works also when the space is full, 60 an hour.
+- 6 things an hour from the snapshots for each share, and none in the first hour after the server started. With `nerofs snapshot recover` you can always do it for them.
+- **Whoever is in the group `nerofs-versions` sees the names of files in these shares**, also of deleted ones. The user of the web console is, and nobody else should be. List only the shares that need it.
+- **Do not list a share that several people use**, for example a folder of the SMB bridge with more than one account: they all have the same number, so each of them would be shown everything in it. What the
+  bridge keeps of deleted files is left out there, because nothing says whose it is.
+- Who brought back what is in the log: `journalctl -u nerofs --grep my_recover`.
+
+### 5.15 Ask the disks how they are
+Disks count their own errors, and some say so before they fail. The server is not allowed to ask them, on purpose. A small program of its own can, and tells the server:
+
+```bash
+sudo apt install --no-install-recommends smartmontools
+sudo systemctl enable --now nerofs-disks.timer
+sudo nerofs-disks
+```
+
+The last line shows the answer now: each disk under your datasets, also below RAID, LVM and encryption. The timer asks four times a day. If a disk warns, the alert `disk-worn` comes up in `sudo nerofs status` and
+wherever you get your alerts. Then check your backup, and plan a new disk.
+
+- **"says nothing bad" is no promise.** In a [study of 67,814 disks](https://www.backblaze.com/blog/what-smart-stats-indicate-hard-drive-failures/) about a quarter of those that failed had said nothing before. Only a backup helps against that.
+- **"unknown"** means that the disk says nothing. Inside a virtual machine that is normal: the disks there are not real, and some always claim to be well, which is not believed. Run the program where the real disks are; in Proxmox, look at
+  *Disks* of the node. Many USB cases, RAID controllers and ZFS also say nothing here.
+- Errors that were counted warn for 30 days after the last new one. At the first look nobody knows how old they are, so they count as new.
+- A disk that sleeps is not woken, unless it has slept for a week.
+- The program runs as root, because only root may ask a disk. It has no network, listens to nobody, takes nothing from the server, and opens the disks for reading only. Turn it off with `sudo systemctl disable --now nerofs-disks.timer`, and remove
+  `/var/lib/nerofs-disks` to end an open alert. The same helps if the alert stays after the disk was replaced, because another disk is always "unknown".
 ### 5.17 Who changed what
 
 NeroFS can keep a record of who made, changed, renamed or deleted what. It is off until you ask for it. Tell the people concerned first: it says what

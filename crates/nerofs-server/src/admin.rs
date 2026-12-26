@@ -12,6 +12,7 @@
 //! - Work that may take long is a job: the answer comes at once, and the caller asks again.
 
 mod audit;
+mod my;
 mod recover;
 
 use std::collections::VecDeque;
@@ -21,7 +22,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, Limited};
@@ -31,6 +32,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use nerofs_api::audit::AuditVerify;
+use nerofs_api::my::{MyFindRecover, MyJob, MyRecover};
 use nerofs_api::{
     ApiError, BackupState, Bytes, DatasetState, DatasetStatus, Difference, ErrorReply, Job,
     JobAction, JobResult, JobState, LimitsPatch, MAX_PAGE, NeroNetSetting, NeroNetSubject,
@@ -44,6 +46,7 @@ use nerofs_core::config::{Config, ExportConfig, Protocol};
 use nerofs_core::rand::{OsRng, Rng};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::{QuotaLimits, QuotaSubject, QuotaUsage};
+use nerofs_nfs::SharedExports;
 use nerofs_nfs::audit::LogLimiter;
 use nerofs_vfs::FailureCause;
 use nerofs_vfs::vfs::scrub::ScrubOutcome;
@@ -108,7 +111,7 @@ struct Slot {
     busy: Arc<Semaphore>,
     /// One reading at a time for each socket. A disk that hangs keeps its thread for ever, also after whoever
     /// asked has gone, and the files are served from the same threads.
-    reading: [Arc<Semaphore>; 3],
+    reading: [Arc<Semaphore>; 4],
     /// One question about free space at a time, because a disk that hangs never answers. Everybody
     /// who asks meanwhile gets the same answer.
     asking_space: Arc<Semaphore>,
@@ -125,7 +128,7 @@ impl Slot {
         Self {
             dataset,
             busy: Arc::new(Semaphore::new(1)),
-            reading: [(); 3].map(|()| Arc::new(Semaphore::new(1))),
+            reading: [(); 4].map(|()| Arc::new(Semaphore::new(1))),
             asking_space: Arc::new(Semaphore::new(1)),
             asked_space_at: Mutex::new(tokio::time::Instant::now()),
             space: watch::channel(None).0,
@@ -179,6 +182,8 @@ struct State {
     spaces: OnceLock<Arc<Spaces>>,
     /// The dataset of `[spaces]`. Set if the configuration has them.
     spaces_dataset: OnceLock<String>,
+    /// Set with the socket for old versions.
+    my: OnceLock<my::My>,
 }
 
 /// Which socket a request came through.
@@ -190,6 +195,8 @@ enum Door {
     View,
     /// For the program that brings the orders (ADR-0023): it lists, makes and closes spaces and sets their limits.
     Spaces,
+    /// For the page on which people get back their own old versions: `/v1/my` and nothing else.
+    Versions,
 }
 
 /// Who asked, for the log.
@@ -380,6 +387,17 @@ struct Change {
     values: String,
 }
 
+impl Change {
+    /// The values for the record of who changed what. In an encrypted dataset only the record's own seal may cover
+    /// names of files, and these actions have some among their values.
+    fn values_without_names(&self) -> &str {
+        match self.action {
+            "snapshot_recover" | "my_recover" => "",
+            _ => &self.values,
+        }
+    }
+}
+
 /// The running admin channel.
 pub struct AdminChannel {
     state: Arc<State>,
@@ -426,6 +444,7 @@ impl AdminChannel {
             shares: OnceLock::new(),
             spaces: OnceLock::new(),
             spaces_dataset: OnceLock::new(),
+            my: OnceLock::new(),
         });
         tracing::info!(socket = %socket.path().display(), "admin channel open for root");
         let (stop, stopping) = watch::channel(false);
@@ -487,6 +506,34 @@ impl AdminChannel {
         self.tasks.push(tokio::spawn(accept_loop(
             Arc::clone(&self.state),
             Door::Spaces,
+            socket,
+            listener,
+            self.stop.subscribe(),
+        )));
+        Ok(())
+    }
+
+    /// Opens a socket at `path` for the page on which people get back their own old versions, for those of `exports`
+    /// that `shares` lists. Whoever may open the file sees the names in them, also of what was deleted, and can
+    /// have copies made in them, each with the rights of the one person behind the share. It has connections of
+    /// its own. Only the first call counts.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub fn open_versions(
+        &mut self,
+        path: &Path,
+        shares: Vec<String>,
+        exports: Weak<SharedExports>,
+    ) -> Result<()> {
+        let (socket, listener) = AdminSocket::bind_for_group(path)?;
+        let listener = in_runtime(listener)?;
+        let _ = self.state.my.set(my::My::new(shares, exports));
+        tracing::info!(socket = %socket.path().display(), "socket for old versions open");
+        self.tasks.push(tokio::spawn(accept_loop(
+            Arc::clone(&self.state),
+            Door::Versions,
             socket,
             listener,
             self.stop.subscribe(),
@@ -699,6 +746,14 @@ impl State {
                 "Everything else is done with the command `nerofs`, as root.",
             ));
         }
+        if door == Door::Versions && !matches!(path.as_slice(), ["v1", "my", ..]) {
+            return Err(caller.refuse(
+                StatusCode::FORBIDDEN,
+                "versions_only",
+                "this socket is for old versions only",
+                "Everything else is done with the command `nerofs`, as root.",
+            ));
+        }
         let query = head.uri.query();
         let method = &head.method;
         let only = |allowed: Method| {
@@ -717,6 +772,8 @@ impl State {
             path.as_slice(),
             ["v1", "datasets", _, "quotas" | "versions" | "audit"]
                 | ["v1", "datasets", _, "snapshots", _, "folder"]
+                | ["v1", "my", _, "versions" | "find"]
+                | ["v1", "my", _, "days", _, "folder"]
         );
         if query.is_some() && !takes_query {
             return Err(caller.bad_request("this path takes no query parameters"));
@@ -816,6 +873,51 @@ impl State {
                     Ok(json(StatusCode::OK, &done.await?))
                 }
                 _ => Err(not_found(caller)),
+            },
+            ["v1", "my", rest @ ..] if door == Door::Versions => match rest {
+                [] => {
+                    only(Method::GET)?;
+                    Ok(json(StatusCode::OK, &self.my_shares(caller).await?))
+                }
+                [share, "days"] => {
+                    only(Method::GET)?;
+                    Ok(json(StatusCode::OK, &self.my_days(caller, share).await?))
+                }
+                [share, "days", id, "folder"] => {
+                    only(Method::GET)?;
+                    let asked = recover::question(caller, query, true)?;
+                    let page = self.my_folder(caller, share, id, asked).await?;
+                    Ok(json(StatusCode::OK, &page))
+                }
+                [share, "versions"] => {
+                    only(Method::GET)?;
+                    let asked = recover::question(caller, query, false)?;
+                    let list = self.my_versions(caller, share, asked).await?;
+                    Ok(json(StatusCode::OK, &list))
+                }
+                [share, "days", id, "recover"] => {
+                    only(Method::POST)?;
+                    let wanted: MyRecover = read_body(caller, body).await?;
+                    let job = self.my_recover(caller, share, id, wanted).await?;
+                    Ok(json(StatusCode::ACCEPTED, &job))
+                }
+                [share, "jobs", id] => {
+                    only(Method::GET)?;
+                    let job = self.my_job(caller, share, id)?;
+                    Ok(json(my_job_status(&job), &job))
+                }
+                [share, "find"] => {
+                    only(Method::GET)?;
+                    let list = self.my_find(caller, share, query).await?;
+                    Ok(json(StatusCode::OK, &list))
+                }
+                [share, "find", "recover"] => {
+                    only(Method::POST)?;
+                    let wanted: MyFindRecover = read_body(caller, body).await?;
+                    let job = self.my_find_recover(caller, share, &wanted.id).await?;
+                    Ok(json(my_job_status(&job), &job))
+                }
+                _ => Err(my::not_there(caller)),
             },
             ["v1", "overview"] => {
                 only(Method::GET)?;
@@ -1139,11 +1241,12 @@ impl State {
         slot: &Arc<Slot>,
         f: impl FnOnce(&dyn AdminDataset) -> Result<T> + Send + 'static,
     ) -> Answer<T> {
-        let [admin, view, spaces] = &slot.reading;
+        let [admin, view, spaces, versions] = &slot.reading;
         let reading = match caller.door {
             Door::Admin => admin,
             Door::View => view,
             Door::Spaces => spaces,
+            Door::Versions => versions,
         };
         let turn = tokio::time::timeout(READ_TURN, Arc::clone(reading).acquire_owned()).await;
         let Ok(Ok(turn)) = turn else {
@@ -1188,6 +1291,7 @@ impl State {
                 }),
                 snapshots: f.live_snapshots.and_then(|n| u64::try_from(n).ok()),
                 collects: f.collects,
+                disks: f.disks,
             }
         });
         Overview {
@@ -1883,13 +1987,7 @@ fn audited<T, E: From<Error> + std::fmt::Display>(
     let dataset = of.map_or("", AdminDataset::name);
     let note = |kind, end: &str| {
         if let Some(record) = of.and_then(AdminDataset::recorder) {
-            // The values of this one hold names of files, which in an encrypted dataset only the record's own seal
-            // may cover.
-            let values = if *action == JobAction::SnapshotRecover.as_str() {
-                ""
-            } else {
-                values.as_str()
-            };
+            let values = change.values_without_names();
             let text = [*action, subject.as_str(), values, end];
             let text = text.into_iter().filter(|t| !t.is_empty());
             record.note(
@@ -1922,6 +2020,14 @@ fn audited<T, E: From<Error> + std::fmt::Display>(
         ),
     }
     result
+}
+
+fn my_job_status(job: &MyJob) -> StatusCode {
+    if job.state == JobState::Running {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    }
 }
 
 fn panicked() -> Error {
@@ -2260,9 +2366,22 @@ mod tests {
     use nerofs_api::{Alert, DatasetState, DatasetStatus};
 
     use super::{
-        AlertCode, Facts, FailureCause, SNAPSHOTS_SILENT, SnapshotSample, in_the_way,
-        keep_from_restart, problem, told,
+        AlertCode, Change, Facts, FailureCause, JobAction, SNAPSHOTS_SILENT, SnapshotSample,
+        in_the_way, keep_from_restart, problem, told,
     };
+
+    #[test]
+    fn the_record_gets_no_names_of_files_in_words() {
+        let change = |action, values: &str| Change {
+            action,
+            subject: "s".to_owned(),
+            values: values.to_owned(),
+        };
+        for action in [JobAction::SnapshotRecover.as_str(), "my_recover"] {
+            assert_eq!(change(action, "id=1 path=/a").values_without_names(), "");
+        }
+        assert_eq!(change("scrub_start", "x").values_without_names(), "x");
+    }
 
     #[test]
     fn an_alert_says_what_is_in_the_way_of_the_snapshots() {
@@ -2283,6 +2402,7 @@ mod tests {
             snapshots: snapshots.cloned(),
             key_copy: None,
             audit: None,
+            disks: None,
         };
         let stopped = |s: Option<&SnapshotSample>| {
             let about = about(3, Some(true), s);

@@ -43,6 +43,8 @@ StateDirectory=nerofs
 StateDirectoryMode=0700
 # What the backup units found, for the alerts. The server only reads it.
 Environment=NEROFS_BACKUP_NOTE=/var/lib/nerofs-backup/status.json
+# The same for what the disks say about themselves (nerofs-disks.timer).
+Environment=NEROFS_DISK_NOTE=/var/lib/nerofs-disks/status.json
 # The socket for the command `nerofs`. Only this user and root can reach it.
 RuntimeDirectory=nerofs
 RuntimeDirectoryMode=0700
@@ -50,6 +52,8 @@ RuntimeDirectoryMode=0700
 ReadWritePaths=-/run/nerofs-view
 # The same for the socket of `[spaces]`.
 ReadWritePaths=-/run/nerofs-spaces
+# The same for `versions_socket`.
+ReadWritePaths=-/run/nerofs-versions
 
 # Ports 2049 and above need no capability. The optional rpcbind listener on port 111 does; see
 # docs/OPERATIONS.md for the drop-in.

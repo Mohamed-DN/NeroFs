@@ -16,6 +16,7 @@ use nerofs_api::{
     PathVersion, RecoveredPath, SnapshotRecover, VersionList, path,
 };
 use nerofs_core::{Error, ErrorKind};
+use nerofs_metadata::snapshot::SnapshotRecord;
 use nerofs_vfs::FileType;
 use nerofs_vfs::vfs::RecoverRequest;
 
@@ -26,12 +27,12 @@ type Names = Vec<Vec<u8>>;
 
 /// The parameters of a question about files.
 pub(super) struct Question {
-    path: Names,
-    after: u64,
-    limit: u32,
+    pub(super) path: Names,
+    pub(super) after: u64,
+    pub(super) limit: u32,
 }
 
-const fn kind(t: FileType) -> FileKind {
+pub(super) const fn kind(t: FileType) -> FileKind {
     match t {
         FileType::Regular => FileKind::File,
         FileType::Directory => FileKind::Folder,
@@ -40,7 +41,7 @@ const fn kind(t: FileType) -> FileKind {
     }
 }
 
-fn names(caller: &Caller, text: &str) -> Answer<Names> {
+pub(super) fn names(caller: &Caller, text: &str) -> Answer<Names> {
     path::decode(text).map_err(|e| caller.bad_request(e.to_string()))
 }
 
@@ -75,6 +76,17 @@ pub(super) fn question(caller: &Caller, query: Option<&str>, pages: bool) -> Ans
         after: after.unwrap_or(0),
         limit: limit.unwrap_or(200),
     })
+}
+
+/// What a copy from this snapshot has in its name, if the name is taken.
+pub(super) fn label(snapshot: &SnapshotRecord) -> String {
+    label_of(jiff::Timestamp::from_second(snapshot.created.secs()).unwrap_or_default())
+}
+
+pub(super) fn label_of(taken: jiff::Timestamp) -> String {
+    // No colon: Windows takes none in a name.
+    let taken = taken.to_zoned_datetime(TimeZone::system());
+    taken.strftime("%Y-%m-%d %H.%M").to_string()
 }
 
 fn explain(who: &Caller, dataset: &str, e: &Error) -> ApiError {
@@ -217,12 +229,7 @@ impl State {
         let Some(found) = now.records.into_iter().find(|s| s.snapshot_id == id) else {
             return Err(caller.no_such_snapshot(slot.dataset.name()));
         };
-        let taken = jiff::Timestamp::from_second(found.created.secs()).unwrap_or_default();
-        // No colon: Windows takes none in a name.
-        let label = taken
-            .to_zoned_datetime(TimeZone::system())
-            .strftime("%Y-%m-%d %H.%M")
-            .to_string();
+        let label = label(&found);
         let change = Change {
             action: JobAction::SnapshotRecover.as_str(),
             subject: found.name.clone(),

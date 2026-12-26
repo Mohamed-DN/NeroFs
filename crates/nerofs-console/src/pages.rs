@@ -355,6 +355,17 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "Connect the disk for the keys and restart the server. The reason: sudo nerofs status",
             ),
         ),
+        "disk-worn" => texts(
+            ("Un disco potrebbe rompersi presto", "A disk may fail soon"),
+            (
+                "Funziona ancora tutto, ma il disco stesso conta errori o dice che sta cedendo.",
+                "Everything still works, but the disk itself counts errors or says that it is failing.",
+            ),
+            (
+                "Controlla di avere una copia provata e prepara un disco nuovo. Quale disco: sudo nerofs-disks",
+                "Check that you have a proven backup and plan a new disk. Which disk it is: sudo nerofs-disks",
+            ),
+        ),
         "audit-broken" => texts(
             (
                 "Non si può scrivere il registro",

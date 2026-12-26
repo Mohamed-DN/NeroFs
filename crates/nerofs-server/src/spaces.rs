@@ -50,7 +50,9 @@ pub(crate) fn is_ours(path: &[Vec<u8>]) -> bool {
     }
 }
 /// What a space holds: the person's files, and what the SMB bridge keeps beside them.
-const INSIDE: [&str; 2] = ["files", "streams"];
+const INSIDE: [&str; 2] = [FILES, "streams"];
+/// The person's files in a space.
+pub(crate) const FILES: &str = "files";
 const GIB: u128 = 1 << 30;
 /// Smallest limit of a space.
 const MIN_SIZE: u128 = 1 << 20;

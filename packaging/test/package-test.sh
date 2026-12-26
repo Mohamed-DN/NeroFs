@@ -297,6 +297,31 @@ wait_alerts none
 same_tree first
 systemctl enable --now nerofs-backup.timer nerofs-backup-check.timer
 ok "the timer's backup passes its drill, and the check fails without one"
+
+step "a disk that warns"
+[[ ! -e /var/lib/nerofs-disks ]] || die "somebody asked the disks without being told to"
+systemctl enable --now nerofs-disks.timer
+ask_disks() { systemctl start nerofs-disks.service || { journalctl -u nerofs-disks --no-pager -n 20; die "the look at the disks failed"; }; }
+ask_disks
+[[ "$(stat -c '%a %U %G' /var/lib/nerofs-disks/status.json)" == "640 root nerofs" ]] || die "the note about the disks has other rights"
+wait_alerts none
+if [[ -e /usr/sbin/smartctl ]]; then
+    echo "smartctl is installed: the answer of a failing disk is not tried"
+else
+    # The disks here are virtual and say nothing, so this one answers for them.
+    printf '#!/bin/sh\necho '"'"'{"model_name":"Test","serial_number":"1","smart_status":{"passed":%s}}'"'"'\n' false > /usr/sbin/smartctl
+    chmod 0755 /usr/sbin/smartctl
+    ask_disks
+    wait_alerts disk-worn
+    sed -i 's/false/true/' /usr/sbin/smartctl
+    ask_disks
+    wait_alerts none
+    rm /usr/sbin/smartctl
+    ask_disks
+    grep -q '"quiet": 0' /var/lib/nerofs-disks/status.json || die "a disk that says nothing counts as one that answered"
+fi
+ok "a disk that expects to fail becomes an alert, and one that says nothing is unknown"
+
 # A slow tar keeps the copy running while it is interrupted.
 mkdir "$work/slow"
 printf '#!/bin/sh\nsleep 5\nexec /usr/bin/tar "$@"\n' > "$work/slow/tar"
@@ -480,6 +505,8 @@ done
 runuser -u nerofs-console -- test -w /run/nerofs-view/view.sock || die "the user of the console cannot use the view"
 ! client curl -sS --unix-socket /run/nerofs-view/view.sock http://localhost/v1/overview 2>/dev/null || die "anybody can use the view"
 [[ "$(stat -c '%U:%G %a' /run/nerofs-spaces)" == "nerofs:nerofs-spaces 2750" ]] || die "wrong rights on the directory of the socket for spaces"
+[[ "$(stat -c '%U:%G %a' /run/nerofs-versions)" == "nerofs:nerofs-versions 2750" ]] || die "wrong rights on the directory of the socket for old versions"
+[[ -z "$(ls -A /run/nerofs-versions)" ]] || die "the socket for old versions is open without being asked for"
 [[ "$(stat -c '%U:%G %a' /run/nerofs-public)" == "nerofs-console:nerofs-public 2750" ]] || die "wrong rights on the directory of the tunnel"
 [[ -z "$(ls -A /run/nerofs-public)" ]] || die "the public door is open without being asked for"
 printf '\n[public]\nhost = "nerofs.example.org"\n' >> /etc/nerofs/console.toml
@@ -509,6 +536,8 @@ step "remove and purge"
 apt-get remove -y nerofs
 ! systemctl is-active --quiet nerofs-backup.timer || die "remove left the backup timer running"
 [[ ! -e /var/lib/nerofs-backup ]] || die "remove left the note about the backups"
+! systemctl is-active --quiet nerofs-disks.timer || die "remove left the timer for the disks running"
+[[ ! -e /var/lib/nerofs-disks ]] || die "remove left the note about the disks"
 ! systemctl is-active --quiet nerofs || die "still running after removal"
 ! systemctl is-active --quiet nerofs-console || die "remove left the web console running"
 [[ -s /var/lib/nerofs/metadata/main/metadata.redb ]] || die "removal deleted the dataset"

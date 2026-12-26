@@ -1901,7 +1901,7 @@ where
         ddir: InodeId,
         dname: &[u8],
     ) -> Result<Option<Moved>> {
-        self.rename_entry(p, (sdir, sname), (ddir, dname), true)
+        self.rename_entry(p, (sdir, sname), (ddir, dname), true, None)
     }
 
     /// As [`Self::rename`], but `AlreadyExists` if the new name is taken.
@@ -1911,7 +1911,19 @@ where
         from: (InodeId, &[u8]),
         to: (InodeId, &[u8]),
     ) -> Result<()> {
-        self.rename_entry(p, from, to, false).map(drop)
+        self.rename_entry(p, from, to, false, None).map(drop)
+    }
+
+    /// As [`Self::rename_new`], but `NotFound` unless the old name leads to this inode, which did not change since
+    /// it had this change counter.
+    pub(super) fn rename_new_of(
+        &self,
+        p: &Principal,
+        from: (InodeId, &[u8]),
+        to: (InodeId, &[u8]),
+        what: (InodeId, u64),
+    ) -> Result<()> {
+        self.rename_entry(p, from, to, false, Some(what)).map(drop)
     }
 
     fn rename_entry(
@@ -1920,6 +1932,7 @@ where
         (sdir, sname): (InodeId, &[u8]),
         (ddir, dname): (InodeId, &[u8]),
         replace: bool,
+        expected: Option<(InodeId, u64)>,
     ) -> Result<Option<Moved>> {
         let mut told = None;
         {
@@ -1997,6 +2010,9 @@ where
                 }
                 let dst_replace = if case_only_rename { None } else { dst };
                 let moved = named_inode(v, src.child, crypto)?;
+                if expected.is_some_and(|what| what != (src.child, moved.change)) {
+                    return Err(Error::new(ErrorKind::NotFound, "no such entry"));
+                }
                 // The entry of a domain root belongs to the domain around it, so the directory can
                 // move within that domain although it has another one itself.
                 if moved.domain_id != dst_dir.domain_id

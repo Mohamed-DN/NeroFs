@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use nerofs_core::config::{Config, Protocol, SpacesConfig};
 use nerofs_core::rand::{OsRng, Rng};
@@ -114,6 +114,7 @@ pub struct NfsStack {
     _services: StorageServices,
     failed: Vec<FailedDataset>,
     spaces: Option<OpenSpaces>,
+    exports: Weak<SharedExports>,
     nfs: Arc<NfsHandler>,
     rpcbind: Arc<NfsHandler>,
     ports: Arc<PortTable>,
@@ -249,6 +250,7 @@ impl NfsStack {
             Arc::new(MountTable::new()),
             gate.clone(),
         );
+        let offered = Arc::downgrade(&exports);
         let nfs = NfsProgram::new(exports, gate, boot_nonce);
         let nfs_service = Arc::new(RpcService::new(vec![Arc::new(mount), Arc::new(nfs)]));
         let rpcbind_service = Arc::new(RpcService::new(vec![Arc::new(RpcbindProgram::new(
@@ -267,6 +269,7 @@ impl NfsStack {
             _services: services,
             failed,
             spaces,
+            exports: offered,
             nfs: Arc::new(NfsHandler::new(nfs_service).with_options(options.clone())),
             rpcbind: Arc::new(NfsHandler::new(rpcbind_service).with_options(options)),
             ports,
@@ -322,6 +325,12 @@ impl NfsStack {
     #[must_use]
     pub fn spaces(&self) -> Option<Arc<Spaces>> {
         self.spaces.as_ref().map(|s| Arc::clone(&s.spaces))
+    }
+
+    /// What is offered on the network now. It does not keep a dataset open.
+    #[must_use]
+    pub fn exports(&self) -> Weak<SharedExports> {
+        Weak::clone(&self.exports)
     }
 
     /// The configured datasets that did not open.
