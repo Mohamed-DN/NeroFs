@@ -266,12 +266,12 @@ if systemctl start nerofs-backup.service; then die "a backup without a directory
 [[ "$(systemctl show --property=MainPID --value nerofs)" == "$old_pid" ]] || die "it stopped the service"
 mount -t tmpfs -o size=2g tmpfs "$work/disk"
 sed -i "s|^NEROFS_BACKUP_DIR=.*|NEROFS_BACKUP_DIR=$work/disk|" /etc/nerofs/backup.env
-# Of the backup only: the disk of the test machine may be nearly full.
+# Of the backup and of what the disks say: the disk of the test machine may be nearly full.
 alerts() {
     nerofs status --output json | python3 -c '
 import json, sys
 status = json.load(sys.stdin)
-found = [a["code"] for d in status["datasets"] for a in d["alerts"] if a["code"].startswith("backup-")]
+found = [a["code"] for d in status["datasets"] for a in d["alerts"] if a["code"].startswith("backup-") or a["code"] == "disk-worn"]
 print("not looked yet" if not status["alerts_checked_at"] else " ".join(found) or "none")' || true
 }
 wait_alerts() {
