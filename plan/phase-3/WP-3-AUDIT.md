@@ -82,7 +82,7 @@ record has the inode and the name alone and says that the path is not known. It 
 
 - Normal: files are served, the alert `audit-broken` is raised, the lost events are counted and the count is written once it works again. The record never uses the reserve of its file system (1/16, at most 64 MiB).
 - `strict = true`: the reply to a client waits until its event is on disk, so **whatever a client was told is done has a record**, with one exception: the second and later writes of a file by the same person wait only for the event of the first one, which says who and when. Their number and size are in memory until the summary, and a power cut loses them. Waiting requests share one sync. If the record cannot be written, everything that would be recorded is
-  answered with "try again later" *before* it is done. A change that was made and has no record yet gets **no answer at all**: never an error, and the duplicate request cache does not answer for it either until the record is durable. Waiting has a limit in number (1024 calls) and time (30 seconds, then the client asks again), a disk that is slow for 10 seconds refuses what is new, and reads that are not recorded go on, also with a disk that hangs. The opposite gap stays open and is written in the guide: a change that a power cut hit between the VFS and the record exists without a
+  answered with "try again later" *before* it is done. A change that was made and has no record yet gets **no answer at all**: never an error, and the duplicate request cache does not answer for it either until the record is durable. If a change is made and even the places kept for `strict` are full (73,728 events), its place in that cache is given back: the client asks again and can be told "not there" or "exists" for what its first request did. Waiting has a limit in number (1024 calls) and time (30 seconds, then the client asks again), a disk that is slow for 10 seconds refuses what is new, and reads that are not recorded go on, also with a disk that hangs. The opposite gap stays open and is written in the guide: a change that a power cut hit between the VFS and the record exists without a
   record, and its client never got an answer. An event beyond the limit of a day (section 6) is only counted in this mode too.
 - A disk of the record that hangs must not hold up the end of the server: the thread is left behind after 5 seconds with a line in the log. (Same lesson as with the key copies: a thread in a hung call keeps the process; the system disk hanging stops far more than NeroFS, so no process of its own here.)
 
@@ -124,7 +124,20 @@ It shows accidental damage, and an edit by somebody who cannot write the whole f
 - `strict`: killed at random under load, every acknowledged change has its event. Full disk and unwritable directory in both modes.
 - `packaging/test/blackout.py`: part `audit`.
 - The same request again while the record of the first waits (`strict`). A hanging disk with 1,000 waiting calls: reads go on. 100,000 invented uids from one address: memory flat, yesterday's deletions there. An erase while events of the domain wait: no name in the files, the maps empty.
-- Speed, with and without, on the same machine, five runs each: 1 MiB reads and writes, 4 KiB files created and deleted, `find` over 100,000 files. Aim: nothing above the noise for large files, at most 3 % for small files with `opened = false`. The measured numbers go here, whatever they are.
+- Speed, with and without, on the same machine, five runs each: 1 MiB reads and writes, 4 KiB files created and deleted, `find` over 100,000 files. Aim: nothing above the noise for large files, at most 3 % for small files with `opened = false`.
+
+  First numbers, 26 December 2026, cloud container with 4 cores that also runs the 8 clients, plain dataset, virtual disk with a very fast sync, median of 9 runs, microseconds for one operation (all clients together); runs of the same kind differ by up to 15 %, large writes by more:
+
+  | | off | changes | and `opened` | `strict` |
+  |---|---|---|---|---|
+  | create, write 4 KiB, commit | 188.5 | 198.8 (+5 %) | 200.7 (+6 %) | 251.2 (+33 %) |
+  | delete | 72.5 | 74.3 (+3 %) | 77.9 (+7 %) | 106.0 (+46 %) |
+  | look up a name | 17.7 | 19.2 (+8 %) | 19.4 (+10 %) | 18.9 (+7 %) |
+  | read 4 KiB | 29.7 | 27.4 | 31.3 | 28.8 |
+  | write 1 MiB | 4153 | 4227 | 4258 | 3611 |
+  | read 1 MiB | 657 | 660 | 650 | 645 |
+
+  Counted in instructions (valgrind, in memory, the same mix with little data) `changes` costs 3.1 %. Large files show no difference. For small files the aim is not proven here; the lab measures it again on real disks and with a client on another machine.
 
 ## 10. Order
 

@@ -330,8 +330,9 @@ impl<'a> Writer<'a> {
         };
         let i = stream_of(p.kind);
         let event = self.event(i, &p, names);
-        if self.streams[i].day.takes(&p, size_of_event(&event)) {
-            self.put(i, &event);
+        let event = event.encode();
+        if self.streams[i].day.takes(&p, size_in_file(&event)) {
+            self.streams[i].out.push_back(event);
         } else {
             self.streams[i].counts.add(&p);
         }
@@ -464,9 +465,9 @@ impl<'a> Writer<'a> {
             if stop || mono.saturating_duration_since(st.counted) >= pause {
                 st.counted = mono;
                 for c in st.counts.take() {
-                    let e = self.together(i, c, names);
-                    self.streams[i].day.counted(size_of_event(&e));
-                    self.put(i, &e);
+                    let e = self.together(i, c, names).encode();
+                    self.streams[i].day.counted(size_in_file(&e));
+                    self.streams[i].out.push_back(e);
                 }
             }
         }
@@ -489,9 +490,9 @@ impl<'a> Writer<'a> {
 
     fn put_summary(&mut self, c: &Counted, names: Option<&dyn Names>) {
         let i = stream_of(c.same.kind);
-        let e = self.summary(c, names);
-        if self.streams[i].day.takes_summary(c, size_of_event(&e)) {
-            self.put(i, &e);
+        let e = self.summary(c, names).encode();
+        if self.streams[i].day.takes_summary(c, size_in_file(&e)) {
+            self.streams[i].out.push_back(e);
         } else {
             self.streams[i].counts.add_summary(c);
         }
@@ -684,8 +685,8 @@ impl<'a> Writer<'a> {
 }
 
 /// What an event takes in the file.
-fn size_of_event(e: &AuditEvent) -> u64 {
-    u64::try_from(e.encode().len())
+fn size_in_file(encoded: &[u8]) -> u64 {
+    u64::try_from(encoded.len())
         .unwrap_or(u64::MAX)
         .saturating_add(4)
 }
