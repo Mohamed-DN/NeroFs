@@ -1,6 +1,6 @@
 # WP-3-AUDIT: who opened, changed or deleted what
 
-Status: design read by security on 26 December 2026; the file format, events and sealing are built (`nerofs-journal::chain`, `nerofs-core::audit`), nothing uses them yet. Closes `TM-AC-06` and `TM-MC-06` for NFS as far as section 8 says. Basis: ADR-0014 D6 (names in the
+Status: design read by security on 26 December 2026; the file (`nerofs-journal::chain`), the events (`nerofs-core::audit`), the recorder (`nerofs-server::audit`) and its hook in NFS (`nerofs-nfs::recorded`) are built; command and page are not. Closes `TM-AC-06` and `TM-MC-06` for NFS as far as section 8 says. Basis: ADR-0014 D6 (names in the
 audit record go with the erased domain), `SECURITY_ARCHITECTURE.md` section 7.
 
 ## 1. What people get
@@ -38,6 +38,8 @@ socket = "/run/nerofs-audit/audit.sock"   # for the web console; none if left ou
 Each event has a number without gaps, the time, the export, uid and gid **after** squashing and the uid that the client claimed if it was another, the address of the client, and
 the device when NeroNet names it.
 
+An ACCESS that finds something forbidden changes nothing and is not a refusal here: programs ask it all the time. A failed LOOKUP, READDIR, READ, WRITE or change is.
+
 Doors other than NFS change files too: going back to a snapshot, a file that a person brings back (`versions_socket`), erase, orders for spaces. Each writes its administrative event.
 
 NFSv3 has no "open". The first READ of a file stands for it, and a client that answers from its own memory shows nothing. The
@@ -48,19 +50,18 @@ deleted files into its bin, which arrives here as a rename; it is shown as "dele
 
 ## 3. Where it is made
 
-`nerofs-nfs` calls a trait `FileAudit` after the VFS has answered and before the reply goes out, only for datasets that are
-recorded. For the others the cost is one branch. `Dataset::unlink`, `rmdir` and `rename` return the inode that went, so that no second lookup races with
+For a recorded dataset `nerofs-nfs` puts `Recorded` before the dataset for the time of a call. It does what the dataset does and tells the trait `FileAudit` what came of it, before the reply goes out. For the others the cost is one branch. `Dataset::unlink`, `rmdir` and `rename` return the inode that went, so that no second lookup races with
 them. Repeated requests answered from the duplicate request cache are not recorded twice.
 
 The call only puts the event into a queue in memory (bounded, 65,536 events). A thread for each dataset takes them, finds the path, seals the names, writes a frame and syncs
-it, at the latest after one second. A full queue never holds up a client unless `strict` is on: events are counted by kind, and the
+it, at the latest after one second. A full queue never holds up a client unless `strict` is on; 8192 more places are kept for administrative changes and for `strict`: events are counted by kind, and the
 count is the next thing written.
 
 **Path.** NFS gives the inode of the folder and one name. The thread keeps folder → (parent, name) for up to 65,536 folders and as many
-files, learned from LOOKUP, MKDIR, CREATE and RENAME. A folder that it does not know is looked up in its parent, at most 10,000 entries; then the
+files, learned from LOOKUP, READDIR, MKDIR, CREATE and RENAME. A READ or WRITE names only an inode: its name is taken when the call comes, and a file with several names has the one that was seen last. A folder that it does not know is looked up in its parent, at most 10,000 entries; then the
 record has the inode and the name alone and says that the path is not known. It is the path as known when the event was written: a folder renamed in the same second may show its new name.
 
-**Erase.** Queue, folder map and open summaries hold names in memory. Before the keys of a domain go, its names leave all three and its audit key is dropped; an event of it that comes later is written without a name.
+**Erase.** Queue, folder map and the counts of section 6 hold names in memory. The thread asks at every round, at most 20 seconds apart, whether a domain was closed; then all three are emptied of names, and an event of the domain that comes later is written without a name. Summaries hold inodes only.
 
 ## 4. On disk
 
@@ -71,7 +72,7 @@ record has the inode and the name alone and says that the path is not known. It 
 - The hash of a header is looked at before its version, so a flipped bit is damage and not "a newer NeroFS". Behind a segment whose header is lost the numbers go on with a gap: none stands for two events.
 - **Nothing written is changed or cut.** Every start, every failed write, each day and 8 MiB begin a new segment. A frame that a power cut stopped and one that was damaged later look the same, so the bytes stay and the next header names them. Behind damage the reader goes on at the next good frame.
 - The start asks the disk and not the page cache what is there: after a failed sync and a killed program the cache shows a frame that the next power cut takes away (found by the test with simulated cuts).
-- After a start without an orderly end the first event says "after HH:MM:SS, the last event, something may be missing". A minute without any event gets a sign of life, so that this time is never old.
+- After a start without an orderly end the first event says "after HH:MM:SS, the last event, something may be missing". Five minutes without any event get a sign of life, so that this time is never old.
 - **Names.** In an encrypted dataset paths are sealed with the domain key's own audit key (`nerofs-domain-audit-v1`) in the way of the name rows (XAES, random 192-bit nonce), padded to 32 bytes. Associated data: dataset, record, event number, which of the names, domain, key epoch; the last two stand beside it in clear. The segment is not part of it, because an event whose write failed goes into the next one under the same number. The domain is the innermost one of the folder: a nested domain is erased with its outer one. After an erase the chain still verifies and the names are gone (`erase_audit_chain_verifies`).
   When the keys of a domain are rotated one day, the old epoch must stay readable for `keep_days` or its names are given up. In a dataset without encryption names are plain, like its metadata, and stay for `keep_days` after a deletion.
   Uid, address, times, sizes and inodes are readable in both cases.
@@ -81,8 +82,8 @@ record has the inode and the name alone and says that the path is not known. It 
 
 - Normal: files are served, the alert `audit-broken` is raised, the lost events are counted and the count is written once it works again. The record never uses the reserve of its file system (1/16, at most 64 MiB).
 - `strict = true`: the reply to a client waits until its event is on disk, so **whatever a client was told is done has a record**. Waiting requests share one sync. If the record cannot be written, everything that would be recorded is
-  answered with "try again later" *before* it is done. A change that was made and has no record yet gets **no answer at all**: never an error, and the duplicate request cache does not answer for it either until the record is durable. Waiting has a limit in number and time, a full queue refuses, and reads that are not recorded go on, also with a disk that hangs. The opposite gap stays open and is written in the guide: a change that a power cut hit between the VFS and the record exists without a
-  record, and its client never got an answer.
+  answered with "try again later" *before* it is done. A change that was made and has no record yet gets **no answer at all**: never an error, and the duplicate request cache does not answer for it either until the record is durable. Waiting has a limit in number (1024 calls) and time (30 seconds, then the client asks again), a disk that is slow for 10 seconds refuses what is new, and reads that are not recorded go on, also with a disk that hangs. The opposite gap stays open and is written in the guide: a change that a power cut hit between the VFS and the record exists without a
+  record, and its client never got an answer. An event beyond the limit of a day (section 6) is only counted in this mode too.
 - A disk of the record that hangs must not hold up the end of the server: the thread is left behind after 5 seconds with a line in the log. (Same lesson as with the key copies: a thread in a hung call keeps the process; the system disk hanging stops far more than NeroFS, so no process of its own here.)
 
 ## 6. Growing, and hiding by noise
@@ -91,8 +92,8 @@ Whole segments are removed when older than `keep_days`, or the oldest when `max_
 the page and `status` say how far back the record goes.
 
 Somebody who wants to hide a deletion could make millions of events, with as many uids as they like. So a day may take at most a quarter of the size for all together, and 1/8 for one uid and for one address. Beyond it events are counted by folder and kind, with the first and the last name, once a minute.
-A deletion or rename of something that the same uid did **not** make in the last hour stays in detail all the same: what is there already limits it. The tables of "first of its kind" and of summaries have a fixed size; full means counting together.
-When size removes what `keep_days` promised, the alert `audit-short` is raised.
+A deletion of something that the same uid did **not** make in the last hour stays in detail all the same, and so does a rename that replaces such a thing: what is there already limits it. A rename that replaces nothing can be repeated for ever, so each thing has one a day. The tables of "first of its kind" and of summaries have a fixed size; full means counting together.
+When size removes what `keep_days` promised, the alert `audit-short` is raised. After a week without the server, or a jump of the clock, nothing goes for its age before the server has run for a day: the clock may be wrong.
 
 ## 7. Reading
 

@@ -8,11 +8,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 
 use nerofs_core::config::{Config, Protocol, SpacesConfig};
 use nerofs_core::rand::{OsRng, Rng};
-use nerofs_core::{Error, Result};
+use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_nfs::conn::{CloseReason, ConnOptions, serve_connection};
 use nerofs_nfs::handle::HandleRegistry;
 use nerofs_nfs::{
@@ -22,6 +23,7 @@ use nerofs_nfs::{
 use nerofs_security::Identity;
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 
+use crate::audit::AuditSettings;
 use crate::conn::{AcceptedConnection, HandlerFuture, HandlerRegistry, ProtocolHandler};
 use crate::datasets::{AdminDataset, FailedDataset, OpenDataset, open_each};
 use crate::hardening::dirty_files_per_dataset;
@@ -76,7 +78,9 @@ impl ProtocolHandler for NfsHandler {
                 move || auth.mark_authenticated(),
             );
             if let Identity::Vouched(caller) = &conn.zone.identity {
-                ctx = ctx.with_identity(caller.uid, caller.gid, &caller.groups);
+                ctx = ctx
+                    .with_identity(caller.uid, caller.gid, &caller.groups)
+                    .with_caller(&caller.person, &caller.device);
             }
             let ctx = Arc::new(ctx);
             let withdrawn = conn.withdrawn_signal();
@@ -144,6 +148,22 @@ impl NfsStack {
     /// No dataset opens, two datasets share a directory, or an export names a dataset that is not
     /// configured. The datasets already opened are closed again.
     pub fn open(config: &Config) -> Result<Self> {
+        Self::open_with_state(config, None)
+    }
+
+    /// As [`NfsStack::open`]. `state_dir` is the server's own directory, which `[audit]` needs.
+    ///
+    /// # Errors
+    ///
+    /// As [`NfsStack::open`], or `[audit]` without a directory.
+    pub fn open_with_state(config: &Config, state_dir: Option<&Path>) -> Result<Self> {
+        if config.audit.is_some() && state_dir.is_none() {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "[audit] needs the server's own directory: start it with systemd, as the package does, or set STATE_DIRECTORY \
+                 to a directory of the server's account",
+            ));
+        }
         let services = StorageServices::open(config)?;
         let max_dirty_files = dirty_files_per_dataset(config);
         let (datasets, mut failed) = open_each(
@@ -154,7 +174,19 @@ impl NfsStack {
                 // would stop every dataset. 64 datasets have 256 such threads.
                 let backend: Arc<dyn IoBackend> =
                     Arc::new(BlockingPool::new(BlockingPoolConfig::default())?);
-                OpenDataset::open(cfg, &backend, &services, max_dirty_files)
+                let mut open = OpenDataset::open(cfg, &backend, &services, max_dirty_files)?;
+                if let (Some(audit), Some(dir)) = (&config.audit, state_dir)
+                    && audit.datasets.contains(&cfg.name)
+                {
+                    open.record(AuditSettings {
+                        dir: dir.join("state").join("audit").join(open.id().to_string()),
+                        opened: audit.opened,
+                        strict: audit.strict,
+                        keep_days: audit.keep_days,
+                        max_bytes: audit.max_size_mib << 20,
+                    })?;
+                }
+                Ok(open)
             },
         )?;
         for f in &failed {

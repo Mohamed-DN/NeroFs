@@ -303,13 +303,19 @@ fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
     })
 }
 
+/// The server's own directory, if it was given one.
+fn state_dir() -> Option<PathBuf> {
+    std::env::var_os("STATE_DIRECTORY").and_then(|v| Alerts::state_dir(&v))
+}
+
 async fn serve_async(config: Config) -> Result<(), String> {
     // Signal handlers first: a SIGTERM during a long journal replay is then kept and acted on
     // once the datasets are open, instead of killing the process mid-recovery (I-1).
     let signal = shutdown_signal().map_err(|e| format!("cannot install signal handlers: {e}"))?;
     // Datasets open (and recover) before any listener binds. One that does not open is reported in
     // the log and by the metrics endpoint, and the others are served.
-    let stack = NfsStack::open(&config).map_err(|e| e.to_string())?;
+    let stack =
+        NfsStack::open_with_state(&config, state_dir().as_deref()).map_err(|e| e.to_string())?;
     let mut handlers = HandlerRegistry::new();
     stack.register(&mut handlers);
     let metrics = MetricsHandler::new(
@@ -357,7 +363,7 @@ async fn serve_async(config: Config) -> Result<(), String> {
     metrics.publish_gate_stats(server.stats());
     // systemd names the directory; started by hand, the list is not kept over a restart.
     let files = AlertFiles {
-        state_dir: std::env::var_os("STATE_DIRECTORY").and_then(|v| Alerts::state_dir(&v)),
+        state_dir: state_dir(),
         // The unit of the package names it, where the units for the backup write it.
         backup_note: std::env::var_os("NEROFS_BACKUP_NOTE")
             .map(PathBuf::from)

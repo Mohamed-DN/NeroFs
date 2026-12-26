@@ -167,6 +167,9 @@ pub struct Config {
     /// Spaces that are made while the server runs (`[spaces]`), schema 2. Off when absent.
     #[serde(default)]
     pub spaces: Option<SpacesConfig>,
+    /// The records of who changed what (`[audit]`), schema 2. None when absent.
+    #[serde(default)]
+    pub audit: Option<AuditConfig>,
 }
 
 impl Default for Config {
@@ -183,6 +186,7 @@ impl Default for Config {
             s3: Vec::new(),
             neronet: None,
             spaces: None,
+            audit: None,
         }
     }
 }
@@ -235,6 +239,42 @@ pub struct AdminConfig {
     #[serde(default)]
     pub view_socket: Option<PathBuf>,
 }
+
+/// The `[audit]` table: which datasets keep a record of who changed and deleted what (`plan/phase-3/WP-3-AUDIT.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AuditConfig {
+    /// The `[[dataset]]` tables that are recorded.
+    pub datasets: Vec<String>,
+    /// Whether it is also recorded who only opened a file.
+    #[serde(default)]
+    pub opened: bool,
+    /// Whether a change is reported as done only when its record is on disk, and refused while none can be written.
+    #[serde(default)]
+    pub strict: bool,
+    /// How many days the record is kept, if there is room.
+    #[serde(default = "default_audit_days")]
+    pub keep_days: u32,
+    /// Largest size of the record of one dataset in MiB.
+    #[serde(default = "default_audit_size")]
+    pub max_size_mib: u64,
+}
+
+const fn default_audit_days() -> u32 {
+    90
+}
+
+const fn default_audit_size() -> u64 {
+    1024
+}
+
+/// Most days that a record is kept.
+const MAX_AUDIT_DAYS: u32 = 3660;
+/// Smallest size of a record in MiB: each of its two halves needs some segments.
+const MIN_AUDIT_MIB: u64 = 128;
+/// Largest size of a record in MiB.
+const MAX_AUDIT_MIB: u64 = 1 << 20;
 
 /// The `[spaces]` table: file spaces of one person each, made and closed while the server runs (ADR-0023). The
 /// limits here hold for every request, whoever sends it.
@@ -1014,6 +1054,7 @@ struct V2Tables {
     s3: Option<toml::Value>,
     neronet: Option<toml::Value>,
     spaces: Option<toml::Value>,
+    audit: Option<toml::Value>,
 }
 
 /// Only `config_version`, read leniently so a newer file gets the upgrade message.
@@ -1103,12 +1144,13 @@ impl Config {
                         || t.key_holder.is_some()
                         || t.s3.is_some()
                         || t.neronet.is_some()
-                        || t.spaces.is_some())
+                        || t.spaces.is_some()
+                        || t.audit.is_some())
                 {
                     return Err(ConfigError::at(
                         text,
                         at,
-                        "[admin], [[zone]], [[listener]], [[dataset]], [[export]], [[key_holder]], [[s3]], [neronet] and [spaces] need config_version = 2",
+                        "[admin], [[zone]], [[listener]], [[dataset]], [[export]], [[key_holder]], [[s3]], [neronet], [spaces] and [audit] need config_version = 2",
                     ));
                 }
                 Err(from_toml_error(text, &e))
@@ -1140,6 +1182,7 @@ impl Config {
         validate_scrub(self)?;
         validate_exports(&self.exports, &self.zones, &self.datasets)?;
         validate_spaces(self)?;
+        validate_audit(self)?;
         match &self.neronet {
             Some(n) => validate_neronet(n, &self.zones, &self.listeners),
             None => Ok(()),
@@ -1875,6 +1918,36 @@ fn validate_exports(
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_audit(config: &Config) -> Result<(), ConfigError> {
+    let Some(audit) = &config.audit else {
+        return Ok(());
+    };
+    let refuse = |why: String| Err(ConfigError::new(format!("[audit] {why}")));
+    if audit.datasets.is_empty() {
+        return refuse("datasets must name at least one dataset".to_owned());
+    }
+    let mut seen = BTreeSet::new();
+    for name in &audit.datasets {
+        if !config.datasets.iter().any(|d| d.name == *name) {
+            return refuse(format!(
+                "names unknown dataset \"{name}\" (define it with [[dataset]])"
+            ));
+        }
+        if !seen.insert(name) {
+            return refuse(format!("names dataset \"{name}\" twice"));
+        }
+    }
+    if !(1..=MAX_AUDIT_DAYS).contains(&audit.keep_days) {
+        return refuse(format!("keep_days must be 1 to {MAX_AUDIT_DAYS}"));
+    }
+    if !(MIN_AUDIT_MIB..=MAX_AUDIT_MIB).contains(&audit.max_size_mib) {
+        return refuse(format!(
+            "max_size_mib must be {MIN_AUDIT_MIB} to {MAX_AUDIT_MIB}"
+        ));
     }
     Ok(())
 }

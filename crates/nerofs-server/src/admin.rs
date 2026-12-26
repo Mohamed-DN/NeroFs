@@ -37,6 +37,7 @@ use nerofs_api::{
     SnapshotCreate, SnapshotDelete, SnapshotList, SnapshotPlan, SnapshotRecover, Space,
     SpaceChange, SpaceCreate, SpaceLimit, SpaceWhich, Status, Subject, Usage,
 };
+use nerofs_core::audit::EventKind;
 use nerofs_core::config::{Config, ExportConfig, Protocol};
 use nerofs_core::rand::{OsRng, Rng};
 use nerofs_core::{Error, ErrorKind, Result};
@@ -977,7 +978,7 @@ impl State {
         let (who, theirs) = (caller.clone(), neronet.clone());
         let done = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            audited(&who, "", &change, || {
+            audited(&who, None, &change, || {
                 let done = if wanted.enabled {
                     theirs.turn_on(socket.as_deref())
                 } else {
@@ -1046,7 +1047,7 @@ impl State {
         let (who, theirs) = (caller.clone(), Arc::clone(&slot));
         let done = tokio::task::spawn_blocking(move || {
             let _held = (busy, permit);
-            audited(&who, theirs.dataset.name(), &change, || f(&spaces))
+            audited(&who, Some(theirs.dataset.as_ref()), &change, || f(&spaces))
         })
         .await;
         done.unwrap_or_else(|_| Err(panicked().into()))
@@ -1365,7 +1366,7 @@ impl State {
                 limits.inodes = files;
             }
             change.values = format!("{} -> {}", shown(before.limits), shown(limits));
-            audited(&who, dataset.name(), &change, || {
+            audited(&who, Some(dataset), &change, || {
                 dataset.set_quota(engine, limits)?;
                 let after = dataset.quota(engine)?;
                 Ok(QuotaChange {
@@ -1411,7 +1412,7 @@ impl State {
                 subject: String::new(),
                 values: start.map_or_else(String::new, |s| format!("s3_full {}", s.s3_full)),
             };
-            audited(&who, dataset.name(), &change, || {
+            audited(&who, Some(dataset), &change, || {
                 match start {
                     Some(options) => dataset.start_scrub(options.s3_full)?,
                     None => dataset.pause_scrub()?,
@@ -1485,7 +1486,7 @@ impl State {
         let mut ended = job.clone();
         tokio::task::spawn_blocking(move || {
             let dataset = theirs.dataset.as_ref();
-            match audited(&who, dataset.name(), &change, || f(dataset)) {
+            match audited(&who, Some(dataset), &change, || f(dataset)) {
                 Ok(result) => {
                     ended.state = JobState::Done;
                     ended.result = Some(result);
@@ -1852,7 +1853,7 @@ fn neronet_answer(state: NeroNetState) -> nerofs_api::NeroNetAlerts {
 /// of the job are never missing while the server lives.
 fn audited<T, E: From<Error> + std::fmt::Display>(
     who: &Caller,
-    dataset: &str,
+    of: Option<&dyn AdminDataset>,
     change: &Change,
     f: impl FnOnce() -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
@@ -1861,12 +1862,37 @@ fn audited<T, E: From<Error> + std::fmt::Display>(
         subject,
         values,
     } = change;
+    let dataset = of.map_or("", AdminDataset::name);
+    let note = |kind, end: &str| {
+        if let Some(record) = of.and_then(AdminDataset::recorder) {
+            // The values of this one hold names of files, which in an encrypted dataset only the record's own seal
+            // may cover.
+            let values = if *action == JobAction::SnapshotRecover.as_str() {
+                ""
+            } else {
+                values.as_str()
+            };
+            let text = [*action, subject.as_str(), values, end];
+            let text = text.into_iter().filter(|t| !t.is_empty());
+            record.note(
+                kind,
+                Some(who.uid),
+                None,
+                text.collect::<Vec<_>>().join(" "),
+            );
+        }
+    };
+    note(EventKind::AdminStarted, "");
     tracing::info!(
         target: AUDIT_TARGET, event = "admin_started", request_id = %who.request_id, uid = who.uid,
         pid = who.pid, action, dataset, subject, values, "admin command started"
     );
     let result =
         std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(panicked().into()));
+    note(
+        EventKind::AdminEnded,
+        if result.is_ok() { "done" } else { "failed" },
+    );
     match &result {
         Ok(_) => tracing::info!(
             target: AUDIT_TARGET, event = "admin_done", request_id = %who.request_id, uid = who.uid,
