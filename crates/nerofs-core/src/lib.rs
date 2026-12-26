@@ -12,6 +12,7 @@
 //! random-source, filesystem or environment access outside the [`time`] and [`rand`] seams
 //! (enforced by `crates/nerofs-core/clippy.toml`).
 
+pub mod audit;
 pub mod config;
 pub mod crypto;
 pub mod durability;
