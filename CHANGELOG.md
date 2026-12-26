@@ -691,6 +691,9 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-26 — **Fixed** (`nerofs-spaces`): an order that took long could use up the only first password of another person, who had stopped waiting.
   A password now goes before all other orders, is made only while somebody waits, and is told for as long. A limit that is not whole GiB is told to
   NeroNet too. `nerofs alerts neronet` names `nerofs-spaces`, not a NeroNet node, where that program brings the alerts.
+- 2026-12-25 — **Security** (NFS): large requests, above all writes, have one memory bound for all connections (256 MiB, and 64 MiB for one client
+  address), as the replies have. Over it the server reads more slowly and refuses nothing; each connection can always have one large request running.
+- 2026-12-25 — **Security** (NFS): a repeated request gets the remembered answer only if its groups are the same too, not only user, main group and content.
 - 2026-12-25 — The disks say when they expect to fail (`packaging/nerofs-disks.py`, `nerofs-server`), off until its timer is turned on: a small program asks the disks under the
   datasets four times a day and the server raises the alert `disk-worn`. A disk that does not answer, for example in a virtual machine, is "unknown" and never good. Not tried with a real disk yet.
 - 2026-12-26 — A record of who changes what (`nerofs-server`, new table `[audit]`, off without it; `plan/phase-3/WP-3-AUDIT.md`): files and folders that are made,

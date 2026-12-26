@@ -45,8 +45,8 @@ use crate::nfs3::{
 };
 use crate::program::{CallCtx, ProcOutcome, Program, ProgramFuture};
 use crate::recorded::{Actor, Recorded};
-use crate::replies::Held;
 use crate::rpc;
+use crate::waiting::Held;
 use crate::xdr::{XdrReader, XdrWriter, pad_len};
 
 /// The NFS program number (RFC 1813).
@@ -162,9 +162,18 @@ macro_rules! ran {
 /// Runs a closure on the blocking gate with the connection's share of the dataset. At most one per
 /// procedure: `Busy` promises that nothing was done.
 macro_rules! blocking {
-    ($self:expr, $req:expr, $f:expr) => {
-        ran!($self.gate.run_for(&$req.ctx.conn, &$req.export.dataset, $f))
-    };
+    ($self:expr, $req:expr, $f:expr) => {{
+        let runs = $req.ctx.runs.clone();
+        let run = move || {
+            runs.mark();
+            $f()
+        };
+        ran!(
+            $self
+                .gate
+                .run_for(&$req.ctx.conn, &$req.export.dataset, run)
+        )
+    }};
 }
 
 /// The same for a call that returns data, whose size `$size` tells. It does not run while too many
@@ -419,7 +428,7 @@ impl NfsProgram {
                 program: NFS_PROGRAM,
                 version: ctx.version,
                 procedure,
-                args: self.drc.hash_args(args),
+                args: self.drc.hash_args(args, who.groups()),
                 uid: who.uid(),
                 gid: who.gid(),
             };
@@ -1872,12 +1881,7 @@ pub(crate) mod tests {
                 self.args.clone()
             };
             async move {
-                let ctx = CallCtx {
-                    conn,
-                    xid,
-                    version: 3,
-                    credential: crate::rpc::Credential::Anonymous,
-                };
+                let ctx = CallCtx::new(conn, crate::rpc::Credential::Anonymous, 3, xid);
                 program.dispatch(&ctx, procedure, &args).await
             }
         }
@@ -2001,6 +2005,7 @@ pub(crate) mod tests {
         let ctx = |xid| CallCtx {
             conn: Arc::clone(&conn),
             xid,
+            runs: crate::program::Runs::default(),
             version: 3,
             credential: crate::rpc::Credential::Anonymous,
         };
