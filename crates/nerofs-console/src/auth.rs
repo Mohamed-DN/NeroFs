@@ -1071,6 +1071,13 @@ impl Door {
                 .sessions
                 .retain(|_, s| s.stay.is_none() || s.name.to_lowercase() != name.to_lowercase());
         }
+        let account = inside.store.account(name);
+        if account.is_some_and(|a| inside.has_to_share(a)) {
+            // As if they came in now: the shared sign-in is never asked about a session with a password.
+            inside
+                .sessions
+                .retain(|_, s| s.stay.is_some() || s.name.to_lowercase() != name.to_lowercase());
+        }
         Ok(())
     }
 

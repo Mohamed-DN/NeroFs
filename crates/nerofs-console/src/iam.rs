@@ -574,6 +574,7 @@ impl Iam {
         };
         if let Some(why) = over {
             let _ = end(why).await;
+            self.forget_at(Some(&c), held.refresh.clone());
         }
     }
 }
