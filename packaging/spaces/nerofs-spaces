@@ -133,6 +133,9 @@ def nerofs(method, path, body=None):
     if reply.status >= 300:
         refusal = answer["error"]
         log(f"NeroFS says: {refusal['message'][:300]}")
+        if refusal["code"] == "busy":
+            # Nothing was done. The order stays and comes again, so that a closing is not lost.
+            raise OSError("NeroFS is busy with other work on the spaces")
         raise Refused(code(refusal["code"]))
     return answer
 
@@ -252,6 +255,14 @@ class Record:
         self.orders[order] = {"time": time.time(), "answer": None}
         self.save()
         return True
+
+    def highest_before(self, order):
+        """The highest number of a space before this order was first tried, or None."""
+        return self.orders[order].get("highest")
+
+    def remember_highest(self, order, number):
+        self.orders[order]["highest"] = number
+        self.save()
 
     def finish(self, order, answer):
         self.orders[order]["answer"] = answer
@@ -456,10 +467,14 @@ def close_again(name, number):
 
 def make(record, order, new):
     name, size = order["name"], order["size_gib"]
+    if (highest := record.highest_before(order["id"])) is None:
+        # Written down before the first try reaches NeroFS. Numbers only go up, so what this order made has a higher one.
+        highest = max((s["id"] for s in nerofs("GET", "")["spaces"]), default=0)
+        record.remember_highest(order["id"], highest)
     answer = nerofs("POST", "", {"name": name, "space_limit": str(size * GIB)})
     number = answer["space"]["id"]
-    # It was there already. That is this order's own work only if a run of it was cut short, never somebody else's.
-    if not answer["changed"] and (new or record.spaces.get(str(number), name) != name):
+    # It was there already. That is this order's own work only if a try of it was cut short, never somebody else's.
+    if not answer["changed"] and number <= highest:
         raise Refused("name_taken")
     record.spaces[str(number)] = name
     record.save()

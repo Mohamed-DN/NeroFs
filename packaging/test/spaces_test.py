@@ -66,7 +66,7 @@ class World:
         self.spaces, self.words, self.taken, self.down = [], [], set(), False
         self.lose_answers = 0
         self.closings_left, self.known = 5, True
-        self.numbers_taken = set()
+        self.numbers_taken, self.busy = set(), False
         self.neronet = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.neronet.answer = self.on_neronet
         program.SERVER_SOCKET, program.BRIDGE_SOCKET = folder + "/fs", folder + "/smb"
@@ -126,6 +126,8 @@ class World:
         name = path.removeprefix("/v1/spaces").strip("/").split("/")[0]
         if method == "GET":
             return 200, {"spaces": self.spaces}
+        if self.busy:
+            return 409, {"error": {"code": "busy", "message": "another change is running"}}
         if method == "POST" and not name:
             for space in self.spaces:
                 if space["name"] == body["name"]:
@@ -283,6 +285,7 @@ class Orders(unittest.TestCase):
         self.assertEqual(w.turn(), {"done": True, "number": 1900000000})
         # Cut short after the space was made, before that was written down.
         w.record.begin("spo-make-ben")
+        w.record.remember_highest("spo-make-ben", 1900000000)
         w.spaces.append({"name": "ben", "id": 1900000007, "open": True, "space_used": "0", "space_limit": str(5 * GIB)})
         self.assertEqual(w.turn(order("make", "ben", size=5)), {"done": True, "number": 1900000007})
 
@@ -295,6 +298,35 @@ class Orders(unittest.TestCase):
                              {"done": False, "refusal": "not_ours"})
         self.assertTrue(w.spaces[0]["open"])
         self.assertEqual(w.reports[-1], [])
+
+    def test_a_second_try_takes_nothing_that_was_there_before(self):
+        w = self.world
+        w.spaces.append({"name": "ben", "id": 1900000005, "open": True, "space_used": "9", "space_limit": str(5 * GIB)})
+        # The first try finds no server, as after a start of the machine.
+        w.down = True
+        with self.assertRaises(OSError):
+            w.turn(order("make", "ben", size=5))
+        self.assertEqual(w.answers, [])
+        w.down = False
+        w.record = program.Record(w.path)
+        self.assertEqual(w.turn(), {"done": False, "refusal": "name_taken"})
+        self.assertTrue(w.spaces[0]["open"])
+        self.assertEqual(w.reports[-1], [])
+        # Nor when only the request itself was cut short.
+        w.record.begin("spo-second")
+        w.record.remember_highest("spo-second", 1900000005)
+        self.assertEqual(w.turn(order("make", "ben", size=5, key="spo-second")), {"done": False, "refusal": "name_taken"})
+
+    def test_a_busy_server_does_not_end_an_order(self):
+        w = self.world
+        w.turn(order("make", "anna", size=5))
+        for n, kind in enumerate(("limit", "close"), start=1):
+            w.busy = True
+            w.turn(order(kind, "anna", 1900000000, 9 if kind == "limit" else None))
+            self.assertEqual(len(w.answers), n)
+            w.busy = False
+            self.assertEqual(w.turn(), {"done": True})
+        self.assertFalse(w.spaces[0]["open"])
 
     def test_a_name_that_the_machine_uses(self):
         w = self.world

@@ -228,7 +228,7 @@ fn well_formed(name: &str) -> bool {
 
 /// The export of the space `id`. It holds the id and not the name, so a handle from one space never fits another
 /// that gets the same name later.
-fn export_name(id: u32) -> String {
+pub(crate) fn export_name(id: u32) -> String {
     format!("{SPACE_EXPORT_PREFIX}{id}")
 }
 

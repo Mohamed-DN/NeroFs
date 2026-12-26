@@ -67,7 +67,7 @@ use crate::metrics::cause_label;
 use crate::scrub::{ScrubActivity, ScrubView, check_name};
 use crate::server::wait_for_shutdown;
 use crate::snapshots::SnapshotSample;
-use crate::spaces::{SpaceError, Spaces};
+use crate::spaces::{SpaceError, Spaces, export_name};
 
 /// Connections at one time.
 const MAX_CONNECTIONS: usize = 16;
@@ -907,7 +907,12 @@ impl State {
                             spaces.close(&name, id, slowly)
                         }
                     });
-                    Ok(json(StatusCode::OK, &done.await?))
+                    let done = done.await?;
+                    if let (false, Some(my)) = (open, self.my.get()) {
+                        let dataset = self.spaces(caller)?;
+                        my.closed(dataset.dataset_name(), &export_name(done.space.id));
+                    }
+                    Ok(json(StatusCode::OK, &done))
                 }
                 _ => Err(not_found(caller)),
             },
@@ -1199,7 +1204,13 @@ impl State {
     ) -> Answer<SpaceChange> {
         let spaces = self.spaces(caller)?;
         let slot = self.slot(caller, spaces.dataset_name())?;
-        let busy = Self::busy_permit(caller, &slot)?;
+        // A person who brings back files, for hours perhaps, does not hold up a change to a space, above all no closing.
+        // Clients change the dataset meanwhile as well.
+        let beside = || self.my.get()?.turn_beside(spaces.dataset_name());
+        let busy = match Self::busy_permit(caller, &slot) {
+            Ok(free) => Arc::new(free),
+            Err(taken) => beside().ok_or(taken)?,
+        };
         let permit = self.work_permit(caller)?;
         let (who, theirs) = (caller.clone(), Arc::clone(&slot));
         let done = tokio::task::spawn_blocking(move || {
