@@ -709,3 +709,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   of the stored data finds, of a check that is overdue, and of an S3 store that does not answer or refuses for an hour. A disk that answers no read of that check now raises `disk-errors`. `docs/CONFIGURATION.md`.
 - 2026-12-26 — `nerofs snapshot keep` keeps a snapshot of the schedule until you delete it yourself, `snapshot release` gives it back (`POST /v1/datasets/{name}/snapshots/{id}/keep`).
   The journal has a new record for it, `0x0155`; the rows on disk have no new form. `docs/OPERATIONS.md`, section 5.7.
+  **The way back:** a power cut in the middle of one of these commands can leave the record in the journal. An older server then does not open the dataset ("unknown VFS record kind") and changes nothing.
+  Start this version once and stop it in order. After a command that ended, or an orderly stop, nothing is in the way.

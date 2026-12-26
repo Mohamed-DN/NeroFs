@@ -44,8 +44,8 @@ use nerofs_metadata::schema::{
     seal_domain_xattr, seal_meta_value,
 };
 use nerofs_metadata::snapshot::{
-    HoldMode, MAX_SNAPSHOT_NAME, SNAPSHOT_DOMAIN_LEN, SNAPSHOT_RECORD_LEN, SnapshotDomainRoot,
-    SnapshotGlobal, SnapshotOrigin, SnapshotRecord, SnapshotState,
+    HoldMode, KEPT_FOR_GOOD, MAX_SNAPSHOT_NAME, SNAPSHOT_DOMAIN_LEN, SNAPSHOT_RECORD_LEN,
+    SnapshotDomainRoot, SnapshotGlobal, SnapshotOrigin, SnapshotRecord, SnapshotState,
 };
 
 use crate::crypto::DatasetCrypto;
@@ -2102,10 +2102,16 @@ fn validate(record: &Record) -> Result<()> {
             "SNAPSHOT_RESTORE id or epoch out of range",
         ),
         Record::SnapshotSeal(e) => validate_snapshot_seal(e),
-        Record::SnapshotKeep(s) => check(
-            s.state == SnapshotState::Live && s.origin == SnapshotOrigin::Schedule,
-            "SNAPSHOT_KEEP of a deleted snapshot or of one that no schedule took",
-        ),
+        Record::SnapshotKeep(s) => {
+            check(
+                s.state == SnapshotState::Live && s.origin == SnapshotOrigin::Schedule,
+                "SNAPSHOT_KEEP of a deleted snapshot or of one that no schedule took",
+            )?;
+            check(
+                s.keep_until.is_none() || s.is_kept(),
+                "SNAPSHOT_KEEP with an end that nobody can choose",
+            )
+        }
         Record::SetProfile {
             profile,
             unicode_version,
@@ -3752,7 +3758,13 @@ mod tests {
             Record::SnapshotSeal(seal()),
             Record::SnapshotKeep(SnapshotRecord {
                 origin: SnapshotOrigin::Schedule,
+                keep_until: Some(KEPT_FOR_GOOD),
                 ..snapshot(SnapshotState::Live, Some(ROOT_OF_TWO))
+            }),
+            Record::SnapshotKeep(SnapshotRecord {
+                origin: SnapshotOrigin::Schedule,
+                keep_until: None,
+                ..snapshot(SnapshotState::Live, None)
             }),
             Record::SetQuotaAccounting {
                 on: true,
@@ -3904,12 +3916,23 @@ mod tests {
             state: SnapshotState::Deleting,
             ..live.clone()
         }));
-        // The alarm took it, and a schedule another one that is already deleted.
-        refused(&Record::SnapshotKeep(live.clone()));
-        refused(&Record::SnapshotKeep(SnapshotRecord {
+        // The alarm took it, a schedule took it but it is deleted, and an end other than never.
+        let kept = SnapshotRecord {
             origin: SnapshotOrigin::Schedule,
-            state: SnapshotState::Deleting,
+            keep_until: Some(KEPT_FOR_GOOD),
             ..live.clone()
+        };
+        refused(&Record::SnapshotKeep(SnapshotRecord {
+            origin: SnapshotOrigin::Alarm,
+            ..kept.clone()
+        }));
+        refused(&Record::SnapshotKeep(SnapshotRecord {
+            state: SnapshotState::Deleting,
+            ..kept.clone()
+        }));
+        refused(&Record::SnapshotKeep(SnapshotRecord {
+            keep_until: Timestamp::new(9, 0),
+            ..kept
         }));
         for (snapshot_id, new_restore_epoch) in [(0, 1), (41, 0), (41, MAX_RESTORE_EPOCH + 1)] {
             refused(&Record::SnapshotRestore {
