@@ -683,3 +683,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   SMB bridge, which are moved back without needing room.
 - 2026-12-25 — Web console (`nerofs-console`): a new access closes the old one at once. Before, a lost phone that knew the password could sign in again
   until the code was used. Now password, app and the way through NeroID end when an owner makes the code, and stay closed if it is cancelled or never used.
+- 2026-12-26 — **Fixed** (`nerofs-spaces`): an order that took long could use up the only first password of another person, who had stopped waiting.
+  A password now goes before all other orders, is made only while somebody waits, and is told for as long. A limit that is not whole GiB is told to
+  NeroNet too. `nerofs alerts neronet` names `nerofs-spaces`, not a NeroNet node, where that program brings the alerts.

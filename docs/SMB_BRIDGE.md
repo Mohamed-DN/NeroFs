@@ -315,7 +315,7 @@ nothing else. The limit of the space is the size of the disk that the device sho
 
 1. Set up `[spaces]` as in OPERATIONS.md, with the two lines `shown_uid` and `shown_gid` that `nerofs-smb-bridge install` prints. Then
    `sudo systemctl restart nerofs` and `sudo nerofs-smb-bridge start`.
-2. `sudo nerofs space create anna --size 100GB`. The bridge sees it within a minute.
+2. `sudo nerofs space create anna --size 100GiB`. The bridge sees it within a minute.
 3. `sudo nerofs-smb-bridge space-password anna` prints the password once. The same command later gives a new one and ends the sessions with the old one.
 
 | You want | Do |
