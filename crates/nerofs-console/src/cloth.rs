@@ -572,6 +572,7 @@ mod tests {
 
     fn view(d: Dataset) -> View {
         View {
+            spaces: vec![],
             server: String::new(),
             now: NOW,
             alerts_checked_at: None,

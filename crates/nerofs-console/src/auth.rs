@@ -7,7 +7,7 @@
 //! Every answer about somebody is looked up again at each request, so a role that changes or an account
 //! that goes counts at once. The functions block (hashing, the disk): call them where that is allowed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -560,8 +560,9 @@ impl Door {
         Ok((account.name.clone(), inside))
     }
 
-    /// Says which shared sign-in is on, if any. Sessions that would no longer begin like this end.
-    pub fn sharing(&self, connection: Option<&Connection>) {
+    /// Says which shared sign-in is on, if any. Sessions that would no longer begin like this end. What those from
+    /// there held is returned, to be given back.
+    pub fn sharing(&self, connection: Option<&Connection>) -> Vec<Arc<Stay>> {
         let mut inside = lock(&self.inside);
         inside.shared = connection.map(|c| Sharing {
             issuer: c.issuer.clone(),
@@ -574,7 +575,10 @@ impl Door {
             (Some(stay), Some(_)) => connection.is_some_and(|c| c.issuer == stay.link.issuer),
             (None, Some(a)) => !inside.has_to_share(a),
         };
-        inside.sessions = all.into_iter().filter(|(_, s)| stays(s)).collect();
+        let (stay, end): (HashMap<_, _>, HashMap<_, _>) =
+            all.into_iter().partition(|(_, s)| stays(s));
+        inside.sessions = stay;
+        end.into_values().filter_map(|s| s.stay).collect()
     }
 
     /// Notes that an owner turned the shared sign-in on or off. Only somebody who came in with a password here
@@ -813,20 +817,20 @@ impl Door {
         inside.store.linked(link).map(|a| a.name.clone())
     }
 
-    /// Takes the connection back. Their sessions from there end.
+    /// Takes the connection back. Their sessions from there end; what they held is returned, to be given back.
     ///
     /// # Errors
     ///
     /// `Refused(NoPassword)` if there is no other way in.
-    pub fn disconnect(&self, by: &Who, m: &Moment) -> Result<(), Denied> {
+    pub fn disconnect(&self, by: &Who, m: &Moment) -> Result<Vec<Arc<Stay>>, Denied> {
         let mut inside = lock(&self.inside);
         inside
             .store
             .link(&by.name, None, m.entry(&by.name, Event::Disconnected))?;
-        inside
+        let ended = inside
             .sessions
-            .retain(|_, s| s.name != by.name || s.stay.is_none());
-        Ok(())
+            .extract_if(|_, s| s.name == by.name && s.stay.is_some());
+        Ok(ended.filter_map(|(_, s)| s.stay).collect())
     }
 
     /// Who has this token. `active` is false for a request that the page makes by itself: that does not
@@ -1183,6 +1187,24 @@ impl Door {
             open: open.collect(),
             log: inside.store.recent().cloned().collect(),
         })
+    }
+
+    /// For whom each space was chosen, other than for `but`.
+    #[must_use]
+    pub fn chosen(&self, but: &str) -> BTreeMap<u32, String> {
+        let inside = lock(&self.inside);
+        let mut all: BTreeMap<u32, String> = BTreeMap::new();
+        for a in inside.store.accounts().iter().filter(|a| a.name != but) {
+            if let (Role::Person, Some(uid)) = (a.role, a.uid) {
+                all.entry(uid)
+                    .and_modify(|n| {
+                        n.push_str(", ");
+                        n.push_str(&a.name);
+                    })
+                    .or_insert_with(|| a.name.clone());
+            }
+        }
+        all
     }
 
     /// Whether nobody has ever come in: then the page says how the first owner does.

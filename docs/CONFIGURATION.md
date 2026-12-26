@@ -88,7 +88,7 @@ any user id; keep trusted zones to networks you control. The one exception is th
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `socket` | absolute path, at most 107 bytes | required | The Unix socket the server creates for the command `nerofs` (ADR-0020). Without the table there is none |
-| `view_socket` | absolute path, at most 107 bytes | none | A second socket that only shows, for the web console (ADR-0022). It answers `GET /v1/overview`, the status and the usage of each person, and refuses every other method |
+| `view_socket` | absolute path, at most 107 bytes | none | A second socket that only shows, for the web console (ADR-0022). It answers `GET /v1/overview`, the status, the names of file spaces and the usage of each person, and refuses every other method |
 | `versions_socket` | absolute path, at most 107 bytes | none | A third socket, for the web console: people see and bring back their own old versions of files (`OPERATIONS.md` 5.14). In a directory of its own |
 | `versions_shares` | array of strings | empty | The shares that `versions_socket` answers for; required with it. Each is an `[[export]]` with `all_squash = true` and an `anon_uid` that no other export has. `"spaces"` stands for all spaces of `[spaces]` |
 
@@ -98,7 +98,7 @@ creates `/run/nerofs` with mode 0700. The server creates `<socket>.lock` beside 
 datasets, so it gives nobody new rights. A change made through it is logged with target `audit` as `admin_started`, then `admin_done` or `admin_failed`; a
 refused caller is `admin_refused`.
 
-Whoever may connect to `view_socket` reads the names of datasets and shares, the networks they are offered to, room on the disks, alerts and who uses how much; no
+Whoever may connect to `view_socket` reads the names of datasets, shares and file spaces (often the names of people), the networks they are offered to, room on the disks, alerts and who uses how much; no
 file name, no file and no key. For a dataset that did not open it gives the reason, which can name a directory of the server. The permissions of its directory decide who that is: the packaged directory `/run/nerofs-view` belongs
 to the group `nerofs-view`, and only the user of the console is in it. The two sockets have connections of their own, so a console that takes all of its own does not keep `nerofs` out.
 

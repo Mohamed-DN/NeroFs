@@ -19,8 +19,8 @@ use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use nerofs_api::{
-    Bytes as Size, DatasetState, DatasetStatus, Overview, Quota, QuotaPage, Share, Space, Status,
-    Subject,
+    Bytes as Size, DatasetState, DatasetStatus, Overview, Quota, QuotaPage, Share, Space,
+    SpaceName, Status, Subject,
 };
 use nerofs_console::auth::{Door, invitation};
 use nerofs_console::config::Config;
@@ -46,7 +46,13 @@ fn answer(path: &str, marco: u128) -> String {
         files_limit: None,
     };
     if path.ends_with("/quotas") {
-        let quotas = vec![quota(1000, 5_000_000_000), quota(1001, marco)];
+        let quotas = vec![
+            quota(1000, 5_000_000_000),
+            quota(1001, marco),
+            quota(4300, 1000),
+            quota(0, 1000),
+            quota(4301, 1000),
+        ];
         return serde_json::to_string(&QuotaPage { quotas, next: None }).unwrap();
     }
     let space = Some(Space {
@@ -88,6 +94,21 @@ fn answer(path: &str, marco: u128) -> String {
         status,
         places: vec![],
         shares: vec![share],
+        spaces: vec![SpaceName {
+            name: "bruno".into(),
+            id: 4301,
+            open: true,
+        }]
+        .into_iter()
+        // An earlier one of the same name, of somebody else, and a new one without a file.
+        .chain(
+            [("bruno", 4298, false), ("carla", 4302, true)].map(|(name, id, open)| SpaceName {
+                name: name.into(),
+                id,
+                open,
+            }),
+        )
+        .collect(),
     })
     .unwrap()
 }
@@ -505,6 +526,35 @@ async fn a_space_is_chosen_by_name() {
         page.contains("value=\"1000\">Anna (1000)") && page.contains("value=\"1001\">Marco"),
         "{page}"
     );
+    assert!(
+        page.contains("value=\"4300\">4300<"),
+        "nobody gave it a name: {page}"
+    );
+    assert!(
+        !page.contains("value=\"0\""),
+        "the server has no space: {page}"
+    );
+    // The one that is closed is known as such and stands last: its files are somebody else's.
+    let at = |text: &str| page.find(text).unwrap();
+    assert!(at("value=\"4301\">bruno (4301)<") < at("value=\"4298\">bruno (4298), closed<"));
+    assert!(at("value=\"4302\">carla (4302)<") < at("(4298), closed<"));
+    // Whoever has it here gives it one, for owners only, and nobody chooses it twice without seeing that.
+    let vera = h.invited("Vera", Role::Viewer, None).await;
+    let _leo = h.invited("Leo", Role::Person, Some(4300)).await;
+    let _mia = h.invited("Mia", Role::Person, Some(4300)).await;
+    let page = h.get("/people/invite", &ada).await.body;
+    assert!(
+        page.contains("(4300), chosen already for Leo, Mia"),
+        "{page}"
+    );
+    let page = h.get("/person?name=Leo", &ada).await.body;
+    assert!(page.contains("This space also belongs to Mia"), "{page}");
+    assert!(!page.contains("also belongs to Leo"));
+    assert!(h.get("/space", &ada).await.body.contains("Leo, Mia"));
+    let page = h.get("/space", &vera).await.body;
+    assert!(page.contains("4300") && !page.contains("Leo"));
+    // A space has the name that the server gives it.
+    assert!(page.contains("bruno") && !page.contains("4301"), "{page}");
     // Somebody who is not in the list, and a mistake elsewhere: the number is still there.
     let form = "name=Eva&role=person&uid=1000&other=4242&password=x&code=1";
     let got = h.post("/people/invite", &ada, form).await;
@@ -561,7 +611,9 @@ async fn a_password_is_changed_with_the_old_one_and_a_code() {
     let kept = std::fs::read_to_string(h.dir.path().join("log.jsonl")).unwrap();
     assert!(kept.contains("new_password") && !kept.contains("copper"));
     // Each code of this minute is used, so only a new reading of the account shows which password counts.
-    let door = Door::open(h.dir.path());
+    let Home { site, dir, .. } = h;
+    drop(site);
+    let door = Door::open(dir.path());
     assert!(door.is_ok(), "a restart finds the account again");
 }
 
@@ -1267,7 +1319,7 @@ async fn nobody_reaches_the_old_versions_of_somebody_else() {
     assert_eq!(days.status, 200);
     assert!(days.body.contains("space-2") && !days.body.contains("space-1"));
     assert!(
-        days.body.contains("keeps no earlier versions"),
+        days.body.contains("No earlier versions of these files"),
         "{}",
         days.body
     );

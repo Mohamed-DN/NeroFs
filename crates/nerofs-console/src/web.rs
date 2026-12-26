@@ -5,7 +5,8 @@
 //! The web server. In this order: the network of the browser, TLS, the name it asked for, for a form the
 //! page it came from, who it is, and what they may see. The first "no" ends it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -34,7 +35,7 @@ use crate::config::Config;
 use crate::forms::{self, Typed};
 use crate::iam::{self, Attempt, CODES, Iam, NoKeys, Purpose, Refused, Trouble};
 use crate::model::{Reason, Role, View};
-use crate::oidc::{self, Secrets};
+use crate::oidc::{self, Connection, Secrets};
 use crate::pages::{self, Files, Me, called};
 use crate::past::{self, Past};
 use crate::secret;
@@ -641,7 +642,8 @@ impl Site {
     #[must_use]
     pub fn with_login(mut self, iam: Iam) -> Self {
         let on = iam.connection();
-        self.door.sharing(on.as_deref());
+        // Nobody has a session yet.
+        drop(self.door.sharing(on.as_deref()));
         self.iam = Some(Arc::new(iam));
         self
     }
@@ -1176,7 +1178,10 @@ impl Site {
             }
         };
         match done {
-            Ok(()) => go("/me"),
+            Ok(ended) => {
+                self.give_back(ended);
+                go("/me")
+            }
             Err(d) => {
                 let (status, text) = v.why(&d);
                 self.mine(v, who, "/me", status, Some(&text))
@@ -1235,6 +1240,7 @@ impl Site {
             return self.settings(v, iam, who, true, Some(&Denied::NotValid));
         }
         let passwords = field(form, "passwords") == "yes";
+        let before = iam.connection();
         let done = match self.prove(v, who, form).await {
             Ok(()) => {
                 let (iam, door, m, by) = (
@@ -1253,15 +1259,17 @@ impl Site {
                     if !changed.map_err(Refusal::Disk)? {
                         return Err(Denied::NotValid);
                     }
-                    door.sharing(iam.connection().as_deref());
-                    Ok(())
+                    Ok(door.sharing(iam.connection().as_deref()))
                 })
                 .await
             }
             Err(d) => Err(d),
         };
         match done {
-            Ok(()) => go("/people/shared"),
+            Ok(ended) => {
+                self.give_back_to(before, ended);
+                go("/people/shared")
+            }
             Err(d) => self.settings(v, iam, who, on, Some(&d)),
         }
     }
@@ -1322,10 +1330,7 @@ impl Site {
                     w,
                     &me,
                     self.server(),
-                    &Typed {
-                        known: self.source.known().await,
-                        ..Typed::default()
-                    },
+                    &self.spaces("", Typed::default()).await,
                     None,
                 ),
             ),
@@ -1385,6 +1390,7 @@ impl Site {
                         v.refused(&Denied::NotAllowed)
                     };
                 }
+                let view = self.with_names(&who, &view);
                 let html = match path {
                     "/" => pages::today(w, &me, &view),
                     "/space" => pages::space(w, &me, &view),
@@ -1395,6 +1401,49 @@ impl Site {
             }
             _ => v.missing(),
         }
+    }
+
+    /// The spaces to choose from in a form about `name`, and for whom they were chosen already.
+    async fn spaces(&self, name: &str, mut typed: Typed) -> Typed {
+        typed.known = self.source.known().await;
+        typed.closed = self.source.closed().await;
+        typed.chosen = self.door.chosen(name);
+        for (uid, whose) in &typed.chosen {
+            let n = typed.known.entry(*uid).or_default();
+            if n.is_empty() || *n == uid.to_string() {
+                n.clone_from(whose);
+            }
+        }
+        typed
+    }
+
+    /// Who has an account here has a name, also if the configuration has none for their number. For owners only:
+    /// nobody else sees who has an account.
+    fn with_names<'a>(&self, who: &Who, view: &'a View) -> Cow<'a, View> {
+        if who.role != Role::Owner {
+            return Cow::Borrowed(view);
+        }
+        let mut view = view.clone();
+        let names = self.door.chosen("");
+        let name = |uid: u32, n: &mut String| {
+            if let Some(whose) = names.get(&uid).filter(|_| *n == uid.to_string()) {
+                n.clone_from(whose);
+            }
+        };
+        for p in view
+            .datasets
+            .iter_mut()
+            .flat_map(|d| d.people.iter_mut().flatten())
+        {
+            name(p.uid, &mut p.name);
+        }
+        let zones = view.shares.iter_mut().flat_map(|s| &mut s.from);
+        for n in zones.flat_map(|z| z.people.iter_mut().flatten()) {
+            if let Ok(uid) = n.parse() {
+                name(uid, n);
+            }
+        }
+        Cow::Owned(view)
     }
 
     async fn person(
@@ -1415,12 +1464,12 @@ impl Site {
             Some(a) => {
                 // What was chosen stays chosen if only the code was wrong.
                 let (text, typed) = wrong.map_or((None, None), |(text, typed)| (Some(text), typed));
-                let mut typed = typed.unwrap_or_else(|| Typed {
+                let typed = typed.unwrap_or_else(|| Typed {
                     role: a.role,
                     uid: a.uid,
                     ..Typed::default()
                 });
-                typed.known = self.source.known().await;
+                let typed = self.spaces(&a.name, typed).await;
                 let (server, now) = (self.server(), v.moment.now);
                 page(
                     status,
@@ -1607,11 +1656,11 @@ impl Site {
             "/people/invite" => {
                 let wanted = role_and_uid(&form);
                 let (role, uid) = wanted.as_ref().copied().unwrap_or((Role::Person, None));
-                let mut typed = Typed {
+                let typed = Typed {
                     name: name.trim().to_owned(),
                     role,
                     uid,
-                    known: BTreeMap::new(),
+                    ..Typed::default()
                 };
                 let made = async {
                     wanted?;
@@ -1630,7 +1679,7 @@ impl Site {
                     Err(d @ Denied::NotAllowed) => v.refused(&d),
                     Err(d) => {
                         let (status, text) = v.why(&d);
-                        typed.known = self.source.known().await;
+                        let typed = self.spaces("", typed).await;
                         page(
                             status,
                             forms::invite(w, &me, self.server(), &typed, Some(&text)),
@@ -1705,12 +1754,17 @@ impl Site {
 
     /// Tells the shared sign-in that these sessions are over.
     fn give_back(&self, ended: Vec<Arc<Stay>>) {
+        self.give_back_to(self.iam.as_ref().and_then(|iam| iam.connection()), ended);
+    }
+
+    /// The same to the one that was on.
+    fn give_back_to(&self, to: Option<Arc<Connection>>, ended: Vec<Arc<Stay>>) {
         let Some(iam) = self.iam.clone().filter(|_| !ended.is_empty()) else {
             return;
         };
         tokio::spawn(async move {
             for stay in ended {
-                iam.forget(stay.turn.lock().await.refresh.clone());
+                iam.forget_at(to.as_deref(), stay.turn.lock().await.refresh.clone());
             }
         });
     }

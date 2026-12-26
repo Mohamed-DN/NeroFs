@@ -363,6 +363,7 @@ fn storage(path: &str) -> String {
         status,
         places: vec![],
         shares: vec![],
+        spaces: vec![],
     };
     serde_json::to_string(&overview).unwrap()
 }
@@ -393,6 +394,24 @@ impl Home {
             }
         });
         let site = Arc::new(Self::site(dir.path(), address, pace, "nerofs"));
+        Self {
+            site,
+            iam,
+            address,
+            dir,
+        }
+    }
+
+    /// The same after the end of the program and a new start.
+    fn restarted(self, client: &str) -> Self {
+        let Self {
+            site,
+            iam,
+            address,
+            dir,
+        } = self;
+        drop(site);
+        let site = Arc::new(Self::site(dir.path(), address, CALM, client));
         Self {
             site,
             iam,
@@ -610,16 +629,12 @@ async fn it_is_off_until_an_owner_accepts_its_keys() {
     assert!(page.body.contains("/oidc/start"), "{}", page.body);
 
     // It is still on after a restart, and off when the configuration names another one.
+    let mut before = h;
     for (client, want) in [("nerofs", true), ("other", false)] {
-        let site = Home::site(h.dir.path(), h.address, CALM, client);
-        let again = Home {
-            site: Arc::new(site),
-            iam: Arc::clone(&h.iam),
-            address: h.address,
-            dir: tempfile::tempdir().unwrap(),
-        };
+        let again = before.restarted(client);
         let page = again.get(&mut Browser::default(), "/sign-in").await;
         assert_eq!(page.body.contains("/oidc/start"), want, "{client}");
+        before = again;
     }
 }
 
@@ -895,13 +910,7 @@ async fn without_the_secret_owners_still_come_in_and_nobody_gets_around_it() {
     assert_eq!(h.get(&mut vera, &back).await.status, 200);
 
     std::fs::remove_file(h.dir.path().join("secret")).unwrap();
-    let site = Home::site(h.dir.path(), h.address, CALM, "nerofs");
-    let again = Home {
-        site: Arc::new(site),
-        iam: Arc::clone(&h.iam),
-        address: h.address,
-        dir: tempfile::tempdir().unwrap(),
-    };
+    let again = h.restarted("nerofs");
     let mut b = Browser::default();
     let form = format!("name=Ada&{}", proof(&ada, 1));
     let r = again.post(&mut b, "/sign-in", &form).await;
@@ -1101,6 +1110,44 @@ async fn no_answer_is_forgiven_for_a_while_and_a_no_is_not() {
     }
 }
 
+/// Waits until so many tokens have come back, and lets no more come.
+async fn given_back(h: &Home, n: usize) {
+    for _ in 0..100 {
+        if h.iam.theirs.lock().unwrap().given_back.len() >= n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let theirs = h.iam.theirs.lock().unwrap();
+    assert_eq!(theirs.given_back.len(), n);
+    assert!(theirs.refresh.is_empty(), "nothing is left that works");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnecting_gives_the_tokens_back() {
+    let h = Home::new(CALM).await;
+    let _ada = h.on(true).await;
+    let mut vera = h.local("Vera", Role::Viewer, None).await;
+    h.iam.is("s-vera", "vera", &[VIEWER]);
+    let form = proof(&vera, 0);
+    let r = h.post(&mut vera, "/me/connect", &form).await;
+    let to = r.body.split("content=\"0;url=").nth(1).unwrap();
+    let to = to.split('"').next().unwrap().replace("&amp;", "&");
+    let back = h.iam.signs_in(&to);
+    assert_eq!(h.get(&mut vera, &back).await.status, 200);
+    // Connecting itself needs no token afterwards.
+    given_back(&h, 1).await;
+    let mut b = Browser::default();
+    h.through(&mut b).await;
+    assert_eq!(h.get(&mut b, "/me").await.status, 200);
+    let form = proof(&vera, 1);
+    let r = h.post(&mut vera, "/me/disconnect", &form).await;
+    assert_eq!(r.status, 303, "{}", r.body);
+    assert_eq!(h.get(&mut b, "/me").await.location, "/sign-in");
+    assert_eq!(h.get(&mut vera, "/me").await.status, 200, "her own goes on");
+    given_back(&h, 2).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn signing_out_gives_the_token_back_and_turning_off_ends_everything() {
     let h = Home::new(CALM).await;
@@ -1109,25 +1156,22 @@ async fn signing_out_gives_the_token_back_and_turning_off_ends_everything() {
     let mut b = Browser::default();
     h.through(&mut b).await;
     h.post(&mut b, "/sign-out", "").await;
-    for _ in 0..50 {
-        if !h.iam.theirs.lock().unwrap().given_back.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(h.iam.theirs.lock().unwrap().given_back.len(), 1);
+    given_back(&h, 1).await;
 
     h.through(&mut b).await;
     assert_eq!(h.get(&mut b, "/me").await.status, 200);
     // What this does to a block at the shared sign-in stands before the button, not behind an "i".
     let page = h.get(&mut ada, "/people/shared").await.body;
     assert!(page.contains("<p>Whoever came in from there is signed out at once. Whoever has a NeroFS password can use it again, even if they are blocked there.</p>"));
+    // Nor that a block there leaves the password for the files.
+    assert!(page.contains("their password for opening files still works"));
     let form = proof(&ada, 1);
     let r = h.post(&mut ada, "/people/shared/off", &form).await;
     assert_eq!(r.status, 303, "{}", r.body);
     assert_eq!(h.get(&mut b, "/me").await.status, 303);
     assert_eq!(h.get(&mut ada, "/people").await.status, 200);
     assert!(!h.dir.path().join("login.json").exists());
+    given_back(&h, 2).await;
     let page = h.get(&mut Browser::default(), "/sign-in").await;
     assert!(!page.body.contains("/oidc/start"));
 }

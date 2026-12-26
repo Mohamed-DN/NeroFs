@@ -5,7 +5,7 @@
 //! The pages with a form: the door, invitations, one's own account and one person. Every form works
 //! without the script.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use maud::{Html, html};
 use qrcodegen::{QrCode, QrCodeEcc};
@@ -140,6 +140,7 @@ pub fn shared(w: &Words, me: &Me, server: &str, now: Time, s: &Shared<'_>, t: Tr
         (trouble(t))
         (trouble(s.trouble))
         section {
+        p { (called(w, w.t("Chi blocchi in NeroID non entra più in questa pagina, ma la sua password per aprire i file vale ancora. Sul server la togli con", "Whoever you block in NeroID no longer comes into this page, but their password for opening files still works. On the server, take it away with"))) " " code { "sudo nerofs-smb-bridge remove-user " (w.t("NOME", "NAME")) } (w.t(", o per uno spazio con ", ", or for a space with ")) code { "sudo nerofs space close " (w.t("NOME", "NAME")) } }
         @if let Some(c) = s.on {
             p { (w.t("È acceso. Lo ha acceso", "It is on. Turned on by")) " " (c.by) ", " (w.moment(c.at, now)) ". " (if c.passwords {
                 w.t("Chi è collegato può entrare anche con la sua password di NeroFS.", "Whoever is connected can also use their NeroFS password.")
@@ -307,13 +308,20 @@ fn what(w: &Words, r: Role) -> &'static str {
 }
 
 /// Whose files are theirs, by name.
-fn space(w: &Words, known: &BTreeMap<u32, String>, now: Option<u32>) -> Html {
+fn space(w: &Words, typed: &Typed) -> Html {
+    let (known, now) = (&typed.known, typed.uid);
+    let shared = now.and_then(|uid| typed.chosen.get(&uid));
     let other = now.filter(|uid| !known.contains_key(uid));
+    let is_closed = |uid: &u32| typed.closed.contains(uid);
+    // The open ones first.
+    let open = known.iter().filter(|(uid, _)| !is_closed(uid));
+    let all = open.chain(known.iter().filter(|(uid, _)| is_closed(uid)));
     html! {
         label { (w.t("Il suo spazio, per chi vede solo quello", "Their space, for whoever sees only that")) select name="uid" {
             option value="" { (w.t("Non ancora scelto", "Not chosen yet")) }
-            @for (uid, name) in known { option value=(uid) selected[now == Some(*uid)] { (name) @if *name != uid.to_string() { " (" (uid) ")" } } }
+            @for (uid, name) in all { option value=(uid) selected[now == Some(*uid)] { (name) @if *name != uid.to_string() { " (" (uid) ")" } @if is_closed(uid) { ", " (w.t("chiuso", "closed")) } @if let Some(whose) = typed.chosen.get(uid) { ", " (w.t("già scelto per", "chosen already for")) " " (whose) } } }
         } }
+        @if let Some(whose) = shared { p { strong { (w.t("Questo spazio è anche di", "This space also belongs to")) " " (whose) (w.t(": vedono gli stessi file.", ": they see the same files.")) } } }
         p { (w.t("Vedrà anche i nomi dei file vecchi e cancellati di questo spazio, e potrà riportarli indietro.", "They will also see the names of old and deleted files in this space, and can bring them back.")) }
         details open[other.is_some()] { summary { (w.t("Non è nella lista?", "Not in the list?")) }
             label { (w.t("Scrivi il suo numero sul server (uid)", "Type their number on the server (uid)")) input name="other" inputmode="numeric" autocomplete="off" maxlength="10" value=[other]; }
@@ -333,6 +341,10 @@ pub struct Typed {
     pub uid: Option<u32>,
     /// Those whose space can be chosen by name.
     pub known: BTreeMap<u32, String>,
+    /// Those that were chosen for somebody else already, with whom.
+    pub chosen: BTreeMap<u32, String>,
+    /// Those that are closed. A new space may have the name of a closed one, whose files are somebody else's.
+    pub closed: BTreeSet<u32>,
 }
 
 impl Default for Typed {
@@ -342,6 +354,8 @@ impl Default for Typed {
             role: Role::Person,
             uid: None,
             known: BTreeMap::new(),
+            chosen: BTreeMap::new(),
+            closed: BTreeSet::new(),
         }
     }
 }
@@ -355,7 +369,7 @@ pub fn invite(w: &Words, me: &Me, server: &str, typed: &Typed, t: Trouble<'_>) -
             (trouble(t))
             label { (w.t("Nome", "Name")) input name="name" autocomplete="off" maxlength="64" value=(typed.name) required; }
             (roles(w, typed.role))
-            (space(w, &typed.known, typed.uid))
+            (space(w, typed))
             (confirm(w, "sure"))
             button type="submit" { (w.t("Crea l'invito", "Make the invitation")) }
         }
@@ -431,7 +445,7 @@ pub fn person(
             (name())
             @if a.ways.contains(&Way::Shared) { p { (called(w, w.t("Il ruolo arriva da NeroID: se lo cambi qui, dura solo finché NeroID lo conferma di nuovo, pochi minuti. Lo spazio resta.", "The role comes from NeroID: a change here lasts only until NeroID confirms it again, a few minutes. Their space stays."))) } }
             (roles(w, typed.role))
-            (space(w, &typed.known, typed.uid))
+            (space(w, typed))
             (confirm(w, "sure"))
             button type="submit" { (w.t("Salva", "Save")) }
         }
@@ -540,8 +554,8 @@ pub fn account(w: &Words, me: &Me, server: &str, mine: &Mine<'_>, t: Trouble<'_>
         }
         form method="post" action="/sign-out" { button type="submit" { (w.t("Esci", "Sign out")) } }
         form method="post" action="/me/sessions" {
-            @let out = w.t("Esci da tutti i browser", "Sign out everywhere");
-            (beside(html! { button type="submit" { (out) } }, info(w, "out", out, w.t("Per quando hai perso un telefono o un computer.", "For when you lost a phone or a computer."))))
+            @let out = w.t("Esci ovunque", "Sign out everywhere");
+            (beside(html! { button type="submit" { (out) } }, info(w, "out", out, w.t("Da questa pagina, in tutti i browser. Per quando hai perso un telefono o un computer.", "From this page, in all browsers. For when you lost a phone or a computer."))))
         }
     };
     shell(

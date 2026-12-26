@@ -5,7 +5,7 @@
 //! What the page remembers: who may sign in, who is invited, and what happened. Nothing here opens a
 //! file of the storage; whoever steals it gets hashes, and the secrets of the authenticator apps.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -119,6 +119,8 @@ pub struct Store {
     all: Everything,
     log: File,
     recent: Vec<Entry>,
+    /// Held as long as this is open.
+    _lock: File,
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -180,6 +182,25 @@ pub fn check_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// One page at a time: a second one on the same accounts would write back what it read at its start, also somebody
+/// who was removed since.
+fn lock(dir: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join("lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(io::Error::other(format!(
+            "another nerofs-console uses {} already: stop it first",
+            dir.display()
+        ))),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
 fn open_log(dir: &Path) -> io::Result<File> {
     OpenOptions::new()
         .append(true)
@@ -193,10 +214,11 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// If the directory is not private, or a file cannot be read: then nobody signs in, rather than
+    /// If the directory is not private, another page uses it, or a file cannot be read: then nobody signs in, rather than
     /// everybody being forgotten.
     pub fn open(dir: &Path) -> io::Result<Self> {
         check_dir(dir)?;
+        let lock = lock(dir)?;
         let all: Everything = read(&dir.join("accounts.json"))?.unwrap_or_default();
         if all.version > 3 {
             return Err(io::Error::other(
@@ -228,6 +250,7 @@ impl Store {
             all,
             log,
             recent,
+            _lock: lock,
         })
     }
 
@@ -903,6 +926,7 @@ mod tests {
             Err(Refusal::Unknown)
         ));
         // All of it is there after a restart.
+        drop(s);
         let s = Store::open(d.path()).unwrap();
         assert_eq!(s.accounts().len(), 2);
         assert_eq!(s.recent().count(), 3);
@@ -955,8 +979,9 @@ mod tests {
             s.link("Ada", Some(link("2")), entry(4)),
             Err(Refusal::Linked)
         ));
-        let s2 = Store::open(d.path()).unwrap();
-        assert_eq!(s2.linked(&link("2")).unwrap().name, "Bob");
+        drop(s);
+        let mut s = Store::open(d.path()).unwrap();
+        assert_eq!(s.linked(&link("2")).unwrap().name, "Bob");
         s.link("Ada", None, entry(5)).unwrap();
         assert!(s.linked(&link("1")).is_none());
         s.remove("Bob", entry(6)).unwrap();
@@ -983,6 +1008,20 @@ mod tests {
     }
 
     #[test]
+    fn two_pages_do_not_write_over_each_other() {
+        let d = dir();
+        let first = with_owner(d.path());
+        let second = Store::open(d.path()).unwrap_err().to_string();
+        assert!(second.contains("another nerofs-console"), "{second}");
+        // The command that lets somebody in works beside a running page.
+        leave_invitation(d.path(), &invitation("Bob", Role::Viewer)).unwrap();
+        assert!(first.invitation("Bob", 1).is_some());
+        // Whatever ended the first one, nothing has to be removed by hand.
+        drop(first);
+        assert_eq!(Store::open(d.path()).unwrap().accounts().len(), 1);
+    }
+
+    #[test]
     fn there_is_always_an_owner() {
         let d = dir();
         let mut s = with_owner(d.path());
@@ -996,6 +1035,7 @@ mod tests {
             1,
             "a refused change is not in the log as done"
         );
+        drop(s);
         assert_eq!(
             Store::open(d.path()).unwrap().account("Ada").unwrap().role,
             Role::Owner
@@ -1036,6 +1076,7 @@ mod tests {
         .unwrap();
         let mut s = Store::open(d.path()).unwrap();
         s.note(entry(9)).unwrap();
+        drop(s);
         assert_eq!(Store::open(d.path()).unwrap().recent().count(), 2);
         let mode = std::fs::metadata(d.path().join("accounts.json"))
             .unwrap()
