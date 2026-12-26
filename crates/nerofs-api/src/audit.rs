@@ -302,7 +302,7 @@ pub struct AuditEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuditVerify {
-    /// Where a record once ended, as the server's log named it: `number:hash`.
+    /// Where a record once ended, as the server's log named it: `record:number:hash`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
 }
@@ -314,7 +314,8 @@ pub struct AuditCheck {
     pub rest: bool,
     /// The number of the oldest event that is there; `None` in an empty record.
     pub first: Option<String>,
-    /// Where it ends now, as `number:hash`: the number is that of the next event.
+    /// Where it ends now, as `record:number:hash`. The first names the record: one that was begun anew, after a restore or
+    /// on another machine, has another name. The number is that of the next event.
     pub head: Option<String>,
     /// The first [`MAX_EVENTS`] things that are wrong.
     pub faults: Vec<AuditFault>,
@@ -323,6 +324,9 @@ pub struct AuditCheck {
     /// Whether the record once ended as asked. `None` if nothing was asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_found: Option<bool>,
+    /// Whether what was asked names this record at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_of_this: Option<bool>,
 }
 
 /// One thing that is wrong in a record.

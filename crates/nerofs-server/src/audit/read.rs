@@ -91,6 +91,17 @@ pub struct AuditPage {
     pub next: Option<u64>,
 }
 
+/// Whether a record once ended as somebody says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadSeen {
+    /// It did.
+    Found,
+    /// It is the same record, without that end.
+    Missing,
+    /// That was another record.
+    OtherRecord,
+}
+
 /// The bytes of a segment; `None` if it has just been removed for its age.
 fn read_segment(dir: &Path, number: u64) -> Result<Option<Vec<u8>>> {
     read_start(dir, number, MAX_SEGMENT)
@@ -382,12 +393,19 @@ impl Recorder {
         record: Record,
         head: Option<&Head>,
         stop: &dyn Fn() -> bool,
-    ) -> Result<(ChainReport, bool)> {
+    ) -> Result<(ChainReport, Option<HeadSeen>)> {
         let (dir, numbers) = self.segments(record)?;
         let mut reader = ChainReader::new();
-        let mut found = false;
+        let mut seen = head.map(|_| HeadSeen::OtherRecord);
         let mut look = |s: Option<&Segment>| {
-            found |= head.is_some_and(|h| s.is_some_and(|s| s.was_head(h)));
+            let (Some(h), Some(s)) = (head, s) else {
+                return;
+            };
+            if s.was_head(h) {
+                seen = Some(HeadSeen::Found);
+            } else if s.header.log == h.log && seen == Some(HeadSeen::OtherRecord) {
+                seen = Some(HeadSeen::Missing);
+            }
         };
         for n in numbers {
             if stop() {
@@ -399,6 +417,6 @@ impl Recorder {
         }
         let report = reader.finish();
         look(report.last.as_ref());
-        Ok((report, found))
+        Ok((report, seen))
     }
 }

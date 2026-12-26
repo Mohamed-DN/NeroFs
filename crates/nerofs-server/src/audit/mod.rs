@@ -35,7 +35,7 @@ use tokio::sync::{Semaphore, watch};
 use self::known::{Known, Name};
 use self::tally::{Counted, Pauses, Same, Seen, Tally, Thing};
 
-pub use self::read::{AuditLine, AuditPage, AuditQuery, ShownName};
+pub use self::read::{AuditLine, AuditPage, AuditQuery, HeadSeen, ShownName};
 pub(crate) use self::writer::head_text;
 
 mod known;

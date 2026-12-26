@@ -832,9 +832,10 @@ sudo nerofs audit verify main                                # is the record who
 - **That you looked is recorded too**, with your user number and what you asked for. For the web console the record has the name that the console gave.
 - `audit verify` finds damage. It cannot find a record that somebody with all rights on this machine shortened or wrote anew. If that matters to you, send the server's log
   to another machine as it is written (for example with `systemd-journal-upload`). It has a line `record_head` at each start, each end and once an hour. Take `head=` from one of
-  them there, and run `sudo nerofs audit verify main --head NUMBER:HASH`: it says whether the record still holds everything up to there.
+  them there, and run `sudo nerofs audit verify main --head RECORD:NUMBER:HASH`: it says whether the record still holds everything up to there. RECORD is the name
+  of the record: one that began anew, because `/var/lib/nerofs/state` was not brought along to another machine, has another one.
 - Alerts tell you when the record cannot be written, is damaged, or does not reach back as far as `keep_days`.
-- A backup does not hold the record. Going back to a snapshot does not change it.
+- A backup does not hold the record. Going back to a snapshot does not change it. After a restore bring it back as in section 7.
 
 ## 6. Backup
 
@@ -1013,6 +1014,23 @@ What this cannot do:
 - Two partitions of one disk look like two disks. The server cannot tell; you can.
 - With an OpenBao key holder the keys are in OpenBao, which has backups of its own, and `nerofs-backup` leaves the dataset out.
 
+### 6.3 What the backup does not hold
+
+`nerofs-backup` saves the datasets and `nerofs.toml`. Save the rest yourself if you want it back, as root and to a place that only root can read: some of it are secrets.
+
+| What | Where | Without it |
+|---|---|---|
+| The root key and the key copies of encrypted datasets | section 6.2 | nobody opens the backup |
+| The record of who changed what, silenced alerts | `/var/lib/nerofs/state` | the record begins anew |
+| The other settings | `/etc/nerofs/console.toml`, `/etc/nerofs/backup.env`, what you added with `systemctl edit` | set them again |
+| The people of the web console, its certificate | `/var/lib/nerofs-console` | invite them again |
+| Names, passwords and settings of the SMB bridge | `/etc/nerosmb` | add the users again, with new passwords |
+| **The number of the user `nerosmb`** | `id nerosmb`; also `anon_uid` in `nerofs.toml` if you added the bridge as it printed | **all files from phones belong to this number** |
+| Which orders of NeroNet were done, which spaces are its own | `/var/lib/nerofs-orders/orders.json` | NeroNet does not manage the spaces that it had made |
+| The token for NeroNet | `/etc/nerofs-spaces` | make a new one: that is better than a copy |
+
+The files that people deleted on the bridge and the old versions of snapshots are in the dataset, so the backup has them.
+
 ## 7. Restore
 
 **Unmount the share on every client first.** Restoring fills **missing or empty** directories. The tool never overwrites a dataset, so move the
@@ -1022,8 +1040,11 @@ old one away first and delete it only when you are happy with the result:
 sudo systemctl stop nerofs
 sudo mv /var/lib/nerofs /var/lib/nerofs.old          # if there is an old one
 sudo nerofs-backup restore --from /mnt/backup/nerofs-20260101T020000Z
+sudo mv /var/lib/nerofs.old/state /var/lib/nerofs/   # what the server knows of itself: the record of who changed what, alerts
 sudo systemctl start nerofs
 ```
+
+Without the `mv` of `state` the record of who changed what (section 5.17) begins anew, and the old one stays in `nerofs.old`: do not delete that then.
 
 With separate disks, move the dataset directories (`.../journal/main` and so on) instead, one by one.
 
@@ -1051,6 +1072,27 @@ out again, and an old handle could reach a different file. If you go back in tim
 - A copy of the directories: delete `nfs-handle-keys` in the metadata directory of each dataset before you start the server.
 - A snapshot of a virtual machine: disconnect its network before you go back, because the server may already run with the
   old keys. Then stop the service, delete the file for each dataset, start the service, and connect the network again.
+
+### 7.1 Another machine takes over
+
+For a dead or a new machine. Each step is one that this guide has elsewhere; **the whole way was not tried yet**, so keep the backup and the old disks until you are happy.
+
+1. **The old machine never runs again** with these datasets: take it off the network, or delete the virtual machine. Two servers for one dataset, one bucket or one set of keys destroy each
+   other's data.
+2. **The old numbers, before you install anything.** With the SMB bridge: `sudo groupadd --system --gid OLD nerosmb` and `sudo useradd --system --uid OLD --gid nerosmb --no-create-home --home-dir
+   /var/lib/nerosmb --shell /usr/sbin/nologin nerosmb`. If you connect the old disks instead of restoring a backup, do the same for `nerofs`, whose home is `/var/lib/nerofs`: the files on them belong to its
+   number. If a number is taken, use a system where it is not.
+3. Install the package (section 3), and put `nerofs.toml` in its place: from the backup or from the old disk. Change addresses that are different. Do not start the server.
+4. The data: restore (section 7, for encrypted datasets section 6.2), **or** mount the old disks at the same places (section 5.2).
+5. What section 6.3 lists, as far as you have it. `state` belongs in `/var/lib/nerofs/` and to `nerofs` (`sudo chown -R nerofs: /var/lib/nerofs/state`), `/var/lib/nerofs-console` to
+   `nerofs-console`.
+6. `sudo systemctl enable --now nerofs`, then `sudo nerofs status`.
+7. The bridge: `sudo nerofs-smb-bridge install` with your networks, `add-user` for each person, `space-password` for each space, `start` ([`SMB_BRIDGE.md`](SMB_BRIDGE.md)).
+8. NeroNet: make a **new** token for this file server there and `sudo nerofs-spaces connect` with it. A token belongs to one machine.
+9. Let the names that people use lead to the new address, in your DNS or in NeroNet. After a restore every NFS client mounts again.
+10. Turn on the nightly backup (section 6.1), and make one with its drill at once.
+
+With `[audit]`: `sudo nerofs audit verify DATASET` shows the name of the record. It is the old one if `state` came along.
 
 ## 8. Upgrade
 
@@ -1099,7 +1141,7 @@ by the new package, keep yours (the default); new settings are in `/usr/share/do
 does the same with `apt-get -o Dpkg::Options::=--force-confold install`.
 
 To go back: stop the service, remove settings the old version does not know from `/etc/nerofs/nerofs.toml` (such as `[admin]`), move `/var/lib/nerofs` away, install the old package
-(`sudo apt install --allow-downgrades ./nerofs_OLD_amd64.deb`), then restore (section 7).
+(`sudo apt install --allow-downgrades ./nerofs_OLD_amd64.deb`), then restore (section 7) and bring `state` back as it says there.
 
 ## 9. Remove
 

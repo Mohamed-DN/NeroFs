@@ -358,6 +358,66 @@ fn a_segment_of_another_log_is_refused() {
 }
 
 #[test]
+fn a_log_that_was_begun_anew_has_another_name() {
+    let begin = |seed| {
+        let dir = SimDir::new();
+        let (mut log, _) =
+            ChainLog::open(dir.clone(), DATASET, 1, Box::new(SeededRng::new(seed))).unwrap();
+        for _ in 0..3 {
+            let two = events(&log, 2);
+            log.append(&two).unwrap();
+            log.end_segment();
+        }
+        (dir, log.head())
+    };
+    let ((one, first), (two, second)) = (begin(1), begin(2));
+    assert_ne!(first.log, second.log);
+    // Every start goes on with the name, also when the newest header is damaged.
+    let mut newest = one.open(&chain_name(3)).unwrap().read_all().unwrap();
+    for damaged in [false, true] {
+        if damaged {
+            newest[20] ^= 1;
+            one.put_durable(&chain_name(3), newest.clone()).unwrap();
+        }
+        let (log, _) =
+            ChainLog::open(one.clone(), DATASET, 1, Box::new(SeededRng::new(9))).unwrap();
+        assert_eq!(log.head().log, first.log);
+    }
+    let part = |dir: &SimDir, n| dir.open(&chain_name(n)).unwrap().read_all().unwrap();
+    let last = Segment::read(&part(&two, 3)).unwrap();
+    assert!(last.was_head(&second));
+    assert!(!last.was_head(&Head {
+        log: first.log,
+        ..second
+    }));
+    // A part of another log is a break, however well it follows, and also behind a part without a header.
+    let before = Segment::read(&part(&one, 1)).unwrap();
+    for (log, breaks) in [(first.log, false), (second.log, true)] {
+        for between in [None, Some(vec![0; 9])] {
+            let next = ChainHeader {
+                log,
+                segment: 3,
+                first_event: before.head().next_event,
+                previous: before.end(),
+                ..before.header
+            };
+            let mut reader = ChainReader::new();
+            reader.push(1, &part(&one, 1));
+            if let Some(bytes) = between {
+                reader.push(2, &bytes);
+            }
+            reader.push(3, &next.encode().0);
+            let expected = if breaks {
+                vec![Fault::Broken { segment: 3 }]
+            } else {
+                vec![]
+            };
+            assert_eq!(reader.finish().faults, expected);
+        }
+    }
+}
+
+#[test]
 fn a_made_up_file_does_not_cost_much() {
     // Every place looks like the start of a frame.
     let (_, good, _) = three();

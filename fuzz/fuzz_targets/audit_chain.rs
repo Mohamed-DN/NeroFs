@@ -31,6 +31,7 @@ fuzz_target!(|data: &[u8]| {
     let (first, second) = rest.split_at(rest.len().min(usize::from(u16::from_be_bytes([*a, *b]))));
     let (mut one, hash) = ChainHeader {
         dataset: DatasetId::from_bytes([1; 16]),
+        log: [3; 16],
         stream: 1,
         segment: 1,
         first_event: 1,

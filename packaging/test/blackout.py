@@ -421,7 +421,7 @@ def part_audit(_):
     serves()
     inside("nerofs quota on main --yes; sync", check=True)
     changes = "nerofs quota set main --user $i --files 9 >/dev/null && echo change $(date +%s) $i"
-    heads = "journalctl --boot --unit=nerofs --output=cat | grep -o 'head=[0-9]*:[0-9a-f]*' | sed -n '1,2p;$p'"
+    heads = "journalctl --boot --unit=nerofs --output=cat | grep -o 'head=[0-9a-f:]*' | sed -n '1,2p;$p'"
     done = 0
     for i in range(ROUNDS):
         said, _ = cut_during(f"{heads}; i={done + 1}; while true; do {changes}; i=$((i + 1)); done", 2, 6)

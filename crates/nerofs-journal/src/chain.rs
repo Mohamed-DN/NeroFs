@@ -15,6 +15,8 @@
 //! - The hash finds damage, and edits by somebody who cannot write everything anew. It has no key.
 //! - Each segment has random bytes that go into the hash of its frames. So nobody can have text recorded that a reader
 //!   behind damage takes for a frame.
+//! - A log has random bytes as its name, in every header. A dataset that begins a log anew, after a restore or on another
+//!   machine, begins at the same numbers; the name tells the two apart.
 //! - A number never stands for two events that were both reported as written: behind a segment without a readable header
 //!   the numbers go on with a gap.
 
@@ -43,7 +45,8 @@ pub const MAX_SEGMENT: usize = 64 << 20;
 
 const HASH: usize = 32;
 const SALT: usize = 16;
-const HEADER_BODY: usize = 8 + FormatStamp::ENCODED_LEN + 16 + 8 * 6 + SALT;
+const LOG: usize = 16;
+const HEADER_BODY: usize = 8 + FormatStamp::ENCODED_LEN + 16 + LOG + 8 * 6 + SALT;
 const HEADER_WITH_PREVIOUS: usize = HEADER_BODY + HASH;
 /// Length, number of the first event, number of events.
 const FRAME_HEAD: usize = 4 + 8 + 4;
@@ -69,9 +72,14 @@ pub type ChainHash = [u8; HASH];
 /// The random bytes of a segment.
 pub type Salt = [u8; SALT];
 
+/// The name of a log: random bytes, drawn when it begins.
+pub type LogId = [u8; LOG];
+
 /// Where a chain has got to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Head {
+    /// The log.
+    pub log: LogId,
     /// The number of the next event. The first event is 1.
     pub next_event: u64,
     /// The hash up to there.
@@ -106,6 +114,8 @@ impl Previous {
 pub struct ChainHeader {
     /// The dataset whose record this is.
     pub dataset: DatasetId,
+    /// The log. The first segment draws it, the others have the same.
+    pub log: LogId,
     /// Which of the records of the dataset. The user of the log gives the numbers a meaning.
     pub stream: u64,
     /// The number of this segment.
@@ -163,6 +173,7 @@ impl ChainHeader {
         out.extend_from_slice(&CHAIN_MAGIC);
         out.extend_from_slice(&FormatStamp::current(CHAIN_SUPPORT).encode());
         out.extend_from_slice(&self.dataset.to_bytes());
+        out.extend_from_slice(&self.log);
         for n in [
             self.stream,
             self.segment,
@@ -202,9 +213,10 @@ impl ChainHeader {
             .ok_or_else(short)?;
         FormatStamp::decode(stamp)?.check(CHAIN_SUPPORT)?;
         let at = 8 + FormatStamp::ENCODED_LEN;
-        let number = |i: usize| be_u64(body, at + 16 + 8 * i).ok_or_else(short);
+        let number = |i: usize| be_u64(body, at + 16 + LOG + 8 * i).ok_or_else(short);
         let header = Self {
             dataset: DatasetId::from_bytes(array(body, at).ok_or_else(short)?),
+            log: array(body, at + 16).ok_or_else(short)?,
             stream: number(0)?,
             segment: number(1)?,
             first_event: number(2)?,
@@ -354,6 +366,7 @@ impl Segment {
             rest: bytes.len()..bytes.len(),
         };
         let mut head = Head {
+            log: header.log,
             next_event: header.first_event,
             hash: header_hash,
         };
@@ -372,6 +385,7 @@ impl Segment {
             };
             at = frame.bytes.end;
             head = Head {
+                log: header.log,
                 next_event: frame.next_event(),
                 hash: frame.hash,
             };
@@ -399,10 +413,12 @@ impl Segment {
     pub fn head(&self) -> Head {
         self.frames.last().map_or(
             Head {
+                log: self.header.log,
                 next_event: self.header.first_event,
                 hash: self.header_hash,
             },
             |f| Head {
+                log: self.header.log,
                 next_event: f.next_event(),
                 hash: f.hash,
             },
@@ -427,11 +443,10 @@ impl Segment {
     /// Whether the chain once ended here with `head`.
     #[must_use]
     pub fn was_head(&self, head: &Head) -> bool {
-        (head.next_event == self.header.first_event && head.hash == self.header_hash)
-            || self
-                .frames
-                .iter()
-                .any(|f| f.next_event() == head.next_event && f.hash == head.hash)
+        let ends = |next, hash| head.next_event == next && head.hash == hash;
+        head.log == self.header.log
+            && (ends(self.header.first_event, self.header_hash)
+                || self.frames.iter().any(|f| ends(f.next_event(), f.hash)))
     }
 
     /// The head at `end`, or `None` if no frame ends there with that hash.
@@ -439,6 +454,7 @@ impl Segment {
     pub fn head_at(&self, end: &Previous) -> Option<Head> {
         if end.len == wide(HEADER_LEN) && end.hash == self.header_hash {
             return Some(Head {
+                log: self.header.log,
                 next_event: self.header.first_event,
                 hash: self.header_hash,
             });
@@ -447,6 +463,7 @@ impl Segment {
             .iter()
             .find(|f| wide(f.bytes.end) == end.len && f.hash == end.hash)
             .map(|f| Head {
+                log: self.header.log,
                 next_event: f.next_event(),
                 hash: f.hash,
             })
@@ -494,6 +511,7 @@ pub struct ChainLog<D: JournalDir> {
     dir: D,
     dataset: DatasetId,
     stream: u64,
+    log: LogId,
     /// `None`: the next frame begins a new segment.
     file: Option<D::File>,
     end: Previous,
@@ -515,14 +533,18 @@ impl<D: JournalDir> ChainLog<D> {
         dir: D,
         dataset: DatasetId,
         stream: u64,
-        rng: Box<dyn Rng>,
+        mut rng: Box<dyn Rng>,
     ) -> Result<(Self, Found)> {
+        // For a log that begins now, or of which no header can be read any more.
+        let mut new = [0; LOG];
+        rng.fill_bytes(&mut new)?;
         let numbers = chain_segments(&dir)?;
         let mut found = Found::default();
         let mut log = Self {
             dir,
             dataset,
             stream,
+            log: new,
             file: None,
             end: Previous::NONE,
             next_event: 1,
@@ -567,6 +589,7 @@ impl<D: JournalDir> ChainLog<D> {
                 .flatten()
                 .map(<[u8]>::to_vec)
                 .collect();
+            log.log = h.log;
             log.end = segment.end();
             log.next_event = segment.head().next_event;
             break;
@@ -579,6 +602,7 @@ impl<D: JournalDir> ChainLog<D> {
     #[must_use]
     pub const fn head(&self) -> Head {
         Head {
+            log: self.log,
             next_event: self.next_event,
             hash: self.end.hash,
         }
@@ -611,6 +635,7 @@ impl<D: JournalDir> ChainLog<D> {
         self.highest = segment;
         let (bytes, hash) = ChainHeader {
             dataset: self.dataset,
+            log: self.log,
             stream: self.stream,
             segment,
             first_event: self.next_event,
@@ -705,7 +730,7 @@ pub enum Fault {
         /// The segment.
         segment: u64,
     },
-    /// The segment does not follow the one before: something was removed, changed or put in.
+    /// The segment does not follow the one before: something was removed, changed or put in, or it is of another log.
     Broken {
         /// The segment.
         segment: u64,
@@ -729,6 +754,8 @@ pub enum Fault {
 #[derive(Debug, Default)]
 pub struct ChainReader {
     before: Option<Segment>,
+    /// The log of the newest header, also when a segment without one came later.
+    log: Option<LogId>,
     faults: Vec<Fault>,
     first_event: Option<u64>,
 }
@@ -751,7 +778,9 @@ impl ChainReader {
             return None;
         };
         let from = segment.header.previous;
-        let mut linked = segment.header.segment == number;
+        let log = self.log.replace(segment.header.log);
+        let mut linked =
+            segment.header.segment == number && log.is_none_or(|l| l == segment.header.log);
         let done = self.before.take().map(|mut b| {
             match b
                 .head_at(&from)

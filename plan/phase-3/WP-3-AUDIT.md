@@ -67,8 +67,9 @@ record has the inode and the name alone and says that the path is not known. It 
 
 `/var/lib/nerofs/state/audit/<dataset id>/<number>.nfal`, mode 0600, directory 0700. Not inside the dataset: going back to a snapshot or restoring a backup must not take back the record of it.
 
-- One directory for each of the two records below it. A segment starts with magic, version, dataset, record, its number, the number of its first event, and the end of the segment before: number, length, hash, and how many bytes behind that could not be read; and 16 random bytes.
+- One directory for each of the two records below it. A segment starts with magic, version, dataset, the name of the record (16 random bytes, drawn when it begins and the same in all of its segments), which of the two it is, its number, the number of its first event, and the end of the segment before: number, length, hash, and how many bytes behind that could not be read; and 16 random bytes.
 - A frame is `length ‖ number of its first event ‖ count ‖ events ‖ BLAKE3(label ‖ random bytes of the segment ‖ hash before ‖ all that)`: one frame for each sync, up to 1 MiB. The hash serves as checksum and as chain. Without the random bytes a client could have a name recorded that a reader behind damage takes for a frame.
+- A record that begins anew, because its files were not brought along to another machine or behind a restore, begins at event 1 again. Its name tells it from one that was rewritten: `record_head` and `verify` show it, and a segment with another name inside a chain is a break. Whoever rewrites a record can take a new name too, so `verify --head` calls that a problem and names both reasons.
 - The hash of a header is looked at before its version, so a flipped bit is damage and not "a newer NeroFS". Behind a segment whose header is lost the numbers go on with a gap: none stands for two events.
 - **Nothing written is changed or cut.** Every start, every failed write, each day and 8 MiB begin a new segment. A frame that a power cut stopped and one that was damaged later look the same, so the bytes stay and the next header names them. Behind damage the reader goes on at the next good frame.
 - The start asks the disk and not the page cache what is there: after a failed sync and a killed program the cache shows a frame that the next power cut takes away (found by the test with simulated cuts).
@@ -105,7 +106,7 @@ When size removes what `keep_days` promised, the alert `audit-short` is raised. 
 
 ## 7. Reading
 
-- `nerofs audit list DATASET [--kind] [--path] [--user] [--since] [--until] [--count]`, `nerofs audit verify DATASET [--head N:HASH]`. Local admin socket, root only, paged; a page has at most
+- `nerofs audit list DATASET [--kind] [--path] [--user] [--since] [--until] [--count]`, `nerofs audit verify DATASET [--head RECORD:N:HASH]`. Local admin socket, root only, paged; a page has at most
   1000 events and about 256 KiB of names, and one question looks for 2 seconds: what comes after is another question. It finds its place by the headers of a few files, however long the record is.
 - Every question is also answered with what may hide something from it: `lost`, a start after a hard stop, unreadable lines and events counted together. Otherwise "nothing there" says too much.
 - `--kind deleted` also finds what a rename made disappear: a file that was replaced, and one that the SMB bridge moved into its bin.
@@ -120,7 +121,7 @@ When size removes what `keep_days` promised, the alert `audit-short` is raised. 
 
 ## 8. What the chain proves
 
-It shows accidental damage, and an edit by somebody who cannot write the whole file anew. It does **not** stop root on this machine, who can write a new chain. For that the newest number and hash go to the system log at each start, each end and once an hour
+It shows accidental damage, and an edit by somebody who cannot write the whole file anew. It does **not** stop root on this machine, who can write a new chain. For that the name of the record, the newest number and the hash go to the system log at each start, each end and once an hour
 (`record_head`): with a copy of that log on another machine, `verify --head` shows a record that was rewritten or shortened after it. The log on the same machine is no such place, and `verify` without `--head` says that it cannot see a shortened or rewritten record. Sealing with a key that is forgotten at every step would protect what was written before somebody became root; a head kept elsewhere does the same and is simpler. An independent place through NeroNet is a later step.
 
 ## 9. Proof

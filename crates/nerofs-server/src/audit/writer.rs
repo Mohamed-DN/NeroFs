@@ -690,14 +690,16 @@ fn size_in_file(encoded: &[u8]) -> u64 {
         .saturating_add(4)
 }
 
-/// A head as the system log has it, and as `nerofs audit verify` takes it: `number:hash`.
+/// A head as the system log has it, and as `nerofs audit verify` takes it: `record:number:hash`.
 pub(crate) fn head_text(head: &Head) -> String {
     use std::fmt::Write as _;
-    head.hash
-        .iter()
-        .fold(format!("{}:", head.next_event), |mut out, b| {
+    let hex = |start: String, bytes: &[u8]| {
+        bytes.iter().fold(start, |mut out, b| {
             // Writing to a String cannot fail.
             let _ = write!(out, "{b:02x}");
             out
         })
+    };
+    let log = hex(String::new(), &head.log);
+    hex(format!("{log}:{}:", head.next_event), &head.hash)
 }

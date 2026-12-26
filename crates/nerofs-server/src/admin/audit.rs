@@ -22,7 +22,7 @@ use nerofs_core::time::Timestamp;
 use nerofs_journal::chain::{ChainReport, Fault, Head};
 
 use super::{Answer, Caller, Change, Door, Slot, State, new_job};
-use crate::audit::{AuditLine, AuditQuery, Record, ShownName};
+use crate::audit::{AuditLine, AuditQuery, HeadSeen, Record, ShownName};
 use crate::datasets::AdminDataset;
 
 /// Whoever goes on with the same question within this time is recorded once.
@@ -240,22 +240,28 @@ fn entry(line: AuditLine) -> AuditEntry {
     out
 }
 
-/// `number:hash`, as the server's log names the end of a record.
+/// `record:number:hash`, as the server's log names the end of a record.
 fn head(text: &str) -> Option<Head> {
-    let (number, hash) = text.split_once(':')?;
+    let (log, rest) = text.split_once(':')?;
+    let (number, hash) = rest.split_once(':')?;
+    Some(Head {
+        log: bytes(log)?,
+        next_event: number.parse().ok()?,
+        hash: bytes(hash)?,
+    })
+}
+
+fn bytes<const N: usize>(hex: &str) -> Option<[u8; N]> {
     let digits = |b: u8| {
         char::from(b)
             .to_digit(16)
             .and_then(|d| u8::try_from(d).ok())
     };
-    let bytes = hash.as_bytes().chunks(2).map(|pair| match pair {
+    let bytes = hex.as_bytes().chunks(2).map(|pair| match pair {
         [a, b] => Some(digits(*a)? << 4 | digits(*b)?),
         _ => None,
     });
-    Some(Head {
-        next_event: number.parse().ok()?,
-        hash: bytes.collect::<Option<Vec<u8>>>()?.try_into().ok()?,
-    })
+    bytes.collect::<Option<Vec<u8>>>()?.try_into().ok()
 }
 
 fn fault(f: &Fault) -> AuditFault {
@@ -286,14 +292,15 @@ fn fault(f: &Fault) -> AuditFault {
     }
 }
 
-fn check(record: Record, report: &ChainReport, head_found: Option<bool>) -> AuditCheck {
+fn check(record: Record, report: &ChainReport, head: Option<HeadSeen>) -> AuditCheck {
     AuditCheck {
         rest: record == Record::Rest,
         first: report.first_event.map(|n| n.to_string()),
         head: report.head.map(|h| crate::audit::head_text(&h)),
         faults: report.faults.iter().take(MAX_EVENTS).map(fault).collect(),
         faults_total: u64::try_from(report.faults.len()).unwrap_or(u64::MAX),
-        head_found,
+        head_found: head.map(|h| h == HeadSeen::Found),
+        head_of_this: head.map(|h| h != HeadSeen::OtherRecord),
     }
 }
 
@@ -406,7 +413,7 @@ impl State {
         wanted: &AuditVerify,
     ) -> Answer<Job> {
         has_record(caller, slot)?;
-        let wrong = || caller.bad_request("head is number:hash, as the server's log has it");
+        let wrong = || caller.bad_request("head is record:number:hash, as the server's log has it");
         let wanted = match &wanted.head {
             Some(text) => Some(head(text).ok_or_else(wrong)?),
             None => None,
@@ -423,8 +430,8 @@ impl State {
             if let Some(recorder) = dataset.recorder() {
                 for record in [Record::Changes, Record::Rest] {
                     let stop = || state.stopping.load(Ordering::SeqCst);
-                    let (report, found) = recorder.verify(record, wanted.as_ref(), &stop)?;
-                    audit.push(check(record, &report, wanted.map(|_| found)));
+                    let (report, seen) = recorder.verify(record, wanted.as_ref(), &stop)?;
+                    audit.push(check(record, &report, seen));
                 }
             }
             Ok(JobResult {
@@ -448,6 +455,7 @@ mod tests {
     #[test]
     fn a_head_is_read_as_it_is_written() {
         let h = Head {
+            log: [0xa7; 16],
             next_event: 71,
             hash: std::array::from_fn(|i| u8::try_from(i * 8).unwrap_or(9)),
         };

@@ -708,15 +708,21 @@ fn the_record_of_changes_is_read_and_checked() {
             .unwrap();
         let text = server.run(&format!("audit verify main --head {head}"), 0);
         assert!(text.contains("once ended as you said"), "{head}: {text}");
-        let (number, hash) = head.split_once(':').unwrap();
-        let other = format!("{number}:{}", hash.chars().rev().collect::<String>());
-        let text = server.run(&format!("audit verify main --head {other}"), 4);
-        assert!(text.contains("neither record"), "{text}");
+        let (record, rest) = head.split_once(':').unwrap();
+        let (number, hash) = rest.split_once(':').unwrap();
+        let back = |s: &str| s.chars().rev().collect::<String>();
+        for (other, why) in [
+            (format!("{record}:{number}:{}", back(hash)), "written anew"),
+            (format!("{}:{rest}", back(record)), "another record than"),
+        ] {
+            let text = server.run(&format!("audit verify main --head {other}"), 4);
+            assert!(text.contains(why), "{text}");
+        }
     }
     assert!(
         server
             .run("audit verify main --head 7", 1)
-            .contains("number:hash")
+            .contains("record:number:hash")
     );
     assert_eq!(server.stop(), 0);
 }

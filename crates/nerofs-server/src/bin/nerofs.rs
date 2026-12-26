@@ -75,7 +75,7 @@ Usage: nerofs status [DATASET]
        nerofs scrub stop DATASET
        nerofs audit list DATASET [--kind KIND,...] [--path TEXT] [--user UID]
                         [--since WHEN] [--until WHEN] [--count NUMBER]
-       nerofs audit verify DATASET [--head NUMBER:HASH]
+       nerofs audit verify DATASET [--head HEAD]
        nerofs space list
        nerofs space create NAME --size SIZE [--beside-closed]
        nerofs space limit NAME --size SIZE [--id NUMBER]
@@ -132,8 +132,8 @@ Options:
   --since WHEN     2026-12-24, 2026-12-24T18:30, or so long ago: 30min, 12h, 7d
   --until WHEN     The same. A day counts to its end
   --count NUMBER   How many events, 100 if left out
-  --head N:HASH    Also look whether the record once ended so. An older copy of the server's
-                   log on another machine has such lines (record_head)
+  --head HEAD      Also look whether the record once ended so: RECORD:NUMBER:HASH. An older copy
+                   of the server's log on another machine has such lines (record_head)
   --yes            Do not ask before `quota on`, `quota repair` and `--s3-full`
   --to FOLDER      An existing folder for what `snapshot recover` brings back
   --confirm NAME   The name of the snapshot once more, to delete it without a question
@@ -2745,8 +2745,14 @@ fn audit_check_text(dataset: &str, checks: &[AuditCheck]) -> (String, bool) {
     } else if asked {
         wrong = true;
         out.push_str(
-            "Problem: neither record ever ended as you said. It was written anew or shortened, or that part has gone for \
-             its age, or the line comes from another dataset.\n",
+            if checks.iter().any(|c| c.head_of_this == Some(true)) {
+                "Problem: this record never ended as you said. It was written anew or shortened, or that part has gone \
+                 for its age.\n"
+            } else {
+                "Problem: that was another record than the ones that are here now. A record begins anew when its files were \
+                 not brought along, after a restore or on another machine; or the line comes from another dataset. If \
+                 nothing like that happened, somebody has put another record in its place.\n"
+            },
         );
     } else {
         out.push_str(
@@ -3133,7 +3139,14 @@ mod tests {
         let (text, wrong) = audit_check_text("main", &checks);
         assert!(!wrong && text.contains("once ended as you said"), "{text}");
         checks[0].head_found = Some(false);
-        assert!(audit_check_text("main", &checks).1);
+        let (text, wrong) = audit_check_text("main", &checks);
+        assert!(wrong && text.contains("another record than"), "{text}");
+        checks[0].head_of_this = Some(true);
+        let (text, wrong) = audit_check_text("main", &checks);
+        assert!(
+            wrong && text.contains("written anew or shortened"),
+            "{text}"
+        );
         checks[0].head_found = Some(true);
         checks[0].faults[0].kind = AuditFaultKind::Broken;
         let (text, wrong) = audit_check_text("main", &checks);
