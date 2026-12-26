@@ -469,7 +469,7 @@ impl State {
                 label: &label,
             };
             let stop = || state.stopping.load(Ordering::SeqCst);
-            let done = audited(&who, dataset.name(), &change, || {
+            let done = audited(&who, Some(dataset), &change, || {
                 dataset.recover_for(&mine.person, request, &stop)
             });
             match done {

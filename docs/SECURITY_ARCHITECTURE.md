@@ -74,7 +74,7 @@ NFS file handles (keyed MAC, `ARCHITECTURE.md` §4.3).
 
 ## 7. Audit
 
-Append-only, hash-chained (each record carries the hash of the previous), signed checkpoints;
+Append-only, hash-chained; the newest hash is kept on another machine instead of signed checkpoints (WP-3-AUDIT section 8);
 records: authentication, policy decision (deny always; allow sampled or full per share),
 administrative change, share access, data deletion, key operations. Export: syslog (RFC 5424),
 OTLP logs, JSON files. Retention and integrity verifiable with `nerofs audit verify`.

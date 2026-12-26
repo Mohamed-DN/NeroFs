@@ -13,7 +13,9 @@
 //! does not know are refused; a client ignores what it does not know in an answer. Sizes in bytes are
 //! strings of digits ([`Bytes`]), because browsers round large JSON numbers.
 
+pub mod audit;
 pub mod backup;
+pub mod disks;
 pub mod my;
 pub mod path;
 
@@ -185,6 +187,23 @@ pub struct Places {
     /// Whether room of deleted files comes back (`gc_interval_secs` is not 0); `None` if the server does not say.
     #[serde(default)]
     pub collects: Option<bool>,
+    /// What its disks say about themselves; `None` if nobody has asked them lately.
+    #[serde(default)]
+    pub disks: Option<DiskHealth>,
+}
+
+/// How many disks under a dataset said what about themselves. None of them says that a disk is good: many fail
+/// without a word before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskHealth {
+    /// When they were asked, in seconds since 1970.
+    pub checked_at: u64,
+    /// Those that expect to fail, or count new errors.
+    pub warns: u32,
+    /// Those that say nothing bad.
+    pub quiet: u32,
+    /// Those that say nothing at all, for example in a virtual machine.
+    pub unknown: u32,
 }
 
 /// The backup of a dataset, as the last check of the backups found it.
@@ -797,6 +816,8 @@ pub enum JobAction {
     SnapshotDelete,
     /// Copies a file or folder of a snapshot back.
     SnapshotRecover,
+    /// Looks whether the record of who changed what is whole.
+    AuditVerify,
     /// Something a newer server knows. A server never sends it.
     #[serde(other)]
     Unknown,
@@ -814,6 +835,7 @@ impl JobAction {
             Self::SnapshotCreate => "snapshot_create",
             Self::SnapshotDelete => "snapshot_delete",
             Self::SnapshotRecover => "snapshot_recover",
+            Self::AuditVerify => "audit_verify",
             Self::Unknown => "unknown",
         }
     }
@@ -864,6 +886,9 @@ pub struct JobResult {
     /// What was brought back ([`JobAction::SnapshotRecover`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovered: Option<RecoveredPath>,
+    /// What is known of the two records ([`JobAction::AuditVerify`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audit: Vec<audit::AuditCheck>,
 }
 
 /// A copy of an old file or folder, beside what is there today.

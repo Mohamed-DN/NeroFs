@@ -686,3 +686,12 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-25 — **Security** (NFS): large requests, above all writes, have one memory bound for all connections (256 MiB, and 64 MiB for one client
   address), as the replies have. Over it the server reads more slowly and refuses nothing; each connection can always have one large request running.
 - 2026-12-25 — **Security** (NFS): a repeated request gets the remembered answer only if its groups are the same too, not only user, main group and content.
+- 2026-12-25 — The disks say when they expect to fail (`packaging/nerofs-disks.py`, `nerofs-server`), off until its timer is turned on: a small program asks the disks under the
+  datasets four times a day and the server raises the alert `disk-worn`. A disk that does not answer, for example in a virtual machine, is "unknown" and never good. Not tried with a real disk yet.
+- 2026-12-26 — A record of who changes what (`nerofs-server`, new table `[audit]`, off without it; `plan/phase-3/WP-3-AUDIT.md`): files and folders that are made,
+  written, renamed, changed or deleted over NFS, by which user and from which address, and the administrative changes of the dataset. Reads too with
+  `opened = true`. `nerofs audit list` searches it by kind, name, user and time; `nerofs audit verify` says whether it is whole. It survives power cuts: at
+  most the last second is missing, and with `strict = true` a change is reported as done only when its record is on disk. Nobody hides a deletion by making noise:
+  users and addresses have shares of the room. In an encrypted dataset names are sealed and go with a secure erase. Five new alerts (`audit-...`). `docs/OPERATIONS.md`, section 5.17.
+- 2026-12-26 — Fix (`nerofs`): a line break in the name of a file could begin a line of its own in `snapshot files` and `snapshot versions`. It is now shown as `\u{a}`.
+- 2026-12-26 — Fix (`nerofs-server`): bringing a file back from a snapshot of an encrypted dataset wrote its path into the system log, where a secure erase does not reach it. The path is now left out there.

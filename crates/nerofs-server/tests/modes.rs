@@ -2528,6 +2528,11 @@ fn an_old_file_and_a_folder_come_back_by_command() {
     run("snapshot recover tank monday /plan.txt", 0, ": /plan.txt\n");
     let back = c.find("plan.txt").unwrap();
     assert!(c.read_all(&back) == old);
+    // The log outlives a secure erase, so the names of an encrypted dataset are not in it.
+    wait_until("both in the log", || {
+        s.output().matches("action=\"snapshot_recover\"").count() >= 4
+    });
+    assert!(!s.output().contains("plan"), "{}", s.output());
 
     for (line, needle) in [
         ("snapshot recover tank monday /", "name a file or folder"),

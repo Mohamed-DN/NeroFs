@@ -24,6 +24,7 @@ mod admin;
 mod admin_socket;
 mod alerts;
 mod alerts_neronet;
+mod audit;
 mod conn;
 mod datasets;
 mod hardening;
@@ -44,6 +45,9 @@ mod verify_copy;
 pub use admin::{AdminChannel, shares};
 pub use alerts::{Alert, AlertCode, AlertFiles, Alerts, OpenAlerts, Severity};
 pub use alerts_neronet::{NeroNetAlerts, NeroNetState, NeroNetTask, NotTaken};
+pub use audit::{
+    AuditLine, AuditPage, AuditQuery, AuditSample, AuditSettings, Record, Recorder, ShownName,
+};
 pub use conn::{
     AcceptedConnection, AuthHandle, ConnStream, HandlerFuture, HandlerRegistry, ProtocolHandler,
 };

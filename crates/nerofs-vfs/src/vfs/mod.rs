@@ -46,6 +46,7 @@ mod applier;
 mod apply;
 mod erase;
 mod erase_keys;
+mod event_names;
 mod ext;
 mod find;
 mod gc;
@@ -90,6 +91,7 @@ pub use erase::{
     DomainInfo, EraseCapability, EraseFailure, EraseOptions, EraseProgress, KeyStoreHandle,
 };
 pub use erase_keys::{EraseGap, EraseReceipt};
+pub use event_names::NamesOf;
 pub use ext::{
     MAX_XATTR_COUNT_PER_INODE, PreallocPolicy, SetXattrFlags, SpecialFileKind, XattrBridge,
 };
@@ -465,6 +467,39 @@ pub struct SetAttr {
     pub atime: Option<SetTime>,
     /// New modification time.
     pub mtime: Option<SetTime>,
+}
+
+/// What a name led to before it was deleted or changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gone {
+    /// Inode id.
+    pub ino: InodeId,
+    /// Regular file, directory or symbolic link.
+    pub file_type: FileType,
+    /// Owner.
+    pub uid: u32,
+    /// Birth time.
+    pub btime: Timestamp,
+}
+
+impl Gone {
+    fn new(ino: InodeId, r: &InodeRecord) -> Self {
+        Self {
+            ino,
+            file_type: r.file_type,
+            uid: r.uid,
+            btime: r.btime,
+        }
+    }
+}
+
+/// What a rename did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moved {
+    /// What has the new name.
+    pub moved: Gone,
+    /// What had it before.
+    pub replaced: Option<Gone>,
 }
 
 /// One entry of a directory page.

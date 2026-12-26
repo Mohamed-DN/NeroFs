@@ -1078,13 +1078,15 @@ const SCRIPT: &[Step] = &[
         v.link(&root(), ino, ROOT, b"twin").map(drop)
     }),
     ("rename link over fifo", |v| {
-        v.rename(&root(), ROOT, b"twin", ROOT, b"fifo")
+        v.rename(&root(), ROOT, b"twin", ROOT, b"fifo").map(drop)
     }),
     ("remove ea xattr", |v| {
         let ino = ino_of(v, "file")?;
         v.removexattr(&root(), ino, XattrNamespace::Ea, b"BIG")
     }),
-    ("unlink device", |v| v.unlink(&root(), ROOT, b"dev")),
+    ("unlink device", |v| {
+        v.unlink(&root(), ROOT, b"dev").map(drop)
+    }),
     ("drain", |v| v.drain_remote().map(drop)),
     ("create doomed", |v| {
         v.create(&root(), ROOT, b"doomed", 0o600).map(drop)
@@ -1120,13 +1122,13 @@ const SCRIPT: &[Step] = &[
         v.create(&root(), ROOT, b"Alpha", 0o644).map(drop)
     }),
     ("case-only rename", |v| {
-        v.rename(&root(), ROOT, b"Alpha", ROOT, b"alpha")
+        v.rename(&root(), ROOT, b"Alpha", ROOT, b"alpha").map(drop)
     }),
     ("create Beta", |v| {
         v.create(&root(), ROOT, b"Beta", 0o644).map(drop)
     }),
     ("cross-case replacing rename", |v| {
-        v.rename(&root(), ROOT, b"Beta", ROOT, b"ALPHA")
+        v.rename(&root(), ROOT, b"Beta", ROOT, b"ALPHA").map(drop)
     }),
     ("switch to posix", |v| {
         v.switch_profile(SemanticProfile::Posix)

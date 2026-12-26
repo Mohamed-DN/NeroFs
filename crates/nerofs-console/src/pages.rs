@@ -221,7 +221,12 @@ fn typed<'w>(w: &'w Words, a: &Alert) -> Vec<(&'w str, &'static str)> {
             "df -h",
         )],
         "backup-late" | "backup-incomplete" => vec![why("journalctl -u nerofs-backup")],
-        "snapshots-stopped" | UNKNOWN => vec![(
+        "audit-damaged" => vec![(
+            w.t("Che cosa manca:", "What is missing:"),
+            "sudo nerofs audit verify",
+        )],
+        "audit-crowded" => vec![(w.t("Chi lo fa:", "Who does it:"), "sudo nerofs audit list")],
+        "snapshots-stopped" | "audit-broken" | "audit-stops-changes" | UNKNOWN => vec![(
             w.t("Il motivo e cosa fare:", "The reason and what to do:"),
             "sudo nerofs status",
         )],
@@ -399,6 +404,87 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
             (
                 "Collega il disco delle chiavi e riavvia il server. Il motivo: sudo nerofs status",
                 "Connect the disk for the keys and restart the server. The reason: sudo nerofs status",
+            ),
+        ),
+        "disk-worn" => texts(
+            ("Un disco potrebbe rompersi presto", "A disk may fail soon"),
+            (
+                "Funziona ancora tutto, ma il disco stesso conta errori o dice che sta cedendo.",
+                "Everything still works, but the disk itself counts errors or says that it is failing.",
+            ),
+            (
+                "Controlla di avere una copia provata e prepara un disco nuovo. Quale disco: sudo nerofs-disks",
+                "Check that you have a proven backup and plan a new disk. Which disk it is: sudo nerofs-disks",
+            ),
+        ),
+        "audit-broken" => texts(
+            (
+                "Non si può scrivere il registro",
+                "The record cannot be written",
+            ),
+            (
+                "I file funzionano come sempre. Chi li cambia adesso potrebbe non comparire nel registro.",
+                "Files work as usual. Who changes them now may be missing in the record.",
+            ),
+            (
+                "Controlla lo spazio sul disco di sistema del server. NeroFS riprova da solo.",
+                "Check the free space on the system disk of the server. NeroFS tries again by itself.",
+            ),
+        ),
+        "audit-stops-changes" => texts(
+            (
+                "Si legge ma non si scrive: manca il registro",
+                "Reading works, writing waits for the record",
+            ),
+            (
+                "Hai chiesto che niente cambi senza finire nel registro, e il registro non si può scrivere.",
+                "You asked that nothing changes without being recorded, and the record cannot be written.",
+            ),
+            (
+                "Controlla lo spazio sul disco di sistema del server. NeroFS riprova da solo.",
+                "Check the free space on the system disk of the server. NeroFS tries again by itself.",
+            ),
+        ),
+        "audit-damaged" => texts(
+            (
+                "Una parte del registro è rovinata",
+                "A part of the record is damaged",
+            ),
+            (
+                "I file non c'entrano, e NeroFS continua a registrare.",
+                "Your files are not affected, and NeroFS goes on recording.",
+            ),
+            (
+                "Può essere un disco che si guasta, o qualcuno che ha toccato il registro.",
+                "It can be a disk that is failing, or somebody who changed the record.",
+            ),
+        ),
+        "audit-crowded" => texts(
+            (
+                "Oggi è stato cancellato o sostituito moltissimo",
+                "Very much was deleted or replaced today",
+            ),
+            (
+                "Sono tanti file che il registro ne conta una parte senza elencarla.",
+                "So many files that the record counts a part of them without listing it.",
+            ),
+            (
+                "Se non lo sta facendo nessuno di voi, ferma quel dispositivo. Quello che c'era prima è nelle versioni vecchie, se le hai attivate.",
+                "If none of you is doing this, stop that device. What was there before is in the earlier versions, if you keep them.",
+            ),
+        ),
+        "audit-short" => texts(
+            (
+                "Il registro tiene meno giorni di quelli chiesti",
+                "The record keeps fewer days than asked for",
+            ),
+            (
+                "È pieno: le parti più vecchie se ne vanno prima.",
+                "It is full: the oldest parts go sooner.",
+            ),
+            (
+                "Dagli più spazio, o chiedi meno giorni: è nella configurazione del server, tabella [audit].",
+                "Give it more room, or ask for fewer days: server configuration, table [audit].",
             ),
         ),
         "dataset-closed" => texts(

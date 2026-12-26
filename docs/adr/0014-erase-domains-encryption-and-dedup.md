@@ -194,7 +194,7 @@ decompress; check `keyed_tag(plaintext) == inner.tag == manifest.tag` (end to en
 - xattr names and values, symlink targets, inline small-file data (I-23), names inside persisted
   protocol state (`P` prefix) and names in journal intents use the domain's subkeys.
 - **Audit** records name objects by `(dataset, domain, inode)` and carry the name encrypted under
-  K_d.name. The hash chain covers the ciphertext, so after an erase the chain still verifies and
+  a key of K_d of its own (`nerofs-domain-audit-v1`; amended 2026-12-26, WP-3-AUDIT). The hash chain covers the ciphertext, so after an erase the chain still verifies and
   the names are gone. The change feed (I-18) does the same.
 - Inode attributes (size, times, mode, owner, link count), ACLs, the tree shape and the domain
   table stay under K_ds. They are not part of the erase claim (row 1).

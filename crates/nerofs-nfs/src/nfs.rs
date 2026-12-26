@@ -24,6 +24,8 @@
 //! Refused on purpose: `MKNOD` (`NFS3ERR_NOTSUPP`; no device, socket or FIFO files).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use nerofs_core::durability::Durability;
 use nerofs_core::id::InodeId;
@@ -42,6 +44,7 @@ use crate::nfs3::{
     put_post_op, put_post_op_fh, put_wcc, read_name, read_sattr, stat, status_of, write_verifier,
 };
 use crate::program::{CallCtx, ProcOutcome, Program, ProgramFuture};
+use crate::recorded::{Actor, Recorded};
 use crate::rpc;
 use crate::waiting::Held;
 use crate::xdr::{XdrReader, XdrWriter, pad_len};
@@ -94,6 +97,32 @@ const fn is_cached(procedure: u32) -> bool {
     )
 }
 
+/// Procedures that a record of the dataset hears of: those that are recorded, are refused, or name files.
+const fn is_recorded(procedure: u32) -> bool {
+    is_cached(procedure)
+        || matches!(
+            procedure,
+            procs::LOOKUP | procs::READ | procs::WRITE | procs::READDIR | procs::READDIRPLUS
+        )
+}
+
+/// So long a reply waits for its record. Then the client gets none.
+const RECORD_WAIT: Duration = Duration::from_secs(30);
+
+fn actor_of(ctx: &CallCtx, export: &Export, who: &Principal) -> Actor {
+    Actor {
+        export: export.name.clone(),
+        uid: who.uid(),
+        gid: who.gid(),
+        claimed_uid: match &ctx.credential {
+            rpc::Credential::Sys(sys) if sys.uid != who.uid() => Some(sys.uid),
+            _ => None,
+        },
+        address: ctx.conn.peer_ip(),
+        caller: ctx.conn.caller().cloned(),
+    }
+}
+
 /// Default permission bits of a file or directory whose `sattr3` has no mode.
 const DEFAULT_FILE_MODE: u32 = 0o644;
 const DEFAULT_DIR_MODE: u32 = 0o755;
@@ -139,7 +168,11 @@ macro_rules! blocking {
             runs.mark();
             $f()
         };
-        ran!($self.gate.run_for(&$req.ctx.conn, &$req.ds, run))
+        ran!(
+            $self
+                .gate
+                .run_for(&$req.ctx.conn, &$req.export.dataset, run)
+        )
     }};
 }
 
@@ -162,7 +195,9 @@ macro_rules! blocking_data {
             let held = started.map(|c| c.end($size(&out)));
             Some((out, held))
         };
-        let run = $self.gate.run_for(&$req.ctx.conn, &$req.ds, run);
+        let run = $self
+            .gate
+            .run_for(&$req.ctx.conn, &$req.export.dataset, run);
         let done = match call {
             Some(call) => ran!(call.watch(run)),
             None => ran!(run),
@@ -195,6 +230,7 @@ struct Req<'a> {
     /// The table of this call. Everything the call does goes by it.
     exports: &'a ExportTable,
     export: &'a Export,
+    /// The dataset of the export, or what records the calls on it.
     ds: Arc<dyn Dataset>,
     node: NodeRef,
     who: Principal,
@@ -404,11 +440,35 @@ impl NfsProgram {
         } else {
             None
         };
+        let audit = export.dataset.audit().filter(|_| is_recorded(procedure));
+        // Asked before anything is done: with a record that cannot be written, nothing changes.
+        let mut admission = None;
+        if let Some(a) = &audit
+            && a.strict()
+            && (is_cached(procedure)
+                || procedure == procs::WRITE
+                || (procedure == procs::READ && a.reads()))
+        {
+            admission = a.admit();
+            if admission.is_none() {
+                return fail_body(procedure, stat::JUKEBOX);
+            }
+        }
+        let newest = Arc::new(AtomicU64::new(0));
+        let ds: Arc<dyn Dataset> = match &audit {
+            Some(a) => Arc::new(Recorded::new(
+                Arc::clone(&export.dataset),
+                Arc::clone(a),
+                actor_of(ctx, export, &who),
+                Arc::clone(&newest),
+            )),
+            None => Arc::clone(&export.dataset),
+        };
         let req = Req {
             ctx,
             exports: &exports,
             export,
-            ds: Arc::clone(&export.dataset),
+            ds,
             node: NodeRef {
                 ino: handle.ino,
                 generation: handle.generation,
@@ -424,6 +484,33 @@ impl NfsProgram {
             // Not executed, so not remembered either: the ticket is dropped and the client's next
             // try, with the same transaction id or a new one, is a first try.
             return fail_body(procedure, stat::JUKEBOX);
+        }
+        let number = newest.load(Ordering::Acquire);
+        if let (Some(audit), Some(admission)) = (audit, admission)
+            && number > 0
+        {
+            // Of its own, so that it goes on when the connection closes: until the record is on disk, the
+            // same request again must find that this one is under way.
+            let (told, wait) = tokio::sync::oneshot::channel();
+            let reply = match (&ticket, &out) {
+                (Some(_), ProcOutcome::Results(reply)) => reply.clone(),
+                _ => Vec::new(),
+            };
+            let durable = audit.durable(number);
+            tokio::spawn(async move {
+                if durable.await {
+                    if let Some(ticket) = ticket {
+                        ticket.finish(&reply);
+                    }
+                    let _ = told.send(());
+                }
+                drop(admission);
+            });
+            // Never an error: the change is made. The client asks again.
+            return match tokio::time::timeout(RECORD_WAIT, wait).await {
+                Ok(Ok(())) => out,
+                _ => ProcOutcome::Drop,
+            };
         }
         if let (Some(ticket), ProcOutcome::Results(reply)) = (ticket, &out) {
             ticket.finish(reply);
@@ -872,7 +959,7 @@ impl NfsProgram {
                 } else {
                     ds.unlink(&who, node.ino, &name)
                 };
-                res.map_err(|e| st(&e))
+                res.map(drop).map_err(|e| st(&e))
             })
         });
         let mut w = XdrWriter::new();
@@ -920,6 +1007,7 @@ impl NfsProgram {
             }
             let out = ds
                 .rename(&who, from.ino, &from_name, to.ino, &to_name)
+                .map(drop)
                 .map_err(|e| st(&e));
             (
                 Wcc {
@@ -1398,15 +1486,20 @@ fn read_dir(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
+    use nerofs_core::audit::EventKind;
     use nerofs_core::durability::Durability;
     use nerofs_core::id::{DatasetId, Generation, InodeId};
     use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
     use nerofs_core::time::Timestamp;
     use nerofs_vfs::{
-        Attr, DirEntry, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, WriteReply,
+        Attr, DirEntry, DirPage, FileType, Gone, Limits, Moved, PathConf, SetAttr, StatFs,
+        WriteReply,
     };
+    use tokio::sync::{Semaphore, watch};
 
     use super::{
         BlockingGate, CallCtx, Export, ExportTable, NfsProgram, NodeRef, ProcOutcome, fail_body,
@@ -1415,6 +1508,7 @@ pub(crate) mod tests {
     use crate::export::{CREATE_VERIFIER_LEN, ConnContext, Dataset, Resolved, SharedExports};
     use crate::handle::{FileHandle, HandleKeys, HandleRegistry, export_id};
     use crate::nfs3::stat;
+    use crate::recorded::{Actor, Admission, Durable, FileAudit, FileEvent};
     use crate::rpc::SquashPolicy;
     use crate::xdr::XdrWriter;
 
@@ -1423,6 +1517,16 @@ pub(crate) mod tests {
             b
         } else {
             Vec::new()
+        }
+    }
+
+    fn gone() -> Gone {
+        let a = sample_attr(9, FileType::Regular, 5);
+        Gone {
+            ino: a.ino,
+            file_type: a.file_type,
+            uid: a.uid,
+            btime: a.btime,
         }
     }
 
@@ -1474,7 +1578,7 @@ pub(crate) mod tests {
         b
     }
 
-    pub(crate) struct StubDs(pub(crate) DatasetId);
+    pub(crate) struct StubDs(pub(crate) DatasetId, pub(crate) Option<Arc<dyn FileAudit>>);
     impl Dataset for StubDs {
         fn id(&self) -> DatasetId {
             self.0
@@ -1579,11 +1683,11 @@ pub(crate) mod tests {
         ) -> nerofs_core::Result<Attr> {
             self.getattr(ino)
         }
-        fn unlink(&self, _: &Principal, _: InodeId, _: &[u8]) -> nerofs_core::Result<()> {
-            Ok(())
+        fn unlink(&self, _: &Principal, _: InodeId, _: &[u8]) -> nerofs_core::Result<Gone> {
+            Ok(gone())
         }
-        fn rmdir(&self, _: &Principal, _: InodeId, _: &[u8]) -> nerofs_core::Result<()> {
-            Ok(())
+        fn rmdir(&self, _: &Principal, _: InodeId, _: &[u8]) -> nerofs_core::Result<Gone> {
+            Ok(gone())
         }
         fn rename(
             &self,
@@ -1592,8 +1696,11 @@ pub(crate) mod tests {
             _: &[u8],
             _: InodeId,
             _: &[u8],
-        ) -> nerofs_core::Result<()> {
-            Ok(())
+        ) -> nerofs_core::Result<Option<Moved>> {
+            Ok(Some(Moved {
+                moved: gone(),
+                replaced: None,
+            }))
         }
         fn readdir(
             &self,
@@ -1645,6 +1752,214 @@ pub(crate) mod tests {
         fn sync(&self) -> nerofs_core::Result<()> {
             Ok(())
         }
+        fn audit(&self) -> Option<Arc<dyn FileAudit>> {
+            self.1.clone()
+        }
+    }
+
+    /// Kind, name and user.
+    type Told = (EventKind, Option<Vec<u8>>, u32);
+
+    /// A record whose disk does what the test says.
+    struct SlowRecord {
+        strict: bool,
+        works: AtomicBool,
+        places: Arc<Semaphore>,
+        /// What was recorded.
+        events: Mutex<Vec<Told>>,
+        /// Everything up to this number is on disk.
+        disk: watch::Sender<u64>,
+    }
+
+    impl SlowRecord {
+        fn new(strict: bool) -> Arc<Self> {
+            Arc::new(Self {
+                strict,
+                works: AtomicBool::new(true),
+                places: Arc::new(Semaphore::new(2)),
+                events: Mutex::default(),
+                disk: watch::channel(0).0,
+            })
+        }
+
+        fn count(&self) -> usize {
+            self.events.lock().unwrap().len()
+        }
+    }
+
+    impl FileAudit for SlowRecord {
+        fn reads(&self) -> bool {
+            false
+        }
+        fn strict(&self) -> bool {
+            self.strict
+        }
+        fn admit(&self) -> Option<Admission> {
+            let place = Arc::clone(&self.places).try_acquire_owned().ok()?;
+            let works = self.works.load(Ordering::SeqCst);
+            works.then(|| Admission::new(place))
+        }
+        fn record(&self, who: &Arc<Actor>, e: &FileEvent<'_>) -> u64 {
+            let mut events = self.events.lock().unwrap();
+            events.push((e.kind, e.place.map(|p| p.name.to_vec()), who.uid));
+            events.len() as u64
+        }
+        fn durable(&self, number: u64) -> Durable {
+            let mut disk = self.disk.subscribe();
+            Box::pin(async move { disk.wait_for(|n| *n >= number).await.is_ok() })
+        }
+        fn learn(&self, _: InodeId, _: &[u8], _: InodeId, _: FileType) {}
+        fn learn_page(&self, _: InodeId, _: &DirPage) {}
+    }
+
+    /// A server with one recorded dataset, and the arguments of a REMOVE in it.
+    struct RecordedServer {
+        program: Arc<NfsProgram>,
+        conn: Arc<ConnContext>,
+        args: Vec<u8>,
+        read: Vec<u8>,
+    }
+
+    impl RecordedServer {
+        fn new(record: Arc<SlowRecord>) -> Self {
+            let did = DatasetId::from_bytes([1; 16]);
+            let keys = Arc::new(HandleKeys::from_single(1, &[0x22; 32]));
+            let mut registry = HandleRegistry::new();
+            registry.insert(did, Arc::clone(&keys));
+            let export = Export::new(
+                "g".to_owned(),
+                Arc::new(StubDs(did, Some(record))),
+                Vec::new(),
+                vec!["lan".to_owned()],
+                SquashPolicy {
+                    root_squash: true,
+                    all_squash: false,
+                    anon_uid: 65534,
+                    anon_gid: 65534,
+                },
+            );
+            let exports = ExportTable::new(vec![export], Arc::new(registry)).unwrap();
+            let program = NfsProgram::new(
+                Arc::new(SharedExports::new(exports)),
+                BlockingGate::new(4),
+                1,
+            );
+            let conn = ConnContext::new(
+                ([192, 0, 2, 10], 1000).into(),
+                ([192, 0, 2, 1], 2049).into(),
+                "lan".into(),
+                "nfs".into(),
+                || {},
+            );
+            let handle = |ino| {
+                keys.encode(&FileHandle {
+                    dataset: did,
+                    export: export_id("g"),
+                    ino,
+                    generation: Generation::new(3),
+                })
+            };
+            let mut args = XdrWriter::new();
+            args.opaque(&handle(InodeId::ROOT)).string(b"f");
+            let mut read = XdrWriter::new();
+            read.opaque(&handle(InodeId::new(9).unwrap()))
+                .u64(0)
+                .u32(16);
+            Self {
+                program: Arc::new(program),
+                conn: Arc::new(conn),
+                args: args.finish().unwrap(),
+                read: read.finish().unwrap(),
+            }
+        }
+
+        fn call(&self, xid: u32, procedure: u32) -> impl Future<Output = ProcOutcome> + use<> {
+            let (program, conn) = (Arc::clone(&self.program), Arc::clone(&self.conn));
+            let args = if procedure == procs::READ {
+                self.read.clone()
+            } else {
+                self.args.clone()
+            };
+            async move {
+                let ctx = CallCtx::new(conn, crate::rpc::Credential::Anonymous, 3, xid);
+                program.dispatch(&ctx, procedure, &args).await
+            }
+        }
+    }
+
+    fn status(out: ProcOutcome) -> u32 {
+        bytes(out)
+            .first_chunk()
+            .map_or(u32::MAX, |b| u32::from_be_bytes(*b))
+    }
+
+    #[tokio::test]
+    async fn a_record_that_is_not_strict_never_holds_a_reply() {
+        let record = SlowRecord::new(false);
+        record.works.store(false, Ordering::SeqCst);
+        let server = RecordedServer::new(Arc::clone(&record));
+        assert_eq!(status(server.call(1, procs::REMOVE).await), stat::OK);
+        let events = record.events.lock().unwrap().clone();
+        assert_eq!(events, [(EventKind::Deleted, Some(b"f".to_vec()), 65534)]);
+    }
+
+    #[tokio::test]
+    async fn a_strict_reply_waits_for_the_disk_and_a_repeated_request_does_nothing_again() {
+        let record = SlowRecord::new(true);
+        let server = RecordedServer::new(Arc::clone(&record));
+        let first = tokio::spawn(server.call(1, procs::REMOVE));
+        while record.count() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The client asks again, then its connection ends.
+        assert!(matches!(
+            server.call(1, procs::REMOVE).await,
+            ProcOutcome::Drop
+        ));
+        assert!(!first.is_finished());
+        first.abort();
+        first.await.unwrap_err();
+        assert!(matches!(
+            server.call(1, procs::REMOVE).await,
+            ProcOutcome::Drop
+        ));
+        // Another one waits too. There is no third place.
+        let other = tokio::spawn(server.call(2, procs::REMOVE));
+        while record.count() == 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(status(server.call(3, procs::REMOVE).await), stat::JUKEBOX);
+        assert_eq!(record.count(), 2, "refused before anything was done");
+        // Reads are not recorded here, so they do not wait.
+        assert_eq!(status(server.call(4, procs::READ).await), stat::OK);
+
+        record.disk.send_replace(1);
+        while matches!(server.call(1, procs::REMOVE).await, ProcOutcome::Drop) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(status(server.call(1, procs::REMOVE).await), stat::OK);
+        assert!(!other.is_finished());
+        record.disk.send_replace(2);
+        assert_eq!(status(other.await.unwrap()), stat::OK);
+        assert_eq!(record.count(), 2, "the repeated request did nothing");
+        // The one that was refused is free to come again.
+        record.disk.send_replace(3);
+        assert_eq!(status(server.call(3, procs::REMOVE).await), stat::OK);
+        assert_eq!(record.count(), 3);
+        assert_eq!(record.places.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn nothing_changes_while_a_strict_record_cannot_be_written() {
+        let record = SlowRecord::new(true);
+        record.works.store(false, Ordering::SeqCst);
+        let server = RecordedServer::new(Arc::clone(&record));
+        assert_eq!(status(server.call(1, procs::REMOVE).await), stat::JUKEBOX);
+        assert_eq!(record.count(), 0);
+        assert_eq!(status(server.call(2, procs::READ).await), stat::OK);
+        record.works.store(true, Ordering::SeqCst);
+        record.disk.send_replace(1);
+        assert_eq!(status(server.call(1, procs::REMOVE).await), stat::OK);
     }
 
     #[tokio::test]
@@ -1657,7 +1972,7 @@ pub(crate) mod tests {
         let eid = export_id("g");
         let exp = Export::new(
             "g".to_owned(),
-            Arc::new(StubDs(did)),
+            Arc::new(StubDs(did, None)),
             Vec::new(),
             vec!["lan".to_owned()],
             SquashPolicy {

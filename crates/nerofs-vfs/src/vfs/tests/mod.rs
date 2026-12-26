@@ -232,14 +232,14 @@ where
             ),
             attr,
         ),
-        Op::Unlink { dir, name } => fold(v.unlink(p, *dir, name), |()| Outcome::Done),
-        Op::Rmdir { dir, name } => fold(v.rmdir(p, *dir, name), |()| Outcome::Done),
+        Op::Unlink { dir, name } => fold(v.unlink(p, *dir, name), |_| Outcome::Done),
+        Op::Rmdir { dir, name } => fold(v.rmdir(p, *dir, name), |_| Outcome::Done),
         Op::Rename {
             sdir,
             sname,
             ddir,
             dname,
-        } => fold(v.rename(p, *sdir, sname, *ddir, dname), |()| Outcome::Done),
+        } => fold(v.rename(p, *sdir, sname, *ddir, dname), |_| Outcome::Done),
         Op::Readdir {
             dir,
             cookie,

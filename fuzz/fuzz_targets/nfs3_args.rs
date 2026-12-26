@@ -29,7 +29,9 @@ use nerofs_nfs::handle::{HandleKeys, HandleRegistry};
 use nerofs_nfs::program::{CallCtx, ProcOutcome, Program};
 use nerofs_nfs::rpc::{Credential, SquashPolicy};
 use nerofs_nfs::xdr::XdrWriter;
-use nerofs_vfs::{Attr, DirPage, FileType, Limits, PathConf, SetAttr, StatFs, WriteReply};
+use nerofs_vfs::{
+    Attr, DirPage, FileType, Gone, Limits, Moved, PathConf, SetAttr, StatFs, WriteReply,
+};
 
 /// Every operation fails; the root directory and one file exist.
 struct Failing;
@@ -129,13 +131,20 @@ impl Dataset for Failing {
     fn setattr(&self, _: &Principal, i: InodeId, _: SetAttr, _: AccessFlags) -> Result<Attr> {
         self.getattr(i)
     }
-    fn unlink(&self, _: &Principal, _: InodeId, _: &[u8]) -> Result<()> {
+    fn unlink(&self, _: &Principal, _: InodeId, _: &[u8]) -> Result<Gone> {
         no()
     }
-    fn rmdir(&self, _: &Principal, _: InodeId, _: &[u8]) -> Result<()> {
+    fn rmdir(&self, _: &Principal, _: InodeId, _: &[u8]) -> Result<Gone> {
         no()
     }
-    fn rename(&self, _: &Principal, _: InodeId, _: &[u8], _: InodeId, _: &[u8]) -> Result<()> {
+    fn rename(
+        &self,
+        _: &Principal,
+        _: InodeId,
+        _: &[u8],
+        _: InodeId,
+        _: &[u8],
+    ) -> Result<Option<Moved>> {
         no()
     }
     fn readdir(&self, _: &Principal, _: InodeId, _: u64, _: u64, _: u32) -> Result<DirPage> {

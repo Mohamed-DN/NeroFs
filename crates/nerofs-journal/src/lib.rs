@@ -9,6 +9,7 @@
 //! Status: **Implemented** in WP-1.2. Record payloads are opaque here; the VFS (step 1.5) defines
 //! record kinds.
 //!
+//! - [`chain`]: another log, whose parts carry the hash of what was before (WP-3-AUDIT).
 //! - [`mod@format`]: on-disk segment and record format.
 //! - [`dir`]: the file seam; [`dir::FsDir`] on POSIX, `sim::SimDir` for crash tests.
 //! - [`journal`]: [`Journal`] (single owner).
@@ -16,6 +17,7 @@
 //! - [`scrub`]: re-reads live segments and compares them with what was written (WP-2.5b).
 //! - [`watermark`]: the durable mark, which tells a damaged last batch from a torn tail.
 
+pub mod chain;
 pub mod dir;
 pub mod format;
 pub mod group;
