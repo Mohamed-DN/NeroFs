@@ -676,7 +676,7 @@ impl<'a> Writer<'a> {
                 event = "record_head",
                 dataset = %self.s.name,
                 record = s.number,
-                head = head_text(&head),
+                head = %head_text(&head),
                 "head of the record of changes"
             );
         }

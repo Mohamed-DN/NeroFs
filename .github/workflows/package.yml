@@ -138,7 +138,7 @@ jobs:
       # Without "bridge", which has a trial of its own to come.
       - run: >-
           sudo ROUNDS=3 packaging/test/blackout.py dist/*.deb dist-newer/*.deb dist/*.tar.gz
-          install upgrade archive first_start configuration key backup restore console boot late_network
+          install upgrade archive first_start configuration key backup restore console audit boot late_network
 
   release:
     name: draft release
