@@ -481,12 +481,21 @@ Invite others from the page, under *People*. An **owner** sees everything and de
   Deciding about people needs your password and a new code of the app each time, so an open browser is not enough.
 
 - **You want another password:** choose your name, then *Change your password*, at home or through NeroNet. Your other browsers are signed out.
-- **Somebody lost their password or phone:** *People*, their name, *Did they lose their phone or password?* It signs them out everywhere at once and gives a code for them, for
-  24 hours, or one hour if they are an owner. Role and space stay; the old password, app and connection with NeroID end when the code is used.
+- **Somebody lost their password or phone:** *People*, their name, *Did they lose their phone or password?* From that moment the old password, app and connection
+  with NeroID no longer open this page, so whoever has the lost phone is out at once. You get a code for them, for 24 hours, or one hour if they are an owner. Role and space stay. If the code
+  ends unused or you cancel it, they stay out until you make another. An older version of `nerofs-console` does not start while somebody is out like this.
+  If the page says that it was not saved, make the new access again before you trust that the old one is closed.
+  The password for opening files is another one: if the lost phone had it, change it on the server with `sudo nerofs-smb-bridge add-user NAME`, or `space-password NAME` for a space of
+  their own. The log of the page keeps when the old access was closed and when the new one was used.
 - **You remove an owner, or give them another role:** the open codes that they made in the page end with it.
 - **You lost yours, and there is no other owner:** run step 3 again with the same name, on the server. A second owner spares you this.
-- **Somebody lost a device:** *People*, their name, *Sign them out everywhere*.
+- **Somebody left a browser open somewhere:** *People*, their name, *Sign them out everywhere*. Their password and app still work; for a lost phone make a new access.
 - **Never forward this port from the internet.** From outside, use NeroNet or another VPN, or a public name as in section 5.9.
+- **Somebody deleted or spoiled a file:** if `versions` is set in `console.toml` and `versions_socket` and `versions_shares` in `nerofs.toml`, a person with *own space only*
+  finds *Find a file again* on their page: what they deleted lately, a search by name, and every moment that was kept, with the folder as it was. One click brings a file or a folder back. Nothing is replaced; if the name is taken, the
+  copy has the date in its name. It works only at home or through NeroNet, for a share that opens with their own number, and only in object mode, which is experimental.
+  With `files` and `deleted_days` the same page says where the SMB bridge keeps what they deleted.
+  Owners and viewers do not see these names; use `nerofs snapshot recover` (section 5.7).
 - *"The server does not answer"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
 - *Nights* are known while the console runs and the backups are checked. Of other nights the page shows nothing rather than a guess.
 - Its own log: `journalctl -u nerofs-console`. Who signed in and what they changed is on the page, under *People*.
@@ -755,8 +764,8 @@ one owner with a password here: that is the way in when the shared sign-in is do
   `/var/lib/nerofs-console` that you made before.
 
 ### 5.14 Old versions for everybody, without commands
-Experimental, off by default. The server can let the web console show people their own files as they were on a day, and bring one back. This section sets up the server; the pages come with a later version of the
-console.
+Experimental, off by default. The server can let the web console show people their own files as they were on a day, and bring one back. This section sets up the server; the page needs
+`versions` in `console.toml` too (section 5.8).
 
 It works for shares with one person behind them, in a dataset in object mode that has snapshots (section 5.7):
 

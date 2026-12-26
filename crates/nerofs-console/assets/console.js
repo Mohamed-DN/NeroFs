@@ -32,3 +32,20 @@ if ("live" in document.body.dataset) {
   setInterval(look, every);
   document.addEventListener("visibilitychange", look);
 }
+
+// The browser opens a bubble by a tap or a key, and closes it with Escape or a tap elsewhere. This adds the mouse
+// that rests on the "i" and the focus of the keyboard.
+for (const i of document.querySelectorAll("button.i")) {
+  const bubble = i.popoverTargetElement;
+  if (!bubble) break;
+  const open = () => bubble.matches(":popover-open") || bubble.showPopover({ source: i });
+  const leave = () => setTimeout(() => {
+    if (![i, bubble].some((e) => e.matches(":hover")) && document.activeElement !== i) bubble.hidePopover();
+  }, 150);
+  i.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse") open(); });
+  for (const e of [i, bubble]) e.addEventListener("pointerleave", leave);
+  i.addEventListener("focus", () => { if (i.matches(":focus-visible")) open(); });
+  i.addEventListener("blur", leave);
+  // The mouse has opened it already.
+  i.addEventListener("click", (e) => { if (e.pointerType === "mouse") { e.preventDefault(); open(); } });
+}

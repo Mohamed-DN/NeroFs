@@ -20,6 +20,8 @@ pub struct View {
     pub now: Time,
     /// When the server last looked for alerts; `None` if it does not look.
     pub alerts_checked_at: Option<Time>,
+    /// When it was last ready after a start.
+    pub started_at: Option<Time>,
     /// Its datasets, in the order of the configuration.
     pub datasets: Vec<Dataset>,
     /// What it offers on the network.
@@ -213,6 +215,8 @@ pub struct Account {
     pub last_seen: Option<Time>,
     /// Browsers that are signed in now.
     pub sessions: usize,
+    /// Only a new access lets them in again.
+    pub closed: bool,
 }
 
 /// A way to sign in.
@@ -263,6 +267,8 @@ pub enum Reason {
     NoRole,
     /// Their name belongs to an account that is not connected.
     NameTaken,
+    /// Their account waits for a new access to be used.
+    Closed,
     /// It signs with a key that no owner accepted.
     NewKey,
     /// What it signed is damaged, too old or meant for something else.
@@ -283,6 +289,8 @@ pub enum Event {
     ClosedOutside,
     /// Password and code were right once more, before something that matters.
     Proved,
+    /// Somebody began to bring back an earlier version of a file or folder of theirs.
+    BroughtBack,
     /// Somebody chose a new password. Their other sessions ended.
     NewPassword,
     /// The shared sign-in sent somebody for the first time.
@@ -307,6 +315,8 @@ pub enum Event {
     Invited(String, Role),
     /// Somebody who is here already gets a new password and app.
     NewAccess(String),
+    /// Somebody used one.
+    NewAccessUsed,
     /// A role was changed.
     RoleChanged(String, Role),
     /// All sessions of somebody were ended.
