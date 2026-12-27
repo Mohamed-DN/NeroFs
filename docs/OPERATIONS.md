@@ -915,7 +915,7 @@ sudo nerofs-backup create --to /mnt/backup --service nerofs
 It stops the service, copies every configured dataset and the configuration file into a new
 directory such as `/mnt/backup/nerofs-20260101T020000Z`, and starts the service again, also when
 the copy fails or your session is cut off. **The share is unavailable during the copy**, so its length is how long it takes to
-read all your data once. There is no backup without a stop yet.
+read all your data once. For datasets in object mode there is also a backup without a stop: section 6.4.
 
 A dataset that cannot be read, for example because its disk is missing, is left out: the others are saved, the
 command says which one is missing and fails.
@@ -925,7 +925,7 @@ Without `--service` the tool never stops anything: it refuses a dataset that a s
 Before it stops the service the tool checks that the copy fits on the backup disk. `--other-disk` also refuses a
 directory on the system disk or on the disk of a dataset, which is what you get when the backup disk is not mounted.
 
-Every backup is complete, not incremental, and the tool never deletes old ones. A backup contains
+Every backup is complete (also a live one, section 6.4: any other can be deleted), and the tool never deletes old ones. A backup contains
 all your files unencrypted (those of an encrypted dataset stay encrypted) and the keys that sign NFS handles; it is readable
 by root only. Keep it that way where you copy it.
 
@@ -981,7 +981,8 @@ sudo systemctl start nerofs-backup.service            # try it once now
 sudo systemctl enable --now nerofs-backup.timer nerofs-backup-check.timer
 ```
 
-`nerofs-backup.timer` makes a backup at 02:00 and runs its drill. **The share is unavailable during the copy.** A machine that
+`nerofs-backup.timer` makes a backup at 02:00 and runs its drill. **The share is unavailable during the copy**, unless you
+turn on the live backup (section 6.4). A machine that
 was off at 02:00 makes the backup when it starts again. The drill needs room for all your data in
 `NEROFS_BACKUP_WORKDIR`, a directory that only root can change or one like `/var/tmp`. A backup that takes longer than 12 hours is
 cut off; raise `TimeoutStartSec` with `systemctl edit nerofs-backup.service`. If the power
@@ -1111,7 +1112,52 @@ that record back where there is none, and never over a newer one. It holds the n
 
 The files that people deleted on the bridge and the old versions of snapshots are in the dataset, so the backup has them.
 
+### 6.4 Without a stop: the live backup
+
+**Status: Experimental.** For datasets in **object mode** only.
+
+```sh
+sudo nerofs-backup create --live --to /mnt/backup
+```
+
+Nobody loses a connection. For each dataset the server makes an *image*, the dataset at one moment (`nerofs backup-image
+make`), the tool saves it and releases it. While an image is made, writes wait for a moment, as for a snapshot. While it
+exists, what you delete gives its room back only with the release.
+
+For the nightly backup, set this in `/etc/nerofs/backup.env`; the timers stay as they are (section 6.1):
+
+```sh
+NEROFS_BACKUP_LIVE=--live
+```
+
+**What it takes.** The second backup copies only the files of data (*packs*) that are new. What the backup before already
+has is taken over by a hard link, so it takes no room and no time. Each backup is still complete. The metadata and the
+journal are copied whole each time. The drill still needs room for all your data.
+
+**After a power cut or a kill**, run it again: it takes over the packs that the unfinished backup had copied, and removes
+the rest. A backup that *fails* or is stopped with Ctrl-C or by systemd removes what it made, as always.
+
+**Shared files rot together.** A file that several backups share is one file on the disk: if the disk damages it, all of them
+are damaged. So each run reads about a thirtieth of what it takes over again, those not read for the longest first, and all
+of it in about 30 runs. A damaged file is copied anew from the server, and the log says `DAMAGED BACKUP FILE` and names the
+older backups that have it; their note of a passed drill is removed. The run still succeeds: **look for that line**
+(`journalctl -u nerofs-backup | grep DAMAGED`) and check the disk. `verify` and `drill` read everything. A second backup disk, filled in
+turn, shares nothing with the first.
+
+What it does not do:
+
+- Datasets in native mode are left out, and the command says so and fails. Save them with a stop (without `--live`).
+- A space that NeroNet makes while the images are made is in the backup, but after a restore NeroNet does not know it as
+  its own (the record of the orders is saved just before the images, so that it never names a space that the backup does
+  not have). The log says when that happened.
+- It deletes no old backups. Delete whole backup directories yourself.
+- It is no protection against what destroys the disk, and **none against malware**: a backup disk that stays mounted can be
+  emptied by anything that runs as root on this machine. Keep a copy that is not connected.
+- A tool of an older version refuses such a backup (`backup format 2`).
+
 ## 7. Restore
+
+Both kinds of backup are restored the same way. A restore copies the files; it never links a dataset to a backup.
 
 **Unmount the share on every client first.** Restoring fills **missing or empty** directories. The tool never overwrites a dataset, so move the
 old one away first and delete it only when you are happy with the result:
