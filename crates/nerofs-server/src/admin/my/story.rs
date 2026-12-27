@@ -21,7 +21,7 @@ impl State {
         let found = self.search_mine(
             caller,
             share,
-            |my| &my.story_turns,
+            |my| (&my.story_turns, STORY_TURNS),
             move |mine, stop| {
                 let dataset = mine.slot.dataset.as_ref();
                 let stop = || stop() || Instant::now() >= end;
@@ -44,7 +44,7 @@ impl State {
         let found = self.search_mine(
             caller,
             share,
-            |my| &my.story_turns,
+            |my| (&my.story_turns, STORY_TURNS),
             move |mine, stop| {
                 let dataset = mine.slot.dataset.as_ref();
                 let stop = || stop() || Instant::now() >= end;
@@ -242,7 +242,7 @@ mod tests {
         let (status, e) = call(socket, "GET", &url(SPACE), "").await;
         assert_eq!((status, &e["error"]["code"]), (409, &json!(BUSY)));
         drop(held);
-        for _ in 0..FIND_TURNS {
+        for _ in 0..STORY_TURNS {
             let (status, e) = call(socket, "GET", &url(SPACE), "").await;
             assert_eq!(status, 200, "{e}");
         }
@@ -304,7 +304,7 @@ mod tests {
             let done = theirs.search_mine(
                 &caller,
                 SPACE,
-                |my| &my.story_turns,
+                |my| (&my.story_turns, STORY_TURNS),
                 |_, stop| {
                     let _ = runs.send(());
                     while !stop() {

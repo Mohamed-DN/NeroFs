@@ -77,7 +77,7 @@ type Shown = Option<Rc<InodeRecord>>;
 pub struct FolderChanges {
     /// Were not there before.
     pub new: u64,
-    /// Files with another content.
+    /// Files with another content, also if it is another file in the old one's place.
     pub changed: u64,
     /// Have another path. What is in a moved folder does not count.
     pub moved: u64,
@@ -139,7 +139,7 @@ pub struct FolderDifference {
     pub change: FolderChange,
     /// What it is.
     pub file_type: FileType,
-    /// Its number.
+    /// Its number; that of the new file if another one took its place.
     pub ino: InodeId,
     /// As it was; `None` for what is new.
     pub then: Option<FolderSide>,
@@ -404,6 +404,9 @@ struct Pair<'t> {
     outside: [HashMap<u64, Vec<Row>>; 2],
 }
 
+/// A folder and a name in it.
+type Spot = (u64, Rc<[u8]>);
+
 /// What was found, before it is put in order.
 struct Found {
     with_lines: bool,
@@ -415,6 +418,8 @@ struct Found {
     whole: [HashSet<u64>; 2],
     /// How many files are in those that have a line.
     files: [HashMap<u64, u64>; 2],
+    /// The files that are only there at one moment and whose spot has another file at the other, each with its line.
+    loose: [BTreeMap<Spot, Option<usize>>; 2],
 }
 
 impl Found {
@@ -426,7 +431,43 @@ impl Found {
             bytes: 0,
             whole: [HashSet::new(), HashSet::new()],
             files: [HashMap::new(), HashMap::new()],
+            loose: [BTreeMap::new(), BTreeMap::new()],
         }
+    }
+
+    /// Makes one change of a file that is gone and another one that is new in its spot: so do programs that save by
+    /// writing a new file and giving it the old name. If the look ended early (`is_whole` is not set), the new one may
+    /// not have been reached: then nothing is said of the one that is gone.
+    fn pair(&mut self, is_whole: bool) {
+        let [gone, mut new] = std::mem::take(&mut self.loose);
+        let mut dropped = BTreeSet::new();
+        for (spot, old) in gone {
+            let other = new.remove(&spot);
+            if other.is_none() && is_whole {
+                continue;
+            }
+            self.total.gone -= 1;
+            if other.is_some() {
+                self.total.new -= 1;
+                self.total.changed += 1;
+            }
+            let Some(old) = old else {
+                continue;
+            };
+            let Some(other) = other.flatten() else {
+                dropped.insert(old);
+                continue;
+            };
+            let now = self.lines.get(other).map(|(l, _)| (l.ino, l.now.clone()));
+            if let (Some((ino, now)), Some((line, only))) = (now, self.lines.get_mut(old)) {
+                (line.change, line.ino, line.now) = (FolderChange::Changed, ino, now);
+                *only = None;
+                dropped.insert(other);
+            }
+        }
+        let mut at = 0..;
+        self.lines
+            .retain(|_| at.next().is_none_or(|i| !dropped.contains(&i)));
     }
 
     fn compared(self, complete: bool) -> FolderCompared {
@@ -1410,9 +1451,13 @@ where
                     Fate::Elsewhere(path(1)),
                 ],
             };
-            self.tell(pair, *ino, fates, 0, found)?;
+            self.tell(pair, *ino, fates, None, found)?;
         }
         let all: BTreeSet<u64> = pair.names.iter().flat_map(|n| n.keys().copied()).collect();
+        let spots: [HashSet<Spot>; 2] = [0, 1].map(|i| {
+            let names = pair.names[i].values().flatten();
+            HashSet::from_iter(names.map(|n| (n.dir, Rc::clone(&n.name))))
+        });
         for ino in all {
             self.go_on()?;
             let mut lists: [&[Name]; 2] = [&[], &[]];
@@ -1424,10 +1469,11 @@ where
             // The path of the first one, in the order of paths.
             let path = |i: usize, name: &Name| {
                 let folder = self.path_of(pair.folders[i], name.dir);
-                (joined(&folder, &name.name), name.dir)
+                let spot = (name.dir, Rc::clone(&name.name));
+                (joined(&folder, &name.name), spot)
             };
             let one = |i: usize| lists[i].iter().map(|n| path(i, n)).min();
-            let (mut dir, mut fates) = (0, [Fate::Nowhere, Fate::Nowhere]);
+            let (mut spot, mut fates) = (None, [Fate::Nowhere, Fate::Nowhere]);
             match (one(0), one(1)) {
                 (None, None) => continue,
                 (Some(a), Some(b)) => {
@@ -1444,26 +1490,29 @@ where
                 }
                 (Some(a), None) => {
                     fates[1] = self.fate_of_file(pair, 1, ino, lists[0])?;
-                    (dir, fates[0]) = (a.1, Fate::Elsewhere(Some(a.0)));
+                    (spot, fates[0]) = (Some(a.1), Fate::Elsewhere(Some(a.0)));
                 }
                 (None, Some(b)) => {
                     fates[0] = self.fate_of_file(pair, 0, ino, lists[1])?;
-                    (dir, fates[1]) = (b.1, Fate::Elsewhere(Some(b.0)));
+                    (spot, fates[1]) = (Some(b.1), Fate::Elsewhere(Some(b.0)));
                 }
             }
-            self.tell(pair, ino, fates, dir, found)?;
+            // Only what has another file in its spot can be paired.
+            let is_taken = |s: &Spot| spots.iter().all(|all| all.contains(s));
+            self.tell(pair, ino, fates, spot.map(|s| (is_taken(&s), s)), found)?;
         }
+        found.pair(true);
         Ok(())
     }
 
     /// Counts what happened to a thing that is below the folder at one of the moments at least, and writes its line.
-    /// `dir`: for a file that is missing at one of them, the folder it is in at the other.
+    /// `spot`: for a file that is missing at one of them, where it is at the other, and whether another one is there.
     fn tell(
         &self,
         pair: &Pair<'_>,
         ino: u64,
         fates: [Fate; 2],
-        dir: u64,
+        spot: Option<(bool, Spot)>,
         found: &mut Found,
     ) -> Step<()> {
         let rows = [self.shown(pair.at[0], ino)?, self.shown(pair.at[1], ino)?];
@@ -1503,9 +1552,6 @@ where
             _ => return Ok(()),
         };
         found.total.add(change);
-        if !found.with_lines {
-            return Ok(());
-        }
         let whole = match change {
             FolderChange::Gone => Some(0),
             FolderChange::New => Some(1),
@@ -1513,6 +1559,14 @@ where
         };
         let file_type = rows.iter().flatten().next().map(|r| r.file_type);
         let file_type = file_type.ok_or_else(|| corrupt("a difference without a row"))?;
+        let dir = spot.as_ref().map_or(0, |(_, spot)| spot.0);
+        if let (Some(i), FileType::Regular, Some((true, spot))) = (whole, file_type, spot) {
+            let line = found.with_lines.then_some(found.lines.len());
+            found.loose[i].insert(spot, line);
+        }
+        if !found.with_lines {
+            return Ok(());
+        }
         let is_folder = file_type == FileType::Directory;
         let mut only = None;
         if let Some(i) = whole {
@@ -1641,7 +1695,8 @@ where
         for logged in pending {
             unsaved.extend(data_ops(&logged.record).iter().map(|op| op.id()));
             keys.extend(logged.kvs.iter().map(|(key, _)| key.clone()));
-            overlay.insert(logged)?;
+            // Of a write only the rows are needed. Its content is not held while the answer is made.
+            overlay.hide(logged.lsn, logged.kvs.to_vec());
         }
         let mut kept = Kept::new();
         for key in &keys {
@@ -1775,7 +1830,10 @@ where
                 .and_then(|()| look.compare(&mut tree, [at, TODAY], Some(root), &mut found));
             match done {
                 Ok(()) => Ok(found.compared(!tree.is_cut)),
-                Err(Halt::Stopped) => Ok(found.compared(false)),
+                Err(Halt::Stopped) => {
+                    found.pair(false);
+                    Ok(found.compared(false))
+                }
                 Err(Halt::Failed(e)) => Err(e),
             }
         })

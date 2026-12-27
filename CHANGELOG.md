@@ -726,4 +726,4 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   (at least 16 MiB). A limit of the control group, such as `MemoryMax=` of systemd, counts. With 2 GiB or more nothing changes: 256 MiB each.
 - 2026-12-27 — The story of a folder (`nerofs-server`, `nerofs-vfs`, `nerofs-api`; `plan/phase-3/WP-3-STORY.md`), Experimental: how many files below it are new, changed, moved
   and gone from one snapshot to the next, and which ones between a snapshot and today. For a person through `versions_socket`, with their rights then and today;
-  for owners through the `[audit]` socket, where each question is recorded. A renamed file is one move, and a whole folder that is gone is one line. The page is the one of the web console above.
+  for owners through the `[audit]` socket, where each question is recorded. A renamed file is one move, a file saved by replacing it is one change, and a whole folder that is gone is one line. The page is the one of the web console above.

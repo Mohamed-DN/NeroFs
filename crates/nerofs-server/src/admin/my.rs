@@ -46,8 +46,10 @@ const TURNS: usize = 6;
 const TURN_TIME: Duration = Duration::from_secs(3600);
 /// Things that one share moves out of the bin in [`TURN_TIME`]. That writes almost nothing.
 const BIN_TURNS: usize = 60;
-/// Searches of one share in a minute, and as many questions for the story of a folder.
+/// Searches of one share in a minute.
 const FIND_TURNS: usize = 20;
+/// Questions of one share for the story of a folder in a minute. A page asks two for each day that somebody opens.
+const STORY_TURNS: usize = 60;
 /// Jobs that are remembered for each share.
 const KEPT: usize = 16;
 
@@ -281,16 +283,16 @@ impl State {
         self: &Arc<Self>,
         caller: &Caller,
         share: &str,
-        turns: impl FnOnce(&My) -> &Turns,
+        turns: impl FnOnce(&My) -> (&Turns, usize),
         f: impl FnOnce(&Mine, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
     ) -> Answer<T> {
         let mine = self.mine(caller, share)?;
         let my = self.my(caller)?;
         let own = my.search_of(&mine.share).try_acquire_owned();
         let own = own.map_err(|_| busy(caller))?;
-        let few = (FIND_TURNS, Duration::from_secs(60));
-        spend(turns(my), &mine.share, few, Instant::now())
-            .map_err(|wait| too_often(caller, wait))?;
+        let (turns, most) = turns(my);
+        let few = (most, Duration::from_secs(60));
+        spend(turns, &mine.share, few, Instant::now()).map_err(|wait| too_often(caller, wait))?;
         let turn = tokio::time::timeout(READ_TURN, Arc::clone(&my.searches).acquire_owned()).await;
         let Ok(Ok(turn)) = turn else {
             return Err(busy(caller));

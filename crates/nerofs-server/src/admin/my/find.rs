@@ -126,7 +126,7 @@ impl State {
         let list = self.search_mine(
             caller,
             share,
-            |my| &my.find_turns,
+            |my| (&my.find_turns, FIND_TURNS),
             move |mine, stop| {
                 let dataset = mine.slot.dataset.as_ref();
                 dataset.find_for(&mine.person, mine.bin.as_deref(), &name, stop)

@@ -15,7 +15,7 @@ snapshots are one range, and nobody has to compare two trees. Two things are mis
 From today the snapshots are visited from the newest to the oldest, each time by undoing the entries that changed. The cost is one walk through the folder, plus the
 changes. With a snapshot and today only the first step is needed.
 
-Everything is read in one state: a read transaction and a private copy of what is logged and not applied. No lock is held meanwhile, except for a moment for each name in an
+Everything is read in one state: a read transaction and a private copy of what is logged and not applied. Of what is logged only the rows are held, not the contents that were written. No lock is held meanwhile, except for a moment for each name in an
 encrypted dataset, as every other request does. If an erase begins meanwhile, there is no answer (`interrupted`).
 
 | Limit | Then |
@@ -47,7 +47,7 @@ not worth keeping: most of the time goes into the comparisons after it. So the l
 | A whole folder gone or new | One line with its number of files. The totals count everything in it |
 | Moved out of a folder that is gone | A line of its own, not part of the folder |
 | Several names (hard links) | One thing. Moved only if no name in the folder stayed. If the last one in the folder went: moved if it got a new name elsewhere, gone if it only keeps those that it had. The other way round for new |
-| Saved by writing another file and renaming it | One gone and one new: they are two files, and nothing says that they belong together |
+| Saved by writing another file and renaming it, as most programs do | Changed: a plain file that is gone and a plain file that is new, with the same name in the same folder, are one line, with the old one as `then` and the new one as `now`. For an owner `inode` is that of the new one. The contents are not compared. Not for folders, nor for what is in a folder that is gone or new. If the look ended early and the new one was not reached, the old one is not called gone |
 | A number that is used again | Cannot be: numbers are never given twice, also not after going back to a snapshot. What such a restore brings back is the same file |
 | `.nerosmb-deleted`, `.nerosmb-streams` | Nowhere, at both doors: what goes there is gone, what comes back is new. No question leads through them |
 | Links, pipes, devices | New, moved or gone, never changed. No link is followed |
@@ -56,7 +56,7 @@ not worth keeping: most of the time goes into the comparisons after it. So the l
 
 ## 3. Rights
 
-For a person all rules of `WP-3-MY-VERSIONS.md`, section 2, for each of the two moments: open to them then and today, theirs if it no longer exists, with every folder on the way. What
+For a person all rules of `WP-3-MY-VERSIONS.md`, section 2, for each of the two moments: open to them then and today, theirs if it no longer exists, with every folder on the way. The rights at a snapshot between the two play no part in a list; in the story, which goes from one snapshot to the next, a thing that was closed to them only at one in the middle is gone there and new afterwards. What
 does not pass is **not there** at that moment, and the answer is made from the rest. So:
 
 - What somebody opened or gave to them since is `new`, whatever it was before.
@@ -78,7 +78,7 @@ what or where.
 | Socket | `[admin] versions_socket` | `[audit] socket`; as root also the admin socket |
 | Story | `/v1/my/SHARE/story?path=P` | `/v1/datasets/D/story?path=P&by=WHO` |
 | Differences | `/v1/my/SHARE/days/ID/changes?path=P` | `/v1/datasets/D/snapshots/ID/changes?path=P&by=WHO` |
-| Limits | As a search: one at a time for each share, 20 a minute, 2 in the server together with the searches | The pages of the log: 240 an hour |
+| Limits | As a search: one at a time for each share, 60 a minute apart from those of the search, 2 in the server together with the searches | The pages of the log: 240 an hour |
 | Written down | No | Each question, without the path. Refused if the dataset has no record, or if it cannot be written |
 
 The differences also take `change` (`gone`, `changed`, `moved`, `new`), `after` and `limit` (at most 500). Each page is a comparison of its own.

@@ -4,8 +4,9 @@
 
 //! The story of one folder: how much changed in it from one snapshot to the next, and what differs between one of
 //! them and today. Everything below the folder counts, and files are told apart by their number and not by their
-//! name, so a renamed file is one move and not one that is gone and another that is new. A program that saves by
-//! writing another file and giving it the old name leaves one that is gone and one that is new.
+//! name, so a renamed file is one move and not one that is gone and another that is new. Most programs save by
+//! writing another file and giving it the old name: a file that is gone and one that is new in its place are one
+//! change.
 //!
 //! A file with several names in the folder is one thing. What the SMB bridge keeps of deleted files counts as gone.
 //! For a person only what they see counts, at each of the two moments: what somebody opened to them since is new.
@@ -25,7 +26,7 @@ pub const MAX_DIFFERENCES: usize = 500;
 pub struct Differences {
     /// Files and folders that were not there before.
     pub new: u64,
-    /// Files with another content.
+    /// Files with another content, also if another file took the place of the old one.
     pub changed: u64,
     /// Files and folders with another name, or in another folder. What is in a moved folder does not count.
     pub moved: u64,
@@ -91,7 +92,8 @@ pub struct Difference {
     pub change: Change,
     /// What it is.
     pub kind: FileKind,
-    /// The number of the file, with which the record of changes knows it. A person does not get it.
+    /// The number of the file, with which the record of changes knows it; if another file took its place, that of the
+    /// new one. A person does not get it.
     pub inode: Option<String>,
     /// As it was then; `None` for what is new.
     pub then: Option<Side>,

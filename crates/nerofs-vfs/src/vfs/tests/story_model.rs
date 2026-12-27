@@ -267,6 +267,27 @@ impl Case<'_> {
             let [then, now] = sides;
             lines.push((change, ino, then, now, None));
         }
+        // A new file in the place of one that is gone: one change.
+        let loose = |i: usize, change: FolderChange| -> BTreeMap<Name, u64> {
+            let found = lines.iter().filter(|l| l.0 == change);
+            let files = found.filter(|l| self.w[i][&l.1].file_type == FileType::Regular);
+            let first = |ino: u64| all[i][&ino].iter().min_by_key(|(_, at)| *at).unwrap().0;
+            files.map(|l| (first(l.1).clone(), l.1)).collect()
+        };
+        let [gone, new] = [loose(0, FolderChange::Gone), loose(1, FolderChange::New)];
+        for (name, old) in gone {
+            let Some(ino) = new.get(&name) else {
+                continue;
+            };
+            let at = lines.iter().position(|l| l.1 == *ino).unwrap();
+            let now = lines.remove(at).3;
+            let line = lines.iter_mut().find(|l| l.1 == old).unwrap();
+            (line.0, line.1, line.3) = (FolderChange::Changed, *ino, now);
+            (total.gone, total.new) = (total.gone - 1, total.new - 1);
+            total.changed += 1;
+            whole[0].remove(&old);
+            whole[1].remove(ino);
+        }
         let around = |i: usize, ino: u64| {
             let (dir, _) = whole[i].get(&ino)?;
             whole[i].contains_key(dir).then_some(*dir)

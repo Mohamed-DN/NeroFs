@@ -6,6 +6,7 @@
 //! [`super::story_model`]. Anna is 1000 and her share begins at `open/anna`.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nerofs_core::durability::Durability;
@@ -287,8 +288,17 @@ fn numbers_between_snapshots_are_remembered_for_the_owner_only() {
     assert_eq!(numbers(None, &at, &|| false).0, [None, new(1)]);
 }
 
-/// Whoever writes is not held up, and each answer is one state: every round keeps the number of files, so what is
-/// gone is always as much as what is new.
+/// Says that it is over also when a check fails: otherwise the test would wait forever.
+struct Over<'a>(&'a AtomicBool);
+
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Whoever writes is not held up, and each answer is one state: every round keeps the number of files, so
+/// nothing is ever gone or new, only changed.
 #[test]
 fn answers_beside_writers_are_of_one_state() {
     const FILES: usize = 40;
@@ -301,9 +311,9 @@ fn answers_beside_writers_are_of_one_state() {
         file(&v, dir, &name(n), ANNA, 0o600);
     }
     let one = snap(&v, "one");
-    let is_over = std::sync::atomic::AtomicBool::new(false);
-    let over = std::sync::atomic::Ordering::SeqCst;
+    let is_over = AtomicBool::new(false);
     std::thread::scope(|s| {
+        let _over = Over(&is_over);
         let writers = [0, 1].map(|odd| {
             let (v, t) = (&v, &t);
             s.spawn(move || {
@@ -319,7 +329,7 @@ fn answers_beside_writers_are_of_one_state() {
             })
         });
         s.spawn(|| {
-            while !is_over.load(over) {
+            while !is_over.load(Ordering::SeqCst) {
                 v.sync().unwrap();
                 v.checkpoint().unwrap();
                 std::thread::yield_now();
@@ -336,17 +346,16 @@ fn answers_beside_writers_are_of_one_state() {
                 let answer = v.folder_changes(who, &at, one, &|| false).unwrap();
                 let total = answer.total;
                 assert!(answer.complete);
-                assert_eq!((total.gone, total.changed, total.moved), (total.new, 0, 0));
+                assert_eq!((total.gone, total.new, total.moved), (0, 0, 0));
                 let story = v.folder_story(who, &at, &|| false).unwrap();
                 let today = story.today.unwrap();
-                assert!(today.gone == today.new && today.gone >= total.gone);
+                assert!(today.gone == 0 && today.new == 0 && today.changed >= total.changed);
             }
             asked += 1;
         }
-        is_over.store(true, over);
     });
     let total = compared(&v, Some(&anna()), one, "dir").unwrap().total;
-    assert_eq!((total.gone, total.new), (FILES as u64, FILES as u64));
+    assert_eq!((total.changed, total.new), (FILES as u64, 0));
 }
 
 /// Two worlds that differ only in what Anna does not see give her the same answers.
@@ -489,7 +498,7 @@ fn the_same_content_is_no_change() {
 }
 
 #[test]
-fn a_replaced_file_is_another_one_and_links_are_things() {
+fn a_file_saved_by_replacing_has_changed_and_links_are_things() {
     let t = Setup::new(0x570_0007);
     let v = t.open();
     let home = home(&v);
@@ -502,15 +511,84 @@ fn a_replaced_file_is_another_one_and_links_are_things() {
     file(&v, home, "tmp", ANNA, 0o600);
     rename(&v, (home, "tmp"), (home, "doc"));
     rename(&v, (home, "link"), (home, "link2"));
-    let want = ["Gone doc > -", "Moved link > link2", "New - > doc"];
+    let want = ["Changed doc > doc", "Moved link > link2"];
     assert_eq!(hers(&v, id, ""), want);
     let answer = compared(&v, Some(&anna()), id, "").unwrap();
     assert_eq!(answer.differences[1].file_type, FileType::Symlink);
+    let new = find(&v, "open/anna/doc");
+    let one = FolderChanges {
+        changed: 1,
+        moved: 1,
+        ..NOTHING
+    };
+    assert_eq!((answer.differences[0].ino, answer.total), (new, one));
+    let story = v.folder_story(Some(&anna()), &[], &|| false).unwrap();
+    assert_eq!(story.today, Some(one));
     // A link is no way.
     assert_eq!(
         kind(compared(&v, None, id, "open/anna/link2")),
         ErrorKind::NotFound
     );
+}
+
+/// Only a plain file in the place of a plain file is a change; and an answer that ends early never says that a file
+/// is gone that has a follower in its place.
+#[test]
+fn only_a_file_in_the_place_of_a_file_is_paired() {
+    let t = Setup::new(0x570_000E);
+    let v = t.open();
+    let home = home(&v);
+    let dir = folder(&v, home, "dir", ANNA, 0o755);
+    let old = folder(&v, home, "old", ANNA, 0o755);
+    for (dir, name) in [(dir, "a"), (dir, "b"), (dir, "c"), (dir, "d"), (old, "in")] {
+        file(&v, dir, name, ANNA, 0o600);
+    }
+    let id = snap(&v, "one");
+    // `a`: saved, in a folder that moved. `b`: a folder now. `c`: in another folder now, and it is another file.
+    // `d`: another person's file now. `old`: another folder with the same name and the same file name in it.
+    for name in ["a", "b", "c", "d"] {
+        v.unlink(&root(), dir, name.as_bytes()).unwrap();
+    }
+    file(&v, dir, "a", ANNA, 0o600);
+    folder(&v, dir, "b", ANNA, 0o755);
+    file(&v, home, "c", ANNA, 0o600);
+    file(&v, dir, "d", BRUNO, 0o666);
+    rename(&v, (home, "dir"), (home, "dir2"));
+    v.unlink(&root(), old, b"in").unwrap();
+    v.rmdir(&root(), home, b"old").unwrap();
+    let old = folder(&v, home, "old", ANNA, 0o755);
+    file(&v, old, "in", ANNA, 0o600);
+    let want = [
+        "Gone dir/b > -",
+        "Gone dir/c > -",
+        "Gone dir/d > -",
+        "Gone old > - 1",
+        "Changed dir/a > dir2/a",
+        "Moved dir > dir2",
+        "New - > c",
+        "New - > dir2/b 0",
+        "New - > old 1",
+    ];
+    assert_eq!(hers(&v, id, ""), want);
+
+    let mut is_whole = false;
+    for most in 0.. {
+        let asked = Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > most
+        };
+        let answer = v.folder_changes(Some(&anna()), &[], id, &stop).unwrap();
+        for line in lines(&answer) {
+            assert!(!line.starts_with("Gone dir/a"), "{most}: {line}");
+            assert!(line != "New - > dir2/a", "{most}: {line}");
+        }
+        if answer.complete {
+            is_whole = true;
+            break;
+        }
+    }
+    assert!(is_whole);
 }
 
 #[test]
