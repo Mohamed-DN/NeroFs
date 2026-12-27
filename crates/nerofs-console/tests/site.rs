@@ -1076,7 +1076,7 @@ const DAYS: &str =
 fn past_answer(address: &str) -> (u16, String) {
     let error = |status, code: &str, message: &str| {
         let e = format!(
-            r#"{{"error":{{"code":"{code}","message":"{message}","next_step":"Wait.","request_id":"r"}}}}"#
+            r#"{{"error":{{"code":"{code}","message":"{message}","next_step":"Try again in 12 minutes.","request_id":"r"}}}}"#
         );
         (status, e)
     };
@@ -1107,7 +1107,7 @@ fn past_answer(address: &str) -> (u16, String) {
         "GET /v1/my/space-1/find?limit=50&name=often" => return error(429, "too_many_searches", "Too many."),
         "POST /v1/my/space-1/find/recover" => r#"{"id":"b1n","state":"done","result":{"path":"/a/x (2023).txt","files":0,"folders":0,"bytes":"0","left_out":0,"owner_only":0},"error":null}"#.to_owned(),
         "POST /v1/my/space-1/days/3/recover" => r#"{"id":"j0b","state":"running","result":null,"error":null}"#.to_owned(),
-        "POST /v1/my/space-1/days/4/recover" => return error(429, "too_many_recoveries", "Again in 12 minutes."),
+        "POST /v1/my/space-1/days/4/recover" => return error(429, "too_many_recoveries", "6 things an hour"),
         "GET /v1/my/space-1/jobs/j0b" => r#"{"id":"j0b","state":"done","result":{"path":"/citt%C3%A0/%FF%20(2023).txt","files":1,"folders":0,"bytes":"1500","left_out":0,"owner_only":0},"error":null}"#.to_owned(),
         "GET /v1/my/space-1/jobs/gone" => r#"{"id":"gone","state":"failed","result":null,"error":{"code":"refused","message":"The folder is gone.","next_step":"Bring back the folder.","request_id":"r"}}"#.to_owned(),
         "GET /v1/my/space-1/jobs/more" => r#"{"id":"more","state":"running","result":null,"error":null}"#.to_owned(),
@@ -1331,7 +1331,11 @@ async fn a_person_brings_an_old_version_back() {
 
     let full = h.post("/past/recover", &anna, way).await;
     assert_eq!(full.status, 409);
-    assert!(full.body.contains("Again in 12 minutes."), "{}", full.body);
+    assert!(
+        full.body.contains("Try again in 12 minutes.") && !full.body.contains("6 things"),
+        "{}",
+        full.body
+    );
     assert_eq!(brought(), 1, "what the server refused is no entry");
 }
 
@@ -1794,13 +1798,22 @@ async fn an_owner_sees_who_may_open_a_folder_only_after_password_and_code() {
         let rest = text.get(from..).unwrap();
         rest.split("</li>").next().unwrap().to_owned()
     };
-    assert!(row("Anna (1000)</bdi></strong>").contains("Read only"));
+    assert!(row("Anna</bdi></strong>").contains("Reads"));
     assert!(
-        row("Marco (1001)").contains("Depends on group 50"),
+        row("Marco</bdi></strong>").contains("Depends on group 50"),
         "{text}"
     );
-    assert!(row("Marco (1001)").contains("In the group: read and change. Outside: no access."));
-    assert!(row("Anna (1000)</bdi></strong>").contains("Deletion of the folder: in group 50"));
+    assert!(
+        row("Marco</bdi></strong>")
+            .contains("In the group: reads and changes. Outside: no access.")
+    );
+    assert!(row("Anna</bdi></strong>").contains("Can delete the folder, in group 50"));
+    // The numbers wait behind a line that opens.
+    assert!(
+        text.contains("<summary>Details</summary>")
+            && text.contains("<dt><bdi>Anna</bdi></dt><dd>1000</dd>"),
+        "{text}"
+    );
     assert!(text.contains("Nobody") && text.contains("People of NeroNet not shown: 7"));
     // Something newer than this console is not shown as good or bad.
     assert!(row("user 1002").contains("Unknown") && !row("user 1002").contains("change"));
@@ -1809,7 +1822,7 @@ async fn an_owner_sees_who_may_open_a_folder_only_after_password_and_code() {
     assert!(last.contains("No access") && !last.contains("Closed folder"));
     let others = row("Everybody else");
     assert!(others.contains("No access") && others.contains("Closed folder: <bdi>Foto</bdi>"));
-    assert!(text.contains("Root of every device") && text.contains("Not reachable"));
+    assert!(text.contains("The administrator of every device") && text.contains("Not reachable"));
 
     let got = h
         .get("/permissions?path=nowhere%2F..&dataset=family", &ada)
@@ -1839,6 +1852,44 @@ async fn without_its_door_the_page_of_permissions_says_how_to_open_it() {
     let ada = h.owner().await;
     let got = h.get("/permissions", &ada).await;
     assert!(got.body.contains("[audit]") && got.body.contains("Tell the people"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_puts_an_alert_aside_and_takes_it_back_at_home_only() {
+    let h = Home::with(true, true);
+    let ada = h.owner().await;
+    let vera = h.invited("Vera", Role::Viewer, None).await;
+    let page = h.get("/", &ada).await.body;
+    let form = "dataset=family&code=backup-unknown";
+    let button = "action=\"/alert/aside\"";
+    assert!(page.contains(button), "{page}");
+    assert!(!h.get("/", &vera).await.body.contains(button));
+    assert_eq!(h.post("/alert/aside", &vera, form).await.status, 403);
+    // One that cannot wait, one that is not there.
+    for other in [
+        "dataset=family&code=audit-damaged",
+        "dataset=family&code=disk-low",
+        "dataset=x&code=backup-unknown",
+    ] {
+        h.post("/alert/aside", &ada, other).await;
+        assert_eq!(h.get("/", &ada).await.body, page, "{other}");
+    }
+    let done = h.post("/alert/aside", &ada, form).await;
+    assert_eq!((done.status, done.location.as_str()), (303, "/"));
+    let waits = h.get("/", &vera).await.body;
+    assert!(
+        waits.contains("Put aside") && waits.contains(", by Ada"),
+        "{waits}"
+    );
+    assert!(!waits.contains("/alert/back"));
+    let log = h.get("/people", &ada).await.body;
+    assert!(
+        log.contains("put an alert aside: backup-unknown, family"),
+        "{log}"
+    );
+    assert_eq!(h.post("/alert/back", &vera, form).await.status, 403);
+    assert_eq!(h.post("/alert/back", &ada, form).await.status, 303);
+    assert_eq!(h.get("/", &ada).await.body, page);
 }
 
 /// What follows the name of an attribute on a page, up to the quote.

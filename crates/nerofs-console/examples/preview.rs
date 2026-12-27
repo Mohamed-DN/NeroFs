@@ -605,12 +605,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Question::default()
         };
         let datasets = ["casa".to_owned()];
+        let starts = [
+            ("foto".to_owned(), Spot::typed("casa", "/Foto")),
+            ("documenti".to_owned(), Spot::typed("casa", "/Documenti")),
+        ];
         let may = permissions::View {
             w: &w,
             me: &me,
             server: "nero",
             known: &known,
             datasets: &datasets,
+            starts: &starts,
         };
         let spot = Spot {
             dataset: "casa".into(),
@@ -659,6 +664,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             server: "nero",
             now: NOW,
             datasets: &datasets,
+            starts: &starts,
         };
         for (name, page) in [
             ("past", past.days(&[kept])),
@@ -717,8 +723,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("permissions-locked", may.locked(&spot, None)),
             ("permissions-off", may.off()),
             ("permissions-nothing", may.refused(&spot, &nothing)),
-            ("today", pages::today(&w, &me, &v)),
-            ("calm", pages::today(&w, &me, &calm)),
+            ("today", pages::today(&w, &me, &v, &[], true)),
+            ("calm", pages::today(&w, &me, &calm, &[], true)),
             ("space", pages::space(&w, &me, &v)),
             ("shares", pages::shares(&w, &me, &v)),
             ("copies", pages::copies(&w, &me, &v)),

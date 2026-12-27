@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use jiff::tz::TimeZone;
 use nerofs_api::DatasetState;
 use nerofs_api::audit::Audited;
+use nerofs_console::aside::Aside;
 use nerofs_console::audit::Question;
 use nerofs_console::auth::People;
 use nerofs_console::forms::{self, Typed};
@@ -92,7 +93,7 @@ fn view(datasets: Vec<Dataset>) -> View {
 }
 
 fn today(datasets: Vec<Dataset>) -> String {
-    pages::today(&words(), &me(Role::Owner), &view(datasets)).into_string()
+    pages::today(&words(), &me(Role::Owner), &view(datasets), &[], true).into_string()
 }
 
 #[test]
@@ -129,7 +130,7 @@ fn nothing_to_do_is_said_only_if_it_is_so() {
     }
     let mut v = view(vec![good("a")]);
     v.alerts_checked_at = Some(NOW - 500);
-    let page = pages::today(&words(), &me(Role::Owner), &v).into_string();
+    let page = pages::today(&words(), &me(Role::Owner), &v, &[], true).into_string();
     assert!(page.contains("State unknown"), "{page}");
 }
 
@@ -411,6 +412,9 @@ fn a_copy_is_offered_for_commands_and_invitations_and_not_for_secrets() {
         forms::invited(&words(), &owner, "nero", "nero.local", "Sara", code, None).into_string();
     assert!(page.contains("<p data-copy><code class=\"big\">ABCDE-FGHJK</code></p>"));
     assert!(typed(&page).contains("<code data-copy>https://nero.local/welcome</code>"));
+    // The code is behind the #, which no browser sends.
+    assert!(typed(&page).contains("<code data-copy>https://nero.local/welcome#ABCDE-FGHJK</code>"));
+    assert!(page.contains("<svg class=\"qr\""));
     // What console.js writes on the button comes with the page.
     assert!(page.contains("data-copy-word=\"Copy\" data-copied-word=\"Copied\""));
     let invitation = Invitation {
@@ -564,4 +568,83 @@ fn the_rule_of_a_password_and_what_off_means_are_tied_to_what_they_are_about() {
     let seen = in_sight(&off);
     assert!(seen.contains("<p>Off</p>") && !seen.contains("Turned on"));
     assert!(off.contains("Turned on, it writes"));
+}
+
+#[test]
+fn an_alert_that_waits_comes_back_when_it_is_worse_or_its_time_is_over() {
+    let room = |free| {
+        Some(Room {
+            total: 1000 << 30,
+            free,
+        })
+    };
+    let mut d = good("a");
+    d.data = room(16 << 30);
+    d.alerts = vec![alert("disk-low", Severity::Warning)];
+    let aside = Aside::new(&d, &d.alerts[0], "Ada", NOW).unwrap();
+    let page = |d: &Dataset, home| {
+        pages::today(
+            &words(),
+            &me(Role::Owner),
+            &view(vec![d.clone()]),
+            std::slice::from_ref(&aside),
+            home,
+        )
+        .into_string()
+    };
+    let waits = page(&d, true);
+    assert!(
+        waits.contains("Nothing new") && !waits.contains("Nothing to do"),
+        "{waits}"
+    );
+    assert!(waits.contains("/alert/back") && !waits.contains("/alert/aside"));
+    assert!(
+        !page(&d, false).contains("/alert/"),
+        "from the internet nothing is changed"
+    );
+    d.data = room(11 << 30);
+    assert!(page(&d, true).contains("One thing to do"));
+    d.data = room(16 << 30);
+    d.alerts[0].severity = Severity::Urgent;
+    assert!(page(&d, true).contains("One thing to do"));
+    d.alerts[0].severity = Severity::Warning;
+    let holds = |now| aside.holds(&d, &d.alerts[0], now);
+    assert!(holds(NOW) && holds(NOW - 60) && holds(NOW + 30 * 86_400 - 1));
+    assert!(
+        !holds(NOW + 30 * 86_400) && !holds(NOW - 86_400),
+        "also with a clock that went back"
+    );
+    for code in [
+        "disk-worn",
+        "disk-errors",
+        "disk-full",
+        "audit-damaged",
+        "dataset-closed",
+        "from-the-future",
+    ] {
+        assert_eq!(
+            Aside::new(&d, &alert(code, Severity::Warning), "Ada", NOW),
+            None,
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn a_share_leads_to_its_story_and_permissions_for_owners() {
+    let mut v = view(vec![good("a")]);
+    v.shares = vec![Share {
+        name: "foto".into(),
+        dataset: "a".into(),
+        path: "/Foto 1".into(),
+        from: vec![],
+        root_squash: true,
+        all_squash: false,
+    }];
+    let page = |role| pages::shares(&words(), &me(role), &v).into_string();
+    for link in ["/story", "/permissions"] {
+        let link = format!("href=\"{link}?at=%2FFoto%25201&amp;dataset=a\"");
+        assert!(page(Role::Owner).contains(&link), "{}", page(Role::Owner));
+        assert!(!page(Role::Viewer).contains(&link));
+    }
 }

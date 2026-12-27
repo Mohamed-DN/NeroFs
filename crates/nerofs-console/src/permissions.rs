@@ -16,7 +16,7 @@ use nerofs_api::permissions::{
     Known, MAX_USERS, May, Permissions, SharePermissions, Step, Thing, UserPermissions,
 };
 
-use crate::pages::{Me, Page, beside, document, info, menu, top};
+use crate::pages::{Me, Page, again, beside, document, info, menu, top};
 use crate::past::shown;
 use crate::text::Words;
 use crate::trail;
@@ -37,19 +37,26 @@ impl Place {
     #[must_use]
     pub fn read(asked: &HashMap<String, String>) -> Self {
         let field = |name: &str| asked.get(name).map(String::as_str);
-        let typed = field("path").map(|text| {
-            let names = text.trim().split('/');
-            let names = names.filter(|n| !matches!(*n, "" | "." | ".."));
-            names.fold(Way::default(), |at, n| at.with(n.as_bytes().to_vec()))
-        });
-        // As a link has it, so that a path that the server would refuse is none here.
-        let at = typed.map_or_else(
-            || field("at").and_then(Way::read),
-            |typed| Way::read(&typed.text()),
-        );
+        let dataset = field("dataset").unwrap_or_default();
+        if let Some(path) = field("path") {
+            return Self::typed(dataset, path);
+        }
         Self {
-            dataset: field("dataset").unwrap_or_default().to_owned(),
-            at: at.unwrap_or_default(),
+            dataset: dataset.to_owned(),
+            at: field("at").and_then(Way::read).unwrap_or_default(),
+        }
+    }
+
+    /// The place that somebody wrote as a path.
+    #[must_use]
+    pub fn typed(dataset: &str, path: &str) -> Self {
+        let names = path.trim().split('/');
+        let names = names.filter(|n| !matches!(*n, "" | "." | ".."));
+        let at = names.fold(Way::default(), |at, n| at.with(n.as_bytes().to_vec()));
+        Self {
+            dataset: dataset.to_owned(),
+            // As a link has it, so that a path that the server would refuse is none here.
+            at: Way::read(&at.text()).unwrap_or_default(),
         }
     }
 
@@ -174,17 +181,19 @@ fn list(groups: &[u32]) -> String {
     groups.join(", ")
 }
 
-/// The field for a path, for the page `page`.
+/// The field for a path, for the page `page`, with the shares from which one can start.
 pub(crate) fn asks(
     w: &Words,
     page: &str,
     datasets: &[String],
+    starts: &[(String, Place)],
     to: &Place,
     trouble: Option<&str>,
 ) -> Html {
     let names = to.at.steps();
     let names: Vec<String> = names.iter().filter_map(|s| s.name().map(shown)).collect();
-    html! { form.find method="get" action=(page) role="search" {
+    html! {
+    form.find method="get" action=(page) role="search" {
         @if let Some(t) = trouble { p.trouble role="alert" { (t) } }
         label for="path" { (w.t("Cartella o file", "Folder or file")) }
         div.ask {
@@ -194,7 +203,9 @@ pub(crate) fn asks(
         @if datasets.len() > 1 { div.choices {
             label { (w.t("Dove", "Where")) select name="dataset" { @for d in datasets { option value=(d) selected[*d == to.dataset] { (d) } } } }
         } }
-    } }
+    }
+    @if !starts.is_empty() { ul.inside aria-label=(w.t("Cartelle", "Shares")) { @for (name, place) in starts { li { a href=(place.address(page)) { bdi { (shown(name.as_bytes())) } } } } } }
+    }
 }
 
 /// Every folder on the way to `to`, each with the address that `link` gives it.
@@ -227,6 +238,8 @@ pub struct View<'a> {
     pub known: &'a BTreeMap<u32, String>,
     /// Every dataset.
     pub datasets: &'a [String],
+    /// The shares, from which one can start.
+    pub starts: &'a [(String, Place)],
 }
 
 impl View<'_> {
@@ -290,9 +303,10 @@ impl View<'_> {
         let left_out = self.known.len().saturating_sub(MAX_USERS);
         let body = html! {
             section {
-                (asks(w, "/permissions", self.datasets, to, None))
+                (asks(w, "/permissions", self.datasets, &[], to, None))
                 (way(w, to, &Place::link))
-                @if let Some(end) = found.steps.last().filter(|_| decides) { (self.facts(end)) }
+                @if let Some(end) = found.steps.last().filter(|_| decides) { (self.facts(found, end)) }
+                p.also { a href=(to.address("/story")) { (w.t("Storia", "History")) } }
             }
             @if !decides {
                 section { p { @if found.thing == Thing::Link { (w.t("Collegamento: contano i permessi del posto a cui porta.", "Link: the permissions of the place where it leads count.")) } @else { (w.t("Né file né cartella", "Neither file nor folder")) } } }
@@ -309,21 +323,42 @@ impl View<'_> {
 
     fn person(&self, uid: u32) -> String {
         if uid == 0 {
-            return self.w.t("sistema (0)", "system (0)").to_owned();
+            return self.w.t("sistema", "system").to_owned();
         }
         self.known.get(&uid).map_or_else(
             || format!("{} {uid}", self.w.t("utente", "user")),
-            |name| format!("{} ({uid})", shown(name.as_bytes())),
+            |name| {
+                // Two people can have the same name; then only the number tells them apart.
+                let twice = self.known.values().filter(|n| *n == name).count() > 1;
+                let name = shown(name.as_bytes());
+                if twice {
+                    format!("{name} ({uid})")
+                } else {
+                    name
+                }
+            },
         )
     }
 
-    fn facts(&self, end: &Step) -> Html {
+    /// The owner, and behind a line that opens the numbers for whoever works with them.
+    fn facts(&self, found: &Permissions, end: &Step) -> Html {
         let w = self.w;
-        html! { dl.facts {
-            div { dt { (w.t("Proprietario", "Owner")) } dd { bdi { (self.person(end.uid)) } } }
-            div { dt { (w.t("Gruppo", "Group")) } dd { (end.gid) } }
-            div { dt { (w.t("Permessi", "Permissions")) } dd { (format!("{:04o}", end.mode)) } }
-        } }
+        let users = found.shares.iter().flat_map(|s| &s.users);
+        let mut all: Vec<u32> = users
+            .filter(|u| u.known != Known::Others)
+            .map(|u| u.uid)
+            .collect();
+        all.push(end.uid);
+        all.sort_unstable();
+        all.dedup();
+        html! {
+            dl.facts { div { dt { (w.t("Proprietario", "Owner")) } dd { bdi { (self.person(end.uid)) } } } }
+            details { summary { (w.t("Dettagli", "Details")) } dl.facts {
+                div { dt { (w.t("Gruppo", "Group")) } dd { (end.gid) } }
+                div { dt { (w.t("Permessi", "Permissions")) } dd { (format!("{:04o}", end.mode)) } }
+                @for uid in all { @if let Some(name) = self.known.get(&uid) { div { dt { bdi { (shown(name.as_bytes())) } } dd { (uid) } } } }
+            } }
+        }
     }
 
     fn share(&self, found: &Permissions, s: &SharePermissions) -> Html {
@@ -344,7 +379,7 @@ impl View<'_> {
             } @else {
                 ul.may {
                     @if s.root { li.bad {
-                        div { strong { (w.t("Root di ogni dispositivo", "Root of every device")) } }
+                        div { strong { (w.t("L'amministratore di ogni dispositivo", "The administrator of every device")) } }
                         div { strong { (self.word(found.thing, Level::Both)) } }
                     } }
                     @if users.is_empty() { li.no { div { strong { (w.t("Nessuno", "Nobody")) } } } }
@@ -400,19 +435,19 @@ impl View<'_> {
         let parent = found.steps.len().checked_sub(2);
         let group = parent.and_then(|i| found.steps.get(i)).map(|s| s.gid);
         let who = match (u.remove, group) {
-            (May::Yes, _) => w.t("sì", "yes").to_owned(),
-            (May::InGroup, Some(g)) => format!("{} {g}", w.t("nel gruppo", "in group")),
+            (May::Yes, _) => String::new(),
+            (May::InGroup, Some(g)) => format!(", {} {g}", w.t("nel gruppo", "in group")),
             (May::OutOfGroup, Some(g)) => {
-                format!("{} {g}", w.t("fuori dal gruppo", "outside group"))
+                format!(", {} {g}", w.t("fuori dal gruppo", "outside group"))
             }
             _ => return html! {},
         };
         let what = if found.thing == Thing::Folder {
-            w.t("Eliminazione della cartella:", "Deletion of the folder:")
+            w.t("Può cancellare la cartella", "Can delete the folder")
         } else {
-            w.t("Eliminazione del file:", "Deletion of the file:")
+            w.t("Può cancellare il file", "Can delete the file")
         };
-        html! { span { (what) " " (who) } }
+        html! { span { (what) (who) } }
     }
 
     /// Which folder is in the way.
@@ -429,12 +464,12 @@ impl View<'_> {
     const fn word(&self, thing: Thing, level: Level) -> &'static str {
         let w = self.w;
         match level {
-            Level::Both => w.t("Lettura e modifica", "Read and change"),
-            Level::Read => w.t("Sola lettura", "Read only"),
-            Level::Write if matches!(thing, Thing::Folder) => w.t("Sola aggiunta", "Add only"),
-            Level::Write => w.t("Sola scrittura", "Write only"),
-            Level::Through => w.t("Solo passaggio", "Pass through only"),
-            Level::Names => w.t("Solo i nomi", "Names only"),
+            Level::Both => w.t("Legge e modifica", "Reads and changes"),
+            Level::Read => w.t("Legge", "Reads"),
+            Level::Write if matches!(thing, Thing::Folder) => w.t("Solo aggiunge", "Only adds"),
+            Level::Write => w.t("Solo scrive", "Only writes"),
+            Level::Through => w.t("Solo passa", "Only passes through"),
+            Level::Names => w.t("Vede solo i nomi", "Sees only the names"),
             Level::Nothing => w.t("Nessun accesso", "No access"),
         }
     }
@@ -464,8 +499,8 @@ impl View<'_> {
                 "Path not found. Capital and small letters count.",
             )),
             "too_many" => Some(w.t(
-                "Limite di quest'ora raggiunto. Riprova più tardi.",
-                "The limit of this hour is reached. Try again later.",
+                "Limite di quest'ora raggiunto.",
+                "The limit of this hour is reached.",
             )),
             "busy" | "starting" => Some(w.t(
                 "Il server è occupato. Riprova tra poco.",
@@ -474,9 +509,11 @@ impl View<'_> {
             _ => None,
         };
         let other = w.t("Il server ha rifiutato:", "The server refused:");
+        let when = again(w, e).filter(|_| e.code == "too_many");
         let body = html! { section {
-            (asks(w, "/permissions", self.datasets, to, Some(ours.unwrap_or(other))))
-            @if e.code != "no_such_path" { p.note lang="en" { bdi { (shown(e.message.as_bytes())) " " (shown(e.next_step.as_bytes())) } } }
+            (asks(w, "/permissions", self.datasets, self.starts, to, Some(ours.unwrap_or(other))))
+            @if let Some(when) = when { p { (when) } }
+            @if ours.is_none() { p.note lang="en" { bdi { (shown(e.message.as_bytes())) " " (shown(e.next_step.as_bytes())) } } }
         } };
         self.plain(body)
     }

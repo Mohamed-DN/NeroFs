@@ -11,7 +11,7 @@ use nerofs_api::story::Story;
 use nerofs_api::{ApiError, FileKind, JobState};
 
 use crate::model::Time;
-use crate::pages::{Files, Me, beside, document, encoded, info, leading, sign, top, value};
+use crate::pages::{Files, Me, again, beside, document, encoded, info, leading, sign, top};
 use crate::story::{Found, Of, Pick, Telling};
 use crate::text::Words;
 use crate::versions::{Folder, Hit, Hits, Trouble, Way};
@@ -388,20 +388,20 @@ impl Past<'_> {
         let gone = !all.is_empty() && !all.iter().any(|v| v.current);
         let head = html! {
             (self.steps(share, day, at, true))
-            (beside(html! { h1 { bdi { (title) } } }, info(w, "file", w.t("Riportare indietro", "Bringing back"), w.t("Le date dicono quando il file è cambiato. Se oggi c'è un file con lo stesso nome, la copia gli arriva accanto con la data nel nome. Niente viene sostituito.", "The dates say when the file changed. If there is a file with the same name today, the copy arrives beside it with the date in its name. Nothing is replaced."))))
+            (beside(html! { h1 { bdi { (title) } } }, info(w, "file", w.t("Riportare indietro", "Bringing back"), w.t("Le date sono quelle dei momenti conservati. Se oggi c'è un file con lo stesso nome, la copia gli arriva accanto con la data nel nome. Niente viene sostituito.", "The dates are those of the moments that are kept. If there is a file with the same name today, the copy arrives beside it with the date in its name. Nothing is replaced."))))
             @if gone { p { (w.t("Oggi in quel posto non c'è, o è diverso da tutte queste.", "Today it is not in that place, or is different from all of these.")) } }
         };
         let body = html! {
             @if all.is_empty() { p { (w.t("Di questo file non c'è più nessuna versione che puoi vedere.", "There is no version of this file left that you can see.")) } } @else { section {
                 ol.kept { @for v in all { li {
                     div {
-                        strong { (value(w.t("Cambiato", "Changed"), &w.moment(v.changed_at, self.now))) }
+                        strong { (w.t("Com'era", "As it was")) " " (w.between(v.oldest.taken_at, v.newest.taken_at, self.now)) }
                         span { @match v.kind {
                             FileKind::File => (w.size(u64::try_from(v.size.0).unwrap_or(u64::MAX))),
                             FileKind::Folder => (w.t("cartella", "folder")),
                             FileKind::Link => (w.t("collegamento", "link")),
                             FileKind::Other => (w.t("non si può riportare indietro", "cannot be brought back")),
-                        } span.hidden { ". " (w.t("Vista l'ultima volta", "Last seen")) " " (w.moment(v.newest.taken_at, self.now)) } }
+                        } ", " (w.t("cambiato", "changed")) " " (w.moment(v.changed_at, self.now)) }
                     }
                     @if v.current { span.quiet { (w.t("Versione attuale", "Current version")) } }
                     @else if v.kind != FileKind::Other { (self.bring(share, &v.newest.id, at, w.t("Riporta indietro", "Bring back"), false)) }
@@ -423,7 +423,7 @@ impl Past<'_> {
                 to = Some((AGAIN, link.as_str()));
                 (
                     w.t("In corso", "In progress"),
-                    html! { p role="status" { (w.t("Per una cartella grande ci vuole un po'. Puoi chiudere questa pagina: il lavoro continua sul server.", "A large folder takes a while. You can close this page: the work goes on in the server.")) } },
+                    html! { p role="status" { (w.t("Per una cartella grande ci vuole un po'. Continua anche se chiudi la pagina.", "A large folder takes a while. It goes on even if you close this page.")) } },
                 )
             }
             (JobState::Done, Some(r)) => {
@@ -481,12 +481,12 @@ impl Past<'_> {
                 "No earlier versions of these files are kept.",
             ),
             nerofs_api::my::TOO_MANY => w.t(
-                "Per ora basta: ogni ora si possono riportare indietro poche cose, e nella prima ora dopo un riavvio del server nessuna. Niente è andato perso, riprova più tardi.",
-                "That is enough for now: only a few things can be brought back in an hour, and none in the first hour after a restart of the server. Nothing is lost, try again later.",
+                "Per ora basta: ogni ora si possono riportare indietro poche cose. Niente è andato perso.",
+                "That is enough for now: only a few things can be brought back in an hour. Nothing is lost.",
             ),
             nerofs_api::my::TOO_OFTEN => w.t(
-                "Hai cercato tante volte di fila. Riprova tra un minuto.",
-                "Those were many searches in a row. Try again in a minute.",
+                "Hai cercato tante volte di fila.",
+                "Those were many searches in a row.",
             ),
             nerofs_api::my::BUSY => w.t(
                 "Il server ha già molto da fare con le versioni di prima. Riprova tra poco.",
@@ -496,17 +496,17 @@ impl Past<'_> {
                 "La cartella dove stava il file non c'è più, o non puoi più aggiungerci niente. Riporta indietro la cartella intera: aprila com'era allora, il pulsante è in fondo.",
                 "The folder of the file is gone, or you may no longer add anything to it. Bring the whole folder back: open it as it was then, the button is at the bottom.",
             ),
-            _ => w.t(
+            _ => {
+                let ours = w.t(
                 "Il server dice di no. Se non è chiaro perché, mostra queste parole a chi lo gestisce:",
                 "The server says no. If it is not clear why, show these words to whoever runs it:",
-            ),
+                );
+                return html! { p { (ours) } p.note lang="en" { (e.message) " " (e.next_step) } };
+            }
         };
-        let known = [nerofs_api::my::NOT_THERE, nerofs_api::my::NO_VERSIONS];
-        html! {
-            p { (ours) }
-            // In English, and with the time to wait.
-            @if !known.contains(&e.code.as_str()) { p.note lang="en" { (e.message) " " (e.next_step) } }
-        }
+        let limits = [nerofs_api::my::TOO_MANY, nerofs_api::my::TOO_OFTEN];
+        let when = again(w, e).filter(|_| limits.contains(&e.code.as_str()));
+        html! { p { (ours) @if let Some(when) = when { " " (when) } } }
     }
 
     /// Why a page cannot be shown.

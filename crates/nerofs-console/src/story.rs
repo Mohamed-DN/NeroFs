@@ -17,7 +17,7 @@ use nerofs_api::{ApiError, FileKind};
 
 use crate::audit::{Question, What};
 use crate::model::Time;
-use crate::pages::{Me, Page, beside, document, encoded, info, menu, top};
+use crate::pages::{Me, Page, again, beside, document, encoded, info, menu, top};
 use crate::past::shown;
 use crate::permissions::Place;
 use crate::text::Words;
@@ -558,6 +558,8 @@ pub struct View<'a> {
     pub now: Time,
     /// Every dataset.
     pub datasets: &'a [String],
+    /// The shares, from which one can start.
+    pub starts: &'a [(String, Place)],
 }
 
 impl View<'_> {
@@ -621,7 +623,7 @@ impl View<'_> {
             info(self.w, "story", self.title(), telling.about()),
         );
         let body = html! {
-            section { (self.asks(to, None)) (self.way(to)) }
+            section { (self.asks(to, None)) (self.way(to)) p.also { a href=(to.link()) { (self.w.t("Permessi", "Permissions")) } } }
             section {
                 @if !story.there_today { p.lead { (self.w.t("Oggi non c'è più", "Not there today")) } }
                 @if story.moments.is_empty() { p.lead { (self.w.t("Nessuna versione di prima", "No earlier versions")) } }
@@ -641,11 +643,19 @@ impl View<'_> {
             nerofs_api::my::NO_VERSIONS => {
                 Some(w.t("Nessuna versione di prima", "No earlier versions"))
             }
+            "too_many" => Some(w.t(
+                "Limite di quest'ora raggiunto.",
+                "The limit of this hour is reached.",
+            )),
+            "busy" | "starting" => Some(w.t(
+                "Il server è occupato. Riprova tra poco.",
+                "The server is busy. Try again soon.",
+            )),
             _ => None,
         };
         let other = w.t("Il server dice di no.", "The server says no.");
         self.plain(html! {
-            section { (self.asks(to, Some(ours.unwrap_or(other)))) @if ours.is_none() { (said(e)) } }
+            section { (self.asks(to, Some(ours.unwrap_or(other)))) @if ours.is_none() { (said(e)) } @else if let Some(when) = again(w, e) { p { (when) } } }
         })
     }
 
@@ -659,7 +669,12 @@ impl View<'_> {
     }
 
     fn asks(&self, to: &Place, trouble: Option<&str>) -> Html {
-        crate::permissions::asks(self.w, "/story", self.datasets, to, trouble)
+        let starts = if trouble.is_some() || to.at.is_top() {
+            self.starts
+        } else {
+            &[]
+        };
+        crate::permissions::asks(self.w, "/story", self.datasets, starts, to, trouble)
     }
 
     fn way(&self, to: &Place) -> Html {

@@ -7,6 +7,7 @@
 //! Status: **Experimental**. Every page is HTML made here; the browser gets no program that it needs
 //! to show one.
 
+pub mod aside;
 pub mod audit;
 pub mod auth;
 pub mod cloth;

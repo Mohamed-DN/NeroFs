@@ -328,6 +328,63 @@ impl Words {
         format!("{word}{}", self.moment(at, now))
     }
 
+    /// `fino al 26 gennaio`, `fino all'8 gennaio`; `until 26 January`.
+    #[must_use]
+    pub fn until(&self, at: Time, now: Time) -> String {
+        let word = match self.lang {
+            Lang::En => "until ",
+            Lang::It if matches!(self.zoned(at).day(), 8 | 11) => "fino all'",
+            Lang::It => "fino al ",
+        };
+        format!("{word}{}", self.day(at, now))
+    }
+
+    /// `il 3 dicembre, 09:00`, `il 3 dicembre, 09:00–14:00`, `dal 3 all'11 dicembre`, `dal 28 novembre a ieri`: the time from `a` to `b`.
+    #[must_use]
+    pub fn between(&self, a: Time, b: Time, now: Time) -> String {
+        let (from, to) = (self.zoned(a), self.zoned(b));
+        let (first, last) = (self.date(a, now), self.date(b, now));
+        let named = |at: Time| self.date(at, now) != self.day(at, now);
+        // What stands before a day: `il 3`, `l'8`; `ieri` alone.
+        let lean = |at: Time, name: &str, number: &str, vowel: &str| {
+            let word = if named(at) {
+                name
+            } else if self.lang == Lang::It && matches!(self.zoned(at).day(), 8 | 11) {
+                vowel
+            } else {
+                number
+            };
+            word.to_owned()
+        };
+        if from.date() == to.date() {
+            let (begin, end) = (self.clock(a), self.clock(b));
+            let clock = if begin == end {
+                begin
+            } else {
+                format!("{begin}–{end}")
+            };
+            let word = match self.lang {
+                Lang::It => lean(a, "", "il ", "l'"),
+                Lang::En => lean(a, "", "on ", "on "),
+            };
+            return format!("{word}{first}, {clock}");
+        }
+        let one_month = (from.year(), from.month()) == (to.year(), to.month());
+        let first = if one_month && !named(a) && !named(b) {
+            from.day().to_string()
+        } else {
+            first
+        };
+        let (begin, end) = match self.lang {
+            Lang::It => (
+                lean(a, "da ", "dal ", "dall'"),
+                lean(b, "a ", "al ", "all'"),
+            ),
+            Lang::En => ("from ".to_owned(), "to ".to_owned()),
+        };
+        format!("{begin}{first} {end}{last}")
+    }
+
     /// `da 3 giorni`: how long something has lasted, in its largest unit.
     #[must_use]
     pub fn since(&self, at: Time, now: Time) -> String {
@@ -349,5 +406,52 @@ impl Words {
         Timestamp::from_second(at)
             .unwrap_or(Timestamp::UNIX_EPOCH)
             .to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_between_two_moments_is_said_as_people_say_it() {
+        // Sunday 27 December 2026, 12:00 UTC.
+        const NOW: Time = 1_798_372_800;
+        const DAY: i64 = 86_400;
+        let words = |lang| Words {
+            lang,
+            zone: TimeZone::UTC,
+            theme: Theme::Device,
+            login: String::new(),
+        };
+        let (it, en) = (words(Lang::It), words(Lang::En));
+        let ago = |days: i64| NOW - days * DAY;
+        for (a, b, italian, english) in [
+            (24, 16, "dal 3 all'11 dicembre", "from 3 to 11 December"),
+            (
+                30,
+                24,
+                "dal 27 novembre al 3 dicembre",
+                "from 27 November to 3 December",
+            ),
+            (
+                16,
+                1,
+                "dall'11 dicembre a ieri",
+                "from 11 December to yesterday",
+            ),
+            (1, 0, "da ieri a oggi", "from yesterday to today"),
+            (24, 24, "il 3 dicembre, 12:00", "on 3 December, 12:00"),
+            (19, 19, "l'8 dicembre, 12:00", "on 8 December, 12:00"),
+            (0, 0, "oggi, 12:00", "today, 12:00"),
+        ] {
+            assert_eq!(it.between(ago(a), ago(b), NOW), italian);
+            assert_eq!(en.between(ago(a), ago(b), NOW), english);
+        }
+        assert_eq!(
+            it.between(ago(24), ago(24) + 7200, NOW),
+            "il 3 dicembre, 12:00–14:00"
+        );
+        assert_eq!(it.until(NOW + 12 * DAY, NOW), "fino all'8 gennaio 2027");
     }
 }

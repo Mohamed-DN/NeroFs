@@ -15,7 +15,7 @@ use nerofs_api::audit::{AuditEntry, AuditKind, AuditName, AuditPage, Audited};
 use crate::audit::{DAYS, Question, What, alike, counted, hides};
 use crate::forms;
 use crate::model::Time;
-use crate::pages::{Me, Page, beside, command, document, info, menu, top};
+use crate::pages::{Me, Page, again, beside, command, document, info, menu, top};
 use crate::past::shown;
 use crate::text::Words;
 use crate::versions::Way;
@@ -583,8 +583,8 @@ impl Trail<'_> {
             ),
         };
         let body = html! {
-            p role="alert" { (ours) }
-            p.note lang="en" { bdi { (shown(e.message.as_bytes())) " " (shown(e.next_step.as_bytes())) } }
+            p role="alert" { (ours) @if let Some(when) = again(w, e).filter(|_| e.code == "too_many") { " " (when) } }
+            @if !matches!(e.code.as_str(), "too_many" | "busy") { p.note lang="en" { bdi { (shown(e.message.as_bytes())) " " (shown(e.next_step.as_bytes())) } } }
             p { a href=(q.link()) { (w.t("Riprova", "Try again")) } }
         };
         self.page(html! { h1 { (self.title()) } }, body)

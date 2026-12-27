@@ -248,7 +248,7 @@ pub fn welcome(w: &Words, server: &str, goal: &Goal, t: Trouble<'_>) -> Html {
             h1 { (title) }
             (trouble(t))
             (leads_to(goal))
-            label { (w.t("Codice dell'invito", "Code of the invitation")) input name="invitation" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="40" required; }
+            label { (w.t("Codice dell'invito", "Code of the invitation")) input name="invitation" data-from-link autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="40" required; }
             button.go type="submit" { (w.t("Avanti", "Next")) }
         }
     };
@@ -331,9 +331,27 @@ fn advice(w: &Words) -> Html {
     )
 }
 
-fn roles(w: &Words, now: Role) -> Html {
+/// What somebody typed and did not save. console.js writes into it and turns the button off until something changed.
+fn unsaved(w: &Words) -> Html {
+    html! { p.unsaved role="status" data-says=(w.t("Da salvare:", "To save:")) {} }
+}
+
+/// The question before a change is lost, which console.js asks.
+fn leave(w: &Words) -> Html {
+    html! { dialog.leave aria-labelledby="leave" {
+        h2 #leave { (w.t("Lasciare la pagina?", "Leave this page?")) }
+        p { (w.t("Le modifiche non sono salvate.", "Your changes are not saved.")) }
+        div.row-of-buttons {
+            button type="button" value="stay" { (w.t("Annulla", "Cancel")) }
+            button type="button" value="go" { (w.t("Lascia la pagina", "Leave the page")) }
+        }
+    } }
+}
+
+/// `was`: what counts now, so that a value that is put back is no change.
+fn roles(w: &Words, now: Role, was: Role) -> Html {
     let title = w.t("Ruolo", "Role");
-    html! { fieldset { legend { (title) } @for r in OFFERED { label.choice {
+    html! { fieldset data-what=(title) data-was=(role_value(was)) { legend { (title) } @for r in OFFERED { label.choice {
         input type="radio" name="role" value=(role_value(r)) checked[r == now] required;
         span { strong { (role(w, r)) } ": " (what(w, r)) }
     } } } }
@@ -369,7 +387,7 @@ fn what(w: &Words, r: Role) -> &'static str {
 }
 
 /// Whose files are theirs, by name.
-fn space(w: &Words, typed: &Typed) -> Html {
+fn space(w: &Words, typed: &Typed, was: Option<u32>) -> Html {
     let (known, now) = (&typed.known, typed.uid);
     let shared = now.and_then(|uid| typed.chosen.get(&uid));
     let other = now.filter(|uid| !known.contains_key(uid));
@@ -377,7 +395,8 @@ fn space(w: &Words, typed: &Typed) -> Html {
     // The open ones first.
     let open = known.iter().filter(|(uid, _)| !is_closed(uid));
     let all = open.chain(known.iter().filter(|(uid, _)| is_closed(uid)));
-    html! {
+    let was = was.map(|uid| uid.to_string()).unwrap_or_default();
+    html! { div.space data-what=(w.t("Spazio", "Space")) data-was=(was) {
         label { (w.t("Spazio", "Space")) select name="uid" {
             option value="" { (w.t("Nessuno", "None")) }
             @for (uid, name) in all { option value=(uid) selected[now == Some(*uid)] { (name) @if *name != uid.to_string() { " (" (uid) ")" } @if is_closed(uid) { ", " (w.t("chiuso", "closed")) } @if let Some(whose) = typed.chosen.get(uid) { ", " (w.t("già scelto per", "chosen already for")) " " (whose) } } }
@@ -388,7 +407,7 @@ fn space(w: &Words, typed: &Typed) -> Html {
             label { (w.t("Numero sul server (uid)", "Number on the server (uid)")) input name="other" inputmode="numeric" autocomplete="off" maxlength="10" value=[other]; }
             p.hint { (w.t("La lista mostra chi ha già dei file o un nome nella configurazione. Il numero lo dice il server con", "The list shows whoever has files or a name in the configuration. The server tells the number with")) " " (command(&format!("id -u {}", w.t("NOME", "NAME")))) }
         }
-    }
+    } }
 }
 
 /// What stands in a form about a person: what is so now, or what somebody typed before something went wrong.
@@ -426,14 +445,15 @@ impl Default for Typed {
 pub fn invite(w: &Words, me: &Me, server: &str, typed: &Typed, t: Trouble<'_>) -> Html {
     let title = w.t("Invita una persona", "Invite a person");
     let body = html! {
-        form method="post" action="/people/invite" {
+        form method="post" action="/people/invite" data-keep {
             (trouble(t))
-            label { (w.t("Nome utente", "Username")) input name="name" autocomplete="off" maxlength="64" value=(typed.name) required; }
-            (roles(w, typed.role))
-            (space(w, typed))
+            label data-what=(w.t("Nome", "Name")) data-was="" { (w.t("Nome utente", "Username")) input name="name" autocomplete="off" maxlength="64" value=(typed.name) required; }
+            (roles(w, typed.role, Role::Person))
+            (space(w, typed, None))
             (confirm(w, "sure"))
             button type="submit" { (w.t("Crea invito", "Create invitation")) }
         }
+        (leave(w))
     };
     shell(
         w,
@@ -464,7 +484,9 @@ pub fn invited(
         w.t("Invito per", "Invitation for")
     };
     let title = format!("{what} {name}");
-    let link = format!("https://{host}/welcome");
+    let place = format!("https://{host}/welcome");
+    // What stands after the # stays in the browser: it is in no request and in no log.
+    let link = format!("{place}#{code}");
     let hour = again == Some(1);
     let lasts = if hour {
         w.t("Un'ora", "1 hour")
@@ -488,15 +510,22 @@ pub fn invited(
     };
     let body = html! { section {
         ol.steps {
-            li { (w.t("Dai questo codice a", "Give this code to")) " " (name) ", " (w.t("a voce o con un messaggio privato:", "in person or in a private message:")) p data-copy { code.big { (code) } } }
-            li { (w.t("Da casa o con NeroNet, apre", "At home or through NeroNet, they open")) " " (command(&link)) " " (w.t("e scrive il codice.", "and type the code.")) }
+            li { (w.t("Dai questo link solo a", "Give this link only to")) " " (name) ", " (w.t("in un messaggio privato, o fallo inquadrare:", "in a private message, or let them scan it:"))
+                p { (command(&link)) }
+                (qr(&link, w.t("Codice QR del link", "QR code of the link")))
+                details { summary { (w.t("A voce", "By word of mouth")) }
+                    p { (w.t("Apre", "They open")) " " (command(&place)) " " (w.t("e scrive il codice:", "and type the code:")) }
+                    p data-copy { code.big { (code) } }
+                }
+            }
+            li { (w.t("Lo apre da casa o con NeroNet.", "They open it at home or through NeroNet.")) }
             li { (w.t("Sceglie una password e collega un'app dei codici sul telefono. La pagina spiega come.", "They choose a password and connect an authenticator app on their phone. The page explains how.")) }
         }
         (beside(html! { dl.facts {
             div { dt { (w.t("Durata", "Lasts")) } dd { (lasts) } }
             div { dt { (w.t("Uso", "Use")) } dd { (w.t("Una volta", "Once")) } }
-            div { dt { (w.t("Codice visibile", "Code shown")) } dd { (w.t("Solo adesso", "Only now")) } }
-        } }, info(w, "invite", w.t("Codice", "Code"), &about)))
+            div { dt { (w.t("Link visibile", "Link shown")) } dd { (w.t("Solo adesso", "Only now")) } }
+        } }, info(w, "invite", w.t("Link", "Link"), &about)))
         @if again.is_some() { p.lead { (called(w, w.t("Password, app e NeroID di prima non aprono più questa pagina. Se il codice scade o lo ritiri, resta fuori finché non ne fai un altro.", "The old password, app and NeroID no longer open this page. If the code ends or you withdraw it, they stay out until you make another."))) } }
         p.lead { a href="/people" { (w.t("Torna alle persone", "Back to the people")) } }
     } };
@@ -526,12 +555,13 @@ pub fn person(
     let body = html! {
         (trouble(t))
         p { @if let Some(at) = a.last_seen { (w.t("Ultimo accesso", "Last sign-in")) " " (w.moment(at, now)) } }
-        form method="post" action="/people/role" {
+        form method="post" action="/people/role" data-keep {
             (name())
             @if a.ways.contains(&Way::Shared) { p { (called(w, w.t("Il ruolo arriva da NeroID: se lo cambi qui, dura solo finché NeroID lo conferma di nuovo, pochi minuti. Lo spazio resta.", "The role comes from NeroID: a change here lasts only until NeroID confirms it again, a few minutes. Their space stays."))) } }
-            (roles(w, typed.role))
-            (space(w, typed))
+            (roles(w, typed.role, a.role))
+            (space(w, typed, a.uid))
             (confirm(w, "sure"))
+            (unsaved(w))
             button type="submit" { (w.t("Salva", "Save")) }
         }
         @if a.sessions > 0 { form method="post" action="/people/sessions" {
@@ -559,6 +589,7 @@ pub fn person(
             (confirm(w, "sure-remove"))
             button.danger type="submit" { (w.t("Togli", "Remove")) }
         } }
+        (leave(w))
     };
     shell(
         w,
@@ -634,10 +665,10 @@ pub fn account(w: &Words, me: &Me, server: &str, mine: &Mine<'_>, t: Trouble<'_>
         @if mine.password { section {
             h2 { (w.t("Password", "Password")) }
             @if mine.home { details open[mine.changing] { summary { (w.t("Cambia", "Change")) }
-                form method="post" action="/me/password" {
+                form method="post" action="/me/password" data-keep {
                     input.hidden name="name" autocomplete="username" value=(me.name) readonly tabindex="-1" aria-hidden="true";
                     label { (w.t("Password attuale", "Current password")) input name="password" type="password" autocomplete="current-password" maxlength="256" required; }
-                    (new_password(w, "new"))
+                    div data-what="Password" data-was="" { (new_password(w, "new")) }
                     label { (w.t("Password nuova, di nuovo", "New password, again")) input name="again" type="password" autocomplete="new-password" minlength=(MIN_PASSWORD) maxlength="256" required; }
                     label { (w.t("Codice dell'app", "App code")) input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required; }
                     @let change = w.t("Salva", "Save");
@@ -645,6 +676,7 @@ pub fn account(w: &Words, me: &Me, server: &str, mine: &Mine<'_>, t: Trouble<'_>
                 }
             } } @else { p { (w.t("Si cambia da casa o con NeroNet, non da internet.", "This is done at home or through NeroNet, not from the internet.")) } }
         } }
+        (leave(w))
         div.look #look {
             form method="post" action="/me/colours" { fieldset { legend { (w.t("Tema", "Theme")) } (choice("theme", themes.into_iter())) } }
             form method="post" action="/me/language" { fieldset { legend { (w.t("Lingua", "Language")) } (languages(w)) } }

@@ -31,7 +31,9 @@ Option 3, with HTML made on the server.
    certificate the page makes its own, and prints the fingerprint on the server for comparison.
    *Exception, only if the administrator asks for it with `[public]`:* one public name behind a Cloudflare tunnel, see "A public name" below.
 4. **Who comes in.** Password (Argon2id, 64 MiB, one at a time) and a one-time code (RFC 6238) that counts once. There is no first password and no open setup page: the first
-   owner needs an invitation made on the server by whoever runs it. Others are invited from the page. An invitation is 100 random bits, works once, for 24 hours; its hash is stored. It ends when the owner who made it is no owner any more. Failed
+   owner needs an invitation made on the server by whoever runs it. Others are invited from the page. An invitation is 100 random bits, works once, for 24 hours; its hash is stored. It ends when the owner who made it is no owner any more.
+   It travels as one link, or as a QR code, with the code behind the `#`: a browser keeps that part to itself, so no server, proxy or log sees it. The page puts it into the form and
+   takes it out of the address. Opening the link uses nothing up; pressing the button does. Without the script the code is typed. Failed
    sign-ins slow down their address, not the account. An address is a whole /64 in IPv6, because one device can take any address of it: so a hostile device on
    the same IPv6 network can make the others there wait, up to 15 minutes; they still get in over IPv4, or from another network.
 5. **What the browser may do.** A list of names (against DNS rebinding), forms only from our own page, a `__Host-` cookie with `SameSite=Strict`, a content policy without any inline
@@ -52,8 +54,11 @@ Option 3, with HTML made on the server.
    A closed owner does not count as an owner, so there is always one who can come in. While somebody is closed the file has version 3, which older versions refuse. Nobody makes one for themselves; for another owner it takes an owner with a password session
    and works for one hour. It ends when the role changes or the account is removed, so nobody can
    keep one for the day on which that person becomes an owner. Whoever has to come in through the shared sign-in gets none.
-7. **The page never claims more than is known.** Unknown is shown as unknown (also a night of which no later check of the backups was seen), a dataset without a proven backup or one that does not work is always something to do, and a silent server is said to be silent instead of
+7. **The page never claims more than is known.** Unknown is shown as unknown (also a night of which no later check of the backups was seen), a dataset without a proven backup or one that does not work is something to do until an owner puts that alert aside (below), and a silent server is said to be silent instead of
    showing its last numbers. It does not say that all files are intact, and it does not promise a single file back, because `nerofs-backup restore` restores a dataset.
+   An owner can put four alerts about known states aside: no known backup, a late one, an incomplete one, and a disk that is getting full. The alert then stands below under "Set aside", with who did it and until
+   when, and the page no longer counts it. It comes back after 30 days, when it gets more severe, when a quarter of the free space of that moment is gone, and when the clock was turned back. Everything else, damage above
+   all, cannot be put aside. It changes only this page: the server, its log and its other ways to warn go on. At home only, and the activity names who did it.
 8. **History belongs to the page**: used space of each day for 400 days, the largest twenty users of each of the last 30 days, and the backups it has seen. What was before its first look is empty.
 
 ### A public name
@@ -174,6 +179,9 @@ each is a word that is pressed and counts at once, kept in a cookie that holds o
 A page says little by itself. What explains something stands in a bubble behind a small "i", one for a group: a tap, the mouse or the keyboard opens it, Escape or a tap elsewhere closes it, and it
 works without the script (the popover of HTML). A state is its value alone, such as a date, with an "i" that says what it is; whoever cannot see it hears
 the whole words. What is wrong is named in two or three words, such as "3 nights missed", and all well needs none. Errors, warnings that are true now, the next step, and what an action gives or takes away stay in sight.
+
+A form that decides something says what is not saved yet, by name, and "Save" can be pressed only then. Whoever leaves such a page is asked first. There is no countdown, because haste makes mistakes about who may
+come in. Without the script the forms work as before, without the question. A password is never kept in the browser for later.
 
 ## Consequences
 - Two processes and two configuration files instead of one. A guided setup is a later step.

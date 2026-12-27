@@ -31,6 +31,7 @@ use tokio_rustls::TlsAcceptor;
 use nerofs_api::my::{FIND_LEAST, FIND_MOST, MyShare};
 use nerofs_api::story::Story;
 
+use crate::aside::Aside;
 use crate::audit::{Question, Record};
 use crate::auth::{Arrived, Came, Denied, Door, Moment, Stay, Who, place};
 use crate::config::Config;
@@ -1522,7 +1523,7 @@ impl Site {
                 }
                 let view = self.with_names(&who, &view);
                 let html = match path {
-                    "/" => pages::today(w, &me, &view),
+                    "/" => pages::today(w, &me, &view, &self.door.aside(), !v.moment.public),
                     "/space" => pages::space(w, &me, &view),
                     "/shares" => pages::shares(w, &me, &view),
                     _ => pages::copies(w, &me, &view),
@@ -1690,6 +1691,18 @@ impl Site {
         }
     }
 
+    /// The shares below the top of these datasets, by name.
+    async fn starts(&self, datasets: &[String]) -> Vec<(String, Place)> {
+        // Without an answer one can still type a path.
+        let view = self.source.view().await.ok();
+        let shares = view.iter().flat_map(|v| &v.shares);
+        shares
+            .filter(|s| datasets.contains(&s.dataset))
+            .map(|s| (s.name.clone(), Place::typed(&s.dataset, &s.path)))
+            .filter(|(_, place)| !place.at.is_top())
+            .collect()
+    }
+
     /// Who may open a folder, for owners at home, behind the same door as the record.
     async fn permissions(
         &self,
@@ -1712,6 +1725,7 @@ impl Site {
             server: self.server(),
             known: &known,
             datasets: &[],
+            starts: &[],
         };
         let Some(record) = &self.record else {
             return page(StatusCode::OK, view.off());
@@ -1726,6 +1740,8 @@ impl Site {
         let datasets = recorded.as_ref().map(Vec::as_slice).unwrap_or_default();
         let datasets: Vec<String> = datasets.iter().map(|d| d.name.clone()).collect();
         view.datasets = &datasets;
+        let starts = self.starts(&datasets).await;
+        view.starts = &starts;
         let answer = async {
             recorded?;
             let Some(first) = datasets.first() else {
@@ -1777,6 +1793,7 @@ impl Site {
             server: self.server(),
             now: v.moment.now,
             datasets: &[],
+            starts: &[],
         };
         let Some(record) = &self.record else {
             return page(StatusCode::OK, view.off());
@@ -1792,6 +1809,8 @@ impl Site {
         let datasets = recorded.as_ref().map(Vec::as_slice).unwrap_or_default();
         let datasets: Vec<String> = datasets.iter().map(|d| d.name.clone()).collect();
         view.datasets = &datasets;
+        let starts = self.starts(&datasets).await;
+        view.starts = &starts;
         let answer = async {
             recorded?;
             let Some(first) = datasets.first() else {
@@ -1899,6 +1918,27 @@ impl Site {
         }
     }
 
+    /// Puts an alert aside, or takes it back. Only one that the server has now: it says how bad it is.
+    async fn set_aside(&self, path: &str, who: &Who, form: &Form, m: Moment) -> Result<(), Denied> {
+        let (door, by) = (Arc::clone(&self.door), who.clone());
+        let (dataset, code) = (
+            field(form, "dataset").to_owned(),
+            field(form, "code").to_owned(),
+        );
+        if path == "/alert/back" {
+            return apart(move || door.take_back(&by, (&dataset, &code), &m)).await;
+        }
+        let gone = || Denied::Refused(Refusal::Unknown);
+        let view = self.source.view().await.map_err(|_| gone())?;
+        let found = pages::to_do(&view);
+        let found = found
+            .iter()
+            .find(|(d, a)| d.name == dataset && a.code == code);
+        let new = found.and_then(|(d, a)| Aside::new(d, a, &by.name, m.now));
+        let new = new.ok_or_else(gone)?;
+        apart(move || door.put_aside(&by, new, &m)).await
+    }
+
     async fn act(&self, v: &Visit, path: &str, form: Form) -> Reply {
         let (w, m, door) = (&v.words, v.moment, Arc::clone(&self.door));
         if v.moment.public
@@ -1917,6 +1957,8 @@ impl Site {
                     | "/people/shared/look"
                     | "/people/shared/on"
                     | "/people/shared/off"
+                    | "/alert/aside"
+                    | "/alert/back"
             )
         {
             return v.only_home();
@@ -2004,6 +2046,12 @@ impl Site {
             "/permissions/open" => {
                 let to = Place::read(&form);
                 return self.permissions(v, &who, &me, to, Some(&form)).await;
+            }
+            "/alert/aside" | "/alert/back" => {
+                return match self.set_aside(path, &who, &form, m).await {
+                    Ok(()) => go("/"),
+                    Err(d) => v.refused(&d),
+                };
             }
             "/me/connect" => return self.connect(v, &who, &form).await,
             "/me/disconnect" => return self.disconnect(v, &who, &form).await,

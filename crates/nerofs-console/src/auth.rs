@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::aside::Aside;
 use crate::iam::NoKeys;
 use crate::model::{self, Entry, Event, Reason, Role, Time, Way};
 use crate::oidc::{Claims, Connection, Key};
@@ -1072,6 +1073,37 @@ impl Door {
             name,
             m.entry(&by.name, Event::InvitationCancelled(name.to_owned())),
         )?)
+    }
+
+    /// The alerts that are put aside.
+    #[must_use]
+    pub fn aside(&self) -> Vec<Aside> {
+        lock(&self.inside).store.aside().to_vec()
+    }
+
+    /// Puts an alert aside.
+    ///
+    /// # Errors
+    ///
+    /// `NotAllowed`, `Refused`.
+    pub fn put_aside(&self, by: &Who, a: Aside, m: &Moment) -> Result<(), Denied> {
+        let mut inside = lock(&self.inside);
+        inside.owner(by)?;
+        let (dataset, code) = (a.dataset.clone(), a.code.clone());
+        let entry = m.entry(&by.name, Event::AlertAside(code.clone(), dataset.clone()));
+        Ok(inside.store.set_aside((&dataset, &code), Some(a), entry)?)
+    }
+
+    /// Takes an alert back that was put aside.
+    ///
+    /// # Errors
+    ///
+    /// `NotAllowed`, `Refused`.
+    pub fn take_back(&self, by: &Who, of: (&str, &str), m: &Moment) -> Result<(), Denied> {
+        let mut inside = lock(&self.inside);
+        inside.owner(by)?;
+        let entry = m.entry(&by.name, Event::AlertBack(of.1.to_owned(), of.0.to_owned()));
+        Ok(inside.store.set_aside(of, None, entry)?)
     }
 
     /// Gives somebody another role. Their sessions go on with the new one, except those of the shared sign-in when

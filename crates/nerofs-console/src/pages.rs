@@ -6,13 +6,15 @@
 //! forbids both; positions on a scale are attributes of SVG.
 
 use maud::{DOCTYPE, Html, html};
-use nerofs_api::DatasetState;
+use nerofs_api::{ApiError, DatasetState};
 
+use crate::aside::Aside;
 use crate::auth::People;
 use crate::cloth::{self, Spot};
 use crate::model::{
     Alert, Dataset, Event, PersonUse, Reason, Role, Room, Severity, Share, Time, View, Way,
 };
+use crate::permissions::Place;
 use crate::text::{Lang, Words};
 
 const DAY: i64 = 86_400;
@@ -719,7 +721,7 @@ fn looked(w: &Words, v: &View) -> Html {
 
 /// What the first page asks for: the alerts of the server, and what it does not say by itself. A dataset
 /// without a proven backup or one that does not work is never passed over in silence.
-fn to_do(v: &View) -> Vec<(&Dataset, Alert)> {
+pub(crate) fn to_do(v: &View) -> Vec<(&Dataset, Alert)> {
     let mut all: Vec<(&Dataset, Alert)> =
         worst(v).into_iter().map(|(d, a)| (d, a.clone())).collect();
     // For the server a notice; for a page that says "nothing to do" it is something to do.
@@ -743,6 +745,21 @@ fn to_do(v: &View) -> Vec<(&Dataset, Alert)> {
     }
     all.sort_by_key(|(_, a)| a.severity);
     all
+}
+
+/// A button that puts an alert aside or takes it back.
+fn alert_button(w: &Words, to: &str, d: &Dataset, a: &Alert, about: &str) -> Html {
+    let label = if to == "/alert/back" {
+        w.t("Riprendi", "Take back")
+    } else {
+        w.t("Metti da parte", "Put aside")
+    };
+    let of = w.t("Avviso", "Alert");
+    html! { form.aside method="post" action=(to) {
+        input type="hidden" name="dataset" value=(d.name);
+        input type="hidden" name="code" value=(a.code);
+        button type="submit" aria-label={ (label) ". " (of) ": " (about) } { (label) }
+    } }
 }
 
 /// The datasets that open no more after a restart. The restart is one for all, so every advice begins with
@@ -773,8 +790,12 @@ fn save_first(w: &Words, v: &View) -> Option<String> {
 
 /// The first page: what to do, and the cloth of each dataset. The numbers stand on both.
 #[must_use]
-pub fn today(w: &Words, me: &Me, v: &View) -> Html {
-    let list = to_do(v);
+pub fn today(w: &Words, me: &Me, v: &View, aside: &[Aside], home: bool) -> Html {
+    let waits = |d: &Dataset, a: &Alert| aside.iter().find(|x| x.holds(d, a, v.now));
+    let (waiting, list): (Vec<_>, Vec<_>) = to_do(v)
+        .into_iter()
+        .partition(|(d, a)| waits(d, a).is_some());
+    let may = home && me.role == Role::Owner;
     let count = list
         .iter()
         .filter(|(_, a)| a.severity != Severity::Notice)
@@ -793,6 +814,8 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
     let title = match count {
         // Nothing heard is not the same as nothing wrong.
         0 if !looks => w.t("Stato sconosciuto", "State unknown").to_owned(),
+        // What waits is still there.
+        0 if !waiting.is_empty() => w.t("Niente di nuovo", "Nothing new").to_owned(),
         0 => w.t("Niente da sistemare", "Nothing to do").to_owned(),
         1 => format!("{}{one}", w.t("Una cosa da sistemare", "One thing to do")),
         2 => format!("{}{one}", w.t("Due cose da sistemare", "Two things to do")),
@@ -814,11 +837,27 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
                             p { (meaning) @if !meaning.is_empty() { " " } (next) }
                             (terminal(w, &typed(w, a), if a.code.starts_with("disk-") { held(w, d).1 } else { String::new() }))
                             @if a.code.starts_with("dataset-") { @for p in &d.problems { p.where { (w.t("Il server dice:", "The server says:")) " " span lang="en" { (p.message) ". " (p.next_step) } } } }
+                            @if may && crate::aside::can_wait(a) { (alert_button(w, "/alert/aside", d, a, &title)) }
                         }
                     }
                 }
             }
         }
+        @if !waiting.is_empty() { section.apart {
+            @let title = w.t("Da parte", "Put aside");
+            (beside(html! { h2 { (title) } }, info(w, "aside", title, w.t("Un avviso messo da parte torna da solo dopo 30 giorni, o prima se peggiora. Quelli sui dischi rotti e sui dati rovinati non si possono mettere da parte.", "An alert that is put aside comes back by itself after 30 days, or before if it gets worse. Those about broken disks and damaged data cannot be put aside."))))
+            ul.kept { @for (d, a) in &waiting { @if let Some(x) = waits(d, a) {
+                @let name = explain(w, a, d).0;
+                li {
+                    div {
+                        strong { (name) }
+                        @if v.datasets.len() > 1 { span { (d.name) } }
+                        span { (w.until(x.until, v.now)) ", " (w.t("da", "by")) " " (x.by) }
+                    }
+                    @if may { (alert_button(w, "/alert/back", d, a, &name)) }
+                }
+            } } }
+        } }
         div.looked { (looked(w, v)) }
     };
     let colours = cloth::colours(v);
@@ -1098,7 +1137,7 @@ pub fn shares(w: &Words, me: &Me, v: &View) -> Html {
     let head = beside(title, info(w, "shares", w.t("Cartelle", "Shares"), w.t("Solo Linux e Mac (NFS). Con NFS ogni dispositivo dice da solo chi è, tranne quelli riconosciuti da NeroNet. iPhone e Windows passano dal ponte SMB: qui non si vedono.", "Linux and Mac (NFS) only. Over NFS each device says by itself who it is, except those that NeroNet recognizes. iPhone and Windows go through the SMB bridge: they do not show here.")));
     let body = html! {
     @if me.role == Role::Owner { p.doors { a.button.quiet href="/permissions" { (w.t("Permessi", "Permissions")) } " " a.button.quiet href="/story" { (w.t("Storia", "History")) } " " a.button.quiet href="/record" { (w.t("Registro", "Log")) } } }
-    @for s in &v.shares { (share(w, v, s)) }
+    @for s in &v.shares { (share(w, me, v, s)) }
     section { ul.arrivals { li.stop {
                        div.from { strong { (w.t("Altri dispositivi, con NFS", "Other devices, over NFS")) } }
                        (rail(false))
@@ -1117,7 +1156,7 @@ pub fn shares(w: &Words, me: &Me, v: &View) -> Html {
     )
 }
 
-fn share(w: &Words, v: &View, s: &Share) -> Html {
+fn share(w: &Words, me: &Me, v: &View, s: &Share) -> Html {
     html! {
         section {
             div.top {
@@ -1153,6 +1192,11 @@ fn share(w: &Words, v: &View, s: &Share) -> Html {
                     p { (command(&format!("sudo mount -t nfs -o vers=3,proto=tcp,nolock,port={port},mountport={port} {}:/{} /mnt", v.server, s.name))) }
                 }
             }
+            @if me.role == Role::Owner { p.also {
+                @let place = Place::typed(&s.dataset, &s.path);
+                a href=(place.address("/story")) aria-label={ (w.t("Storia", "History")) ": " (s.name) } { (w.t("Storia", "History")) }
+                a href=(place.link()) aria-label={ (w.t("Permessi", "Permissions")) ": " (s.name) } { (w.t("Permessi", "Permissions")) }
+            } }
             @if s.all_squash {
                 p.note { (w.t("Tutti contano come un solo account: qui i permessi tra persone non valgono.", "Everybody counts as one account: permissions between people do not apply here.")) }
             } @else if !s.root_squash {
@@ -1549,6 +1593,14 @@ fn event(w: &Words, e: &Event) -> String {
             "{} {who}",
             w.t("ha ritirato l'invito di", "withdrew the invitation of")
         ),
+        Event::AlertAside(code, dataset) => format!(
+            "{}: {code}, {dataset}",
+            w.t("ha messo da parte un avviso", "put an alert aside")
+        ),
+        Event::AlertBack(code, dataset) => format!(
+            "{}: {code}, {dataset}",
+            w.t("ha ripreso un avviso", "took an alert back")
+        ),
         Event::Removed(who) => format!("{} {who}", w.t("ha tolto", "removed")),
         Event::SignedOut => w.t("è uscito", "signed out").to_owned(),
     };
@@ -1570,11 +1622,13 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: &Files<'_>) ->
         .collect();
     let used = mine.iter().map(|(_, p)| p.space).sum();
     let unsure = v.datasets.is_empty() || v.datasets.iter().any(|d| d.people.is_none());
+    let title = w.t("Il mio spazio", "My space");
     let body = html! {
         (top(w, me, &v.server, None, &[]))
         main #main { div.head {
-            h1 { @if uid.is_none() { (w.t("Spazio da scegliere", "Space not chosen")) } @else if mine.is_empty() && unsure { (w.t("Spazio sconosciuto", "Space unknown")) } @else if mine.is_empty() { (w.t("Nessun file", "No files")) } @else { (w.size(used)) } }
-            @if uid.is_none() { p { (w.t("Chiedi a un proprietario di sceglierlo: tocca il tuo nome nella pagina Persone.", "Ask an owner to choose it: under your name on the page People.")) } } @else { p { (w.t("su", "on")) " " (v.server) } }
+            h1 { (title) }
+            p { @if uid.is_none() { (w.t("Spazio da scegliere", "Space not chosen")) } @else if mine.is_empty() && unsure { (w.t("Spazio sconosciuto", "Space unknown")) } @else if mine.is_empty() { (w.t("Nessun file", "No files")) } @else { (w.size(used)) " " (w.t("su", "on")) " " (v.server) } }
+            @if uid.is_none() { p { (w.t("Chiedi a un proprietario di sceglierlo: tocca il tuo nome nella pagina Persone.", "Ask an owner to choose it: under your name on the page People.")) } }
         } div.body {
             @for (id, (d, p)) in mine.iter().enumerate() {
                 section {
@@ -1599,7 +1653,7 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: &Files<'_>) ->
             } }
         } }
     };
-    document(w, w.t("Spazio", "Space"), "own", body)
+    document(w, title, "own", body)
 }
 
 /// How somebody opens their files. `address`: `smb://host/share`.
@@ -1610,12 +1664,12 @@ fn open_files(w: &Words, address: &str) -> Html {
         .replace('/', "\\");
     html! { section {
         h2 { (w.t("Indirizzo", "Address")) }
-        p { code { (words(address)) } }
+        p { (command(address)) }
         details { summary { (w.t("Istruzioni", "Instructions")) }
         ul.how {
-            li { strong { "iPhone, iPad" } " " (w.t("App File, Sfoglia, i tre puntini in alto, «Connessione al server». Scrivi l'indirizzo qui sopra.", "The app Files, Browse, the three dots at the top, “Connect to Server”. Type the address above.")) }
-            li { strong { "Mac" } " " (w.t("Finder, menu Vai, «Connessione al server». Scrivi lo stesso indirizzo.", "Finder, menu Go, “Connect to Server”. Type the same address.")) }
-            li { strong { "Windows" } " " (w.t("Esplora file: nella barra dell'indirizzo scrivi", "File Explorer: in the address bar type")) " " code { (words(&windows)) } }
+            li { strong { "iPhone, iPad" } " " (w.t("App File, Sfoglia, i tre puntini in alto, «Connessione al server». Metti l'indirizzo qui sopra.", "The app Files, Browse, the three dots at the top, “Connect to Server”. Put in the address above.")) }
+            li { strong { "Mac" } " " (w.t("Finder, menu Vai, «Connessione al server». Metti lo stesso indirizzo.", "Finder, menu Go, “Connect to Server”. Put in the same address.")) }
+            li { strong { "Windows" } " " (w.t("Esplora file: nella barra dell'indirizzo metti", "File Explorer: in the address bar put")) " " (command(&windows)) }
         }
         p { (w.t("Nome e password sono quelli dei file, non quelli di questa pagina: li dà chi gestisce il server. Fuori casa accendi prima NeroNet.", "The name and password are those for the files, not those of this page: whoever runs the server gives them. Away from home turn NeroNet on first.")) }
     } } }
@@ -1646,6 +1700,23 @@ pub fn silent(w: &Words, me: &Me, server: &str) -> Html {
         title,
         body,
     )
+}
+
+/// `Riprova tra 22 minuti.`, from the words of the server, which are in English: the time is all that they add to
+/// ours. `None` if they name none.
+pub(crate) fn again(w: &Words, e: &ApiError) -> Option<String> {
+    let mut words = e.next_step.split_whitespace();
+    let n: u64 = words.find_map(|word| word.parse().ok())?;
+    let unit = words.next()?.trim_end_matches('.').trim_end_matches('s');
+    let unit = match (unit, n) {
+        ("second", 1) => w.t("secondo", "second"),
+        ("second", _) => w.t("secondi", "seconds"),
+        ("minute", 1) => w.t("minuto", "minute"),
+        ("minute", _) => w.t("minuti", "minutes"),
+        _ => return None,
+    };
+    let begin = w.t("Riprova tra", "Try again in");
+    Some(format!("{begin} {} {unit}.", w.count(n)))
 }
 
 /// A text as a value in an address.

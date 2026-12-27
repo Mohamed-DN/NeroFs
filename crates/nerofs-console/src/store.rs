@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::aside::Aside;
 use crate::model::{Entry, Role, Time};
 use crate::secret::{AppSecret, fingerprint};
 
@@ -117,6 +118,8 @@ impl From<io::Error> for Refusal {
 pub struct Store {
     dir: PathBuf,
     all: Everything,
+    /// In a file of its own: without it all alerts show, and an older version passes over it.
+    aside: Vec<Aside>,
     log: File,
     recent: Vec<Entry>,
     /// Held as long as this is open.
@@ -225,6 +228,10 @@ impl Store {
                 "accounts.json was written by a newer version",
             ));
         }
+        let aside = read(&dir.join("aside.json")).unwrap_or_else(|e| {
+            tracing::warn!("no alert is put aside any more: {e}");
+            None
+        });
         let mut recent: Vec<Entry> = Vec::new();
         for name in ["log.old.jsonl", "log.jsonl"] {
             let Ok(file) = File::open(dir.join(name)) else {
@@ -248,6 +255,7 @@ impl Store {
         Ok(Self {
             dir: dir.to_owned(),
             all,
+            aside: aside.unwrap_or_default(),
             log,
             recent,
             _lock: lock,
@@ -305,6 +313,41 @@ impl Store {
             })
             .take(MOST)
             .collect()
+    }
+
+    /// The alerts that are put aside.
+    #[must_use]
+    pub fn aside(&self) -> &[Aside] {
+        &self.aside
+    }
+
+    /// Puts an alert aside, or takes the one with this dataset and code back.
+    ///
+    /// # Errors
+    ///
+    /// `Unknown`, `Full`, `Disk`.
+    pub fn set_aside(
+        &mut self,
+        (dataset, code): (&str, &str),
+        new: Option<Aside>,
+        entry: Entry,
+    ) -> Result<(), Refusal> {
+        let is_it = |a: &Aside| a.dataset == dataset && a.code == code;
+        if new.is_none() && !self.aside.iter().any(is_it) {
+            return Err(Refusal::Unknown);
+        }
+        let others = self
+            .aside
+            .iter()
+            .filter(|a| !is_it(a) && !a.is_over(entry.at));
+        let next: Vec<Aside> = others.cloned().chain(new).collect();
+        if next.len() > MOST {
+            return Err(Refusal::Full);
+        }
+        self.note(entry)?;
+        replace(&self.dir.join("aside.json"), &next)?;
+        self.aside = next;
+        Ok(())
     }
 
     /// The newest entries of the log, the newest first.

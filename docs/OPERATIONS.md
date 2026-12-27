@@ -875,7 +875,7 @@ works only at home or through NeroNet. Your viewers never see it. All owners tog
 *Permissions* stands beside it and opens the same way. Type a folder or a file, or go down from the top: for each share that leads there you see who can read and change it, and for those without access which folder on the way is
 closed. "Depends on group 50" means that the device says in which groups its user is, and this server cannot know that before. It is about NFS. Whoever comes through the SMB bridge
 counts as the one user of that share. The page changes nothing.
-"Deletion of the file: yes" stands beside somebody who may not change a file but may write in its folder: they can delete it, or put another one in its place.
+"Can delete the file" stands beside somebody who may not change a file but may write in its folder: they can delete it, or put another one in its place.
 
 *Story*, under *Shares*, opens the same way and shows a folder over the last six weeks: a taller patch means more files changed on that day, an orange dot means that ten or more were deleted. Choose a day to
 see what is different today. It compares the snapshots that are kept, so it knows nothing of a file that came and went between two of them. People with a space of their own find the same page for
