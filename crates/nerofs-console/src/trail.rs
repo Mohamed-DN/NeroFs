@@ -15,7 +15,7 @@ use nerofs_api::audit::{AuditEntry, AuditKind, AuditName, AuditPage, Audited};
 use crate::audit::{DAYS, Question, What, alike, counted, hides};
 use crate::forms;
 use crate::model::Time;
-use crate::pages::{Me, Page, beside, document, info, menu, top};
+use crate::pages::{Me, Page, beside, command, document, info, menu, top};
 use crate::past::shown;
 use crate::text::Words;
 use crate::versions::Way;
@@ -44,9 +44,9 @@ pub struct Trail<'a> {
 pub(crate) fn begin(w: &Words) -> Html {
     html! {
             ol.steps {
-                li { (w.t("In /etc/nerofs/nerofs.toml scrivi, con il nome che sta sotto [[dataset]]:", "In /etc/nerofs/nerofs.toml write, with the name below [[dataset]]:")) pre { code { "[audit]\ndatasets = [\"" (w.t("NOME", "NAME")) "\"]\nsocket = \"/run/nerofs-audit/audit.sock\"" } } }
-                li { (w.t("In /etc/nerofs/console.toml, prima della prima riga tra parentesi quadre:", "In /etc/nerofs/console.toml, before the first line in square brackets:")) pre { code { "audit = \"/run/nerofs-audit/audit.sock\"" } } }
-                li { (w.t("Poi:", "Then:")) pre { code { "sudo systemctl restart nerofs nerofs-console" } } }
+                li { (w.t("In /etc/nerofs/nerofs.toml scrivi, con il nome che sta sotto [[dataset]]:", "In /etc/nerofs/nerofs.toml write, with the name below [[dataset]]:")) pre { (command(&format!("[audit]\ndatasets = [\"{}\"]\nsocket = \"/run/nerofs-audit/audit.sock\"", w.t("NOME", "NAME")))) } }
+                li { (w.t("In /etc/nerofs/console.toml, prima della prima riga tra parentesi quadre:", "In /etc/nerofs/console.toml, before the first line in square brackets:")) pre { (command("audit = \"/run/nerofs-audit/audit.sock\"")) } }
+                li { (w.t("Poi:", "Then:")) pre { (command("sudo systemctl restart nerofs nerofs-console")) } }
             }
     }
 }
@@ -235,7 +235,7 @@ impl Trail<'_> {
                         // The page may end in the middle of them.
                         (self.many(q, first, oldest, run, i + 1 == last && found.next.is_some()))
                     },
-                    _ => @for e in run { li { (self.one(q, e)) } },
+                    _ => @for e in run { li { (self.one(q, e, None)) } },
                 }
             }
         } }
@@ -251,15 +251,18 @@ impl Trail<'_> {
     ) -> Html {
         let w = self.w;
         let n = w.count(u64::try_from(run.len()).unwrap_or(u64::MAX));
+        let folder = one_folder(run);
         html! { details {
             summary { div {
                 strong { (self.who(q, newest, false)) " " (self.verb(newest)) " " (n) @if open { " " (w.t("o più", "or more")) } " " (self.things(newest.kind)) }
                 span {
-                    @if let Some(f) = one_folder(run) { bdi { (f) } @if newest.address.is_some() || newest.caller.is_some() { ", " } }
+                    @if let Some(f) = &folder { bdi { (f) } @if newest.address.is_some() || newest.caller.is_some() { ", " } }
                     (self.from(newest))
                 }
             } (self.time(newest, Some(oldest))) }
-            ol { @for e in run { li { (self.one(q, e)) } } }
+            // The summary cannot hold a link, and the lines do not name anybody again.
+            @if let Some(uid) = newest.uid.filter(|u| q.uid != Some(*u)) { p.only { a href=(Question { uid: Some(uid), before: None, ..q.clone() }.link()) { (w.t("Solo", "Only")) " " bdi { (self.person(uid)) } } } }
+            ol { @for e in run { li { (self.one(q, e, Some(folder.as_deref()))) } } }
         } }
     }
 
@@ -369,7 +372,9 @@ impl Trail<'_> {
         }
     }
 
-    fn one(&self, q: &Question, e: &AuditEntry) -> Html {
+    /// One deed. `group`: it stands in an opened line, which says who did it, what and from where, and the folder
+    /// if all of them are in one. Then only what differs is said again.
+    fn one(&self, q: &Question, e: &AuditEntry, group: Option<Option<&str>>) -> Html {
         if !names(e.kind) {
             return self.other(e);
         }
@@ -407,16 +412,22 @@ impl Trail<'_> {
         .into_iter()
         .flatten()
         .collect();
+        let what = html! {
+            (self.name(it))
+            @if let Some(to) = to { @if e.kind == AuditKind::Linked { ": " } @else { " " (w.t("in", "to")) " " } @if wide { @match place(to) { Some(p) => bdi { @if let Some(f) = p.folder.filter(|f| f != "/") { (f) " / " } (p.name) }, None => (self.name(to)) } } @else { (self.name(to)) } }
+            @if let Some(with) = with { " " (w.t("con", "with")) " " (self.name(with)) }
+        };
         html! {
             div {
-                strong {
-                    (self.who(q, e, true)) " " (self.verb(e)) " " @if folder { (w.t("la cartella", "the folder")) " " } (self.name(it))
-                    @if let Some(to) = to { @if e.kind == AuditKind::Linked { ": " } @else { " " (w.t("in", "to")) " " } @if wide { @match place(to) { Some(p) => bdi { @if let Some(f) = p.folder.filter(|f| f != "/") { (f) " / " } (p.name) }, None => (self.name(to)) } } @else { (self.name(to)) } }
-                    @if let Some(with) = with { " " (w.t("con", "with")) " " (self.name(with)) }
-                }
-                span {
-                    @if let Some(p) = place(it) { @match p.folder { Some(f) => bdi { (f) }, None => (w.t("cartella non nota", "folder not known")) } @if e.address.is_some() || e.caller.is_some() || e.claimed_uid.is_some() { ", " } }
-                    (self.from(e))
+                @if let Some(shared) = group {
+                    strong { (what) }
+                    @if let Some(p) = place(it).filter(|p| shared.is_none() || p.folder.as_deref() != shared) { span { @match p.folder { Some(f) => bdi { (f) }, None => (w.t("cartella non nota", "folder not known")) } } }
+                } @else {
+                    strong { (self.who(q, e, true)) " " (self.verb(e)) " " @if folder { (w.t("la cartella", "the folder")) " " } (what) }
+                    span {
+                        @if let Some(p) = place(it) { @match p.folder { Some(f) => bdi { (f) }, None => (w.t("cartella non nota", "folder not known")) } @if e.address.is_some() || e.caller.is_some() || e.claimed_uid.is_some() { ", " } }
+                        (self.from(e))
+                    }
                 }
                 @if !details.is_empty() { span { bdi { (details.join(", ")) } } }
             }

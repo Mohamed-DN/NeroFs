@@ -772,7 +772,9 @@ async fn without_the_server_people_still_come_in_and_nothing_old_is_shown() {
     let h = Home::new(false);
     let first = h.get("/sign-in", "").await.body;
     assert!(
-        first.contains("nerofs-console invite --role owner"),
+        first.contains(
+            "<span class=\"w\">nerofs-console</span> invite <span class=\"w\">--role</span> owner"
+        ),
         "{first}"
     );
     let ada = h.owner().await;
@@ -780,7 +782,7 @@ async fn without_the_server_people_still_come_in_and_nothing_old_is_shown() {
         !h.get("/sign-in", "")
             .await
             .body
-            .contains("invite --role owner")
+            .contains("invite <span class=\"w\">--role</span> owner")
     );
     let page = h.get("/", &ada).await;
     assert!(
@@ -973,14 +975,19 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
 #[tokio::test(flavor = "multi_thread")]
 async fn from_the_internet_nobody_learns_that_there_is_no_owner_yet() {
     let h = Home::new(true);
-    assert!(h.get("/sign-in", "").await.body.contains("--role owner"));
+    assert!(
+        h.get("/sign-in", "")
+            .await
+            .body
+            .contains("<span class=\"w\">--role</span> owner")
+    );
     let r = Request::get("/sign-in").header("host", NAME);
     let r = r.header("cf-connecting-ip", "203.0.113.7");
     let r = r.header("cf-access-jwt-assertion", "x");
     let got = h
         .arrive(Arrival::Public, r.body(Full::default()).unwrap())
         .await;
-    assert!(got.status == 200 && !got.body.contains("--role owner"));
+    assert!(got.status == 200 && !got.body.contains("<span class=\"w\">--role</span> owner"));
     // Nor how the machine is called.
     let name = "p class=\"name\"";
     assert!(!got.body.contains(name) && h.get("/sign-in", "").await.body.contains(name));
