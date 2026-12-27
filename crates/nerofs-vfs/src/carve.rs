@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
-//! Planning half of the carve pass (`Q2-30`): folds every staged edit of a file into one picture
-//! of the new version, then decides which ranges are written anew. Pure: the bytes are read,
+//! Planning half of the carve pass (`Q2-30`): [`Edited`] folds every staged edit of a file into one
+//! picture of the new version as it comes, [`plan`] decides which ranges are written anew. Pure: the bytes are read,
 //! sealed and stored by [`crate::data_object`].
 //!
 //! Each new byte is written once per pass, together with the rest of its [`Grain::align`] block.
@@ -17,12 +17,12 @@
 //! is what lets a collection free space.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::sync::Arc;
 
 use nerofs_core::id::{ChunkAddress, DomainId};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_storage::object::manifest::{ExtentKind, Manifest};
-
-use crate::data_object::PendingEdit;
 
 /// Smallest block written for an edit inside existing data.
 const MIN_ALIGN: u64 = 64 << 10;
@@ -164,12 +164,43 @@ impl<'a> Piece<'a> {
     }
 }
 
-/// Edited ranges of a file: disjoint, later edits replace earlier ones. `None` is a punched hole.
-#[derive(Default)]
-struct Overlay<'a>(BTreeMap<u64, (u64, Option<&'a [u8]>)>);
+/// Bytes of an edit. They are shared: cutting them copies nothing.
+#[derive(Debug, Clone)]
+struct Bytes {
+    all: Arc<[u8]>,
+    range: Range<usize>,
+}
 
-impl<'a> Overlay<'a> {
-    fn put(&mut self, start: u64, end: u64, data: Option<&'a [u8]>) -> Result<()> {
+impl Bytes {
+    fn get(&self) -> &[u8] {
+        self.all.get(self.range.clone()).unwrap_or_default()
+    }
+
+    /// The first `at` bytes, and the others.
+    fn split(self, at: u64) -> Result<(Self, Self)> {
+        let at = usize::try_from(at)
+            .ok()
+            .and_then(|at| self.range.start.checked_add(at))
+            .filter(|at| *at <= self.range.end)
+            .ok_or_else(overflow)?;
+        let left = Self {
+            all: Arc::clone(&self.all),
+            range: self.range.start..at,
+        };
+        let right = Self {
+            range: at..self.range.end,
+            all: self.all,
+        };
+        Ok((left, right))
+    }
+}
+
+/// Edited ranges of a file: disjoint, later edits replace earlier ones. `None` is a punched hole.
+#[derive(Debug, Clone, Default)]
+struct Overlay(BTreeMap<u64, (u64, Option<Bytes>)>);
+
+impl Overlay {
+    fn put(&mut self, start: u64, end: u64, data: Option<Bytes>) -> Result<()> {
         self.clear(start, end)?;
         if start < end {
             self.0.insert(start, (end, data));
@@ -200,97 +231,252 @@ impl<'a> Overlay<'a> {
     /// Splits the entry that starts at `start` in two at `at`, which lies inside it.
     fn split(&mut self, start: u64, at: u64) -> Result<()> {
         let (end, data) = self.0.remove(&start).ok_or_else(overflow)?;
-        let (left, right) = match data {
-            Some(b) => (
-                Some(sub(b, 0, at - start)?),
-                Some(sub(b, at - start, end - start)?),
-            ),
+        let (left, right) = match data.map(|b| b.split(at - start)).transpose()? {
+            Some((left, right)) => (Some(left), Some(right)),
             None => (None, None),
         };
         self.0.insert(start, (at, left));
         self.0.insert(at, (end, right));
         Ok(())
     }
+
+    /// The parts of the entries that lie in `[from, to)`, in order.
+    fn within(&self, from: u64, to: u64) -> impl Iterator<Item = (u64, u64, Option<&Bytes>, u64)> {
+        let before = self.0.range(..from).next_back();
+        before
+            .into_iter()
+            .chain(self.0.range(from..to.max(from)))
+            .filter(move |(_, (end, _))| *end > from)
+            .map(move |(&start, (end, data))| {
+                let cut = start.max(from);
+                (cut, (*end).min(to), data.as_ref(), cut - start)
+            })
+    }
 }
 
-/// Applies `edits` in order. Returns the domain and the pieces of the new version.
-fn fold<'a>(base: &Manifest, edits: &'a [PendingEdit]) -> Result<(DomainId, Vec<Piece<'a>>)> {
-    let mut domain = base.domain_id;
-    let mut size = base.file_size;
-    // The base shows through up to here where nothing was edited. Beyond it there are zeros, also
-    // if the file shrank and grew again.
-    let mut base_end = base.file_size;
-    let mut overlay = Overlay::default();
-    for edit in edits {
-        match edit {
-            PendingEdit::CreateEmpty { domain: new } => {
-                domain = new.unwrap_or(domain);
-                (size, base_end) = (0, 0);
-                overlay = Overlay::default();
-            }
-            PendingEdit::Truncate { size: new } => {
-                overlay.clear(*new, u64::MAX)?;
-                base_end = base_end.min(*new);
-                size = *new;
-            }
-            PendingEdit::PunchHole { offset, len } => {
-                overlay.put(*offset, offset.saturating_add(*len).min(size), None)?;
-            }
-            PendingEdit::Write { offset, bytes } => {
-                let end = offset
-                    .checked_add(bytes.len() as u64)
-                    .ok_or_else(overflow)?;
-                overlay.put(*offset, end, Some(bytes))?;
-                if !bytes.is_empty() {
-                    size = size.max(end);
-                }
-            }
+/// Where the content of an edited file begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// With the version of the last carve pass.
+    Base,
+    /// Empty, in this domain.
+    Created(DomainId),
+    /// Empty. A replayed record touched a file that was not there, so nothing tells its domain.
+    Unknown,
+}
+
+/// What all edits since the last carve pass made of a file, kept as one picture. A read needs only the
+/// few ranges it asks for, however many edits there were.
+#[derive(Debug, Clone)]
+pub(crate) struct Edited {
+    pub(crate) origin: Origin,
+    size: u64,
+    /// The base shows through up to here where nothing was edited. Beyond it there are zeros, also
+    /// if the file shrank and grew again.
+    base_end: u64,
+    ranges: Overlay,
+}
+
+impl Edited {
+    /// A file of `size` bytes in its base version, without an edit.
+    pub(crate) fn base(size: u64) -> Self {
+        Self {
+            origin: Origin::Base,
+            size,
+            base_end: size,
+            ranges: Overlay::default(),
         }
     }
 
-    let mut pieces = Vec::with_capacity(base.extents.len() + 2 * overlay.0.len() + 1);
-    let mut next_ext = 0usize;
-    let mut cursor = 0u64;
-    let mut show_base = |pieces: &mut Vec<Piece<'a>>, mut from: u64, to: u64| -> Result<()> {
-        while from < to {
-            let Some(ext) = base.extents.get(next_ext).filter(|_| from < base_end) else {
+    /// A new, empty file.
+    pub(crate) fn empty(origin: Origin) -> Self {
+        Self {
+            origin,
+            ..Self::base(0)
+        }
+    }
+
+    pub(crate) const fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// # Errors
+    ///
+    /// `Corrupt` if the range overflows.
+    pub(crate) fn write(&mut self, offset: u64, bytes: Arc<[u8]>) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(overflow)?;
+        let range = 0..bytes.len();
+        self.ranges
+            .put(offset, end, Some(Bytes { all: bytes, range }))?;
+        self.size = self.size.max(end);
+        Ok(())
+    }
+
+    /// # Errors
+    ///
+    /// `Corrupt` if a range overflows.
+    pub(crate) fn truncate(&mut self, size: u64) -> Result<()> {
+        self.ranges.clear(size, u64::MAX)?;
+        self.base_end = self.base_end.min(size);
+        self.size = size;
+        Ok(())
+    }
+
+    /// # Errors
+    ///
+    /// `Corrupt` if a range overflows.
+    pub(crate) fn punch(&mut self, offset: u64, len: u64) -> Result<()> {
+        let end = offset.saturating_add(len).min(self.size);
+        self.ranges.put(offset, end, None)
+    }
+
+    /// What a read of `len` bytes at `off` needs. It holds the bytes of the edits, not a copy.
+    pub(crate) fn window(&self, off: u64, len: usize) -> Window {
+        let end = off.saturating_add(len as u64).min(self.size).max(off);
+        let ranges = self.ranges.within(off, end);
+        let ranges: Vec<_> = ranges
+            .map(|(start, end, data, skip)| {
+                let data = data.map(|b| Bytes {
+                    all: Arc::clone(&b.all),
+                    range: b
+                        .range
+                        .start
+                        .saturating_add(usize::try_from(skip).unwrap_or(usize::MAX))
+                        ..b.range.end,
+                });
+                (start, end, data)
+            })
+            .collect();
+        // From the first to the last byte that no edit covers.
+        let base_end = self.base_end.min(end);
+        let mut base: Option<(u64, u64)> = None;
+        let mut gap = |from: u64, to: u64| {
+            let to = to.min(base_end);
+            if from < to {
+                base = Some((base.map_or(from, |b| b.0), to));
+            }
+        };
+        let mut at = off;
+        for (start, end, _) in &ranges {
+            gap(at, *start);
+            at = *end;
+        }
+        gap(at, end);
+        Window {
+            off,
+            end,
+            base,
+            ranges,
+        }
+    }
+
+    /// The ranges `(offset, length)` that hold data, in order and not touching each other.
+    ///
+    /// # Errors
+    ///
+    /// `Corrupt` if a range overflows.
+    pub(crate) fn data_ranges(&self, base: &Manifest) -> Result<Vec<(u64, u64)>> {
+        let pieces = self.pieces(base)?;
+        let data = pieces.iter().filter(|p| p.source != Source::Hole);
+        let ranges = join(data.map(|p| (p.start, p.end)).collect());
+        Ok(ranges.into_iter().map(|(s, e)| (s, e - s)).collect())
+    }
+
+    /// The pieces of the new version of the file with this base.
+    fn pieces<'a>(&'a self, base: &Manifest) -> Result<Vec<Piece<'a>>> {
+        let mut pieces = Vec::with_capacity(base.extents.len() + 2 * self.ranges.0.len() + 1);
+        let mut next_ext = 0usize;
+        let mut cursor = 0u64;
+        let mut show_base = |pieces: &mut Vec<Piece<'a>>, mut from: u64, to: u64| -> Result<()> {
+            while from < to {
+                let Some(ext) = base.extents.get(next_ext).filter(|_| from < self.base_end) else {
+                    pieces.push(Piece {
+                        start: from,
+                        end: to,
+                        source: Source::Hole,
+                    });
+                    return Ok(());
+                };
+                let ext_end = ext.end().ok_or_else(overflow)?;
+                if ext_end <= from {
+                    next_ext += 1;
+                    continue;
+                }
+                let end = ext_end.min(to).min(self.base_end);
+                let source = match ext.chunk_ref() {
+                    Some(_) => Source::Base(next_ext),
+                    None => Source::Hole,
+                };
                 pieces.push(Piece {
                     start: from,
-                    end: to,
-                    source: Source::Hole,
+                    end,
+                    source,
                 });
-                return Ok(());
-            };
-            let ext_end = ext.end().ok_or_else(overflow)?;
-            if ext_end <= from {
-                next_ext += 1;
-                continue;
+                from = end;
             }
-            let end = ext_end.min(to).min(base_end);
-            let source = match ext.chunk_ref() {
-                Some(_) => Source::Base(next_ext),
-                None => Source::Hole,
-            };
+            Ok(())
+        };
+        for (&start, (end, data)) in &self.ranges.0 {
+            show_base(&mut pieces, cursor, start)?;
             pieces.push(Piece {
-                start: from,
-                end,
-                source,
+                start,
+                end: *end,
+                source: data.as_ref().map_or(Source::Hole, |b| Source::New(b.get())),
             });
-            from = end;
+            cursor = *end;
         }
-        Ok(())
-    };
-    for (&start, &(end, data)) in &overlay.0 {
-        show_base(&mut pieces, cursor, start)?;
-        pieces.push(Piece {
-            start,
-            end,
-            source: data.map_or(Source::Hole, Source::New),
-        });
-        cursor = end;
+        show_base(&mut pieces, cursor, self.size)?;
+        Ok(pieces)
     }
-    show_base(&mut pieces, cursor, size)?;
-    Ok((domain, pieces))
+}
+
+/// What a read of an edited file needs, see [`Edited::window`].
+#[derive(Debug)]
+pub(crate) struct Window {
+    off: u64,
+    /// `off` or before the end of the file.
+    end: u64,
+    /// The part `[start, end)` that has to be read from the base version, if any.
+    pub(crate) base: Option<(u64, u64)>,
+    /// In order; `None` is a hole.
+    ranges: Vec<(u64, u64, Option<Bytes>)>,
+}
+
+impl Window {
+    /// The bytes, with those of the base version from the start of [`Self::base`] on.
+    ///
+    /// # Errors
+    ///
+    /// `Corrupt` if a range does not fit.
+    pub(crate) fn fill(&self, base: &[u8]) -> Result<Vec<u8>> {
+        let len = usize::try_from(self.end - self.off).map_err(|_| overflow())?;
+        let mut out = vec![0u8; len];
+        let place = |start: u64, len: usize| {
+            let from = usize::try_from(start.checked_sub(self.off)?).ok()?;
+            Some(from..from.checked_add(len)?)
+        };
+        if let Some((start, _)) = self.base {
+            place(start, base.len())
+                .and_then(|r| out.get_mut(r))
+                .ok_or_else(overflow)?
+                .copy_from_slice(base);
+        }
+        for (start, end, data) in &self.ranges {
+            let len = usize::try_from(end - start).map_err(|_| overflow())?;
+            let to = place(*start, len).and_then(|r| out.get_mut(r));
+            let to = to.ok_or_else(overflow)?;
+            match data {
+                Some(b) => to.copy_from_slice(b.get().get(..len).ok_or_else(overflow)?),
+                None => to.fill(0),
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Sorts `ranges` and joins those that touch.
@@ -364,7 +550,7 @@ fn touched(
     join(out)
 }
 
-/// Plans the new version of the file described by `base` after `edits`. Without any it only gives up
+/// Plans the new version of the file described by `base` after its edits. Without any it only gives up
 /// what is [`Chunks::unwanted`].
 ///
 /// # Errors
@@ -372,10 +558,14 @@ fn touched(
 /// `Corrupt` if a range overflows.
 pub(crate) fn plan<'a>(
     base: &Manifest,
-    edits: &'a [PendingEdit],
+    edited: &'a Edited,
     chunks: &impl Chunks,
 ) -> Result<Plan<'a>> {
-    let (domain, pieces) = fold(base, edits)?;
+    let domain = match edited.origin {
+        Origin::Created(domain) => domain,
+        Origin::Base | Origin::Unknown => base.domain_id,
+    };
+    let pieces = edited.pieces(base)?;
     let data = pieces
         .iter()
         .filter(|p| p.source != Source::Hole)
@@ -509,6 +699,29 @@ mod tests {
 
     use super::*;
 
+    #[derive(Debug, Clone)]
+    enum PendingEdit {
+        CreateEmpty,
+        Write { offset: u64, bytes: Arc<[u8]> },
+        Truncate { size: u64 },
+        PunchHole { offset: u64, len: u64 },
+    }
+
+    fn edited(base: &Manifest, edits: &[PendingEdit]) -> Edited {
+        let mut out = Edited::base(base.file_size);
+        for edit in edits {
+            match edit {
+                PendingEdit::CreateEmpty => out = Edited::empty(Origin::Unknown),
+                PendingEdit::Write { offset, bytes } => {
+                    out.write(*offset, Arc::clone(bytes)).unwrap();
+                }
+                PendingEdit::Truncate { size } => out.truncate(*size).unwrap(),
+                PendingEdit::PunchHole { offset, len } => out.punch(*offset, *len).unwrap(),
+            }
+        }
+        out
+    }
+
     /// Chunk length and free room. Chunks are local unless their address starts with an odd byte.
     struct Fake(u64, u64);
 
@@ -611,7 +824,7 @@ mod tests {
                         }
                         3 if i == 0 => {
                             want.clear();
-                            PendingEdit::CreateEmpty { domain: None }
+                            PendingEdit::CreateEmpty
                         }
                         _ => {
                             let bytes = vec![100 + i as u8; n as usize];
@@ -628,7 +841,8 @@ mod tests {
                 })
                 .collect();
 
-            let plan = plan(&base, &edits, &fake(u64::from(len))).unwrap();
+            let file = edited(&base, &edits);
+            let plan = plan(&base, &file, &fake(u64::from(len))).unwrap();
             let mut got: Vec<u8> = Vec::new();
             for part in &plan.parts {
                 let p = part.piece;
@@ -649,6 +863,31 @@ mod tests {
                 assert_eq!(got.len() as u64, p.end, "seed {seed}");
             }
             assert!(got == want, "seed {seed}");
+
+            // A read of any window gives the same bytes, and asks for no more of the base than it must.
+            assert_eq!(file.size(), want.len() as u64);
+            for _ in 0..20 {
+                let (off, n) = (below(span), below(u64::from(len) * 2) as usize);
+                let window = file.window(off, n);
+                let from_base: Vec<u8> = window.base.map_or_else(Vec::new, |(from, to)| {
+                    assert!(off <= from && from < to && to <= off + n as u64);
+                    let ext = |x: u64| (x / u64::from(len)) as usize;
+                    let byte = |x| match base.extents[ext(x)].chunk_ref() {
+                        Some(_) => old(ext(x), x),
+                        None => 0,
+                    };
+                    (from..to).map(byte).collect()
+                });
+                let end = want.len().min(off as usize + n);
+                let expected = want.get(off as usize..end).unwrap_or_default();
+                assert!(window.fill(&from_base).unwrap() == expected, "seed {seed}");
+            }
+            let mut held = vec![false; want.len()];
+            for (at, n) in file.data_ranges(&base).unwrap() {
+                held[at as usize..(at + n) as usize].fill(true);
+            }
+            let zero = |(held, byte): (&bool, &u8)| *held || *byte == 0;
+            assert!(held.iter().zip(&want).all(zero), "seed {seed}");
         }
     }
 
@@ -658,7 +897,8 @@ mod tests {
         let base = base(5, 1 << 20, 5);
         let mib = 1u64 << 20;
         let plan_of = |edits: &[PendingEdit]| {
-            let p = plan(&base, edits, &fake(mib)).unwrap();
+            let file = edited(&base, edits);
+            let p = plan(&base, &file, &fake(mib)).unwrap();
             rewritten(&p)
         };
         let block = 64u64 << 10;
@@ -698,7 +938,7 @@ mod tests {
         let plan_of = |off: u64, len: u64, free: u64| {
             let edits = [write(off, &vec![1; len as usize])];
             let free = free + mib / 8 + PIECE_COST;
-            rewritten(&plan(&base, &edits, &Fake(mib, free)).unwrap())
+            rewritten(&plan(&base, &edited(&base, &edits), &Fake(mib, free)).unwrap())
         };
         let block = 64u64 << 10;
         assert_eq!(plan_of(5, 1, block - 1), [(0, block)]);
@@ -734,9 +974,11 @@ mod tests {
             offset: mib - 1,
             len: 1,
         }];
-        let p = plan(&base, &edits, &Fake(mib, mib)).unwrap();
+        let file = edited(&base, &edits);
+        let p = plan(&base, &file, &Fake(mib, mib)).unwrap();
         assert_eq!(rewritten(&p), [(4 * mib, 4 * mib + (400 << 10))]);
-        let p = plan(&base, &edits, &fake(mib)).unwrap();
+        let file = edited(&base, &edits);
+        let p = plan(&base, &file, &fake(mib)).unwrap();
         assert_eq!(rewritten(&p), [(4 * mib, 4 * mib + (400 << 10))]);
     }
 
@@ -750,7 +992,8 @@ mod tests {
                 len: 30,
             })
             .collect();
-        let p = plan(&base, &punches, &fake(1 << 20)).unwrap();
+        let file = edited(&base, &punches);
+        let p = plan(&base, &file, &fake(1 << 20)).unwrap();
         assert!(rewritten(&p).is_empty());
     }
 
@@ -777,10 +1020,12 @@ mod tests {
         let base = base(CROWDED as u64, 4096, u64::MAX);
         let at = 100u64 << 20;
         let edits = [write(at + 5, &[1])];
-        let p = plan(&base, &edits, &fake(4096)).unwrap();
+        let file = edited(&base, &edits);
+        let p = plan(&base, &file, &fake(4096)).unwrap();
         assert!(p.grain.fetch);
         assert_eq!(rewritten(&p), [(at, at + p.grain.align)]);
-        let p = plan(&base, &[], &fake(4096)).unwrap();
+        let file = edited(&base, &[]);
+        let p = plan(&base, &file, &fake(4096)).unwrap();
         assert!(!p.grain.fetch && rewritten(&p).is_empty());
     }
 }

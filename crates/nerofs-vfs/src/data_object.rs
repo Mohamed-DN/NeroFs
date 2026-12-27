@@ -49,7 +49,7 @@ use nerofs_storage::object::remote_tier::{DrainBacklog, DrainBatch, DrainedPack,
 use nerofs_storage::object::repair::ReservedBytes;
 use nerofs_storage::object::tier::{CompactionOutcome, LocalPackSummary, LocalTier, PackBackend};
 
-use crate::carve::{self, Source};
+use crate::carve::{self, Edited, Origin, Source, Window};
 use crate::crypto::DatasetCrypto;
 use crate::data::{ApplyMode, DataSpace, DataStore, MAX_IO};
 use crate::data_scrub::{ScrubData, Unreadable};
@@ -88,24 +88,24 @@ fn same(a: Option<&Arc<Manifest>>, b: Option<&Arc<Manifest>>) -> bool {
     }
 }
 
+/// The edits of a file since the last `sync_dirty` carve.
 #[derive(Debug, Clone)]
-pub(crate) enum PendingEdit {
-    /// `None` if a replayed record touches a file that is not there (see `ensure_live`).
-    CreateEmpty {
-        domain: Option<DomainId>,
-    },
-    Write {
-        offset: u64,
-        /// Shared, so that a read beside the edits does not copy them.
-        bytes: Arc<[u8]>,
-    },
-    Truncate {
-        size: u64,
-    },
-    PunchHole {
-        offset: u64,
-        len: u64,
-    },
+struct Staged {
+    file: Edited,
+    /// Bytes written, also those that later edits replaced.
+    bytes: u64,
+    /// What they may take in the tier, see [`DataStore::edit_cost`].
+    cost: u64,
+}
+
+impl Staged {
+    const fn new(file: Edited, cost: u64) -> Self {
+        Self {
+            file,
+            bytes: 0,
+            cost,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -113,7 +113,7 @@ struct State {
     /// Committed manifests (loaded at open and updated after each `sync_dirty` carve).
     committed: BTreeMap<InodeId, Arc<Manifest>>,
     /// Uncommitted edits since the last `sync_dirty` carve.
-    staged: BTreeMap<InodeId, Vec<PendingEdit>>,
+    staged: BTreeMap<InodeId, Arc<Staged>>,
     /// Inodes deleted since the last `sync_dirty` carve.
     removed: BTreeSet<InodeId>,
     /// Manifest updates awaiting atomic commit alongside cursor `V` in `checkpoint`.
@@ -130,14 +130,8 @@ struct State {
 
 impl State {
     fn drop_staged(&mut self, id: InodeId) {
-        let edits = self.staged.remove(&id).unwrap_or_default();
-        let freed = edits.iter().map(|e| match e {
-            PendingEdit::Write { bytes, .. } => bytes.len() as u64,
-            PendingEdit::CreateEmpty { .. }
-            | PendingEdit::Truncate { .. }
-            | PendingEdit::PunchHole { .. } => 0,
-        });
-        self.staged_bytes = self.staged_bytes.saturating_sub(freed.sum());
+        let freed = self.staged.remove(&id).map_or(0, |staged| staged.bytes);
+        self.staged_bytes = self.staged_bytes.saturating_sub(freed);
     }
 }
 
@@ -322,7 +316,7 @@ impl<B: PackBackend> ObjectData<B> {
             && st.unreadable.manifests.contains(&id)
     }
 
-    fn ensure_live(st: &mut State, id: InodeId, mode: ApplyMode) -> Result<()> {
+    fn ensure_live(&self, st: &mut State, id: InodeId, mode: ApplyMode) -> Result<()> {
         if Self::is_live(st, id) {
             return Ok(());
         }
@@ -333,10 +327,8 @@ impl<B: PackBackend> ObjectData<B> {
             )),
             ApplyMode::Recovery => {
                 st.removed.remove(&id);
-                st.staged
-                    .entry(id)
-                    .or_default()
-                    .push(PendingEdit::CreateEmpty { domain: None });
+                let staged = Staged::new(Edited::empty(Origin::Unknown), self.edit_cost(0));
+                st.staged.insert(id, Arc::new(staged));
                 Ok(())
             }
         }
@@ -346,26 +338,34 @@ impl<B: PackBackend> ObjectData<B> {
         if st.removed.contains(&id) {
             return None;
         }
-        let has_staged = st.staged.contains_key(&id);
-        let base = st.committed.get(&id).map(|m| m.file_size);
-        if !has_staged {
-            return base;
-        }
-        let mut size = base.unwrap_or(0);
-        if let Some(edits) = st.staged.get(&id) {
-            for e in edits {
-                match e {
-                    PendingEdit::CreateEmpty { .. } => size = 0,
-                    PendingEdit::Write { offset, bytes } => {
-                        let end = offset.saturating_add(bytes.len() as u64);
-                        size = size.max(end);
-                    }
-                    PendingEdit::Truncate { size: s } => size = *s,
-                    PendingEdit::PunchHole { .. } => {}
-                }
-            }
-        }
-        Some(size)
+        let base = || st.committed.get(&id).map(|m| m.file_size);
+        st.staged.get(&id).map(|s| s.file.size()).or_else(base)
+    }
+
+    /// Adds an edit that writes `bytes` to those of the file.
+    fn stage(
+        &self,
+        id: InodeId,
+        mode: ApplyMode,
+        bytes: u64,
+        edit: impl FnOnce(&mut Edited) -> Result<()>,
+    ) -> Result<()> {
+        let mut st = self.lock()?;
+        Self::writable(&st)?;
+        self.ensure_live(&mut st, id, mode)?;
+        let st = &mut *st;
+        let size = st.committed.get(&id).map_or(0, |m| m.file_size);
+        let staged = st
+            .staged
+            .entry(id)
+            .or_insert_with(|| Arc::new(Staged::new(Edited::base(size), 0)));
+        // Shared for a moment only by a reader of the ranges: the carve pass is not beside an edit.
+        let staged = Arc::make_mut(staged);
+        edit(&mut staged.file)?;
+        staged.bytes = staged.bytes.saturating_add(bytes);
+        staged.cost = staged.cost.saturating_add(self.edit_cost(bytes));
+        st.staged_bytes = st.staged_bytes.saturating_add(bytes);
+        Ok(())
     }
 
     /// Reads and verifies a slice `[off, off + len)` strictly from a committed [`Manifest`]
@@ -644,16 +644,16 @@ impl<B: PackBackend> ObjectData<B> {
             .map(|len| u64::from(len).saturating_sub(framing))
     }
 
-    /// Writes the new version of a file: `base` after `edits`, see [`carve`]. At most one
+    /// Writes the new version of a file: `base` after its edits, see [`carve`]. At most one
     /// [`carve::Grain::window`] of plaintext is held, and the last two chunks that were read.
     fn carve_file(
         &self,
         base: &Manifest,
-        edits: &[PendingEdit],
+        edited: &Edited,
         pass: &CarvePass<'_, B>,
         pin_guards: &mut Vec<CarveHoldGuard>,
     ) -> Result<Manifest> {
-        let (plan, _announced) = pass.plan(base, edits)?;
+        let (plan, _announced) = pass.plan(base, edited)?;
         let epoch = self.write_epoch(plan.domain);
         let window = plan.grain.window;
         let mut extents: Vec<Extent> = Vec::with_capacity(plan.parts.len());
@@ -750,116 +750,36 @@ impl<B: PackBackend> ObjectData<B> {
         )
     }
 
-    /// The bytes of a file in the state `base` with `edits` on top.
-    fn read_from(
-        &self,
-        base_opt: Option<&Manifest>,
-        edits: Option<&[PendingEdit]>,
-        off: u64,
-        len: usize,
-    ) -> Result<Vec<u8>> {
-        let Some(edits) = edits else {
-            let manifest = base_opt.ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Corrupt,
-                    "live object inode has no manifest (INV-3)",
-                )
-            })?;
-            return self.read_manifest_slice(manifest, off, len);
+    /// The bytes that `window` asks for, of a file with this base version.
+    fn read_window(&self, base: Option<&Manifest>, window: &Window) -> Result<Vec<u8>> {
+        let bytes = match (window.base, base) {
+            (None, _) => Vec::new(),
+            (Some((from, to)), Some(m)) => {
+                let len = usize::try_from(to - from).map_err(|_| {
+                    Error::new(ErrorKind::InvalidArgument, "read window overflows usize")
+                })?;
+                self.read_manifest_slice(m, from, len)?
+            }
+            (Some(_), None) => return Err(Self::no_manifest()),
         };
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        // Compute effective logical size and apply staged edits over the requested read window.
-        let mut eff_size = base_opt.as_ref().map_or(0, |m| m.file_size);
-        let mut base_valid_end = eff_size;
-        let mut base_reset = base_opt.is_none();
-        for e in edits {
-            match e {
-                PendingEdit::CreateEmpty { .. } => {
-                    eff_size = 0;
-                    base_valid_end = 0;
-                    base_reset = true;
-                }
-                PendingEdit::Truncate { size } => {
-                    eff_size = *size;
-                    base_valid_end = base_valid_end.min(*size);
-                }
-                PendingEdit::Write { offset, bytes } => {
-                    eff_size = eff_size.max(offset.saturating_add(bytes.len() as u64));
-                }
-                PendingEdit::PunchHole { .. } => {}
-            }
-        }
-        if off >= eff_size {
-            return Ok(Vec::new());
-        }
-        let read_end = off.saturating_add(len as u64).min(eff_size);
-        let out_len = usize::try_from(read_end - off)
-            .map_err(|_| Error::new(ErrorKind::InvalidArgument, "read window overflows usize"))?;
-        let mut out = vec![0u8; out_len];
+        window.fill(&bytes)
+    }
 
-        // Fill committed verified bytes for the portion still surviving before `base_valid_end`.
-        if !base_reset
-            && off < base_valid_end
-            && let Some(manifest) = base_opt
-        {
-            let take_end = read_end.min(base_valid_end);
-            let take_len = usize::try_from(take_end - off).unwrap_or(0);
-            let committed_slice = self.read_manifest_slice(manifest, off, take_len)?;
-            if let Some(dst) = out.get_mut(..committed_slice.len()) {
-                dst.copy_from_slice(&committed_slice);
-            }
-        }
-        // Replay staged edits onto `out` (handling truncate-then-extend zeroing accurately).
-        let mut cur_len = base_opt.as_ref().map_or(0, |m| m.file_size);
-        for e in edits {
-            match e {
-                PendingEdit::CreateEmpty { .. } => {
-                    out.fill(0);
-                    cur_len = 0;
-                }
-                PendingEdit::Truncate { size } => {
-                    if *size < cur_len && *size < read_end {
-                        let clear_from = usize::try_from(size.saturating_sub(off)).unwrap_or(0);
-                        if let Some(tail) = out.get_mut(clear_from..) {
-                            tail.fill(0);
-                        }
-                    }
-                    cur_len = *size;
-                }
-                PendingEdit::Write { offset, bytes } => {
-                    let w_end = offset.saturating_add(bytes.len() as u64);
-                    if w_end > off && *offset < read_end {
-                        let c_start = (*offset).max(off);
-                        let c_end = w_end.min(read_end);
-                        let src_off = usize::try_from(c_start - *offset).unwrap_or(0);
-                        let dst_off = usize::try_from(c_start - off).unwrap_or(0);
-                        let count = usize::try_from(c_end - c_start).unwrap_or(0);
-                        if let (Some(dst), Some(src)) = (
-                            out.get_mut(dst_off..dst_off + count),
-                            bytes.get(src_off..src_off + count),
-                        ) {
-                            dst.copy_from_slice(src);
-                        }
-                    }
-                    cur_len = cur_len.max(w_end);
-                }
-                PendingEdit::PunchHole { offset, len } => {
-                    let p_end = offset.saturating_add(*len).min(cur_len);
-                    if p_end > off && *offset < read_end && p_end > *offset {
-                        let c_start = (*offset).max(off);
-                        let c_end = p_end.min(read_end);
-                        let dst_off = usize::try_from(c_start - off).unwrap_or(0);
-                        let count = usize::try_from(c_end - c_start).unwrap_or(0);
-                        if let Some(dst) = out.get_mut(dst_off..dst_off + count) {
-                            dst.fill(0);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(out)
+    fn no_manifest() -> Error {
+        Error::new(
+            ErrorKind::Corrupt,
+            "live object inode has no manifest (INV-3)",
+        )
+    }
+
+    /// The base version of a file that no carve pass has seen yet.
+    fn no_base(&self, ino: InodeId) -> Arc<Manifest> {
+        Arc::new(Manifest::empty(
+            ino,
+            Generation::INITIAL,
+            self.default_domain(),
+            self.policy.id(),
+        ))
     }
 
     fn encode_manifest_for_kv(&self, ino: InodeId, manifest: &Manifest) -> Result<Vec<u8>> {
@@ -931,19 +851,12 @@ struct CarvePass<'a, B: PackBackend> {
 }
 
 impl<'a, B: PackBackend> CarvePass<'a, B> {
-    fn new<'e>(
-        data: &'a ObjectData<B>,
-        promised: &'a ReservedBytes<'a>,
-        edits: impl Iterator<Item = &'e PendingEdit>,
-    ) -> Self {
-        let cost = |edit: &PendingEdit| match edit {
-            PendingEdit::Write { bytes, .. } => data.edit_cost(bytes.len() as u64),
-            _ => data.edit_cost(0),
-        };
+    /// `mandatory` is what the edits of this pass have to store at most.
+    fn new(data: &'a ObjectData<B>, promised: &'a ReservedBytes<'a>, mandatory: u64) -> Self {
         let mut pass = Self {
             data,
             promised,
-            mandatory: edits.map(cost).fold(0, u64::saturating_add),
+            mandatory,
             collection: data.collection_room().unwrap_or(u64::MAX),
             share: 0,
             spent: Cell::new(0),
@@ -1007,9 +920,9 @@ impl<'a, B: PackBackend> CarvePass<'a, B> {
     fn plan<'e>(
         &self,
         base: &Manifest,
-        edits: &'e [PendingEdit],
+        edited: &'e Edited,
     ) -> Result<(carve::Plan<'e>, Announced<'a>)> {
-        let plan = carve::plan(base, edits, self)?;
+        let plan = carve::plan(base, edited, self)?;
         let announced = Announced::new(&self.data.announced, plan.optional);
         // A change or a copy that was admitted meanwhile did not see it.
         if plan.optional <= carve::Chunks::free(self) {
@@ -1018,7 +931,7 @@ impl<'a, B: PackBackend> CarvePass<'a, B> {
             return Ok((plan, announced));
         }
         drop(announced);
-        let plan = carve::plan(base, edits, &NothingOptional)?;
+        let plan = carve::plan(base, edited, &NothingOptional)?;
         Ok((plan, Announced::new(&self.data.announced, 0)))
     }
 }
@@ -1372,18 +1285,11 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 "punch_hole range exceeds max_file_size",
             ));
         }
-        let mut st = self.lock()?;
-        Self::writable(&st)?;
-        Self::ensure_live(&mut st, id, mode)?;
-        st.staged
-            .entry(id)
-            .or_default()
-            .push(PendingEdit::PunchHole { offset: off, len });
-        Ok(())
+        self.stage(id, mode, 0, |file| file.punch(off, len))
     }
 
     fn allocated_ranges(&self, id: InodeId) -> Result<Vec<(u64, u64)>> {
-        let (base_opt, edits) = {
+        let (base, staged) = {
             let st = self.lock()?;
             if Self::is_unknown(&st, id) {
                 return Err(Self::unknown_manifest());
@@ -1393,70 +1299,11 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             }
             (st.committed.get(&id).cloned(), st.staged.get(&id).cloned())
         };
-        let mut segs: Vec<(u64, u64)> = Vec::new();
-        if let Some(m) = base_opt {
-            for ext in &m.extents {
-                if ext.chunk_ref().is_some() {
-                    let start = ext.file_offset;
-                    let end = start.saturating_add(u64::from(ext.plain_len));
-                    if end > start {
-                        segs.push((start, end));
-                    }
-                }
-            }
+        let base = base.unwrap_or_else(|| self.no_base(id));
+        match staged {
+            Some(staged) => staged.file.data_ranges(&base),
+            None => Edited::base(base.file_size).data_ranges(&base),
         }
-        if let Some(edits) = edits {
-            for e in edits {
-                match e {
-                    PendingEdit::CreateEmpty { .. } => segs.clear(),
-                    PendingEdit::Truncate { size } => {
-                        segs.retain_mut(|(s, e)| {
-                            if *s >= size {
-                                false
-                            } else {
-                                *e = (*e).min(size);
-                                true
-                            }
-                        });
-                    }
-                    PendingEdit::Write { offset, bytes } => {
-                        if !bytes.is_empty() {
-                            segs.push((offset, offset.saturating_add(bytes.len() as u64)));
-                        }
-                    }
-                    PendingEdit::PunchHole { offset, len } => {
-                        let p_end = offset.saturating_add(len);
-                        let mut next = Vec::with_capacity(segs.len());
-                        for (s, e) in segs {
-                            if e <= offset || s >= p_end {
-                                next.push((s, e));
-                            } else {
-                                if s < offset {
-                                    next.push((s, offset));
-                                }
-                                if e > p_end {
-                                    next.push((p_end, e));
-                                }
-                            }
-                        }
-                        segs = next;
-                    }
-                }
-            }
-        }
-        segs.sort_unstable();
-        let mut out: Vec<(u64, u64)> = Vec::new();
-        for (s, e) in segs {
-            if let Some(last) = out.last_mut()
-                && s <= last.0.saturating_add(last.1)
-            {
-                let new_end = last.0.saturating_add(last.1).max(e);
-                last.1 = new_end.saturating_sub(last.0);
-            } else {
-                out.push((s, e.saturating_sub(s)));
-            }
-        }
-        Ok(out)
     }
 
     fn inode_chunk_addresses(
@@ -1523,48 +1370,25 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let mut st = self.lock()?;
         Self::writable(&st)?;
         st.removed.remove(&id);
-        let old = st.staged.insert(
-            id,
-            vec![PendingEdit::CreateEmpty {
-                domain: Some(domain),
-            }],
-        );
-        if let Some(edits) = old {
-            let freed: u64 = edits
-                .iter()
-                .map(|e| match e {
-                    PendingEdit::Write { bytes, .. } => bytes.len() as u64,
-                    PendingEdit::CreateEmpty { .. }
-                    | PendingEdit::Truncate { .. }
-                    | PendingEdit::PunchHole { .. } => 0,
-                })
-                .sum();
-            st.staged_bytes = st.staged_bytes.saturating_sub(freed);
-        }
+        st.drop_staged(id);
+        let staged = Staged::new(Edited::empty(Origin::Created(domain)), self.edit_cost(0));
+        st.staged.insert(id, Arc::new(staged));
         Ok(())
     }
 
     fn write_at(&self, id: InodeId, off: u64, bytes: &[u8], mode: ApplyMode) -> Result<()> {
-        let end = off
-            .checked_add(bytes.len() as u64)
-            .filter(|&e| e <= self.max_file_size)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::InvalidArgument,
-                    "object write exceeds max_file_size",
-                )
-            })?;
-        let _ = end;
-        let mut st = self.lock()?;
-        Self::writable(&st)?;
-        Self::ensure_live(&mut st, id, mode)?;
+        let len = bytes.len() as u64;
+        if off
+            .checked_add(len)
+            .is_none_or(|end| end > self.max_file_size)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "object write exceeds max_file_size",
+            ));
+        }
         // The tier's configured limit was checked before the write was acknowledged (`edit_cost`).
-        st.staged_bytes = st.staged_bytes.saturating_add(bytes.len() as u64);
-        st.staged.entry(id).or_default().push(PendingEdit::Write {
-            offset: off,
-            bytes: bytes.into(),
-        });
-        Ok(())
+        self.stage(id, mode, len, |file| file.write(off, bytes.into()))
     }
 
     fn truncate(&self, id: InodeId, size: u64, mode: ApplyMode) -> Result<()> {
@@ -1574,14 +1398,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 "object truncate exceeds max_file_size",
             ));
         }
-        let mut st = self.lock()?;
-        Self::writable(&st)?;
-        Self::ensure_live(&mut st, id, mode)?;
-        st.staged
-            .entry(id)
-            .or_default()
-            .push(PendingEdit::Truncate { size });
-        Ok(())
+        self.stage(id, mode, 0, |file| file.truncate(size))
     }
 
     fn remove(&self, id: InodeId, mode: ApplyMode) -> Result<()> {
@@ -1612,7 +1429,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         // removed the ones it had: the new state is read then.
         let mut attempts = 0;
         loop {
-            let (base, edits) = {
+            let (base, window) = {
                 let st = self.lock()?;
                 if Self::is_unknown(&st, id) {
                     return Err(Self::unknown_manifest());
@@ -1620,10 +1437,17 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 if !Self::is_live(&st, id) {
                     return Err(Error::new(ErrorKind::NotFound, "object inode not found"));
                 }
-                (st.committed.get(&id).cloned(), st.staged.get(&id).cloned())
+                // Only what the read needs: a file can have tens of thousands of edits.
+                let window = st.staged.get(&id).map(|s| s.file.window(off, len));
+                (st.committed.get(&id).cloned(), window)
             };
             attempts += 1;
-            match self.read_from(base.as_deref(), edits.as_deref(), off, len) {
+            let read = match (&window, base.as_deref()) {
+                (Some(window), base) => self.read_window(base, window),
+                (None, Some(m)) => self.read_manifest_slice(m, off, len),
+                (None, None) => Err(Self::no_manifest()),
+            };
+            match read {
                 Err(e)
                     if attempts < MAX_OVERTAKEN_READS
                         && matches!(e.kind(), ErrorKind::Corrupt | ErrorKind::NotFound)
@@ -1652,10 +1476,11 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             if st.staged.is_empty() && st.removed.is_empty() && st.unwanted.is_none() {
                 return Ok(());
             }
-            let mut dirty: Vec<(InodeId, Vec<PendingEdit>)> = st
+            // `None`: no edits.
+            let mut dirty: Vec<(InodeId, Option<Arc<Staged>>)> = st
                 .staged
                 .iter()
-                .map(|(&id, ops)| (id, ops.clone()))
+                .map(|(&id, staged)| (id, Some(Arc::clone(staged))))
                 .collect();
             let unwanted = st.unwanted.clone();
             // After the edits, with what these leave.
@@ -1664,7 +1489,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                     && !st.staged.contains_key(id)
                     && !st.removed.contains(id)
                 {
-                    dirty.push((*id, Vec::new()));
+                    dirty.push((*id, None));
                 }
             }
             let removed: Vec<InodeId> = st.removed.iter().copied().collect();
@@ -1682,15 +1507,15 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let mut carved_addrs = BTreeSet::new();
         let mut pin_guards: Vec<CarveHoldGuard> = Vec::new();
         let mut staged_res: Result<()> = Ok(());
-        let pass = CarvePass::new(self, promised, dirty_inodes.iter().flat_map(|(_, e)| e))
-            .giving_up(unwanted);
-        for (ino, edits) in &dirty_inodes {
+        let costs = dirty_inodes.iter().flat_map(|(_, s)| s).map(|s| s.cost);
+        let mandatory = costs.fold(0, u64::saturating_add);
+        let pass = CarvePass::new(self, promised, mandatory).giving_up(unwanted);
+        for (ino, staged) in &dirty_inodes {
             if self.crypto.is_some()
                 && !base_manifests.contains_key(ino)
-                && matches!(
-                    edits.first(),
-                    Some(PendingEdit::CreateEmpty { domain: None })
-                )
+                && staged
+                    .as_ref()
+                    .is_some_and(|s| s.file.origin == Origin::Unknown)
             {
                 // A replayed record found no file, and no later record created or removed it. The
                 // manifest is lost and so is the domain: no key may be guessed for these bytes.
@@ -1700,24 +1525,26 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                 ));
                 break;
             }
-            let base = base_manifests.get(ino).cloned().unwrap_or_else(|| {
-                Arc::new(Manifest::empty(
-                    *ino,
-                    Generation::INITIAL,
-                    self.default_domain(),
-                    self.policy.id(),
-                ))
-            });
-            let m = match self.carve_file(&base, edits, &pass, &mut pin_guards) {
+            let base = base_manifests.get(ino).cloned();
+            let base = base.unwrap_or_else(|| self.no_base(*ino));
+            let untouched;
+            let edited = match staged {
+                Some(staged) => &staged.file,
+                None => {
+                    untouched = Edited::base(base.file_size);
+                    &untouched
+                }
+            };
+            let m = match self.carve_file(&base, edited, &pass, &mut pin_guards) {
                 Ok(m) => m,
                 // The key was destroyed since the file was chosen. It can stay as it is.
-                Err(e) if edits.is_empty() && e.kind() == ErrorKind::PermissionDenied => continue,
+                Err(e) if staged.is_none() && e.kind() == ErrorKind::PermissionDenied => continue,
                 Err(e) => {
                     staged_res = Err(e);
                     break;
                 }
             };
-            if edits.is_empty() && m.extents == base.extents {
+            if staged.is_none() && m.extents == base.extents {
                 continue;
             }
             for ext in &m.extents {
@@ -1805,7 +1632,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         pinned: &BTreeSet<u64>,
         promised: &ReservedBytes<'_>,
     ) -> Result<BTreeSet<u64>> {
-        let pass = CarvePass::new(self, promised, std::iter::empty());
+        let pass = CarvePass::new(self, promised, 0);
         let free = pass.tier_free().min(pass.host_free());
         let enough = carve::Chunks::reserve(&pass).min(MAX_EMPTY_BELOW);
         if free.saturating_sub(pass.collection) >= enough {
