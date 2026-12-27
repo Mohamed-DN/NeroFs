@@ -6,16 +6,12 @@
 //! (`plan/phase-3/WP-3-MY-VERSIONS.md`, section 4).
 
 use nerofs_api::MAX_PAGE;
-use nerofs_api::my::{FIND_LEAST, FIND_MOST, FoundFrom, MyFind, MyFinds, TOO_OFTEN};
+use nerofs_api::my::{FIND_LEAST, FIND_MOST, FoundFrom, MyFind, MyFinds};
 use nerofs_core::id::InodeId;
 use nerofs_vfs::vfs::{Found, FoundIn, InBin};
 
-use super::super::READ_TURN;
 use super::super::recover::label_of;
 use super::*;
-
-/// Longest search. The person waits for it.
-const FIND_TIME: Duration = Duration::from_secs(3);
 
 /// The parameters of a search.
 #[derive(Debug, PartialEq, Eq)]
@@ -127,37 +123,16 @@ impl State {
         query: Option<&str>,
     ) -> Answer<MyFinds> {
         let Sought { name, after, limit } = sought(caller, query)?;
-        let mine = self.mine(caller, share)?;
-        let my = self.my(caller)?;
-        let own = my.search_of(&mine.share).try_acquire_owned();
-        let own = own.map_err(|_| busy(caller))?;
-        let few = (FIND_TURNS, Duration::from_secs(60));
-        spend(&my.find_turns, &mine.share, few, Instant::now()).map_err(|wait| {
-            let seconds = wait.as_secs() + 1;
-            caller.refuse(
-                StatusCode::TOO_MANY_REQUESTS,
-                TOO_OFTEN,
-                "too many searches in a short time",
-                format!("Try again in {seconds} seconds."),
-            )
-        })?;
-        let turn = tokio::time::timeout(READ_TURN, Arc::clone(&my.searches).acquire_owned()).await;
-        let Ok(Ok(turn)) = turn else {
-            return Err(busy(caller));
-        };
-        let permit = self.work_permit(caller)?;
-        let state = Arc::clone(self);
-        let done = tokio::task::spawn_blocking(move || {
-            let _held = (own, turn, permit);
-            let end = Instant::now() + FIND_TIME;
-            let stop = || Instant::now() >= end || state.stopping.load(Ordering::SeqCst);
-            let dataset = mine.slot.dataset.as_ref();
-            dataset.find_for(&mine.person, mine.bin.as_deref(), &name, &stop)
-        });
-        let list = super::super::flatten(done.await.ok()).map_err(|e| {
-            tracing::warn!(request_id = %caller.request_id, error = %e, "search in old versions");
-            explain(caller, &e)
-        })?;
+        let list = self.search_mine(
+            caller,
+            share,
+            |my| (&my.find_turns, FIND_TURNS),
+            move |mine, stop| {
+                let dataset = mine.slot.dataset.as_ref();
+                dataset.find_for(&mine.person, mine.bin.as_deref(), &name, stop)
+            },
+        );
+        let list = list.await?;
         let end = after.saturating_add(limit);
         Ok(MyFinds {
             next: (list.found.len() > end).then(|| end.to_string()),
@@ -239,7 +214,7 @@ impl State {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a failure is a failed test")]
-mod tests {
+pub(super) mod tests {
     use std::path::{Path, PathBuf};
 
     use nerofs_core::config::Config;
@@ -253,15 +228,15 @@ mod tests {
 
     const ANNA: u32 = 1_900_000_000;
 
-    struct Served {
+    pub(in super::super) struct Served {
         _dir: tempfile::TempDir,
-        socket: PathBuf,
-        channel: AdminChannel,
-        stack: NfsStack,
+        pub(in super::super) socket: PathBuf,
+        pub(in super::super) channel: AdminChannel,
+        pub(in super::super) stack: NfsStack,
     }
 
     /// The spaces of anna and bruno, and the folder of carla in a dataset without old versions.
-    fn serve() -> Served {
+    pub(in super::super) fn serve() -> Served {
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
         let dir = tempfile::Builder::new()
             .permissions(mode)
@@ -310,7 +285,12 @@ mod tests {
         }
     }
 
-    fn folder(ds: &dyn Dataset, dir: InodeId, name: &str, uid: u32) -> InodeId {
+    pub(in super::super) fn folder(
+        ds: &dyn Dataset,
+        dir: InodeId,
+        name: &str,
+        uid: u32,
+    ) -> InodeId {
         let root = Principal::root();
         let new = ds.mkdir(&root, dir, name.as_bytes(), 0o700).unwrap().ino;
         own(ds, new, uid);

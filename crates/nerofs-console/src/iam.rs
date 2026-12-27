@@ -26,6 +26,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::auth::{Door, Held, Moment, Stay, place};
 use crate::config::Login;
+use crate::goal::Goal;
 use crate::model::Reason;
 use crate::oidc::{self, Bad, Claims, Connection, Secrets, Tokens};
 use crate::secret::{self, fingerprint};
@@ -79,6 +80,8 @@ pub enum Trouble {
     Silent,
     /// Our file with the secret, or the one with the authorities, cannot be used.
     Files,
+    /// What an owner accepted cannot be read, so it is off.
+    Damaged,
 }
 
 /// Why an owner cannot read its keys.
@@ -119,8 +122,8 @@ impl std::fmt::Display for Silence {
 /// Why an attempt begins.
 #[derive(Clone)]
 pub enum Purpose {
-    /// Somebody wants to come in.
-    SignIn,
+    /// Somebody wants to come in, and to open this page. It stays here: they are not told of it there.
+    SignIn(Goal),
     /// Somebody who is signed in connects their account.
     Connect {
         /// The token of their session.
@@ -148,6 +151,8 @@ pub enum Attempt {
         good: Instant,
         /// How many codes they may still try.
         left: u8,
+        /// The page that they asked for.
+        goal: Goal,
     },
 }
 
@@ -192,21 +197,29 @@ enum Answer {
 
 impl Iam {
     /// Reads the secret, the authorities, and what an owner accepted. Without the first two nobody comes in there,
-    /// but the page opens, because the password of an owner is the way in when the shared sign-in fails.
-    ///
-    /// # Errors
-    ///
-    /// If what an owner accepted cannot be read.
-    pub fn open(login: Login, dir: &Path, pace: Pace) -> io::Result<Self> {
+    /// but the page opens, because the password of an owner is the way in when the shared sign-in fails. If what an
+    /// owner accepted cannot be read, it is off until an owner decides again; the file stays as it is until then.
+    #[must_use]
+    pub fn open(login: Login, dir: &Path, pace: Pace) -> Self {
         let file = dir.join("login.json");
-        let connection = store::read::<Connection>(&file)?
+        let read = store::read::<Connection>(&file).inspect_err(|e| {
+            tracing::error!(
+                "{} is off, because what an owner accepted cannot be read ({}): {e}",
+                login.name,
+                file.display()
+            );
+        });
+        let damaged = read.is_err().then_some(Trouble::Damaged);
+        let connection = read
+            .ok()
+            .flatten()
             // Another server in the configuration is another shared sign-in.
             .filter(|c| c.issuer == login.issuer && c.client == login.client_id);
         let client = Client::new(&login)
             .inspect_err(|e| tracing::error!("nobody can sign in through {}: {e}", login.name))
             .ok();
-        Ok(Self {
-            trouble: Mutex::new(client.is_none().then_some(Trouble::Files)),
+        Self {
+            trouble: Mutex::new(damaged.or(client.is_none().then_some(Trouble::Files))),
             client,
             login,
             pace,
@@ -215,7 +228,7 @@ impl Iam {
             found: Mutex::new(None),
             attempts: Mutex::new(HashMap::new()),
             exchanges: Semaphore::new(MAX_EXCHANGES),
-        })
+        }
     }
 
     /// What an owner accepted, if it is on.

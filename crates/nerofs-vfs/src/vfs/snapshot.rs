@@ -598,6 +598,7 @@ where
             }),
         )?;
         self.settle_logged()?;
+        self.inner.stories.clear();
         Ok(true)
     }
 

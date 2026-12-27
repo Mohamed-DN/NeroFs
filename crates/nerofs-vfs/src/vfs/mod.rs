@@ -66,6 +66,7 @@ mod restore;
 mod schedule;
 pub mod scrub;
 mod snapshot;
+mod story;
 #[cfg(test)]
 mod tests;
 
@@ -119,6 +120,9 @@ pub use schedule::{
     CLOCK_SLACK, Expired, Expiry, MAX_SCHEDULED_SNAPSHOTS, ScheduleReport, SnapshotSchedule, Taken,
 };
 pub use snapshot::{MAX_LIVE_SNAPSHOTS, SnapshotSpaceReport, SnapshotVerifyReport, SnapshotView};
+pub use story::{
+    FolderChange, FolderChanges, FolderCompared, FolderDifference, FolderSide, FolderStory,
+};
 
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataSpace, DataStore};
@@ -677,6 +681,8 @@ struct Inner<E, D: JournalDir, S> {
     no_good_read: AtomicBool,
     /// One run of a snapshot schedule at a time. Taken before every other lock.
     schedule_lock: Mutex<schedule::Paces>,
+    /// What changed in folders between two snapshots, as told before.
+    stories: story::Stories,
     /// Held by the one recovery of a file or folder that may run.
     recover_lock: Mutex<()>,
     /// The snapshot it reads, or 0. The schedule does not remove that one.

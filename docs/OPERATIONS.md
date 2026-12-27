@@ -484,10 +484,10 @@ Invite others from the page, under *People*. An **owner** sees everything and de
 
   Deciding about people needs your password and a new code of the app each time, so an open browser is not enough.
 
-- **You want another password:** choose your name, then *Change your password*, at home or through NeroNet. Your other browsers are signed out.
+- **You want another password:** choose your name, top right, then under *Password* choose *Change*, at home or through NeroNet. Your other browsers are signed out.
 - **Somebody lost their password or phone:** *People*, their name, *New access* From that moment the old password, app and connection
   with NeroID no longer open this page, so whoever has the lost phone is out at once. You get a code for them, for 24 hours, or one hour if they are an owner. Role and space stay. If the code
-  ends unused or you cancel it, they stay out until you make another. An older version of `nerofs-console` does not start while somebody is out like this.
+  ends unused or you withdraw it, they stay out until you make another. An older version of `nerofs-console` does not start while somebody is out like this.
   If the page says that it was not saved, make the new access again before you trust that the old one is closed.
   The password for opening files is another one: if the lost phone had it, change it on the server with `sudo nerofs-smb-bridge add-user NAME`, or `space-password NAME` for a space of
   their own. The log of the page keeps when the old access was closed and when the new one was used.
@@ -501,6 +501,7 @@ Invite others from the page, under *People*. An **owner** sees everything and de
   With `files` and `deleted_days` the same page says where the SMB bridge keeps what they deleted.
   Owners and viewers do not see that page; use `nerofs snapshot recover` (section 5.7).
 - **You want to know who deleted or changed something:** *Shares*, then *Log* (section 5.17).
+- **Light, dark, Italiano, English:** choose your name, top right. The language can be chosen on the sign-in page too. Both are kept in that browser only.
 - *"another nerofs-console uses ... already"* in its log: two of them were started with the same `state_dir`. Stop one. The command `invite` works beside a running page.
 - *"The server does not answer"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
 - *Nights* are known while the console runs and the backups are checked. Of other nights the page shows nothing rather than a guess.
@@ -553,10 +554,10 @@ router is opened: `cloudflared` connects from the server to Cloudflare.
 
    Each line must be a redirect to `YOUR-TEAM.cloudflareaccess.com`, or a refusal.
 
-From outside you can look, sign out, end sessions and take back an invitation. Who may come in is decided at home or through NeroNet: invitations,
+From outside you can look, sign out, end sessions and withdraw an invitation. Who may come in is decided at home or through NeroNet: invitations,
 roles, removing somebody. You sign in apart at each of the two.
 
-*"From the internet this account is closed"*: somebody typed 10 wrong codes with the right password. Sign in once at home and it opens again. If it
+*"From the internet this account is blocked"*: somebody typed 10 wrong codes with the right password. Sign in once at home to unblock it. If it
 was not you, your password is known: change it at home, under your name.
 
 To close the door, remove `[public]` and restart the console.
@@ -772,10 +773,12 @@ one owner with a password here: that is the way in when the shared sign-in is do
 
 - **Block somebody**: at the shared sign-in. They are out here after 15 minutes at the latest, or at once with *Sign out everywhere* on their page under *People*. An owner has a password here as well, so
   remove an owner here too.
-- **"NeroID comes with a key that nobody accepted"**: if somebody renewed the key there, compare and accept the new one under *People*, *NeroID*. If nobody did, do not.
+- **"NeroID comes with a key that nobody accepted"**: if somebody renewed the key there, compare and accept the new one under *People*, *NeroID*: whoever came in from there signs in again. If nobody did, do not.
 - **"NeroID refuses this console"**: the secret is wrong or was changed. Repeat step 2 and restart the page.
 - **"The file with its secret ... is missing or cannot be read"**: the page works, but only with passwords here, and connected people who are not owners wait. Repeat step 2 and restart the page.
-- **"Too many wrong codes"**: an owner typed 10 wrong codes of the app after the shared sign-in, or somebody who uses theirs did. Their password here still works and opens this way again.
+- **"The file login.json ... cannot be read"**: owners come in with their password; connected people who are not owners wait. Put back the copy of `/var/lib/nerofs-console/login.json` and restart
+  the page, or compare and accept the keys again under *People*, *NeroID*. Turning it off there lets connected people use their password here again.
+- **"With NeroID this account is blocked"**: an owner typed 10 wrong codes of the app after the shared sign-in, or somebody who uses theirs did. Their password here still works, and signing in with it unblocks this way.
 - **Turn it off** in the page, or remove `[login]`. Whoever came in from there is signed out, and connected people can use their password here again, also those who are blocked there.
 - **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of
   `/var/lib/nerofs-console` that you made before.
@@ -802,6 +805,7 @@ versions_shares = ["spaces"]        # all spaces; or the names of exports, such 
 - The old version lies beside the file of today, which is never replaced. It counts against their limit.
 - **One search for everything that is gone**: in a space it also finds what the SMB bridge still has among the deleted files. Those are moved back to where they were, which works also when the space is full, 60 an hour.
 - 60 things an hour from the snapshots for each share, also right after a restart, one at a time. A copy never takes the last hundredth of the room for files (4 GiB at most). With `nerofs snapshot recover` you can always do it for them.
+- **What changed in a folder**: from one snapshot to the next, and what differs between a snapshot and today. It follows the same rules: what somebody may not see is not counted either.
 - **Whoever is in the group `nerofs-versions` sees the names of files in these shares**, also of deleted ones. The user of the web console is, and nobody else should be. List only the shares that need it.
 - **Do not list a share that several people use**, for example a folder of the SMB bridge with more than one account: they all have the same number, so each of them would be shown everything in it. What the
   bridge keeps of deleted files is left out there, because nothing says whose it is.
@@ -884,6 +888,19 @@ works only at home or through NeroNet. Your viewers never see it. All owners tog
 closed. "Depends on group 50" means that the device says in which groups its user is, and this server cannot know that before. It is about NFS, and about people, not computers: it does not say that a listener asks for TLS or for a certificate (section 5.18). Whoever comes through the SMB bridge
 counts as the one user of that share. The page changes nothing.
 "Deletion of the file: yes" stands beside somebody who may not change a file but may write in its folder: they can delete it, or put another one in its place.
+
+*Story*, under *Shares*, opens the same way and shows a folder over the last six weeks: a taller patch means more files changed on that day, an orange dot means that ten or more were deleted. Choose a day to
+see what is different today. It compares the snapshots that are kept, so it knows nothing of a file that came and went between two of them. People with a space of their own find the same page for
+their own files under *Find a file again*, and can bring back what they see there.
+
+The numbers come through the same socket: how many files are new, changed, moved and gone from one snapshot to the next, and which ones between a snapshot and today. As root you can ask for it too:
+
+```sh
+sudo curl -s --unix-socket /run/nerofs/admin.sock 'http://x/v1/datasets/main/story?path=/projects'
+sudo curl -s --unix-socket /run/nerofs/admin.sock 'http://x/v1/datasets/main/snapshots/12/changes?path=/projects&change=gone'
+```
+
+An answer takes at most about 3 seconds. In a very large folder the older snapshots then have `null` instead of numbers, and a list says `partial`: that means "not looked at", never "nothing". Each question is in the record, without the path.
 
 - **Who** is a user number and the address of the machine. A client can claim any number that the rules of the share let it have, so the address stands beside it. People who
   share a folder of the SMB bridge are one user here; each space has its own.

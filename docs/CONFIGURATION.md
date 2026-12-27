@@ -728,5 +728,5 @@ example is `config/console.example.toml`.
 | `state_dir` | absolute path | `/var/lib/nerofs-console` | Accounts, the log, the certificate and 400 days of history. It must belong to the user that runs the page, mode 0700 |
 | `certificate`, `key` | paths to PEM files | none | A certificate that browsers trust already. Without them the page makes its own |
 | `time_zone` | name such as `Europe/Rome` | that of the system | The clock of the page |
-| `language` | `"en"` or `"it"` | `"en"` | For a browser that asks for neither |
+| `language` | `"en"` or `"it"` | `"en"` | For a browser that asks for neither, until somebody chooses one in the page |
 | `[names]` | uid = name | none | Names of the people; without one the page shows the number |
