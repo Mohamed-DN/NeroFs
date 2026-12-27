@@ -541,7 +541,8 @@ async fn story_of(
     at: &Way,
 ) -> Result<Story, versions::Trouble> {
     let trouble = match versions.story(share, at).await {
-        Err(versions::Trouble::Said(e)) => format!("{}: {}", e.code, e.message),
+        // Only the code: a message could name a path.
+        Err(versions::Trouble::Said(e)) => e.code,
         Err(versions::Trouble::NotThere) if at.is_top() => "not known there".to_owned(),
         // Also below the top: if the server is really away, the days are not there either.
         Err(versions::Trouble::Silent(e)) => e,

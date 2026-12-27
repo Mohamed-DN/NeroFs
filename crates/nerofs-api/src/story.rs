@@ -91,7 +91,8 @@ pub struct Difference {
     pub inode: Option<String>,
     /// As it was then; `None` for what is new.
     pub then: Option<Side>,
-    /// As it is today; `None` for what is gone, and for what is now where the caller may not look.
+    /// As it is today; `None` for what is gone. For a person, what is now where they may not look is left out
+    /// altogether, here and in every number.
     pub now: Option<Side>,
     /// For a folder that is gone or new, how many files are in it.
     pub files: Option<u64>,
