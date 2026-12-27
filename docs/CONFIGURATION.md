@@ -205,6 +205,7 @@ so then nothing answers: alert on that too.
 | `nerofs_dataset_scrub_unclear` | `dataset` | Parts that could not be judged, because reads failed or gave different answers |
 | `nerofs_dataset_scrub_last_complete_timestamp_seconds` | `dataset`, `check` | When the last complete check of `data`, `s3`, `s3_full`, `file_lists`, `journal`, `metadata` or `name_index` ended; absent before the first, and for what cannot be checked |
 | `nerofs_dataset_scrub_read_bytes_total`, `nerofs_dataset_scrub_repaired_total` | `dataset` | Bytes read by the check (for names an estimate) and damage repaired, since the start |
+| `nerofs_dataset_old_files_changed_total` | `dataset`, `change` | Files older than an hour that were `deleted`, `rewritten` or `replaced` since the start, by all users together. Only for a dataset with `[dataset.many_changes]` |
 | `nerofs_dataset_snapshots` | `dataset`, `origin` | Snapshots by who took them: `manual`, `schedule`, `alarm`, `backup`, `before_restore`. Only for a dataset with a schedule |
 | `nerofs_dataset_snapshot_schedule_last_success_timestamp_seconds` | `dataset` | When the schedule last did all it had to, also when nothing was due; 0 if it has not since the start. **Alert when it is older than a day**, and wait a day before you believe a 0. Hours in which the machine sleeps do not count |
 | `nerofs_dataset_checkpoints_total`, `nerofs_dataset_journal_segments_retired_total` | `dataset` | Counters since the start |
@@ -262,6 +263,7 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 | `check-late` | The stored data was not checked completely for twice the set interval ([`[dataset.scrub]`](#datasetscrub-optional-one-in-each-dataset)). On the first day after a start or a sleep of the machine only if it is 30 days later than that. Not while the check is off |
 | `damage-repaired` | A notice, for 30 days: something was damaged, and the server repaired it |
 | `store-unreachable` | The S3 store has not answered for an hour, or refuses uploads or reads (keys, bucket, certificate). Known from the requests that are made anyway: the server asks nothing extra, which could cost money. It ends with the next request that works, or when nothing needed the store for a day. The log line `failed; will retry` has the reason |
+| `many-changes` | One user deleted, overwrote or replaced many older files in a short time ([`[dataset.many_changes]`](#many-changes)): a program that encrypts files, a mistake, or a big clean-up. `sudo nerofs status` says how many, which user number and which snapshots are kept. Nobody is blocked. It ends only with `sudo nerofs changes ok DATASET` ([what to do](OPERATIONS.md), section 5.19) |
 
 The backup codes need the note that the backup units of the package write to `/var/lib/nerofs-backup/status.json`. The unit of the server names that
 file in the environment variable `NEROFS_BACKUP_NOTE`. Without the variable these codes do not exist. `disk-worn` needs the note of `nerofs-disks` in the same way, with `NEROFS_DISK_NOTE`.
@@ -324,6 +326,8 @@ These keys need `mode = "object"`; with `native` they are refused (`encryption =
 | `allow_unencrypted_s3` | boolean | `false` | Must be `true` to use `s3` with `encryption = false`: the store then holds readable data | Not back to `false` while `s3` is set |
 | `[dataset.snapshots]` | table | none | Snapshots by schedule ("Snapshots" below) | Yes |
 
+In both modes a dataset can also have the table [`[dataset.many_changes]`](#many-changes).
+
 A change takes effect at the next start. A dataset that was created in one mode is never opened in
 the other, and encryption cannot be switched on or off: make a new dataset and copy the files.
 
@@ -375,6 +379,22 @@ expire = true      # optional; false: take new ones, remove none
 - A snapshot can be late: it waits for a collection, and up to about half an hour for an upload to the S3 store before it interrupts it. If the
   store hangs, or another dataset collects in the same store, it waits longer.
 - If it has not worked for a day, or there is no place for another snapshot, the alert `snapshots-stopped` says so ("Health and metrics" above).
+
+<a id="many-changes"></a>
+**Many changes at once.** With this table the server counts how many files that are older than an hour each user deletes, overwrites or
+replaces. Without it, nothing is counted. It works in both modes, but only a dataset in object mode has a snapshot to keep.
+
+```toml
+[dataset.many_changes]
+files = 200          # of one user in ten minutes; 10 to 1,000,000
+files_a_day = 1000   # of one user in 24 hours; not below `files`, at most 1,000,000
+```
+
+- Both numbers have these defaults, so the first line alone is enough. Another key is refused.
+- At one of the numbers the alert `many-changes` opens, and a snapshot from before the first of these changes is kept (`OPERATIONS.md` 5.19 says which).
+- Lower numbers notice more, and also ring for a normal clean-up. They are a choice, and were not measured in real homes.
+- What is open is kept in the server's own directory (`/var/lib/nerofs/state/many-changes-ID.json`), so a restart does not end it. Counting begins anew at each start.
+- If you take the table away, the alert goes, but its snapshots stay kept until `sudo nerofs snapshot release`.
 
 **Uploads.** They run in batches of about a minute and make way for a collection that is due. A damaged
 pack is not uploaded as it is, but its readable data is. While some data has no readable copy, every

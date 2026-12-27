@@ -21,12 +21,13 @@ use nerofs_api::audit::{
     AuditPage, AuditVerify, groups,
 };
 use nerofs_api::{
-    Alert, ApiError, Bytes, DEFAULT_SOCKET, DatasetState, DatasetStatus, ErrorReply, FileKind,
-    FolderEntry, FolderPage, Job, JobAction, JobState, LimitsPatch, NeroNetAlerts, NeroNetSetting,
-    Quota, QuotaAccounting, QuotaChange, QuotaPage, RecoveredPath, Scrub, ScrubActivity,
-    ScrubCheck, ScrubResult, ScrubStart, Snapshot, SnapshotCreate, SnapshotDelete, SnapshotKeep,
-    SnapshotList, SnapshotOrigin, SnapshotPlan, SnapshotRecover, SpaceChange, SpaceCreate,
-    SpaceLimit, SpaceList, SpaceWhich, Status, Subject, Usage, VersionList, path,
+    Alert, ApiError, Bytes, ChangesOk, DEFAULT_SOCKET, DatasetState, DatasetStatus, ErrorReply,
+    FileKind, FolderEntry, FolderPage, Job, JobAction, JobResult, JobState, LimitsPatch,
+    NeroNetAlerts, NeroNetSetting, Quota, QuotaAccounting, QuotaChange, QuotaPage, RecoveredPath,
+    Scrub, ScrubActivity, ScrubCheck, ScrubResult, ScrubStart, Snapshot, SnapshotCreate,
+    SnapshotDelete, SnapshotKeep, SnapshotList, SnapshotOrigin, SnapshotPlan, SnapshotRecover,
+    SpaceChange, SpaceCreate, SpaceLimit, SpaceList, SpaceWhich, Status, Subject, Usage,
+    VersionList, path,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -83,6 +84,7 @@ Usage: nerofs status [DATASET]
        nerofs space create NAME --size SIZE [--beside-closed]
        nerofs space limit NAME --size SIZE [--id NUMBER]
        nerofs space close | open NAME [--id NUMBER]
+       nerofs changes ok DATASET [--keep]
        nerofs alerts neronet [on [--node-socket PATH] | off]
        nerofs --version | --help
 
@@ -122,6 +124,8 @@ Commands:
   space limit   Change the limit. A space that holds more keeps its files and cannot grow
   space close   End the access. The files stay, and nobody else gets the name by accident
   space open    Let a closed space be used again
+  changes ok    The alert many-changes was no accident and no attack: end it, and give its
+                snapshots back to the schedule
   alerts neronet
                 Whether what needs you also goes to the NeroNet node on this machine, which
                 can bring it to your phone. No names of files, folders or datasets go there
@@ -132,6 +136,7 @@ Options:
   --size SIZE      The limit of a space, written the same way
   --id NUMBER      Which space, when several closed ones have one name
   --beside-closed  Give the name of a closed space to a new one; both keep their own files
+  --keep           With `changes ok`: keep them until you delete them
   --s3-full        Also read the whole copy in the S3 store, which may charge for it
   --kind KIND      made, deleted, renamed, written, changed, admin or record; some of them
                    with commas between them. Or read, refused: these are never together
@@ -181,6 +186,8 @@ enum Action {
     SnapshotDelete(String, String, Option<String>),
     /// Dataset, name of the snapshot, and whether the schedule leaves it alone.
     SnapshotKeep(String, String, bool),
+    /// Dataset, and whether the snapshot of the alert stays kept.
+    ChangesOk(String, bool),
     /// Dataset and path.
     SnapshotVersions(String, String),
     /// Dataset, name of the snapshot and folder.
@@ -247,6 +254,7 @@ struct Options {
     size: Option<Bytes>,
     space: Option<u32>,
     beside_closed: bool,
+    keep: bool,
 }
 
 fn parse(args: &[String]) -> Parsed {
@@ -309,9 +317,16 @@ fn option<'a>(
     rest: &mut impl Iterator<Item = &'a str>,
     options: &mut Options,
 ) -> Result<(), String> {
-    if matches!(name, "--total" | "--yes" | "--s3-full" | "--beside-closed") {
+    if matches!(
+        name,
+        "--total" | "--yes" | "--s3-full" | "--beside-closed" | "--keep"
+    ) {
         if inline.is_some() {
             return Err(format!("{name} takes no value"));
+        }
+        if name == "--keep" {
+            options.keep = true;
+            return Ok(());
         }
         if name == "--s3-full" {
             options.s3_full = true;
@@ -720,6 +735,16 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         ["space", verb, ..] if !matches!(*verb, "list" | "create" | "limit" | "open" | "close") => {
             return Err(format!("unknown command: space {}", clean(verb)));
         }
+        ["changes", "ok", dataset] => Action::ChangesOk(name(dataset)?, options.keep),
+        ["changes", "ok"] => {
+            return Err(
+                "changes ok needs the name of a dataset; `nerofs status` lists them".to_owned(),
+            );
+        }
+        ["changes"] => return Err("changes needs ok".to_owned()),
+        ["changes", verb, ..] if *verb != "ok" => {
+            return Err(format!("unknown command: changes {}", clean(verb)));
+        }
         ["alerts", "neronet"] => Action::NeroNet(None),
         ["alerts", "neronet", verb @ ("on" | "off")] => Action::NeroNet(Some(NeroNetSetting {
             enabled: *verb == "on",
@@ -741,7 +766,7 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
             return Err(format!("unknown command: alerts {}", clean(other)));
         }
         [
-            "status" | "quota" | "snapshot" | "scrub" | "alerts" | "space" | "audit"
+            "status" | "quota" | "snapshot" | "scrub" | "alerts" | "space" | "audit" | "changes"
             | "backup-image",
             ..,
         ] => {
@@ -778,6 +803,9 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
     }
     if options.yes && !asks {
         return Err("--yes belongs to `quota on`, `quota repair` and `--s3-full`".to_owned());
+    }
+    if options.keep && !matches!(action, Action::ChangesOk(..)) {
+        return Err("--keep belongs to `changes ok`".to_owned());
     }
     if options.s3_full && !matches!(action, Action::ScrubStart(..)) {
         return Err("--s3-full belongs to `scrub start`".to_owned());
@@ -1267,6 +1295,7 @@ const fn doing(action: JobAction) -> &'static str {
         JobAction::SnapshotCreate => "taking a snapshot",
         JobAction::SnapshotDelete => "deleting a snapshot",
         JobAction::SnapshotKeep => "changing whether a snapshot is kept",
+        JobAction::ChangesOk => "ending the alert about many changed files",
         JobAction::SnapshotRecover => "bringing back a file or folder from a snapshot",
         JobAction::AuditVerify => "checking the record of changes",
         JobAction::BackupImage => "making an image for a backup",
@@ -1429,6 +1458,7 @@ fn job_text(dataset: &str, job: &Job) -> String {
         | JobAction::SnapshotDelete
         | JobAction::SnapshotKeep
         | JobAction::SnapshotRecover
+        | JobAction::ChangesOk
         | JobAction::AuditVerify
         | JobAction::BackupImage
         | JobAction::Unknown => "Done.\n".to_owned(),
@@ -1833,6 +1863,7 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
         Action::SnapshotKeep(dataset, name, keep) => {
             keep_snapshot(&client, dataset, name, *keep, invocation).await
         }
+        Action::ChangesOk(dataset, keep) => changes_ok(&client, dataset, *keep, invocation).await,
         Action::SnapshotVersions(dataset, path) => versions(&client, dataset, path).await,
         Action::SnapshotFiles(dataset, name, folder) => files(&client, dataset, name, folder).await,
         Action::SnapshotRecover(dataset, name, path, to) => {
@@ -2088,6 +2119,7 @@ async fn quota_job(
         | JobAction::SnapshotDelete
         | JobAction::SnapshotKeep
         | JobAction::SnapshotRecover
+        | JobAction::ChangesOk
         | JobAction::AuditVerify
         | JobAction::BackupImage
         | JobAction::Unknown => {
@@ -2300,6 +2332,56 @@ async fn keep_snapshot(
         text.push_str(&nearly_full(dataset, &list));
     }
     Ok(Output::new(job.all, text, false))
+}
+
+async fn changes_ok(
+    client: &Client,
+    dataset: &str,
+    keep: bool,
+    invocation: &Invocation,
+) -> Result<Output, Failure> {
+    let path = format!("/v1/datasets/{dataset}/changes-ok");
+    let body = ChangesOk { keep };
+    let job = client.call(Method::POST, &path, Some(&body)).await?;
+    let job = finished(client, dataset, job, invocation).await?;
+    let result = job.known.result.clone().unwrap_or_default();
+    Ok(Output::new(
+        job.all,
+        changes_ok_text(dataset, &result),
+        false,
+    ))
+}
+
+fn changes_ok_text(dataset: &str, result: &JobResult) -> String {
+    if !result.changed {
+        return format!(
+            "Nothing to end: dataset {dataset} has no alert about many changed files.\n"
+        );
+    }
+    let mut text = format!(
+        "The alert about many changed files on dataset {dataset} is over; `nerofs status` stops showing it within a \
+         minute. Counting begins anew.\n"
+    );
+    for s in &result.snapshots {
+        let name = &s.name;
+        let _ = if s.taken_by != SnapshotOrigin::Schedule {
+            writeln!(
+                text,
+                "Snapshot {name} stays until you delete it: sudo nerofs snapshot delete {dataset} {name}"
+            )
+        } else if s.kept {
+            writeln!(
+                text,
+                "Snapshot {name} stays kept. To give it to the schedule: sudo nerofs snapshot release {dataset} {name}"
+            )
+        } else {
+            writeln!(
+                text,
+                "Snapshot {name} belongs to the schedule again, which removes it when it is not needed."
+            )
+        };
+    }
+    text
 }
 
 fn named<'a>(list: &'a SnapshotList, dataset: &str, name: &str) -> Result<&'a Snapshot, Failure> {
@@ -3112,6 +3194,9 @@ mod tests {
             action(&format!("backup-image release main {id}")),
             Action::ImageRelease("main".into(), id.into())
         );
+        for (line, keep) in [("changes ok main", false), ("--keep changes ok main", true)] {
+            assert_eq!(action(line), Action::ChangesOk("main".into(), keep));
+        }
         assert_eq!(action("alerts neronet"), Action::NeroNet(None));
         let setting = |enabled, socket: Option<&str>| {
             Action::NeroNet(Some(NeroNetSetting {
@@ -3145,6 +3230,15 @@ mod tests {
             ),
             ("frob", "unknown command: frob"),
             ("quota", "quota needs"),
+            ("changes", "changes needs ok"),
+            ("changes ok", "name of a dataset"),
+            ("changes undo main", "unknown command: changes undo"),
+            ("changes ok main extra", "too many words"),
+            ("changes ok main --keep=yes", "takes no value"),
+            (
+                "snapshot release main old --keep",
+                "belongs to `changes ok`",
+            ),
             ("quota list", "name of a dataset"),
             ("quota frob main", "unknown command: quota frob"),
             ("quota list main extra", "too many words"),

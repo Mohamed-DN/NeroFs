@@ -99,6 +99,8 @@ pub struct DatasetSample {
     pub store: Option<crate::StoreSample>,
     /// The record of who changed what; `None` if none is kept.
     pub audit: Option<crate::AuditSample>,
+    /// Whether many old files were changed at once; `None` if nobody watches for that.
+    pub many_changes: Option<crate::ManyChangesSample>,
 }
 
 /// Something with a dataset's health. `sample` runs on the network runtime: it must not block.
@@ -481,6 +483,32 @@ impl Collector for ServerCollector {
     }
 }
 
+fn encode_changed_files(
+    encoder: &mut DescriptorEncoder<'_>,
+    samples: &BTreeMap<String, Option<DatasetSample>>,
+) -> fmt::Result {
+    let watched = || {
+        let open = samples.iter().filter_map(|(id, s)| Some((id, s.as_ref()?)));
+        open.filter_map(|(id, s)| Some((id, s.many_changes.as_ref()?)))
+    };
+    if watched().next().is_none() {
+        return Ok(());
+    }
+    let mut family = encoder.encode_descriptor(
+        "dataset_old_files_changed",
+        "Files older than an hour that were deleted, rewritten or replaced since the start, once for each user and day",
+        None,
+        MetricType::Counter,
+    )?;
+    for (id, s) in watched() {
+        for (change, n) in ["deleted", "rewritten", "replaced"].iter().zip(s.totals) {
+            let labels = [("dataset", id.as_str()), ("change", change)];
+            sample(&mut family, &labels, &ConstCounter::new(n))?;
+        }
+    }
+    Ok(())
+}
+
 fn encode_datasets(
     encoder: &mut DescriptorEncoder<'_>,
     samples: &BTreeMap<String, Option<DatasetSample>>,
@@ -537,6 +565,7 @@ fn encode_datasets(
             sample(&mut family, &[("dataset", id.as_str())], &value)?;
         }
     }
+    encode_changed_files(encoder, samples)?;
     let scheduled = || open().filter_map(|(id, s)| Some((id, s.snapshots.as_ref()?)));
     // Without a schedule nobody counts them.
     if scheduled().next().is_none() {
@@ -814,6 +843,29 @@ mod tests {
                 "nerofs_dataset_snapshot_schedule_last_success_timestamp_seconds{{dataset=\"{id}\"}} 1234"
             ),
         ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+    }
+
+    #[test]
+    fn changed_files_are_counted_only_where_somebody_watches() {
+        let with = |many_changes| {
+            let sample = DatasetSample {
+                many_changes,
+                ..DatasetSample::default()
+            };
+            let h = handler(vec![Some(sample)]);
+            (h.metrics.encode().unwrap(), h.state.sources[0].id())
+        };
+        assert!(!with(None).0.contains("old_files_changed"));
+        let (text, id) = with(Some(crate::ManyChangesSample {
+            totals: [7, 8, 9],
+            ..crate::ManyChangesSample::default()
+        }));
+        for (change, n) in [("deleted", 7), ("rewritten", 8), ("replaced", 9)] {
+            let line = format!(
+                "nerofs_dataset_old_files_changed_total{{dataset=\"{id}\",change=\"{change}\"}} {n}"
+            );
             assert!(text.lines().any(|l| l == line), "{line}\n{text}");
         }
     }

@@ -41,6 +41,8 @@ use nerofs_server::NfsStack;
 mod backup_image;
 #[path = "modes/key_copies.rs"]
 mod key_copies;
+#[path = "modes/many_changes.rs"]
+mod many_changes;
 
 /// In every file name the workload makes.
 const NAME_MARK: &str = "PLAINNAMEq7";
