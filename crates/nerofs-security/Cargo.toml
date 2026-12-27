@@ -20,7 +20,7 @@ rustls-pki-types = "1.16.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 # Pre-1.0 crates are pinned with `=` (RUST_TECHNOLOGY_EVALUATION.md).
-tracing = "=0.1.44"
+tracing = "=0.1.45"
 zeroize = "1.9.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]

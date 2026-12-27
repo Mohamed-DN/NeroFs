@@ -30,7 +30,7 @@ nerofs-metadata = { path = "../nerofs-metadata" }
 nerofs-storage = { path = "../nerofs-storage" }
 # Recovery reports what the journal cut off (R-1.8-4); the application installs the subscriber.
 # Pre-1.0 crates are pinned with `=` (RUST_TECHNOLOGY_EVALUATION.md).
-tracing = "=0.1.44"
+tracing = "=0.1.45"
 
 [dev-dependencies]
 nerofs-core = { path = "../nerofs-core", features = ["test-util"] }
