@@ -478,8 +478,14 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "Too much is damaged at once",
             ),
             (
-                "NeroFS ha smesso di riparare da solo. Di solito è il disco, il cavo o la memoria, non i singoli file.",
-                "NeroFS has stopped repairing by itself. This is usually the disk, its cable or the memory, not single files.",
+                concat!(
+                    files!(),
+                    " ha smesso di riparare da solo. Di solito è il disco, il cavo o la memoria, non i singoli file."
+                ),
+                concat!(
+                    files!(),
+                    " has stopped repairing by itself. This is usually the disk, its cable or the memory, not single files."
+                ),
             ),
             (
                 "Controlla di avere una copia provata, tieni anche le più vecchie, e cerca prima la causa.",
@@ -518,8 +524,16 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "The S3 store has not answered for an hour, or refuses. What is new is only on this server.",
             ),
             (
-                "Controlla la connessione a internet e le chiavi di accesso. NeroFS riprova da solo.",
-                "Check the internet connection and the access keys. NeroFS tries again by itself.",
+                concat!(
+                    "Controlla la connessione a internet e le chiavi di accesso. ",
+                    files!(),
+                    " riprova da solo."
+                ),
+                concat!(
+                    "Check the internet connection and the access keys. ",
+                    files!(),
+                    " tries again by itself."
+                ),
             ),
         ),
         "audit-broken" => texts(
