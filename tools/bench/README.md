@@ -88,6 +88,10 @@ tools/bench/scrub.sh ./bench-results/phase2                # before committing r
 `nfs_lookup.py` compares lookups of a plain and an encrypted object dataset over NFS, in alternated
 rounds with a fixed verdict rule. Commands and the reason: `plan/phase-2/WP-2.6.md` §3.1 and §8.
 
+Its client, `nfs_lookup_bench`, also times how long a large directory takes to open (job `list`), at rest
+or while `--creators` connections create files in it. Start the server by hand, `populate` with
+`--dirs 1`, then `list`; the options are at the top of the program.
+
 `run` works only inside `nerofs-bench/` on the three store disks. It stops with exit code 10 before a
 job that would not fit in `--window-min` (default 130); the same command continues later. It
 refuses a busy machine (`--max-busy-cores`), a rebuilt binary, another commit or another profile in the same `--out`.

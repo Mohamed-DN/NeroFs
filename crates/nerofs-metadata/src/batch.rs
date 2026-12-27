@@ -22,7 +22,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 
 use crate::engine::{
     Commit, Entry, MetaScrubStep, MetadataEngine, OpenReport, ReadTxn, WriteTxn, bounds_valid,
-    check_kv, check_lsn, scrub_unsupported,
+    check_kv, check_lsn, range_with_changes, scrub_unsupported,
 };
 
 /// Changes of one transaction: `Some(value)` to put, `None` to delete.
@@ -38,6 +38,7 @@ pub trait Snapshot {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
 
     /// As [`ReadTxn::range`]; inverted bounds must return no entries (not fail or panic).
+    /// Fewer entries than `limit` mean the end of the range.
     ///
     /// # Errors
     ///
@@ -215,25 +216,14 @@ impl<B: Backend> ReadTxn for BatchWrite<'_, B> {
         if !bounds_valid(start, end) || limit == 0 {
             return Ok(Vec::new());
         }
-        // Each overlay entry in range can hide at most one base entry, so fetching that many
-        // more from the base is enough to fill `limit` after the merge.
-        let changes: Vec<(&Vec<u8>, &Option<Vec<u8>>)> =
-            self.overlay.range::<[u8], _>((start, end)).collect();
-        let base = self
-            .snap
-            .range(start, end, limit.saturating_add(changes.len()))?;
-        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = base.into_iter().collect();
-        for (k, v) in changes {
-            match v {
-                Some(v) => {
-                    merged.insert(k.clone(), v.clone());
-                }
-                None => {
-                    merged.remove(k);
-                }
-            }
-        }
-        Ok(merged.into_iter().take(limit).collect())
+        let changes = self.overlay.range::<[u8], _>((start, end));
+        range_with_changes(
+            changes.map(|(k, v)| (k.as_slice(), v.as_deref())),
+            start,
+            end,
+            limit,
+            |s, e, n| self.snap.range(s, e, n),
+        )
     }
 
     fn applied_lsn(&self) -> Result<Lsn> {

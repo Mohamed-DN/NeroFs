@@ -951,6 +951,22 @@ async fn readdir_pages_by_cookie_and_checks_the_verifier() {
         let got = list(&mut c, &root, plus, 512, 1024).await;
         assert_eq!(got, want, "plus = {plus}");
     }
+    // The shortest names, so that a page ends where the server stops to ask its file system for more:
+    // before, at and after the last entry (a reply has 108 fixed bytes; 28 or 176 for such an entry).
+    let (st, short) = c.mkdir(&root, "short", 0o755).await;
+    assert_eq!(st, OK);
+    let short = short.unwrap();
+    let mut want = vec![".".to_owned(), "..".to_owned()];
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        assert_eq!(c.create(&short, name, 0o644).await.0, OK);
+        want.push(name.to_owned());
+    }
+    for entries in 1..=9 {
+        let got = list(&mut c, &short, false, 108 + 28 * entries, 0).await;
+        assert_eq!(got, want, "{entries} entries a page");
+        let got = list(&mut c, &short, true, 4096, 108 + 176 * entries).await;
+        assert_eq!(got, want, "{entries} entries a page, with attributes");
+    }
     // A cookie with a verifier of another directory or time is refused.
     let mut w = XdrWriter::new();
     w.opaque(&root).u64(5).fixed_opaque(&[0xde; 8]).u32(4096);
