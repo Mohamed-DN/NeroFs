@@ -42,6 +42,8 @@ const STEP: u32 = 1024 * 1024;
 const MOST_PASSES: u32 = 5;
 /// Entries read from a folder at a time.
 const PAGE: u32 = 256;
+/// What a copy for a person leaves free: a hundredth of the room for files, and this much at most.
+const MOST_KEPT_FREE: u64 = 4 << 30;
 /// Longest name.
 const MAX_NAME: usize = 255;
 /// Names tried for the copy before giving up.
@@ -558,11 +560,22 @@ where
                 }
             }
         }
-        let free = self.vfs.statfs()?.avail_bytes;
-        if bytes > free {
+        let space = self.vfs.statfs()?;
+        let free = space.avail_bytes;
+        // Not even with many copies can a person take the last room from everybody else.
+        let kept = match self.person {
+            Some(_) => MOST_KEPT_FREE.min(space.total_bytes / 100),
+            None => 0,
+        };
+        if bytes > free.saturating_sub(kept) {
+            let kept = if kept > 0 {
+                format!(", of which {kept} stay free")
+            } else {
+                String::new()
+            };
             return Err(Error::new(
                 ErrorKind::NoSpace,
-                format!("the copy needs {bytes} bytes and the dataset has {free} left"),
+                format!("the copy needs {bytes} bytes and the dataset has {free} left{kept}"),
             ));
         }
         Ok(())
