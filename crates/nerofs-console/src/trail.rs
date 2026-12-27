@@ -40,6 +40,12 @@ pub struct Trail<'a> {
     pub past: bool,
 }
 
+/// A door that is not open: the state alone, what turning it on does behind the "i".
+pub(crate) fn off_state(w: &Words, what: &str) -> Html {
+    let off = w.t("Spento", "Off");
+    beside(html! { p { (off) } }, info(w, "off", off, what))
+}
+
 /// How the server and this page open the door for the record.
 pub(crate) fn begin(w: &Words) -> Html {
     html! {
@@ -117,7 +123,7 @@ impl Trail<'_> {
     pub fn off(&self) -> Html {
         let w = self.w;
         let body = html! { section {
-            p { (w.t("Spento. Acceso, scrive chi cancella, crea, cambia o rinomina i file.", "Off. Turned on, it writes who deletes, makes, changes or renames files.")) }
+            (off_state(w, w.t("Acceso, scrive chi cancella, crea, cambia o rinomina i file.", "Turned on, it writes who deletes, makes, changes or renames files.")))
             p.lead { strong { (w.t("Prima dillo a chi usa i file.", "Tell the people who use the files first.")) } }
             (begin(w))
         } };

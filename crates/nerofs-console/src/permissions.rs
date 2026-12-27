@@ -206,7 +206,7 @@ impl View<'_> {
     pub fn off(&self) -> Html {
         let w = self.w;
         self.plain(html! { section {
-            p { (w.t("Spento. Si accende insieme al registro, che scrive chi cancella, crea, cambia o rinomina i file.", "Off. It is turned on together with the log, which writes who deletes, makes, changes or renames files.")) }
+            (trail::off_state(w, w.t("Si accende insieme al registro, che scrive chi cancella, crea, cambia o rinomina i file.", "It is turned on together with the log, which writes who deletes, makes, changes or renames files.")))
             p.lead { strong { (w.t("Prima dillo a chi usa i file.", "Tell the people who use the files first.")) } }
             (trail::begin(w))
         } })

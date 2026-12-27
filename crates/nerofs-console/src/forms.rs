@@ -249,11 +249,24 @@ pub fn join(
             p { a href=(app.uri(server, &invitation.name)) { (w.t("Apri l'app su questo telefono", "Open the app on this phone")) } }
             details { summary { (w.t("Senza fotocamera", "Without a camera")) } p { (w.t("Scrivi nell'app questa chiave:", "Type this key into the app:")) " " code { (app.text()) } } }
             label { (w.t("Codice dell'app", "App code")) input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required; }
-            (beside(html! { label { (w.t("Password nuova (almeno 12 caratteri)", "New password (at least 12 characters)")) input name="password" type="password" autocomplete="new-password" minlength=(MIN_PASSWORD) maxlength="256" required; } }, advice(w)))
+            (new_password(w, "password"))
             button.go type="submit" { (w.t("Entra", "Sign in")) }
         }
     };
     door(w, server, &title, body)
+}
+
+/// The field for a new password, with the rule under it.
+fn new_password(w: &Words, name: &str) -> Html {
+    let rule = format!(
+        "{} {MIN_PASSWORD} {}",
+        w.t("Almeno", "At least"),
+        w.t("caratteri", "characters")
+    );
+    html! { div.field {
+        (beside(html! { label { (w.t("Password nuova", "New password")) input name=(name) type="password" autocomplete="new-password" minlength=(MIN_PASSWORD) maxlength="256" aria-describedby="rule" required; } }, advice(w)))
+        p.hint #rule { (rule) }
+    } }
 }
 
 fn advice(w: &Words) -> Html {
@@ -362,7 +375,7 @@ impl Default for Typed {
 /// Invites somebody.
 #[must_use]
 pub fn invite(w: &Words, me: &Me, server: &str, typed: &Typed, t: Trouble<'_>) -> Html {
-    let title = w.t("Invita una persona", "Invite somebody");
+    let title = w.t("Invita una persona", "Invite a person");
     let body = html! {
         form method="post" action="/people/invite" {
             (trouble(t))
@@ -370,7 +383,7 @@ pub fn invite(w: &Words, me: &Me, server: &str, typed: &Typed, t: Trouble<'_>) -
             (roles(w, typed.role))
             (space(w, typed))
             (confirm(w, "sure"))
-            button type="submit" { (w.t("Crea l'invito", "Make the invitation")) }
+            button type="submit" { (w.t("Crea invito", "Create invitation")) }
         }
     };
     shell(
@@ -485,7 +498,7 @@ pub fn person(
             p { (w.t("La password per aprire i file è un'altra, e sul telefono perso vale ancora. Cambiala sul server con", "The password for opening files is another one, and on the lost phone it still works. Change it on the server with")) " " (command(&format!("sudo nerofs-smb-bridge add-user {}", w.t("NOME", "NAME")))) }
             @if a.ways.contains(&Way::Shared) { p { (called(w, w.t("Se il telefono era entrato anche in NeroID, chiudi il suo accesso anche lì.", "If the phone was signed in to NeroID too, close its access there as well."))) } }
             (confirm(w, "sure-again"))
-            button type="submit" { (w.t("Prepara un nuovo accesso", "Make a new access")) }
+            button type="submit" { (w.t("Crea nuovo accesso", "Create new access")) }
         } } }
         details { summary { (w.t("Togli", "Remove")) " " (a.name) }
         form method="post" action="/people/remove" {
@@ -537,8 +550,10 @@ pub fn account(w: &Words, me: &Me, server: &str, mine: &Mine<'_>, t: Trouble<'_>
                 p { (w.t("Entri con", "You sign in with")) " " (name) "." }
             } @else if mine.linked {
                 form method="post" action="/me/disconnect" {
-                    h2 { (w.t("Collegato con", "Connected with")) " " (name) }
-                    @if me.role == Role::Owner { p { (w.t("Puoi entrare anche con la password di NeroFS. Un blocco lì non chiude questa strada.", "You can also sign in with your NeroFS password. A block there does not close this way.")) } }
+                    @let heading = html! { h2 { (w.t("Collegato con", "Connected with")) " " (name) } };
+                    @if me.role == Role::Owner {
+                        (beside(heading, info(w, "block", &called(w, w.t("Blocco in NeroID", "A block in NeroID")), &called(w, w.t("Puoi entrare anche con la password di NeroFS. Un blocco in NeroID non chiude questa strada.", "You can also sign in with your NeroFS password. A block in NeroID does not close this way.")))))
+                    } @else { (heading) }
                     @if mine.local {
                         (proof(w))
                         button type="submit" { (called(w, w.t("Scollega NeroID", "Disconnect NeroID"))) }
@@ -552,14 +567,17 @@ pub fn account(w: &Words, me: &Me, server: &str, mine: &Mine<'_>, t: Trouble<'_>
                 }
             }
         }
-        @if let Some(keys) = mine.keys { p { a href={ (keys) "/" } { (w.t("Le tue chiavi", "Your keys")) } " " (called(w, w.t("si vedono e si aggiungono in NeroID.", "are shown and added in NeroID."))) } }
+        @if let Some(keys) = mine.keys {
+            @let title = called(w, w.t("Chiavi di NeroID", "NeroID keys"));
+            (beside(html! { p { a href={ (keys) "/" } { (title) } } }, info(w, "keys", &title, &called(w, w.t("Si vedono e si aggiungono in NeroID.", "They are shown and added in NeroID.")))))
+        }
         @if mine.password { section {
             h2 { (w.t("Password", "Password")) }
             @if mine.home { details open[mine.changing] { summary { (w.t("Cambia", "Change")) }
                 form method="post" action="/me/password" {
                     input.hidden name="name" autocomplete="username" value=(me.name) readonly tabindex="-1" aria-hidden="true";
                     label { (w.t("Password attuale", "Current password")) input name="password" type="password" autocomplete="current-password" maxlength="256" required; }
-                    (beside(html! { label { (w.t("Password nuova (almeno 12 caratteri)", "New password (at least 12 characters)")) input name="new" type="password" autocomplete="new-password" minlength=(MIN_PASSWORD) maxlength="256" required; } }, advice(w)))
+                    (new_password(w, "new"))
                     label { (w.t("Password nuova, di nuovo", "New password, again")) input name="again" type="password" autocomplete="new-password" minlength=(MIN_PASSWORD) maxlength="256" required; }
                     label { (w.t("Codice dell'app", "App code")) input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required; }
                     @let change = w.t("Salva", "Save");

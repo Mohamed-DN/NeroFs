@@ -1339,7 +1339,7 @@ pub fn people(
         section {
             div.top {
                 h2 { (w.t("Account", "Accounts")) }
-                @if me.role == Role::Owner { a.button href="/people/invite" { (w.t("Invita una persona", "Invite somebody")) } }
+                @if me.role == Role::Owner { a.button href="/people/invite" { (w.t("Invita una persona", "Invite a person")) } }
             }
             ul.accounts {
                 @for a in accounts {
@@ -1349,9 +1349,9 @@ pub fn people(
                             @if let Some(at) = a.last_seen { (value(w.t("Ultimo accesso", "Last sign-in"), &w.moment(at, now))) } @else { (w.t("mai entrato", "never signed in")) }
                         } }
                         div.act {
-                            @if a.sessions > 0 { a href={ "/person?name=" (encoded(&a.name)) } {
+                            @if a.sessions > 0 { a href={ "/person?name=" (encoded(&a.name)) } aria-label={ (a.sessions) " browser: " (a.name) } {
                                 (a.sessions) " " (if a.sessions == 1 { w.t("browser", "browser") } else { w.t("browser", "browsers") })
-                            } } @else { a href={ "/person?name=" (encoded(&a.name)) } { (w.t("Gestisci", "Manage")) } }
+                            } } @else { a href={ "/person?name=" (encoded(&a.name)) } aria-label={ (w.t("Gestisci", "Manage")) ": " (a.name) } { (w.t("Gestisci", "Manage")) } }
                         }
                     }
                 }
@@ -1365,7 +1365,7 @@ pub fn people(
             }
         }
         @if let Some((name, state)) = shared { section {
-            div.top { h2 { (name) } a.button.quiet href="/people/shared" { (w.t("Gestisci", "Manage")) } }
+            div.top { h2 { (name) } a.button.quiet href="/people/shared" aria-label={ (w.t("Gestisci", "Manage")) ": " (name) } { (w.t("Gestisci", "Manage")) } }
             p { (state) }
         } }
         section {
@@ -1599,7 +1599,7 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: &Files<'_>) ->
             } }
         } }
     };
-    document(w, w.t("Il tuo spazio", "Your space"), "own", body)
+    document(w, w.t("Spazio", "Space"), "own", body)
 }
 
 /// How somebody opens their files. `address`: `smb://host/share`.

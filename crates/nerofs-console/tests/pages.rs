@@ -11,6 +11,7 @@ use jiff::tz::TimeZone;
 use nerofs_api::DatasetState;
 use nerofs_api::audit::Audited;
 use nerofs_console::audit::Question;
+use nerofs_console::auth::People;
 use nerofs_console::forms::{self, Typed};
 use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
@@ -492,4 +493,56 @@ fn an_opened_line_of_the_log_says_only_what_differs() {
     let lines = opened(["Old", "Old", "Old", "New"]);
     assert!(lines.contains(">Old<") && lines.contains(">New<"));
     assert!(!lines.contains("192.168.1.21"));
+}
+
+#[test]
+fn links_that_read_the_same_are_named_apart() {
+    let account = Account {
+        name: "Anna".into(),
+        role: Role::Person,
+        uid: None,
+        ways: vec![Way::PasswordAndCode],
+        last_seen: None,
+        sessions: 0,
+        closed: false,
+    };
+    let people = People {
+        accounts: vec![account],
+        open: vec![],
+        log: vec![],
+    };
+    let shared = Some(("NeroID", "On"));
+    let page = pages::people(&words(), &me(Role::Owner), "nero", NOW, &people, shared);
+    let page = page.into_string();
+    assert!(page.contains("aria-label=\"Manage: Anna\""));
+    assert!(page.contains("aria-label=\"Manage: NeroID\""));
+}
+
+#[test]
+fn the_rule_of_a_password_and_what_off_means_are_tied_to_what_they_are_about() {
+    let invitation = Invitation {
+        name: "Sara".into(),
+        role: Role::Person,
+        uid: None,
+        code: String::new(),
+        until: NOW,
+        again: false,
+        by: None,
+    };
+    let app = AppSecret::new().unwrap();
+    let page = forms::join(&words(), "nero", "x", &invitation, &app, None).into_string();
+    assert!(page.contains("aria-describedby=\"rule\""));
+    assert!(page.contains("id=\"rule\">At least 12 characters<"));
+    let trail = Trail {
+        w: &words(),
+        me: &me(Role::Owner),
+        server: "nero",
+        now: NOW,
+        known: &BTreeMap::new(),
+        past: false,
+    };
+    let off = trail.off().into_string();
+    let seen = in_sight(&off);
+    assert!(seen.contains("<p>Off</p>") && !seen.contains("Turned on"));
+    assert!(off.contains("Turned on, it writes"));
 }
