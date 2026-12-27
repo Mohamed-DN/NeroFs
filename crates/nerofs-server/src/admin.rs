@@ -13,6 +13,7 @@
 
 mod audit;
 mod my;
+mod permissions;
 mod recover;
 
 use std::collections::VecDeque;
@@ -38,8 +39,8 @@ use nerofs_api::{
     JobAction, JobResult, JobState, LimitsPatch, MAX_PAGE, NeroNetSetting, NeroNetSubject,
     NoOptions, Overview, Places, Problem, Quota, QuotaAccounting, QuotaChange, QuotaPage, Scrub,
     ScrubActivity as Activity, ScrubCheck, ScrubResult, ScrubStart, Share, ShareZone,
-    SnapshotCreate, SnapshotDelete, SnapshotList, SnapshotPlan, SnapshotRecover, Space,
-    SpaceChange, SpaceCreate, SpaceLimit, SpaceWhich, Status, Subject, Usage,
+    SnapshotCreate, SnapshotDelete, SnapshotKeep, SnapshotList, SnapshotPlan, SnapshotRecover,
+    Space, SpaceChange, SpaceCreate, SpaceLimit, SpaceWhich, Status, Subject, Usage,
 };
 use nerofs_core::audit::EventKind;
 use nerofs_core::config::{Config, ExportConfig, Protocol};
@@ -67,7 +68,7 @@ use crate::metrics::cause_label;
 use crate::scrub::{ScrubActivity, ScrubView, check_name};
 use crate::server::wait_for_shutdown;
 use crate::snapshots::SnapshotSample;
-use crate::spaces::{SpaceError, Spaces};
+use crate::spaces::{SpaceError, Spaces, export_name};
 
 /// Connections at one time.
 const MAX_CONNECTIONS: usize = 16;
@@ -186,6 +187,8 @@ struct State {
     spaces_dataset: OnceLock<String>,
     /// Set with the socket for old versions.
     my: OnceLock<my::My>,
+    /// What clients can mount, and whom NeroNet can name. Set once the shares are there.
+    offered: OnceLock<permissions::Offered>,
 }
 
 /// Which socket a request came through.
@@ -199,7 +202,8 @@ enum Door {
     Spaces,
     /// For the page on which people get back their own old versions: `/v1/my` and nothing else.
     Versions,
-    /// For the page with the record of who changed what (`[audit] socket`): it reads that, and nothing else.
+    /// For the page with the record of who changed what (`[audit] socket`): it reads that and who may open
+    /// what, and nothing else.
     Audit,
 }
 
@@ -450,6 +454,7 @@ impl AdminChannel {
             spaces: OnceLock::new(),
             spaces_dataset: OnceLock::new(),
             my: OnceLock::new(),
+            offered: OnceLock::new(),
         });
         tracing::info!(socket = %socket.path().display(), "admin channel open for root");
         let (stop, stopping) = watch::channel(false);
@@ -547,7 +552,7 @@ impl AdminChannel {
     }
 
     /// Opens a socket at `path` for the page that shows the records of who changed what. Whoever may open the file sees
-    /// the names of all files in them, and nothing else. It has connections of its own.
+    /// the names of all files in them, and can ask who may open what, and nothing else. It has connections of its own.
     ///
     /// # Errors
     ///
@@ -564,6 +569,12 @@ impl AdminChannel {
             self.stop.subscribe(),
         )));
         Ok(())
+    }
+
+    /// Lets questions about permissions look at `exports`, as `config` has them. Only the first call counts.
+    pub fn publish_exports(&self, config: &Config, exports: Weak<SharedExports>) {
+        let offered = permissions::Offered::new(config, exports);
+        let _ = self.state.offered.set(offered);
     }
 
     /// Shows `alerts` in the status. Only the first call counts.
@@ -781,13 +792,13 @@ impl State {
         }
         let reads = matches!(
             path.as_slice(),
-            ["v1", "audit"] | ["v1", "datasets", _, "audit"]
+            ["v1", "audit"] | ["v1", "datasets", _, "audit" | "permissions"]
         );
         if door == Door::Audit && !(reads && head.method == Method::GET) {
             return Err(caller.refuse(
                 StatusCode::FORBIDDEN,
                 "audit_only",
-                "this socket only shows the record of who changed what",
+                "this socket only shows the record of who changed what, and permissions",
                 "Everything else is done with the command `nerofs`, as root.",
             ));
         }
@@ -807,8 +818,12 @@ impl State {
         };
         let takes_query = matches!(
             path.as_slice(),
-            ["v1", "datasets", _, "quotas" | "versions" | "audit"]
-                | ["v1", "datasets", _, "snapshots", _, "folder"]
+            [
+                "v1",
+                "datasets",
+                _,
+                "quotas" | "versions" | "audit" | "permissions"
+            ] | ["v1", "datasets", _, "snapshots", _, "folder"]
                 | ["v1", "my", _, "versions" | "find"]
                 | ["v1", "my", _, "days", _, "folder"]
         );
@@ -907,7 +922,12 @@ impl State {
                             spaces.close(&name, id, slowly)
                         }
                     });
-                    Ok(json(StatusCode::OK, &done.await?))
+                    let done = done.await?;
+                    if let (false, Some(my)) = (open, self.my.get()) {
+                        let dataset = self.spaces(caller)?;
+                        my.closed(dataset.dataset_name(), &export_name(done.space.id));
+                    }
+                    Ok(json(StatusCode::OK, &done))
                 }
                 _ => Err(not_found(caller)),
             },
@@ -1023,6 +1043,13 @@ impl State {
                         let job = self.delete_snapshot(caller, &slot, id, &wanted).await?;
                         Ok(job_answer(&job))
                     }
+                    ["snapshots", id, "keep"] => {
+                        only(Method::POST)?;
+                        let id = snapshot_id(caller, id)?;
+                        let wanted: SnapshotKeep = read_body(caller, body).await?;
+                        let job = self.keep_snapshot(caller, &slot, id, wanted).await?;
+                        Ok(job_answer(&job))
+                    }
                     // Names of files are not for the page, which has no login of its own.
                     ["versions"] if door == Door::Admin => {
                         only(Method::GET)?;
@@ -1049,6 +1076,12 @@ impl State {
                         let asked = audit::question(caller, query)?;
                         let page = self.audit(caller, &slot, asked).await?;
                         Ok(json(StatusCode::OK, &page))
+                    }
+                    ["permissions"] if matches!(door, Door::Admin | Door::Audit) => {
+                        only(Method::GET)?;
+                        let asked = permissions::question(caller, query)?;
+                        let found = self.permissions(caller, &slot, asked).await?;
+                        Ok(json(StatusCode::OK, &found))
                     }
                     ["audit", "verify"] => {
                         only(Method::POST)?;
@@ -1199,7 +1232,13 @@ impl State {
     ) -> Answer<SpaceChange> {
         let spaces = self.spaces(caller)?;
         let slot = self.slot(caller, spaces.dataset_name())?;
-        let busy = Self::busy_permit(caller, &slot)?;
+        // A person who brings back files, for hours perhaps, does not hold up a change to a space, above all no closing.
+        // Clients change the dataset meanwhile as well.
+        let beside = || self.my.get()?.turn_beside(spaces.dataset_name());
+        let busy = match Self::busy_permit(caller, &slot) {
+            Ok(free) => Arc::new(free),
+            Err(taken) => beside().ok_or(taken)?,
+        };
         let permit = self.work_permit(caller)?;
         let (who, theirs) = (caller.clone(), Arc::clone(&slot));
         let done = tokio::task::spawn_blocking(move || {
@@ -1724,6 +1763,34 @@ impl State {
         )
     }
 
+    async fn keep_snapshot(
+        &self,
+        caller: &Caller,
+        slot: &Arc<Slot>,
+        id: u64,
+        SnapshotKeep { keep }: SnapshotKeep,
+    ) -> Answer<Job> {
+        let busy = Self::busy_permit(caller, slot)?;
+        let now = self.snapshots(caller, slot).await?;
+        let Some(found) = now.records.into_iter().find(|s| s.snapshot_id == id) else {
+            return Err(caller.no_such_snapshot(slot.dataset.name()));
+        };
+        let change = Change {
+            action: JobAction::SnapshotKeep.as_str(),
+            subject: found.name,
+            values: format!("id={id} keep={keep}"),
+        };
+        let job = new_job(caller, JobAction::SnapshotKeep);
+        let run = move |dataset: &dyn AdminDataset| {
+            let (now, changed) = dataset.keep_snapshot(id, keep)?;
+            Ok(JobResult {
+                changed,
+                ..snapshot_result(&now)
+            })
+        };
+        self.work(caller, slot, busy, job, change, run, Caller::snapshot_error)
+    }
+
     async fn delete_snapshot(
         &self,
         caller: &Caller,
@@ -1860,6 +1927,7 @@ fn to_api(s: &SnapshotRecord) -> nerofs_api::Snapshot {
         },
         held_until: s.hold_until.map(|t| t.secs()),
         goes: false,
+        kept: s.is_kept(),
     }
 }
 
@@ -1924,6 +1992,7 @@ fn run_quota_job(dataset: &dyn AdminDataset, action: JobAction) -> Result<JobRes
         }
         JobAction::SnapshotCreate
         | JobAction::SnapshotDelete
+        | JobAction::SnapshotKeep
         | JobAction::SnapshotRecover
         | JobAction::AuditVerify
         | JobAction::Unknown => Err(panicked()),

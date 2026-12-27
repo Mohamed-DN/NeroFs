@@ -164,6 +164,7 @@ it with a kernel NFS client.
 |---|---|
 | `GET /v1/datasets/{name}/snapshots` | The usable snapshots, the oldest first: id, name, time, who took it, end of a hold, and whether the schedule removes it in time. Also the most there can be, and the schedule: its numbers, whether it removes any, the next one at the earliest, the last good run, what is in its way. The view socket gives it too |
 | `POST /v1/datasets/{name}/snapshots` | `{"name": "before-update"}` takes one. A job |
+| `POST /v1/datasets/{name}/snapshots/{id}/keep` | `{"keep": true}` keeps one of the schedule until somebody deletes it, `false` gives it back. A job; `changed` is false for one that no schedule took |
 | `DELETE /v1/datasets/{name}/snapshots/{id}` | `{"confirm": "main@before-update"}` deletes it. A job |
 
 - **The server compares id and name** (section 6): `not_confirmed` if they do not belong together, `no_such_snapshot`, `held`. A job that failed after it began ends with `outcome_unknown`: it may have been done. An id is never given twice and a

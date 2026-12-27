@@ -1053,7 +1053,7 @@ impl Door {
         role: Role,
         uid: Option<u32>,
         m: &Moment,
-    ) -> Result<(), Denied> {
+    ) -> Result<Vec<Arc<Stay>>, Denied> {
         if role == Role::Person && uid.is_none() {
             return Err(Denied::Name);
         }
@@ -1065,13 +1065,16 @@ impl Door {
         }
         let entry = m.entry(&by.name, Event::RoleChanged(name.to_owned(), role));
         inside.store.set_role(name, role, uid, entry)?;
-        if role == Role::Owner && !was {
-            // They came in through the shared sign-in without the code of the app, which an owner needs.
-            inside
-                .sessions
-                .retain(|_, s| s.stay.is_none() || s.name.to_lowercase() != name.to_lowercase());
-        }
-        Ok(())
+        // They came in through the shared sign-in without the code of the app, which an owner needs.
+        let shared = role == Role::Owner && !was;
+        // As if they came in now: the shared sign-in is never asked about a session with a password.
+        let account = inside.store.account(name);
+        let local = account.is_some_and(|a| inside.has_to_share(a));
+        let ended = inside.sessions.extract_if(|_, s| {
+            let ends = if s.stay.is_some() { shared } else { local };
+            ends && s.name.to_lowercase() == name.to_lowercase()
+        });
+        Ok(ended.filter_map(|(_, s)| s.stay).collect())
     }
 
     /// Removes somebody and signs them out everywhere.
@@ -2166,8 +2169,12 @@ mod tests {
             h.door
                 .invite(&bea, "Eva", Role::Owner, None, &m)
                 .map(|_| ()),
-            h.door.set_role(&bea, "vera", Role::Owner, None, &m),
-            h.door.set_role(&bea, "ada", Role::Viewer, None, &m),
+            h.door
+                .set_role(&bea, "vera", Role::Owner, None, &m)
+                .map(drop),
+            h.door
+                .set_role(&bea, "ada", Role::Viewer, None, &m)
+                .map(drop),
             h.door.remove(&bea, "ADA", &m),
         ];
         assert!(

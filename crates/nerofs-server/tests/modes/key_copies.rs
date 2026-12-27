@@ -184,6 +184,22 @@ fn a_place_for_key_copies_is_prepared_used_and_tried_with_the_root_key() {
 
     let elsewhere = lab.path("elsewhere");
     std::fs::copy(&kek, &elsewhere).unwrap();
+    // An older root key would open an older copy: one that may be newer must open too.
+    let (name, bytes) = place.copies().pop_first().unwrap();
+    let mut parts: Vec<_> = name.split('-').collect();
+    parts[1] = "00000000000000000099";
+    let newer = place.path().join(parts.join("-"));
+    std::fs::copy(place.path().join(&name), &newer).unwrap();
+    File::options()
+        .write(true)
+        .open(&newer)
+        .unwrap()
+        .set_len(u64::try_from(bytes.len()).unwrap() - 1)
+        .unwrap();
+    refused(&elsewhere, "not one that may be newer");
+    assert!(!place.path().join("root-key-checked").exists());
+    std::fs::remove_file(&newer).unwrap();
+
     let from_input = |input: Stdio| {
         let config = config.to_str().unwrap();
         let out = command(&["key-copy", "check", "--config", config, "--kek", "-"])

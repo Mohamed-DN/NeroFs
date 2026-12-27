@@ -65,6 +65,12 @@ fn corrupt(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Corrupt, message.into())
 }
 
+/// The epoch in the name of a key copy ([`KeyCopyPlace::write_new`]).
+fn epoch_in_name(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    name.split('-').nth(1)?.parse().ok()
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut out, b| {
         // Writing to a String cannot fail.
@@ -157,6 +163,16 @@ pub struct KeyCopy {
     wek: Wek,
     contents: Vec<u8>,
     fingerprint: KeyStoreFingerprint,
+    passed_over: Vec<PassedOver>,
+}
+
+/// A file beside a key copy that was made for the same dataset, and later or at the same time, and does not open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassedOver {
+    /// The file.
+    pub path: PathBuf,
+    /// Why it does not open.
+    pub why: String,
 }
 
 impl fmt::Debug for KeyCopy {
@@ -173,6 +189,12 @@ impl KeyCopy {
     #[must_use]
     pub const fn fingerprint(&self) -> &KeyStoreFingerprint {
         &self.fingerprint
+    }
+
+    /// The files that may hold newer keys than this copy, and do not open.
+    #[must_use]
+    pub fn passed_over(&self) -> &[PassedOver] {
+        &self.passed_over
     }
 
     /// The domain of everything that is in no other one.
@@ -275,6 +297,7 @@ impl KeyCopy {
             wek: holder.wek,
             contents,
             fingerprint,
+            passed_over: Vec::new(),
         })
     }
 
@@ -678,21 +701,22 @@ impl KeyCopyPlace {
         Ok(copy)
     }
 
-    /// The newest copy for `dataset` that the root key opens.
+    /// The newest copy for `dataset` that the root key opens. It names the files that do not open and may be newer
+    /// ([`KeyCopy::passed_over`]).
     ///
     /// # Errors
     ///
     /// `NotFound` without any; the error of the last one if none opens; `Corrupt` if two were made from
     /// key stores of which neither is the later one.
     pub fn newest(&self, dataset: DatasetId, kek: &SecretKey) -> Result<KeyCopy> {
-        let (mut copies, mut failed) = (Vec::new(), None);
+        let (mut copies, mut failed) = (Vec::new(), Vec::new());
         // A server may replace the copy at this moment. Each new look finds what it left.
         for _ in 0..3 {
-            (copies, failed) = (Vec::new(), None);
+            (copies, failed) = (Vec::new(), Vec::new());
             for path in self.files_of(dataset)? {
                 match Self::open_file(&path, dataset, kek) {
                     Ok(copy) => copies.push(copy),
-                    Err(e) => failed = Some(e),
+                    Err(e) => failed.push((path, e)),
                 }
             }
             if !copies.is_empty() {
@@ -700,23 +724,39 @@ impl KeyCopyPlace {
             }
         }
         if copies.is_empty() {
-            return Err(failed.unwrap_or_else(|| {
-                Error::new(
-                    ErrorKind::NotFound,
-                    format!(
-                        "{} has no key copy of dataset {dataset}",
-                        self.dir.display()
-                    ),
-                )
-            }));
+            return Err(failed.pop().map_or_else(
+                || {
+                    Error::new(
+                        ErrorKind::NotFound,
+                        format!(
+                            "{} has no key copy of dataset {dataset}",
+                            self.dir.display()
+                        ),
+                    )
+                },
+                |(_, e)| e,
+            ));
         }
         let newest = (0..copies.len()).find(|&i| {
             let of = |i: usize| copies[i].fingerprint();
             (0..copies.len()).all(|other| of(i).covers(of(other)).is_ok())
         });
-        newest
+        let mut newest = newest
             .map(|i| copies.swap_remove(i))
-            .ok_or_else(|| corrupt("two key copies contradict each other; neither was used"))
+            .ok_or_else(|| corrupt("two key copies contradict each other; neither was used"))?;
+        let epoch = u64::from_be_bytes(newest.fingerprint.epoch.to_be_bytes());
+        newest.passed_over = failed
+            .into_iter()
+            // One that the server has removed meanwhile is none.
+            .filter(|(path, e)| {
+                e.kind() != ErrorKind::NotFound && epoch_in_name(path).is_none_or(|n| n >= epoch)
+            })
+            .map(|(path, e)| PassedOver {
+                path,
+                why: e.message().to_owned(),
+            })
+            .collect();
+        Ok(newest)
     }
 
     /// Makes `dir`, an existing private directory, the place for the copies of a holder, and returns the

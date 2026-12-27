@@ -462,6 +462,7 @@ const fn is_upkeep(record: &Record) -> bool {
             | Record::SnapshotCreate(_)
             | Record::SnapshotDelete(_)
             | Record::SnapshotSeal(_)
+            | Record::SnapshotKeep(_)
     )
 }
 

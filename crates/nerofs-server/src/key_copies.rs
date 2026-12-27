@@ -23,8 +23,8 @@ use nerofs_core::rand::OsRng;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_nfs::secure_file::{Created, create_private_file, read_private_file};
 use nerofs_security::{
-    FlatKeyStore, KeyCopies, KeyCopyPlace, KeyCopyPlan, KeyHolder as _, KeyStoreFingerprint,
-    LocalSealedKeyHolder, NoCopies, SaveCopy,
+    FlatKeyStore, KeyCopies, KeyCopy, KeyCopyPlace, KeyCopyPlan, KeyHolder as _,
+    KeyStoreFingerprint, LocalSealedKeyHolder, NoCopies, PassedOver, SaveCopy,
 };
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 use serde::{Deserialize, Serialize};
@@ -419,6 +419,15 @@ pub struct KeyCopyReport {
     pub keys: KeysPrint,
     /// When a root key from elsewhere last opened the copies, in seconds since 1970.
     pub root_key_checked: Option<i64>,
+    /// Files beside the copy that may hold newer keys and do not open, each with the reason.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub passed_over: Vec<String>,
+}
+
+/// What [`KeyCopy::passed_over`] says, for a person.
+fn passed_over(copy: &KeyCopy) -> Vec<String> {
+    let line = |p: &PassedOver| format!("{}: {}", p.path.display(), p.why);
+    copy.passed_over().iter().map(line).collect()
 }
 
 fn dataset<'a>(config: &'a Config, name: &str) -> Result<&'a DatasetConfig> {
@@ -564,6 +573,7 @@ pub fn save_key_copy(config: &Config, name: &str) -> Result<KeyCopyReport> {
     Ok(KeyCopyReport {
         keys: KeysPrint::of(&KeyStoreFingerprint::of(&contents)?),
         root_key_checked: shown.get().root_key_checked,
+        passed_over: Vec::new(),
     })
 }
 
@@ -625,8 +635,8 @@ fn outside_key(source: &RootKeySource, used: &Path) -> Result<SecretKey> {
 ///
 /// # Errors
 ///
-/// `InvalidConfig` for the file that the server uses; `Corrupt` if the key does not open a copy; `NotFound` if
-/// a dataset has none.
+/// `InvalidConfig` for the file that the server uses; `Corrupt` if the key does not open a copy, or not one that may
+/// be newer; `NotFound` if a dataset has none.
 pub fn check_root_key(
     config: &Config,
     holder: Option<&str>,
@@ -651,9 +661,33 @@ pub fn check_root_key(
     let mut opened = Vec::new();
     for d in &config.datasets {
         if d.encrypted() && d.key_holder.as_ref() == Some(&cfg.name) {
-            place.newest(id_of(d)?, &key).map_err(|e| {
-                Error::new(e.kind(), format!("dataset \"{}\": {}", d.name, e.message()))
-            })?;
+            let id = id_of(d)?;
+            let look = || {
+                place.newest(id, &key).map_err(|e| {
+                    Error::new(e.kind(), format!("dataset \"{}\": {}", d.name, e.message()))
+                })
+            };
+            let mut copy = look()?;
+            // The server may be writing it at this moment.
+            for _ in 0..3 {
+                if copy.passed_over().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                copy = look()?;
+            }
+            // An older root key opens an older copy too, and would seem to be the right one.
+            if !copy.passed_over().is_empty() {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    format!(
+                        "dataset \"{}\": this root key opens a copy of its keys, but not one that may be newer: {}. \
+                         Nothing was noted. Is it the root key in use now? The server replaces a damaged copy when it starts",
+                        d.name,
+                        passed_over(&copy).join("; ")
+                    ),
+                ));
+            }
             opened.push(d.name.clone());
         }
     }
@@ -746,8 +780,12 @@ pub fn restore_keys(
         Error::new(
             e.kind(),
             format!(
-                "this key copy does not fit the backup: {}. Use the newest key copy",
-                e.message()
+                "this key copy does not fit the backup: {}. Use the newest key copy{}",
+                e.message(),
+                match passed_over(&copy).as_slice() {
+                    [] => String::new(),
+                    files => format!(". These may be newer and do not open: {}", files.join("; ")),
+                }
             ),
         )
     })?;
@@ -795,6 +833,7 @@ pub fn restore_keys(
     Ok(KeyCopyReport {
         keys: KeysPrint::of(copy.fingerprint()),
         root_key_checked: local.holder.root_key_checked(&place),
+        passed_over: passed_over(&copy),
     })
 }
 

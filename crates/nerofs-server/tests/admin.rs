@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use nerofs_api::{Job, JobState, Status};
 use nerofs_core::config::Config;
 use nerofs_core::id::{DatasetId, InodeId};
-use nerofs_core::principal::Principal;
+use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::schema::SemanticProfile;
@@ -38,7 +38,7 @@ use nerofs_vfs::vfs::{
     FoundList, InBin, PathVersion, Person, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered,
     SnapshotOrigin, SnapshotRecord, SnapshotSchedule, SnapshotState,
 };
-use nerofs_vfs::{FailureCause, StatFs};
+use nerofs_vfs::{Attr, FailureCause, StatFs};
 use serde_json::{Value, json};
 
 /// A directory that only its owner can write to, whatever the umask: the server refuses others.
@@ -753,6 +753,7 @@ fn the_socket_for_the_record_shows_it_page_by_page() {
         ("GET", "/v1/datasets/main/versions?path=/"),
         ("GET", "/v1/my/anna/days"),
         ("GET", "/v1/spaces"),
+        ("POST", "/v1/datasets/main/permissions"),
         ("POST", "/v1/datasets/main/audit"),
         ("POST", "/v1/datasets/main/audit/verify"),
     ] {
@@ -1030,6 +1031,21 @@ impl AdminDataset for SlowDataset {
     fn refuses_new_files(&self) -> bool {
         self.1.refuses
     }
+    fn way(&self, _: &[Vec<u8>]) -> Result<Vec<Attr>> {
+        Err(Error::new(ErrorKind::Unsupported, "not here"))
+    }
+    fn folders(&self, _: InodeId, _: u32) -> Result<(Vec<Vec<u8>>, bool)> {
+        Err(Error::new(ErrorKind::Unsupported, "not here"))
+    }
+    fn access_with(
+        &self,
+        _: &Principal,
+        _: InodeId,
+        _: AccessMask,
+        _: AccessFlags,
+    ) -> Result<AccessMask> {
+        Err(Error::new(ErrorKind::Unsupported, "not here"))
+    }
     fn space(&self) -> Result<StatFs> {
         if self.1.hold_space {
             self.1.wait();
@@ -1128,6 +1144,9 @@ impl AdminDataset for SlowDataset {
     }
     fn delete_snapshot(&self, _: u64) -> Result<()> {
         panic!("a bug");
+    }
+    fn keep_snapshot(&self, _: u64, _: bool) -> Result<(SnapshotRecord, bool)> {
+        panic!("not asked here")
     }
     fn snapshot_folder(&self, _: u64, _: &[Vec<u8>], _: u64, _: u32) -> Result<FolderNow> {
         panic!("not asked here")

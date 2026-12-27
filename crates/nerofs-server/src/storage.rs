@@ -47,6 +47,7 @@ use zeroize::Zeroizing;
 
 use crate::datasets::private_dir;
 use crate::key_copies::{self, KeyCopyShown, LocalHolder};
+use crate::store_answers::{Asked, StoreAnswers};
 use crate::verify_copy::require_existing;
 
 /// Marks an object-mode dataset inside `metadata_dir`.
@@ -925,6 +926,7 @@ pub(crate) fn open_crypto(
 pub(crate) struct StoppableRemote {
     pub(crate) inner: Arc<dyn RemoteStore>,
     pub(crate) stopping: Arc<AtomicBool>,
+    pub(crate) answers: Arc<StoreAnswers>,
 }
 
 impl StoppableRemote {
@@ -945,19 +947,23 @@ impl RemoteStore for StoppableRemote {
     }
 
     fn put_object(&self, key: &str, body: &[u8], opts: PutOpts) -> Result<PutReceipt> {
-        self.get()?.put_object(key, body, opts)
+        let done = self.get()?.put_object(key, body, opts);
+        self.answers.note(Asked::Store, done)
     }
 
     fn get_range(&self, key: &str, start: u64, len: usize) -> Result<Vec<u8>> {
-        self.get()?.get_range(key, start, len)
+        let done = self.get()?.get_range(key, start, len);
+        self.answers.note(Asked::Read, done)
     }
 
     fn get_object(&self, key: &str) -> Result<Vec<u8>> {
-        self.get()?.get_object(key)
+        let done = self.get()?.get_object(key);
+        self.answers.note(Asked::Read, done)
     }
 
     fn head_object(&self, key: &str) -> Result<ObjectMeta> {
-        self.get()?.head_object(key)
+        let done = self.get()?.head_object(key);
+        self.answers.note(Asked::Read, done)
     }
 
     fn delete_object(&self, key: &str) -> Result<()> {
@@ -970,7 +976,8 @@ impl RemoteStore for StoppableRemote {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ObjectMeta>> {
-        self.get()?.list_objects(prefix, after, limit)
+        let done = self.get()?.list_objects(prefix, after, limit);
+        self.answers.note(Asked::Read, done)
     }
 
     fn health(&self) -> RemoteHealth {
@@ -1398,9 +1405,11 @@ mod tests {
         let store = StoppableRemote {
             inner: Arc::new(NoStore),
             stopping: Arc::clone(&stopping),
+            answers: Arc::new(StoreAnswers::new(std::time::Instant::now())),
         };
         let e = store.get_object("k").unwrap_err();
         assert!(!e.message().contains("shutting down"), "{e}");
+        assert!(store.answers.sample().failing.is_some());
         stopping.store(true, Ordering::Release);
         for refused in [
             store.put_object("l", b"v", PutOpts::default()).map(drop),

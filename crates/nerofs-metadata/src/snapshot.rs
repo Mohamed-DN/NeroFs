@@ -226,7 +226,19 @@ pub struct SnapshotRecord {
     pub name: String,
 }
 
+/// The [`SnapshotRecord::keep_until`] of a snapshot that a person wants to keep: the end of the year 9999.
+pub const KEPT_FOR_GOOD: Timestamp = match Timestamp::new(253_402_300_799, 0) {
+    Some(t) => t,
+    None => Timestamp::UNIX_EPOCH,
+};
+
 impl SnapshotRecord {
+    /// Whether a person wants to keep it although a schedule took it.
+    #[must_use]
+    pub fn is_kept(&self) -> bool {
+        self.origin == SnapshotOrigin::Schedule && self.keep_until == Some(KEPT_FOR_GOOD)
+    }
+
     /// Encodes the record into `120 + name.len()` big-endian bytes.
     ///
     /// # Errors

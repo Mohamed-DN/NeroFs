@@ -13,9 +13,10 @@ use hyper::Method;
 use hyper::body::Bytes;
 use nerofs_api::audit::{AuditEntry, AuditKind, AuditPage, Audited, AuditedList, MAX_BY};
 use nerofs_api::path;
+use nerofs_api::permissions::{MAX_USERS, Permissions};
 
 use crate::model::Time;
-use crate::versions::{Trouble, call};
+use crate::versions::{Trouble, Way, call};
 
 /// Events on one page. The server gives this console 200 at most.
 const EVENTS: usize = 100;
@@ -173,6 +174,11 @@ impl Question {
     }
 }
 
+/// The name of who asks. The server refuses a longer one.
+fn asker(by: &str) -> &str {
+    by.get(..by.floor_char_boundary(MAX_BY)).unwrap_or(by)
+}
+
 /// The door of the server for the record.
 #[derive(Debug)]
 pub struct Record {
@@ -196,6 +202,29 @@ impl Record {
         Ok(all.datasets)
     }
 
+    /// Who of `users` may open what stands at `at` in `dataset`. `by`: who asks; the server writes that down.
+    ///
+    /// # Errors
+    ///
+    /// What the server says.
+    pub async fn permissions(
+        &self,
+        dataset: &str,
+        at: &Way,
+        users: impl Iterator<Item = u32>,
+        by: &str,
+    ) -> Result<Permissions, Trouble> {
+        let users: Vec<String> = users.take(MAX_USERS).map(|u| u.to_string()).collect();
+        let ask = format!(
+            "/v1/datasets/{}/permissions?path={}&uids={}&by={}",
+            path::encode_name(dataset.as_bytes()),
+            at.text(),
+            users.join(","),
+            path::encode_name(asker(by).as_bytes())
+        );
+        call(&self.socket, Method::GET, &ask, Bytes::new()).await
+    }
+
     /// The events that answer `q` in `dataset`, the newest first, from the time `since` on. `by`: who asks; the server
     /// writes that into the record too.
     ///
@@ -210,13 +239,11 @@ impl Record {
         by: &str,
     ) -> Result<AuditPage, Trouble> {
         let name = path::encode_name(dataset.name.as_bytes());
-        // The server refuses a longer one.
-        let by = by.get(..by.floor_char_boundary(MAX_BY)).unwrap_or(by);
         let limit = if q.what == What::Record { MOST } else { EVENTS };
         let mut ask = format!(
             "/v1/datasets/{name}/audit?limit={limit}&what={}&by={}",
             q.what.groups(),
-            path::encode_name(by.as_bytes())
+            path::encode_name(asker(by).as_bytes())
         );
         if let Some(since) = since {
             let _ = write!(ask, "&since={since}");

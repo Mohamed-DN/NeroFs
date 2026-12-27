@@ -835,6 +835,15 @@ async fn an_account_is_connected_only_by_whoever_is_signed_in_to_it() {
     let r = h.post(&mut ada, "/people/role", &form).await;
     assert_eq!(r.status, 303, "{}", r.body);
     assert_eq!(h.get(&mut again, "/people").await.location, "/sign-in");
+    // What this session held is given back, as before what connecting needed.
+    let returned = || h.iam.theirs.lock().unwrap().given_back.len();
+    for _ in 0..100 {
+        if returned() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(returned(), 2);
 
     // Nobody else can be connected with the same person there.
     let mut carl = h.local("Carl", Role::Viewer, None).await;
@@ -986,7 +995,7 @@ async fn nobody_connects_a_session_that_somebody_else_left_open() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_owner_needs_the_code_of_the_app_too_and_nothing_there_changes_that() {
     let h = Home::new(EAGER).await;
-    let _ada = h.on(false).await;
+    let mut ada = h.on(false).await;
     let mut bea = h.local("Bea", Role::Owner, None).await;
     h.iam.is("s-bea", "bea", &[VIEWER]);
     let form = proof(&bea, 0);
@@ -1031,6 +1040,14 @@ async fn an_owner_needs_the_code_of_the_app_too_and_nothing_there_changes_that()
         "{}",
         r.body
     );
+
+    // Whoever is no owner any more is asked about there, so a session with the password, of which nobody asks, ends.
+    let form = format!("name=Bea&role=viewer&uid=&{}", proof(&ada, 1));
+    let r = h.post(&mut ada, "/people/role", &form).await;
+    assert_eq!(r.status, 303, "{}", r.body);
+    assert_eq!(h.get(&mut bea, "/me").await.location, "/sign-in");
+    assert_eq!(h.get(&mut b, "/me").await.status, 200);
+    assert_eq!(h.get(&mut b, "/people").await.status, 403);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1048,6 +1065,8 @@ async fn whoever_loses_the_group_is_out_at_the_next_question() {
     let r = h.get(&mut b, "/me").await;
     assert_eq!((r.status, r.location.as_str()), (303, "/sign-in"));
     assert!(h.log().contains("shared_ended"));
+    // The token that came with that answer is given back too.
+    given_back(&h, 1).await;
     // The account is still there, for when they get the group back.
     assert!(h.get(&mut ada, "/people").await.body.contains("carl"));
     h.iam.is("s-1", "carl", &[VIEWER]);
@@ -1135,6 +1154,9 @@ async fn disconnecting_gives_the_tokens_back() {
     let to = to.split('"').next().unwrap().replace("&amp;", "&");
     let back = h.iam.signs_in(&to);
     assert_eq!(h.get(&mut vera, &back).await.status, 200);
+    // A new password does not end the connection, and that stands where it is changed.
+    let page = h.get(&mut vera, "/me").await.body;
+    assert!(page.contains("NeroID stays connected."), "{page}");
     // Connecting itself needs no token afterwards.
     given_back(&h, 1).await;
     let mut b = Browser::default();

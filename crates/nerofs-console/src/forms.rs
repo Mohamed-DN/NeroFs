@@ -537,7 +537,7 @@ pub fn account(w: &Words, me: &Me, server: &str, mine: &Mine<'_>, t: Trouble<'_>
                     label { (w.t("Password nuova, di nuovo", "New password, again")) input name="again" type="password" autocomplete="new-password" minlength=(MIN_PASSWORD) maxlength="256" required; }
                     label { (w.t("Codice dell'app", "App code")) input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required; }
                     @let change = w.t("Salva", "Save");
-                    (beside(html! { button type="submit" aria-label={ (change) ": Password" } { (change) } }, info(w, "change", change, w.t("Dagli altri browser esci, qui resti dentro.", "You are signed out of your other browsers and stay in here."))))
+                    (beside(html! { button type="submit" aria-label={ (change) ": Password" } { (change) } }, info(w, "change", change, if mine.shared.is_some() && mine.linked { w.t("Dagli altri browser esci, qui resti dentro. NeroID resta collegato.", "You are signed out of your other browsers and stay in here. NeroID stays connected.") } else { w.t("Dagli altri browser esci, qui resti dentro.", "You are signed out of your other browsers and stay in here.") })))
                 }
             } } @else { p { (w.t("Si cambia da casa o con NeroNet, non da internet.", "This is done at home or through NeroNet, not from the internet.")) } }
         } }

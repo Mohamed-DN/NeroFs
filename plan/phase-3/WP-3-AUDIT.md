@@ -53,7 +53,7 @@ deleted files into its bin, which arrives here as a rename; it is shown as "dele
 For a recorded dataset `nerofs-nfs` puts `Recorded` before the dataset for the time of a call. It does what the dataset does and tells the trait `FileAudit` what came of it, before the reply goes out. For the others the cost is one branch. `Dataset::unlink`, `rmdir` and `rename` return the inode that went, so that no second lookup races with
 them. Repeated requests answered from the duplicate request cache are not recorded twice.
 
-The call only puts the event into a queue in memory (bounded, 65,536 events). A thread for each dataset takes them, finds the path, seals the names, writes a frame and syncs
+The call only puts the event into a queue in memory (bounded, 65,536 events; reads and refusals find room only in the first half, so they never crowd out a change). A thread for each dataset takes them, finds the path, seals the names, writes a frame and syncs
 it, at the latest after one second. A full queue never holds up a client unless `strict` is on; 8192 more places are kept for administrative changes and for `strict`: events are counted by kind, and the
 count is the next thing written.
 
@@ -73,7 +73,7 @@ record has the inode and the name alone and says that the path is not known. It 
 - The hash of a header is looked at before its version, so a flipped bit is damage and not "a newer NeroFS". Behind a segment whose header is lost the numbers go on with a gap: none stands for two events.
 - **Nothing written is changed or cut.** Every start, every failed write, each day and 8 MiB begin a new segment. A frame that a power cut stopped and one that was damaged later look the same, so the bytes stay and the next header names them. Behind damage the reader goes on at the next good frame.
 - The start asks the disk and not the page cache what is there: after a failed sync and a killed program the cache shows a frame that the next power cut takes away (found by the test with simulated cuts).
-- After a start without an orderly end the first event says "after HH:MM:SS, the last event, something may be missing". Five minutes without any event get a sign of life, so that this time is never old.
+- After a start without an orderly end the first event says "after HH:MM:SS, the last event, something may be missing". A segment or a frame that was only begun behind an orderly end is no orderly end either. Five minutes without any event get a sign of life, so that this time is never old.
 - **Names.** In an encrypted dataset paths are sealed with the domain key's own audit key (`nerofs-domain-audit-v1`) in the way of the name rows (XAES, random 192-bit nonce), padded to 32 bytes. Associated data: dataset, record, event number, which of the names, domain, key epoch; the last two stand beside it in clear. The segment is not part of it, because an event whose write failed goes into the next one under the same number. The domain is the innermost one of the folder: a nested domain is erased with its outer one. After an erase the chain still verifies and the names are gone (`erase_audit_chain_verifies`).
   When the keys of a domain are rotated one day, the old epoch must stay readable for `keep_days` or its names are given up. In a dataset without encryption names are plain, like its metadata, and stay for `keep_days` after a deletion.
   Uid, address, times, sizes and inodes are readable in both cases.
@@ -112,7 +112,7 @@ When size removes what `keep_days` promised, the alert `audit-short` is raised. 
 - `--kind deleted` also finds what a rename made disappear: a file that was replaced, and one that the SMB bridge moved into its bin.
 - Reading is an event of its own (`record_read`), once for all pages of one question within ten minutes. It says what was asked, but not the path that was looked for.
 - An event that is damaged or from a newer version is a line that says so; the list goes on.
-- For the console `[audit] socket`, with group `nerofs-audit`, a reading place and connections of its own. It answers `GET /v1/audit` (which datasets, and how) and `GET /v1/datasets/D/audit`, and
+- For the console `[audit] socket`, with group `nerofs-audit`, a reading place and connections of its own. It answers `GET /v1/audit` (which datasets, and how), `GET /v1/datasets/D/audit` and `GET /v1/datasets/D/permissions` (who may open a path, ADR-0022), and
   nothing else, because it shows names of all files; the page is for owners only and asks for a fresh second factor. Each question carries `by`, the person who asks, and `by` and what was asked go into the
   record. The server gives 240 pages of at most 200 events in an hour, for all datasets together. A person's own view ("what happened in my space") is a later step.
 - Names are hostile text: escaped on the terminal, text on the page, never in the system log.

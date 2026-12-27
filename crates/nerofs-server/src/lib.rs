@@ -41,6 +41,7 @@ mod server;
 mod snapshots;
 mod spaces;
 mod storage;
+mod store_answers;
 mod tls;
 mod verify_copy;
 
@@ -75,4 +76,5 @@ pub use server::{
 pub use snapshots::{SnapshotSample, SnapshotTrouble};
 pub use spaces::{SpaceError, Spaces};
 pub use storage::{StorageServices, generate_kek_file};
+pub use store_answers::StoreSample;
 pub use verify_copy::{VerifyReport, verify_copies};

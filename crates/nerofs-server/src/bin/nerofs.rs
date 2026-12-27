@@ -24,9 +24,9 @@ use nerofs_api::{
     Alert, ApiError, Bytes, DEFAULT_SOCKET, DatasetState, DatasetStatus, ErrorReply, FileKind,
     FolderEntry, FolderPage, Job, JobAction, JobState, LimitsPatch, NeroNetAlerts, NeroNetSetting,
     Quota, QuotaAccounting, QuotaChange, QuotaPage, RecoveredPath, Scrub, ScrubActivity,
-    ScrubCheck, ScrubResult, ScrubStart, Snapshot, SnapshotCreate, SnapshotDelete, SnapshotList,
-    SnapshotOrigin, SnapshotPlan, SnapshotRecover, SpaceChange, SpaceCreate, SpaceLimit, SpaceList,
-    SpaceWhich, Status, Subject, Usage, VersionList, path,
+    ScrubCheck, ScrubResult, ScrubStart, Snapshot, SnapshotCreate, SnapshotDelete, SnapshotKeep,
+    SnapshotList, SnapshotOrigin, SnapshotPlan, SnapshotRecover, SpaceChange, SpaceCreate,
+    SpaceLimit, SpaceList, SpaceWhich, Status, Subject, Usage, VersionList, path,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -67,6 +67,7 @@ Usage: nerofs status [DATASET]
        nerofs snapshot list DATASET
        nerofs snapshot create DATASET NAME
        nerofs snapshot delete DATASET NAME [--confirm NAME]
+       nerofs snapshot keep | release DATASET NAME
        nerofs snapshot versions DATASET PATH
        nerofs snapshot files DATASET NAME [FOLDER]
        nerofs snapshot recover DATASET NAME PATH [--to FOLDER]
@@ -97,6 +98,8 @@ Commands:
   snapshot list    Every snapshot, who took it and when, and what the schedule does next
   snapshot create  Keep the dataset as it is now. It is on the same disks, so it is no backup
   snapshot delete  Delete one for good, also one of the schedule. Asks for its name first
+  snapshot keep    Keep one of the schedule until you delete it yourself
+  snapshot release  Give it back to the schedule, which removes it when it is not needed
   snapshot versions  Which versions of a file or folder the snapshots have. PATH begins at the
                 top of the dataset
   snapshot files   What a folder held then; without FOLDER, the top of the dataset
@@ -168,6 +171,8 @@ enum Action {
     SnapshotCreate(String, String),
     /// Dataset, name, and the name once more.
     SnapshotDelete(String, String, Option<String>),
+    /// Dataset, name of the snapshot, and whether the schedule leaves it alone.
+    SnapshotKeep(String, String, bool),
     /// Dataset and path.
     SnapshotVersions(String, String),
     /// Dataset, name of the snapshot and folder.
@@ -569,6 +574,9 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         ["snapshot", "delete", dataset, old] => {
             Action::SnapshotDelete(name(dataset)?, (*old).to_owned(), options.confirm.clone())
         }
+        ["snapshot", verb @ ("keep" | "release"), dataset, old] => {
+            Action::SnapshotKeep(name(dataset)?, (*old).to_owned(), *verb == "keep")
+        }
         ["snapshot", "versions", dataset, path] => {
             Action::SnapshotVersions(name(dataset)?, (*path).to_owned())
         }
@@ -590,12 +598,17 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         ["snapshot", "recover", _, _] => {
             return Err("which file or folder? Give its path after the snapshot".to_owned());
         }
-        ["snapshot", "create" | "delete" | "files" | "recover", _] => {
+        [
+            "snapshot",
+            "create" | "delete" | "keep" | "release" | "files" | "recover",
+            _,
+        ] => {
             return Err("which snapshot? Give its name after that of the dataset".to_owned());
         }
         [
             "snapshot",
-            verb @ ("list" | "create" | "delete" | "versions" | "files" | "recover"),
+            verb @ ("list" | "create" | "delete" | "keep" | "release" | "versions" | "files"
+            | "recover"),
         ] => {
             return Err(format!(
                 "snapshot {verb} needs the name of a dataset; `nerofs status` lists them"
@@ -603,13 +616,21 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         }
         ["snapshot"] => {
             return Err(
-                "snapshot needs list, create, delete, versions, files or recover".to_owned(),
+                "snapshot needs list, create, delete, keep, release, versions, files or recover"
+                    .to_owned(),
             );
         }
         ["snapshot", verb, ..]
             if !matches!(
                 *verb,
-                "list" | "create" | "delete" | "versions" | "files" | "recover"
+                "list"
+                    | "create"
+                    | "delete"
+                    | "keep"
+                    | "release"
+                    | "versions"
+                    | "files"
+                    | "recover"
             ) =>
         {
             return Err(format!("unknown command: snapshot {}", clean(verb)));
@@ -1211,6 +1232,7 @@ const fn doing(action: JobAction) -> &'static str {
         JobAction::QuotaOff => "turning quotas off",
         JobAction::SnapshotCreate => "taking a snapshot",
         JobAction::SnapshotDelete => "deleting a snapshot",
+        JobAction::SnapshotKeep => "changing whether a snapshot is kept",
         JobAction::SnapshotRecover => "bringing back a file or folder from a snapshot",
         JobAction::AuditVerify => "checking the record of changes",
         JobAction::Unknown => "something this command does not know",
@@ -1370,6 +1392,7 @@ fn job_text(dataset: &str, job: &Job) -> String {
         // These have their own text.
         JobAction::SnapshotCreate
         | JobAction::SnapshotDelete
+        | JobAction::SnapshotKeep
         | JobAction::SnapshotRecover
         | JobAction::AuditVerify
         | JobAction::Unknown => "Done.\n".to_owned(),
@@ -1464,6 +1487,7 @@ fn snapshots_text(dataset: &str, list: &SnapshotList, zone: &TimeZone) -> String
     for s in &list.snapshots {
         let note = match s.held_until {
             Some(until) => format!("  has a hold until {}", local(until, zone)),
+            None if s.kept => "  is kept until you delete it".to_owned(),
             None if s.goes => "  is not needed any more and goes by itself".to_owned(),
             None => String::new(),
         };
@@ -1758,6 +1782,9 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
         Action::SnapshotDelete(dataset, name, confirm) => {
             delete_snapshot(&client, dataset, name, confirm.as_deref(), invocation).await
         }
+        Action::SnapshotKeep(dataset, name, keep) => {
+            keep_snapshot(&client, dataset, name, *keep, invocation).await
+        }
         Action::SnapshotVersions(dataset, path) => versions(&client, dataset, path).await,
         Action::SnapshotFiles(dataset, name, folder) => files(&client, dataset, name, folder).await,
         Action::SnapshotRecover(dataset, name, path, to) => {
@@ -2011,6 +2038,7 @@ async fn quota_job(
     let job: Reply<Job> = match action {
         JobAction::SnapshotCreate
         | JobAction::SnapshotDelete
+        | JobAction::SnapshotKeep
         | JobAction::SnapshotRecover
         | JobAction::AuditVerify
         | JobAction::Unknown => {
@@ -2158,6 +2186,42 @@ async fn delete_snapshot(
     } else {
         NOTHING_COMES_BACK
     });
+    Ok(Output::new(job.all, text, false))
+}
+
+async fn keep_snapshot(
+    client: &Client,
+    dataset: &str,
+    name: &str,
+    keep: bool,
+    invocation: &Invocation,
+) -> Result<Output, Failure> {
+    let list = snapshots(client, dataset).await?.known;
+    let found = named(&list, dataset, name)?;
+    let path = format!("/v1/datasets/{dataset}/snapshots/{}/keep", found.id);
+    let job = client
+        .call(Method::POST, &path, Some(&SnapshotKeep { keep }))
+        .await?;
+    let job = finished(client, dataset, job, invocation).await?;
+    let mut text = if found.taken_by != SnapshotOrigin::Schedule {
+        format!(
+            "Nothing to change: the schedule did not take snapshot {name} of dataset {dataset}, so it stays until you \
+             delete it.\n"
+        )
+    } else if keep {
+        format!(
+            "Snapshot {name} of dataset {dataset} is kept until you delete it. Until then the files that you delete or \
+             change keep taking up space.\nTo give it back to the schedule: sudo nerofs snapshot release {dataset} {name}\n"
+        )
+    } else {
+        format!(
+            "Snapshot {name} of dataset {dataset} belongs to the schedule again, which removes it when it is not needed. \
+             That can be soon.\n"
+        )
+    };
+    if keep {
+        text.push_str(&nearly_full(dataset, &list));
+    }
     Ok(Output::new(job.all, text, false))
 }
 
@@ -2575,6 +2639,9 @@ fn audit_what(e: &AuditEntry, zone: &TimeZone) -> String {
             e.what.map_or("of some kind", audit_word)
         ),
         AuditKind::Retired => "the oldest part was removed, for its age or its size".to_owned(),
+        AuditKind::RecordRead if text().starts_with("permissions") => {
+            format!("somebody looked who may open a path: {}", text())
+        }
         AuditKind::RecordRead => format!("somebody read it: {}", text()),
         AuditKind::Unknown => {
             "damaged, or written by a newer version than this command knows".to_owned()
@@ -2950,6 +3017,12 @@ mod tests {
             action("snapshot delete main old --confirm old"),
             Action::SnapshotDelete("main".into(), "old".into(), Some("old".into()))
         );
+        for (verb, keep) in [("keep", true), ("release", false)] {
+            assert_eq!(
+                action(&format!("snapshot {verb} main old")),
+                Action::SnapshotKeep("main".into(), "old".into(), keep)
+            );
+        }
         assert_eq!(action("alerts neronet"), Action::NeroNet(None));
         let setting = |enabled, socket: Option<&str>| {
             Action::NeroNet(Some(NeroNetSetting {

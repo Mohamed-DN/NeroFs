@@ -243,7 +243,7 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 | `dataset-newer-format` | Only a newer server can change it |
 | `new-files-refused` | As `nerofs_dataset_refuses_new_files` |
 | `disk-hangs` | Writing or a question about free space has waited two minutes for a disk, which hangs or is extremely slow. Not noticed: a read that hangs alone, and a hang while the server recounts quotas, takes or restores a snapshot or collects garbage |
-| `disk-errors` | A disk answers reads of file data, or the question about free space, with errors: again within 5 minutes, again without a good read between them, or 10 times within 15 seconds. It stays until a read succeeds, or nobody has read for an hour, and 5 minutes pass without a new error. The log line `file data cannot be read` has the reason. Look at the disk and its cables, and check your backup |
+| `disk-errors` | A disk answers reads of file data, or the question about free space, with errors: again within 5 minutes, again without a good read between them, or 10 times within 15 seconds. It stays until a read succeeds, or nobody has read for an hour, and 5 minutes pass without a new error. Also when the disk answers no read of the check of the stored data, which asks again by itself. The log line `file data cannot be read` has the reason. Look at the disk and its cables, and check your backup |
 | `disk-full` | A disk of the dataset has less than 2 % or 1 GiB free, whichever is less, or room for less than 1 % of its files, or so little of either that the server is about to refuse writes |
 | `disk-low` | Less than 10 % or 20 GiB, whichever is less; not shown while `disk-full` is |
 | `backup-late` | No backup of it that passed its drill is recent enough (the age in `/etc/nerofs/backup.env` and 6 hours more), the backups were not checked for 48 hours, or the note about them cannot be read. In the first 6 hours after a start or a sleep of the machine only if the backup is older than a week |
@@ -257,6 +257,11 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 | `audit-crowded` | So much was deleted or replaced today that the record lists only a part and counts the rest by folder and user. Until the end of the day (UTC) |
 | `audit-short` | A notice: `max_size_mib` does not suffice for `keep_days` |
 | `disk-worn` | A disk under the dataset says that it is failing, cannot read some of its sectors, is an SSD at the end of its life or spare memory, or has counted new errors in the last 30 days. Everything still works. `sudo nerofs-disks` says which disk and why. It ends when the disk is replaced, or after 30 days without a new error if that was all. Only if `nerofs-disks.timer` runs ([how](OPERATIONS.md)) |
+| `damage-found` | The [check of the stored data](OPERATIONS.md) found damage: open for a day where the server repairs by itself, at once where repair is left to you, or more of it than fits into the list. `sudo nerofs scrub status` says what. It ends when nothing damaged is left: repaired, restored, or the file is gone |
+| `repair-stopped` | So much was damaged at once that the server repairs nothing more by itself. This points at a disk, its cable, a controller or the memory |
+| `check-late` | The stored data was not checked completely for twice the set interval ([`[dataset.scrub]`](#datasetscrub-optional-one-in-each-dataset)). On the first day after a start or a sleep of the machine only if it is 30 days later than that. Not while the check is off |
+| `damage-repaired` | A notice, for 30 days: something was damaged, and the server repaired it |
+| `store-unreachable` | The S3 store has not answered for an hour, or refuses uploads or reads (keys, bucket, certificate). Known from the requests that are made anyway: the server asks nothing extra, which could cost money. It ends with the next request that works, or when nothing needed the store for a day. The log line `failed; will retry` has the reason |
 
 The backup codes need the note that the backup units of the package write to `/var/lib/nerofs-backup/status.json`. The unit of the server names that
 file in the environment variable `NEROFS_BACKUP_NOTE`. Without the variable these codes do not exist. `disk-worn` needs the note of `nerofs-disks` in the same way, with `NEROFS_DISK_NOTE`.
@@ -676,13 +681,13 @@ the dataset. The SMB bridge comes over NFS too: a space is one person, but accou
 | `strict` | bool | `false` | A change is reported as done only when its record is on disk. While the record cannot be written, clients are told to try again later. The second and later writes of a file wait only for the record of the first, which says who and when: after a power cut their number and size can be missing. It makes many small changes slower |
 | `keep_days` | 1 to 3660 | `90` | How long events are kept, if there is room |
 | `max_size_mib` | 128 to 1048576 | `1024` | Largest size for each dataset: three quarters for changes, one quarter for reads and refusals. When it is full the oldest go first |
-| `socket` | absolute path, at most 107 bytes | none | A socket for the web console, in a directory of its own, for example `/run/nerofs-audit/audit.sock`. It shows the record and nothing else. Needs `[admin]` |
+| `socket` | absolute path, at most 107 bytes | none | A socket for the web console, in a directory of its own, for example `/run/nerofs-audit/audit.sock`. It shows the record, and who may open which folder. Needs `[admin]` |
 
 How to read it: [OPERATIONS.md](OPERATIONS.md#517-who-changed-what), section 5.17.
 
 Whoever may connect to `socket` sees who changed what, with the names of all files in these datasets, also of deleted ones. The packaged directory `/run/nerofs-audit` belongs to the group
 `nerofs-audit`, and only the user of the web console is in it. Each question has to say for whom it is asked, and that is recorded; the server gives 240 pages of 200 events in an hour,
-so that somebody who took over the console does not get it all at once. Which person may read is for the console to check.
+so that somebody who took over the console does not get it all at once. The same socket tells the names, owners and permissions of folders in these datasets, one path for each question, within the same limit. Which person may read is for the console to check.
 
 The files are in `/var/lib/nerofs/state/audit`, not in the dataset, so going back to a snapshot does not change them. That directory is the server's own (`STATE_DIRECTORY`): a server
 started by hand without it refuses this table. A backup by `nerofs-backup` does not hold the record.

@@ -623,6 +623,33 @@ fn a_full_queue_counts_what_is_lost() {
 }
 
 #[test]
+fn reads_leave_room_for_changes_in_the_queue() {
+    let f = Fixture::new();
+    let audit = f.dir.path().join("audit");
+    std::fs::write(&audit, "in the way").unwrap();
+    let r = f.begin();
+    let who = who(1);
+    for i in 0..QUEUE {
+        let e = FileEvent {
+            inode: Some(ino(1000 + u64::try_from(i).unwrap())),
+            ..FileEvent::new(EventKind::Read)
+        };
+        r.record(&who, &e);
+    }
+    let lost = r.sample().lost;
+    assert_eq!(usize::try_from(lost).unwrap(), QUEUE - QUEUE_REST);
+    let gone = FileEvent {
+        place: at(InodeId::ROOT, b"x"),
+        before: Some(f.gone(5, 9, 4000)),
+        ..FileEvent::new(EventKind::Deleted)
+    };
+    assert_ne!(r.record(&who, &gone), 0);
+    assert_eq!(r.sample().lost, lost, "the deletion has a place");
+    std::fs::remove_file(&audit).unwrap();
+    r.stop();
+}
+
+#[test]
 fn a_strict_write_without_room_is_a_first_one_again() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -732,6 +759,36 @@ fn a_start_says_whether_something_may_be_missing() {
     for record in [Record::Changes, Record::Rest] {
         assert_eq!(r.verify(record, None, &|| false).unwrap().0.faults, vec![]);
     }
+}
+
+#[test]
+fn a_start_that_was_cut_off_hides_behind_no_orderly_end() {
+    let f = Fixture::new();
+    f.begin().stop();
+    f.clock.advance(Duration::from_secs(100));
+    f.begin().stop();
+    // The power failed just after the second start had begun its segment.
+    let mut files: Vec<_> = std::fs::read_dir(f.dir.path().join("audit/changes"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.metadata().unwrap().len() > 0)
+        .collect();
+    files.sort();
+    let newest = std::fs::File::options()
+        .write(true)
+        .open(files.last().unwrap())
+        .unwrap();
+    newest.set_len(10).unwrap();
+    f.clock.advance(Duration::from_secs(100));
+    let r = f.begin();
+    wait(&r);
+    let q = AuditQuery {
+        kinds: vec![EventKind::Started],
+        ..everything()
+    };
+    let event = r.list(Record::Changes, &q).unwrap().lines.remove(0).event;
+    assert!(event.unwrap().since.is_some());
+    r.stop();
 }
 
 #[test]
