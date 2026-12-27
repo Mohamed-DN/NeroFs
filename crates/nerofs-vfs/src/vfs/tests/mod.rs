@@ -20,6 +20,7 @@
 mod binding;
 mod crash;
 mod damage;
+mod file_ops;
 mod find;
 mod gc;
 #[cfg(unix)]
@@ -32,6 +33,7 @@ mod new_blocks;
 mod object;
 mod object_crash;
 mod prop;
+mod reads;
 #[cfg(target_os = "linux")]
 mod real;
 mod recover;
@@ -40,6 +42,8 @@ mod schedule;
 mod scrub;
 mod sim_keys;
 mod small_writes;
+mod story;
+mod story_model;
 mod tiers;
 mod unit;
 mod v2;

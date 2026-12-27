@@ -292,8 +292,11 @@ impl MountProgram {
             );
         }
         self.audit_mount(ctx, path, true, "", Some(&who));
-        // A mount that succeeded ends the pre-authentication idle timeout (R-MB2-9).
-        ctx.conn.authenticate();
+        // A mount that succeeded ends the pre-authentication idle timeout (R-MB2-9). Not on a connection that can do
+        // nothing more: it is without the TLS that the listener wants.
+        if !ctx.conn.must_use_tls() {
+            ctx.conn.authenticate();
+        }
         ProcOutcome::Results(encode_mnt_ok(&bytes, &[AUTH_SYS]))
     }
 

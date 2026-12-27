@@ -24,6 +24,8 @@
 //!   data set (`--secs` is ignored).
 //! - `small-delete`: deletes the whole data set.
 //! - `large-prepare`, `large-run`: the T-B2/T-B3 file and its sequential and random phases.
+//! - `busy-read`: one thread reads random 4 KiB of that file while the first thread count writes random
+//!   4 KiB `volatile` as fast as it can, as the disk of a virtual machine is used. One row for each.
 //! - `crash`, `reopen`: leaves one full checkpoint interval in the journal and aborts; then times
 //!   the recovering open (T-B5).
 //! - `gc`: one garbage-collection pass over packs that are two thirds dead, while another thread
@@ -817,6 +819,62 @@ fn large_run<S: DataStore + 'static>(a: &Args, vfs: &BenchVfs<S>) -> Res<()> {
     Ok(())
 }
 
+/// The job `busy-read`. The files stay as large as they were, so it can run again.
+fn busy_read<S: DataStore + 'static>(a: &Args, vfs: &BenchVfs<S>) -> Res<()> {
+    let p = Principal::root();
+    let ino = vfs.lookup(&p, InodeId::ROOT, BIG_FILE)?.ino;
+    let blocks = a.size_mib * 256;
+    let threads = a.first_threads();
+    let payload = Payload::new(4 * KIB);
+    let time = Some(Duration::from_secs(a.secs));
+    quiesce(vfs)?;
+    drop_caches()?;
+    let before = Usage::now()?;
+    let (reads, writes) = std::thread::scope(|s| -> Res<_> {
+        let writer = s.spawn(|| {
+            load(threads, u64::MAX, time, |_, n| {
+                let at = mix(n ^ (a.run << 40)) % blocks * 4096;
+                let data = payload.stamped(4 * KIB, n, a.run);
+                vfs.write(&p, ino, at, &data, Durability::Volatile)?;
+                Ok(4096)
+            })
+        });
+        let reads = load(1, u64::MAX, time, |_, n| {
+            let at = mix(n ^ (a.run << 40) ^ (1 << 63)) % blocks * 4096;
+            Ok(vfs.read(&p, ino, at, 4096)?.len() as u64)
+        });
+        let writes = writer
+            .join()
+            .unwrap_or_else(|_| Err("the writers panicked".into()));
+        Ok((reads?, writes?))
+    })?;
+    let after = Usage::now()?;
+    let tail = Instant::now();
+    quiesce(vfs)?;
+    let tail_s = tail.elapsed().as_secs_f64();
+    // The counters cover both, so they are in the row of the writes only.
+    for (name, threads, l, tail_s, before) in [
+        ("busy-read-4k", 1, reads, 0.0, after),
+        ("busy-write-4k", threads, writes, tail_s, before),
+    ] {
+        print_row(
+            a,
+            name,
+            threads,
+            Outcome {
+                seconds: l.seconds,
+                tail_s,
+                ops: l.ops,
+                bytes: l.bytes,
+                lat_us: l.lat_us,
+                before,
+                after,
+            },
+        );
+    }
+    Ok(())
+}
+
 fn payload_pair() -> (Payload, Payload) {
     (Payload::new(4 * KIB), Payload::new(MIB))
 }
@@ -1087,6 +1145,7 @@ fn run_job<S: DataStore + 'static>(a: &Args, vfs: BenchVfs<S>) -> Res<()> {
         "small-delete" => delete_all(a, &vfs, &Tree::open(a, &vfs)?, false)?,
         "large-prepare" => large_prepare(a, &vfs)?,
         "large-run" => large_run(a, &vfs)?,
+        "busy-read" => busy_read(a, &vfs)?,
         "gc" => gc_pause(a, &vfs)?,
         "crash" => crash(a, &vfs)?,
         "reopen" => {

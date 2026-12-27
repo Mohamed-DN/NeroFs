@@ -33,6 +33,39 @@ if ("live" in document.body.dataset) {
   document.addEventListener("visibilitychange", look);
 }
 
+// A button that copies what stands before it, only where the browser can. Its words come from the page.
+if (navigator.clipboard) {
+  const { copyWord, copiedWord } = document.body.dataset;
+  // A screen reader hears what is put in here; it has to be in the page before.
+  const said = document.createElement("span");
+  said.className = "hidden";
+  said.setAttribute("role", "status");
+  document.body.append(said);
+  for (const what of document.querySelectorAll("[data-copy]")) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "copy";
+    button.textContent = copyWord;
+    button.setAttribute("aria-label", `${copyWord}: ${what.textContent}`);
+    let back;
+    button.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(what.textContent);
+      } catch {
+        return;
+      }
+      button.textContent = said.textContent = copiedWord;
+      clearTimeout(back);
+      back = setTimeout(() => {
+        button.textContent = copyWord;
+        said.textContent = "";
+      }, 2000);
+    });
+    // Beside a command in a block, not inside it.
+    (what.closest("pre") ?? what).after(button);
+  }
+}
+
 // The browser opens a bubble by a tap or a key, and closes it with Escape or a tap elsewhere. This adds the mouse
 // that rests on the "i" and the focus of the keyboard.
 for (const i of document.querySelectorAll("button.i")) {

@@ -685,6 +685,29 @@ pub trait DataStore: Send + Sync {
         ))
     }
 
+    /// Whether two stored manifests of `id`, as in [`DataStore::manifest_chunk_addresses`], hold the same bytes.
+    /// It compares the tags of the pieces and reads no content, so the same bytes in other pieces count as
+    /// different.
+    ///
+    /// # Errors
+    ///
+    /// As [`DataStore::manifest_chunk_addresses`].
+    fn is_same_content(&self, _id: InodeId, _a: &[u8], _b: &[u8]) -> Result<bool> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "this data store has no manifests",
+        ))
+    }
+
+    /// The files with applied writes that no manifest has yet.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    fn unsaved_files(&self) -> Result<BTreeSet<InodeId>> {
+        Ok(BTreeSet::new())
+    }
+
     /// Reads up to `len` bytes at `off` of the file version described by `manifest` (see
     /// [`DataStore::manifest_chunk_addresses`]), with the checks of [`DataStore::read_at`]. The
     /// current version of the file and staged edits play no part.

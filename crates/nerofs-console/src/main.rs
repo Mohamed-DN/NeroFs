@@ -145,13 +145,8 @@ async fn start(config: Config) -> Result<(), String> {
         Some(p) => Some((open_public(&p.socket).map_err(text)?, p.host.clone())),
         None => None,
     };
-    let iam = match config.login.clone() {
-        Some(login) => {
-            let open = Iam::open(login, &config.state_dir, Pace::USUAL);
-            Some(open.map_err(|e| format!("login: {e}"))?)
-        }
-        None => None,
-    };
+    let login = config.login.clone();
+    let iam = login.map(|login| Iam::open(login, &config.state_dir, Pace::USUAL));
     let mut site = Site::new(config, door, source);
     if let Some(iam) = iam {
         site = site.with_login(iam);

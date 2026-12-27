@@ -51,6 +51,8 @@ hyper = { version = "1.13.1", default-features = false, features = ["http1", "se
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
 http-body-util = "0.1.5"
 prometheus-client = "=0.26.0"
+# The certificates for NFS over TLS (RFC 9289). Same requirement as nerofs-nfs.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
 # The admin channel, and the lines of the NeroNet node's whois socket. Same requirements as nerofs-security.
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -67,6 +69,9 @@ nerofs-journal = { path = "../nerofs-journal", features = ["test-util"] }
 nerofs-metadata = { path = "../nerofs-metadata", features = ["test-util"] }
 nerofs-vfs = { path = "../nerofs-vfs", features = ["test-util"] }
 tempfile = "3.27.0"
+# A client of NFS over TLS and its certificates. Same requirements as nerofs-console.
+rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "sync", "macros", "io-util"] }
 
 [lints]

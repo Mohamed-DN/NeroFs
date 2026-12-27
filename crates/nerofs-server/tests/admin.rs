@@ -35,8 +35,8 @@ use nerofs_server::{
     SnapshotsNow,
 };
 use nerofs_vfs::vfs::{
-    FoundList, InBin, PathVersion, Person, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered,
-    SnapshotOrigin, SnapshotRecord, SnapshotSchedule, SnapshotState,
+    FolderCompared, FolderStory, FoundList, InBin, PathVersion, Person, QuotaMismatch, QuotaStatus,
+    RecoverRequest, Recovered, SnapshotOrigin, SnapshotRecord, SnapshotSchedule, SnapshotState,
 };
 use nerofs_vfs::{Attr, FailureCause, StatFs};
 use serde_json::{Value, json};
@@ -754,6 +754,10 @@ fn the_socket_for_the_record_shows_it_page_by_page() {
         ("GET", "/v1/my/anna/days"),
         ("GET", "/v1/spaces"),
         ("POST", "/v1/datasets/main/permissions"),
+        ("POST", "/v1/datasets/main/story"),
+        ("GET", "/v1/datasets/main/snapshots"),
+        ("GET", "/v1/datasets/main/snapshots/1/folder?path=/"),
+        ("DELETE", "/v1/datasets/main/snapshots/1/changes"),
         ("POST", "/v1/datasets/main/audit"),
         ("POST", "/v1/datasets/main/audit/verify"),
     ] {
@@ -1219,6 +1223,23 @@ impl AdminDataset for SlowDataset {
         _: &str,
         _: &dyn Fn() -> bool,
     ) -> Result<FoundList> {
+        panic!("not asked here")
+    }
+    fn folder_story(
+        &self,
+        _: Option<&Person>,
+        _: &[Vec<u8>],
+        _: &dyn Fn() -> bool,
+    ) -> Result<FolderStory> {
+        panic!("not asked here")
+    }
+    fn folder_changes(
+        &self,
+        _: Option<&Person>,
+        _: &[Vec<u8>],
+        _: u64,
+        _: &dyn Fn() -> bool,
+    ) -> Result<FolderCompared> {
         panic!("not asked here")
     }
     fn take_from_bin(&self, _: &Person, _: &[u8], _: &InBin, _: &str) -> Result<Vec<Vec<u8>>> {

@@ -298,7 +298,7 @@ Source: `research/raw/T20-round3-ideas.md` (ideas), `research/raw/T21-round3-pri
 | R3-01 Atomic S3 conditional writes (`If-Match`/`If-None-Match`) | `s3s 0.17.0` (`Apache-2.0`), `opendal 0.59.5` (`Apache-2.0`) | Adopt-later (Phase 5 S3 backend enforces CAS) |
 | R3-02 Erase-domain-safe server-side `CLONE`/`COPY`/`READ_PLUS` | RFC 7862 (standard) | Adopt-later (Phase 3+ NFSv4.2) |
 | R3-03 Pure-Rust SMB3 over QUIC (`UDP/443`) | `quinn 0.11.12` (`MIT OR Apache-2.0`); avoid `lxin/quic` (`LGPL-2.1` libquic / out-of-tree kernel module) | Adopt-later (Phase 3+ SMB) |
-| R3-04 In-process RFC 9289 NFS-over-TLS (`AUTH_TLS`) | RFC 9289 (standard), `ktls 6.0.2` (`MIT OR Apache-2.0`) | Adopt-later (Phase 3+ NFS TLS) |
+| R3-04 In-process RFC 9289 NFS-over-TLS (`AUTH_TLS`) | RFC 9289 (standard), `ktls 6.0.2` (`MIT OR Apache-2.0`) | **Done** with `rustls`; `ktls` only if the speed asks for it |
 | R3-05 Header-aware `safetensors`/`Parquet` prefetch | AI workload specs | Adopt-later (after Phase 2 object plane) |
 | R3-06 Content-addressed mutable branches & pinned refs | `huggingface/xet-core` (`Apache-2.0`); **FORBIDDEN**: `treeverse/lakeFS >= v1.87.0` (`BUSL-1.1`) | Adopt-later, clean-room only (never inspect `lakeFS >= v1.87.0`) |
 | R3-07 Scan-resistant hybrid cache (`S3-FIFO`) | `foyer 0.22.3` (`Apache-2.0`, `S3FifoConfig`) | Adopt-later (Phase 2/5 cache tier) |
@@ -315,4 +315,6 @@ Source: `research/raw/T20-round3-ideas.md` (ideas), `research/raw/T21-round3-pri
 | Checksums for the native data plane | Damage by the disk is not detected |
 | Audit trail of file operations, hash-chained | Only connections, mounts and refused handles are recorded |
 | Fuzz target for the duplicate request cache and the connection loop | Not covered by fuzzing |
-| NFS over TLS (RFC 9289) or Kerberos | Identities and data are cleartext on the network |
+| Kerberos for NFS | The server believes the user id that a client claims, also inside TLS |
+| NFS over TLS: try it with the Linux client | So far only with the client of the tests |
+| NFS over TLS: revocation lists for client certificates | One lost key needs a new CA |

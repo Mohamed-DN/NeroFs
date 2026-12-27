@@ -19,6 +19,7 @@ pub mod disks;
 pub mod my;
 pub mod path;
 pub mod permissions;
+pub mod story;
 
 use std::fmt;
 use std::str::FromStr;

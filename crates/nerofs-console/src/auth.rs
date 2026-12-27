@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::iam::NoKeys;
 use crate::model::{self, Entry, Event, Reason, Role, Time, Way};
-use crate::oidc::{Claims, Connection};
+use crate::oidc::{Claims, Connection, Key};
 use crate::secret::{self, AppSecret, MAX_PASSWORD, MIN_PASSWORD, fingerprint};
 use crate::store::{Account, Invitation, Link, Refusal, Store};
 
@@ -70,6 +70,8 @@ pub enum Denied {
     OnlyHome,
     /// Password and code are right, but this account is connected and comes in through the shared sign-in.
     OnlyShared,
+    /// The same, but what an owner accepted cannot be read, so the shared sign-in is off.
+    SharedLost,
     /// The shared sign-in sent somebody without a role here.
     NoRole,
     /// The name of somebody from the shared sign-in belongs to an account that is not connected.
@@ -108,6 +110,8 @@ pub enum Denied {
     Name,
     /// The change was refused.
     Refused(Refusal),
+    /// It was done, but the log did not take it.
+    NotNoted,
     /// The system failed.
     Failed,
 }
@@ -237,8 +241,11 @@ impl Session {
 
 struct Sharing {
     issuer: String,
-    /// What an owner accepted, all of it.
-    mark: String,
+    /// What an owner accepted, all of it. `None` if that cannot be read: nobody comes in there, and whoever has to
+    /// come in there stays out.
+    mark: Option<String>,
+    /// The keys in it.
+    keys: Vec<Key>,
     /// Whether connected people may use their password too.
     passwords: bool,
 }
@@ -253,7 +260,7 @@ struct Inside {
     wrong_codes: HashMap<String, u32>,
     /// The same after the shared sign-in, for owners. Only a sign-in with the password begins it again.
     wrong_shared: HashMap<String, u32>,
-    /// The shared sign-in that is on.
+    /// The shared sign-in that is on, or whose rules count although it cannot be used.
     shared: Option<Sharing>,
     /// Failed sign-ins at the public door that the log took, and since when they are counted.
     noted: Option<(Instant, u32)>,
@@ -419,7 +426,7 @@ impl Door {
     ///
     /// # Errors
     ///
-    /// `Wrong` for any mistake, `Wait`, `Busy`, `OnlyHome`, `OnlyShared`, `Failed`.
+    /// `Wrong` for any mistake, `Wait`, `Busy`, `OnlyHome`, `OnlyShared`, `SharedLost`, `Failed`.
     pub fn sign_in(
         &self,
         name: &str,
@@ -590,7 +597,7 @@ impl Door {
         let now = now.filter(|now| now.password == account.password);
         let now = now.ok_or(Denied::Wrong)?;
         if event != Event::Proved && inside.has_to_share(now) {
-            return Err(Denied::OnlyShared);
+            return Err(inside.only_shared());
         }
         let entry = m.entry(&account.name, event);
         match inside.store.signed_in(&account.name, step, entry) {
@@ -600,19 +607,27 @@ impl Door {
         Ok((account.name.clone(), inside))
     }
 
-    /// Says which shared sign-in is on, if any. Sessions that would no longer begin like this end. What those from
-    /// there held is returned, to be given back.
+    /// Says which shared sign-in is on, if any. Sessions that would no longer begin like this end, and with other
+    /// keys all from there: what the earlier keys signed counts no longer. The keys change only when an owner accepts
+    /// others, so nobody is signed out by itself. What the ended ones held is returned, to be given back.
     pub fn sharing(&self, connection: Option<&Connection>) -> Vec<Arc<Stay>> {
         let mut inside = lock(&self.inside);
+        let before = inside.shared.as_ref();
+        let same_keys = connection
+            .zip(before)
+            .is_some_and(|(c, b)| c.has_keys(&b.keys));
         inside.shared = connection.map(|c| Sharing {
             issuer: c.issuer.clone(),
-            mark: c.mark(),
+            mark: Some(c.mark()),
+            keys: c.keys.clone(),
             passwords: c.passwords,
         });
         let all = std::mem::take(&mut inside.sessions);
         let stays = |s: &Session| match (&s.stay, inside.store.account(&s.name)) {
             (_, None) => false,
-            (Some(stay), Some(_)) => connection.is_some_and(|c| c.issuer == stay.link.issuer),
+            (Some(stay), Some(_)) => {
+                same_keys && connection.is_some_and(|c| c.issuer == stay.link.issuer)
+            }
             (None, Some(a)) => !inside.has_to_share(a),
         };
         let (stay, end): (HashMap<_, _>, HashMap<_, _>) =
@@ -621,21 +636,40 @@ impl Door {
         end.into_values().filter_map(|s| s.stay).collect()
     }
 
-    /// Notes that an owner turned the shared sign-in on or off. Only somebody who came in with a password here
-    /// may: otherwise the shared sign-in could decide about itself.
+    /// The shared sign-in `issuer` cannot be used, because what an owner accepted cannot be read. Whether connected
+    /// people could use their password stood there too, so until an owner decides again they cannot. For the start,
+    /// when nobody has a session.
+    pub fn sharing_lost(&self, issuer: &str) {
+        lock(&self.inside).shared = Some(Sharing {
+            issuer: issuer.to_owned(),
+            mark: None,
+            keys: Vec::new(),
+            passwords: false,
+        });
+    }
+
+    /// Whether `by` may turn the shared sign-in on or off. Only somebody who came in with a password here may:
+    /// otherwise the shared sign-in could decide about itself.
     ///
     /// # Errors
     ///
-    /// `NotAllowed`, `OnlyLocal`, `Refused`.
+    /// `NotAllowed`, `OnlyLocal`.
+    pub fn may_turn(&self, by: &Who) -> Result<(), Denied> {
+        lock(&self.inside).local_owner(by)
+    }
+
+    /// Notes that an owner turned the shared sign-in on or off. Call it once that is done.
+    ///
+    /// # Errors
+    ///
+    /// `Refused` if the disk does not take it.
     pub fn turned(&self, by: &Who, on: bool, m: &Moment) -> Result<(), Denied> {
-        let mut inside = lock(&self.inside);
-        inside.local_owner(by)?;
         let what = if on {
             Event::SharedOn
         } else {
             Event::SharedOff
         };
-        Ok(inside
+        Ok(lock(&self.inside)
             .store
             .note(m.entry(&by.name, what))
             .map_err(Refusal::Disk)?)
@@ -1174,7 +1208,7 @@ impl Door {
                 .account(&invitation.name)
                 .is_some_and(|a| inside.has_to_share(a))
         {
-            return Err(Denied::OnlyShared);
+            return Err(inside.only_shared());
         }
         let event = if invitation.again {
             Event::NewAccessUsed
@@ -1306,9 +1340,22 @@ impl Inside {
         a.role != Role::Owner && !on.passwords && on.issuer == link.issuer
     }
 
+    /// What to tell somebody who has to come in there.
+    fn only_shared(&self) -> Denied {
+        let usable = self.shared.as_ref().is_some_and(|s| s.mark.is_some());
+        if usable {
+            Denied::OnlyShared
+        } else {
+            Denied::SharedLost
+        }
+    }
+
     /// An owner may have turned the shared sign-in off, or accepted other keys, while an answer was on its way.
     fn still(&self, mark: &str) -> Result<(), Denied> {
-        let same = self.shared.as_ref().is_some_and(|s| s.mark == mark);
+        let same = self
+            .shared
+            .as_ref()
+            .is_some_and(|s| s.mark.as_deref() == Some(mark));
         if same { Ok(()) } else { Err(Denied::NotValid) }
     }
 

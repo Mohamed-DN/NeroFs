@@ -12,7 +12,7 @@
 //! lock; for `local-durable`, `GroupCommit::sync()` outside the lock so concurrent operations
 //! share one fsync; wake the applier.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, PoisonError, RwLockReadGuard};
 use std::time::Duration;
@@ -34,6 +34,7 @@ use nerofs_storage::object::remote_tier::DrainBacklog;
 
 use super::apply::check_operation;
 use super::erase::is_domain_root;
+use super::file_ops::Logged;
 use super::overlay::{
     DataOp, Overlay, Pending, View, charged, data_ops, get_acl, get_acl_for_removal, has_entries,
     live_inode, record_kvs, resolve_dirent,
@@ -395,20 +396,48 @@ impl Window {
     }
 }
 
-/// Bytes `[off, off + n)` of `id`: host bytes, then every pending data operation of the inode in
-/// LSN order (§4.2). A byte that no source determines is `Corrupt` (INV-3: never zero-fill).
+/// The visible bytes `[off, off + n)` of `id`, with the overlay held. See [`lay_over`].
 fn rebuild<S: DataStore>(
     data: &S,
-    pending: Option<&VecDeque<(Lsn, Arc<Record>)>>,
+    overlay: &Overlay,
     id: InodeId,
     off: u64,
     n: usize,
 ) -> Result<Vec<u8>> {
-    let created = pending.is_some_and(|list| {
-        list.iter()
-            .flat_map(|(_, r)| data_ops(r))
-            .any(|op| matches!(op, DataOp::Create(new, _) if new == id))
-    });
+    let records = overlay.touching(id, off, off.saturating_add(n as u64));
+    lay_over(data.read_at(id, off, n), &records, id, off, n)
+}
+
+/// What a caller of [`Vfs::read_with`] wants of a file.
+struct ReadAsk<'a> {
+    p: &'a Principal,
+    offset: u64,
+    len: usize,
+    flags: AccessFlags,
+}
+
+impl ReadAsk<'_> {
+    /// How many of the bytes the file has.
+    fn available(&self, inode: &InodeRecord) -> usize {
+        usize::try_from(inode.size.saturating_sub(self.offset))
+            .unwrap_or(usize::MAX)
+            .min(self.len)
+    }
+}
+
+/// Bytes `[off, off + n)` of `id`: what the data store answered for them (`host`), then the pending data operations of the inode in
+/// `records`, in LSN order (§4.2): all of them, or those that touch these bytes. A byte that no source determines is `Corrupt` (INV-3: never zero-fill).
+pub(super) fn lay_over(
+    host: Result<Vec<u8>>,
+    records: &[Logged],
+    id: InodeId,
+    off: u64,
+    n: usize,
+) -> Result<Vec<u8>> {
+    let created = records
+        .iter()
+        .flat_map(|(_, r)| data_ops(r))
+        .any(|op| matches!(op, DataOp::Create(new, _) if new == id));
     let mut w = Window {
         off,
         buf: vec![0; n],
@@ -417,7 +446,7 @@ fn rebuild<S: DataStore>(
     };
     // PERF (1.7): the host window is always read and a byte map of the window kept, even when
     // a pending operation overwrites the whole window or nothing is pending for the inode.
-    match data.read_at(id, off, n) {
+    match host {
         Ok(bytes) => {
             let got = bytes.len().min(n);
             if let (Some(dst), Some(src)) = (w.buf.get_mut(..got), bytes.get(..got)) {
@@ -435,7 +464,7 @@ fn rebuild<S: DataStore>(
         }
         Err(e) => return Err(e),
     }
-    for (_, r) in pending.into_iter().flatten() {
+    for (_, r) in records {
         for op in data_ops(r) {
             if op.id() == id {
                 w.apply(op)?;
@@ -467,17 +496,17 @@ const fn is_upkeep(record: &Record) -> bool {
 }
 
 /// Whether the block `[start, start + block)` of `id` holds no data on the host yet when the next
-/// record is applied: a hole, or past the end of the file.
-fn is_new_block<S: DataStore>(
+/// record is applied: a hole, or past the end of the file. `records` as in [`lay_over`].
+pub(super) fn is_new_block<S: DataStore>(
     data: &S,
-    pending: Option<&VecDeque<(Lsn, Arc<Record>)>>,
+    records: &[Logged],
     id: InodeId,
     start: u64,
     block: u64,
 ) -> Result<bool> {
     let stop = start.saturating_add(block);
     // The newest operation that decides wins, so the search starts there.
-    for (_, r) in pending.into_iter().flatten().rev() {
+    for (_, r) in records.iter().rev() {
         for op in data_ops(r).into_iter().rev().filter(|op| op.id() == id) {
             match op {
                 DataOp::Create(..) | DataOp::Remove(_) => return Ok(true),
@@ -503,7 +532,7 @@ fn is_new_block<S: DataStore>(
 /// replay knows them to be zero.
 fn pad_to_blocks<S: DataStore>(
     store: &S,
-    pending: Option<&VecDeque<(Lsn, Arc<Record>)>>,
+    overlay: &Overlay,
     id: InodeId,
     size: u64,
     off: u64,
@@ -516,7 +545,7 @@ fn pad_to_blocks<S: DataStore>(
     let visible = |from: u64, to: u64| -> Result<Vec<u8>> {
         let mut bytes = match len(from, to.min(size)) {
             0 => Vec::new(),
-            n => rebuild(store, pending, id, from, n)?,
+            n => rebuild(store, overlay, id, from, n)?,
         };
         bytes.resize(len(from, to), 0);
         Ok(bytes)
@@ -524,10 +553,14 @@ fn pad_to_blocks<S: DataStore>(
     let end = off.saturating_add(data.len() as u64);
     let (first, last) = (off - off % block, end - end % block);
     let (mut from, mut to) = (off, end);
-    if first < off && is_new_block(store, pending, id, first, block)? {
+    let is_new = |start: u64| {
+        let records = overlay.touching(id, start, start.saturating_add(block));
+        is_new_block(store, &records, id, start, block)
+    };
+    if first < off && is_new(first)? {
         from = first;
     }
-    if last < end && end < size && is_new_block(store, pending, id, last, block)? {
+    if last < end && end < size && is_new(last)? {
         to = last.saturating_add(block).min(size);
     }
     let mut bytes = visible(from, off)?;
@@ -1231,47 +1264,52 @@ where
         len: u32,
         flags: AccessFlags,
     ) -> Result<Vec<u8>> {
-        let result = self.read_visible(p, ino, offset, len, flags);
+        let len = usize::try_from(len).unwrap_or(usize::MAX);
+        let ask = ReadAsk {
+            p,
+            offset,
+            len,
+            flags,
+        };
+        let result = self.read_visible(ino, &ask);
         self.inner.note_metadata(&result);
         result
     }
 
-    fn read_visible(
-        &self,
-        p: &Principal,
-        ino: InodeId,
-        offset: u64,
-        len: u32,
-        flags: AccessFlags,
-    ) -> Result<Vec<u8>> {
-        let ov = self.overlay_read()?;
-        let v = View {
-            overlay: &ov,
+    /// The record of the file `ino` as `ov` shows it, if this read of it is allowed now.
+    fn readable(&self, ov: &Overlay, ino: InodeId, ask: &ReadAsk<'_>) -> Result<InodeRecord> {
+        let v = &View {
+            overlay: ov,
             snap: self.inner.snapshot()?,
         };
         let crypto = self.inner.crypto.as_deref();
         let inode = self
             .inner
-            .checked(live_inode(&v, ino, crypto))?
+            .checked(live_inode(v, ino, crypto))?
             .ok_or_else(|| stale(ino))?;
         check_data_file(&inode, "read")?;
-        let acl = self.inner.checked(get_acl(&v, ino, crypto))?;
-        perm::require_read(p, &inode, acl.as_ref(), flags, "read permission denied")?;
-        let len = usize::try_from(len).unwrap_or(usize::MAX);
-        if len > MAX_IO {
+        let acl = self.inner.checked(get_acl(v, ino, crypto))?;
+        perm::require_read(
+            ask.p,
+            &inode,
+            acl.as_ref(),
+            ask.flags,
+            "read permission denied",
+        )?;
+        if ask.len > MAX_IO {
             return Err(Error::new(
                 ErrorKind::InvalidArgument,
                 "read length above MAX_IO",
             ));
         }
         self.inner.failures.check_data()?;
-        if len > 0 {
+        if ask.len > 0 {
             // PC-31/PC-32/PC-33: StateManager is a strict leaf lock below overlay/mutation.
             self.inner
                 .state
                 .check_io(
                     ino,
-                    ByteRange::bounded(offset, len as u64),
+                    ByteRange::bounded(ask.offset, ask.len as u64),
                     IoMode::Read,
                     None,
                     None,
@@ -1279,85 +1317,61 @@ where
                 )
                 .map_err(|c| map_state_conflict(&c))?;
         }
-        if offset >= inode.size {
-            return Ok(Vec::new());
-        }
-        let n = usize::try_from(inode.size - offset)
-            .unwrap_or(usize::MAX)
-            .min(len);
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        if !self.inner.data.uses_carve_cursor() || ov.data_of(ino).is_some() {
-            let result = rebuild(&*self.inner.data, ov.data_of(ino), ino, offset, n);
-            self.inner.note_read(&result);
-            return result;
-        }
-        // The data may have to come from the remote store, and writers must not wait for it.
-        // Everything acknowledged for this file is in the data store already, which answers from one
-        // state of the file.
-        drop(v);
-        drop(ov);
-        let result = self.read_unlocked(ino, offset, len, inode.size);
-        self.inner.note_read(&result);
-        result
+        Ok(inode)
     }
 
-    /// The bytes of a file whose access was checked and which had `size` bytes. If the data store
-    /// has a newer state that does not fit `size` (the file was cut or removed meanwhile), the read
-    /// is done again.
-    fn read_unlocked(
-        &self,
-        ino: InodeId,
-        offset: u64,
-        len: usize,
-        mut size: u64,
-    ) -> Result<Vec<u8>> {
+    /// The bytes that `ask` gets. The disk, or the remote store, can take long, and writers must not wait
+    /// for it, so the data store is asked without the overlay.
+    ///
+    /// It may answer with any state from the beginning of the read to its end. All records that touch the
+    /// range and may be missing in that state are laid over it, those from the beginning and those that came
+    /// later, so the result is one state of the file. If one of them is not pending any more, and was not at
+    /// the beginning either, the read is done again.
+    ///
+    /// Bytes that came later are only for a caller who may read the file then, so with them everything is
+    /// checked again. And whatever the bytes are, a file that was sealed for an erase meanwhile gives none: the
+    /// seal takes the overlay after it closed the domain, so no read ends well after it.
+    fn read_visible(&self, ino: InodeId, ask: &ReadAsk<'_>) -> Result<Vec<u8>> {
         let mut attempts = 0;
+        let mut ov = self.overlay_read()?;
+        let mut inode = self.readable(&ov, ino, ask)?;
         loop {
-            let n = usize::try_from(size.saturating_sub(offset))
-                .unwrap_or(usize::MAX)
-                .min(len);
+            let n = ask.available(&inode);
             if n == 0 {
                 return Ok(Vec::new());
             }
-            let got = self.inner.data.read_at(ino, offset, n);
-            if let Ok(bytes) = &got
-                && bytes.len() == n
-            {
-                return got;
+            let end = ask.offset.saturating_add(n as u64);
+            // Only a place that changes all the time is read while writers wait.
+            if attempts >= MAX_READ_ATTEMPTS {
+                let result = rebuild(&*self.inner.data, &ov, ino, ask.offset, n);
+                self.inner.note_read(&result);
+                return result;
             }
-            let ov = self.overlay_read()?;
-            let now = {
-                let v = View {
-                    overlay: &ov,
-                    snap: self.inner.snapshot()?,
-                };
-                let crypto = self.inner.crypto.as_deref();
-                live_inode(&v, ino, crypto)?.ok_or_else(|| stale(ino))?.size
-            };
             attempts += 1;
-            // Only a file that changes all the time, or has writes that the data store does not
-            // know yet, is read while writers wait.
-            if ov.data_of(ino).is_some() || (now != size && attempts >= MAX_READ_ATTEMPTS) {
-                let n = usize::try_from(now.saturating_sub(offset))
-                    .unwrap_or(usize::MAX)
-                    .min(len);
-                if n == 0 {
-                    return Ok(Vec::new());
+            let (guard, mut records) = ov.begin_read(ino, ask.offset, end);
+            drop(ov);
+            let host = self.inner.data.read_at(ino, ask.offset, n);
+            ov = self.overlay_read()?;
+            // Records leave in the order they came, so what is still there continues the older list.
+            let known = records.last().map(|(lsn, _)| *lsn);
+            let mut later = ov.touching(ino, ask.offset, end);
+            later.retain(|(lsn, _)| known.is_none_or(|known| *lsn > known));
+            let has_missed = guard.has_missed();
+            drop(guard);
+            if has_missed || host.is_err() || !later.is_empty() {
+                inode = self.readable(&ov, ino, ask)?;
+                if has_missed || ask.available(&inode) != n {
+                    continue;
                 }
-                return rebuild(&*self.inner.data, ov.data_of(ino), ino, offset, n);
+                records.append(&mut later);
+            } else if let Some(crypto) = self.inner.crypto.as_deref()
+                && crypto.is_domain_sealed(inode.domain_id)?
+            {
+                return Err(stale(ino));
             }
-            if now == size && (got.is_err() || attempts >= MAX_READ_ATTEMPTS) {
-                // Nothing has changed: asking again would give the same answer.
-                return got.and_then(|_| {
-                    Err(Error::new(
-                        ErrorKind::Corrupt,
-                        "the data store has less of the file than its size",
-                    ))
-                });
-            }
-            size = now;
+            let result = lay_over(host, &records, ino, ask.offset, n);
+            self.inner.note_read(&result);
+            return result;
         }
     }
 
@@ -1463,9 +1477,8 @@ where
                     .map_err(|c| map_state_conflict(&c))?;
                 let (padded_offset, padded) = {
                     let ov = self.overlay_read()?;
-                    let pending = ov.data_of(ino);
                     let padded =
-                        pad_to_blocks(&*self.inner.data, pending, ino, inode.size, offset, data);
+                        pad_to_blocks(&*self.inner.data, &ov, ino, inode.size, offset, data);
                     if padded.is_err() {
                         // A success need not have read anything.
                         self.inner.note_read(&padded);

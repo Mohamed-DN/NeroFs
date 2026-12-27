@@ -19,6 +19,35 @@ pub enum Lang {
     En,
 }
 
+impl Lang {
+    /// All of them, in the order in which they are offered.
+    pub const ALL: [Self; 2] = [Self::It, Self::En];
+
+    /// How HTML, a form and the cookie name it.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::It => "it",
+            Self::En => "en",
+        }
+    }
+
+    /// What it calls itself.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::It => "Italiano",
+            Self::En => "English",
+        }
+    }
+
+    /// The language with this code; `None` for any other text.
+    #[must_use]
+    pub fn named(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|l| l.code() == code)
+    }
+}
+
 const MONTHS_IT: [&str; 12] = [
     "gennaio",
     "febbraio",
@@ -129,10 +158,7 @@ impl Words {
     /// The language as HTML names it.
     #[must_use]
     pub const fn code(&self) -> &'static str {
-        match self.lang {
-            Lang::It => "it",
-            Lang::En => "en",
-        }
+        self.lang.code()
     }
 
     /// A size as people say it, in powers of ten like the label of a disk. The number and its unit stay on one line.
@@ -210,6 +236,32 @@ impl Words {
         days_back(now, &self.zone, n)
     }
 
+    /// The days of a week, short, the first one Monday.
+    #[must_use]
+    pub const fn weekdays(&self) -> [&'static str; 7] {
+        match self.lang {
+            Lang::It => ["lun", "mar", "mer", "gio", "ven", "sab", "dom"],
+            Lang::En => ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+        }
+    }
+
+    /// Days since Monday.
+    #[must_use]
+    pub fn weekday(&self, at: Time) -> u8 {
+        u8::try_from(self.zoned(at).weekday().to_monday_zero_offset()).unwrap_or(0)
+    }
+
+    /// `1 dic` on the first day of a month, or if `always`; otherwise `18`.
+    #[must_use]
+    pub fn day_of_month(&self, at: Time, always: bool) -> String {
+        let d = self.zoned(at);
+        if !always && d.day() != 1 {
+            return d.day().to_string();
+        }
+        let month: String = self.month(d.month()).chars().take(3).collect();
+        format!("{} {month}", d.day())
+    }
+
     /// `17:42`.
     #[must_use]
     pub fn clock(&self, at: Time) -> String {
@@ -244,6 +296,36 @@ impl Words {
         } else {
             format!("{} {month} {}, {clock}", d.day(), d.year())
         }
+    }
+
+    /// `dal 18 dic, 09:00`, `dall'8 dic, 09:00`, `da ieri 23:10`; `since 18 Dec, 09:00`.
+    #[must_use]
+    pub fn from(&self, at: Time, now: Time) -> String {
+        self.leaning(at, now, ["da ", "dal ", "dall'"], "since ")
+    }
+
+    /// `al 18 dic, 09:00`, `all'8 dic, 09:00`, `di ieri 23:10`; `on 18 Dec, 09:00`, `yesterday 23:10`.
+    #[must_use]
+    pub fn on(&self, at: Time, now: Time) -> String {
+        let named = self.date(at, now) != self.day(at, now);
+        self.leaning(
+            at,
+            now,
+            ["di ", "al ", "all'"],
+            if named { "" } else { "on " },
+        )
+    }
+
+    /// The moment after a small word, which in Italian changes with the day: before a name, a number, a vowel.
+    fn leaning(&self, at: Time, now: Time, it: [&str; 3], en: &str) -> String {
+        let [name, number, vowel] = it;
+        let word = match self.lang {
+            Lang::En => en,
+            Lang::It if self.date(at, now) != self.day(at, now) => name,
+            Lang::It if matches!(self.zoned(at).day(), 8 | 11) => vowel,
+            Lang::It => number,
+        };
+        format!("{word}{}", self.moment(at, now))
     }
 
     /// `da 3 giorni`: how long something has lasted, in its largest unit.

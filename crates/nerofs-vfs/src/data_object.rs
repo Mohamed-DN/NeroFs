@@ -1485,6 +1485,26 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         Ok(chunk_addresses(&self.open_manifest(id, manifest)?).collect())
     }
 
+    fn is_same_content(&self, id: InodeId, a: &[u8], b: &[u8]) -> Result<bool> {
+        // Sealing the same bytes again gives another address, and the same tag.
+        let pieces = |m: Manifest| -> Vec<_> {
+            let piece = |e: &Extent| {
+                let start = match e.kind {
+                    ExtentKind::Slice { chunk_offset, .. } => chunk_offset,
+                    _ => 0,
+                };
+                let tag = e.chunk_ref().map(|c| (c.tag, start));
+                (e.file_offset, e.plain_len, tag)
+            };
+            m.extents.iter().map(piece).collect()
+        };
+        Ok(pieces(self.open_manifest(id, a)?) == pieces(self.open_manifest(id, b)?))
+    }
+
+    fn unsaved_files(&self) -> Result<BTreeSet<InodeId>> {
+        Ok(self.lock()?.staged.keys().copied().collect())
+    }
+
     fn read_manifest(&self, id: InodeId, manifest: &[u8], off: u64, len: usize) -> Result<Vec<u8>> {
         self.read_manifest_slice(&self.open_manifest(id, manifest)?, off, len)
     }

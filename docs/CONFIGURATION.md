@@ -139,6 +139,22 @@ count against the limits, so a denied peer never uses a slot. The three limits a
 (`(tune)`, `MINI-BETA.md` T-L6). The idle timeout stops silent connections and peers that stop reading (reads and writes are both timed until the protocol marks the connection authenticated; the protocol must keep its own write deadline afterwards); a client that sends one
 byte per interval is bounded by the protocol parser's own request limits (MB-2).
 
+### NFS over TLS: `[listener.tls]`
+
+Only for `protocol = "nfs"`, written directly under its `[[listener]]`. Without it NFS goes in clear text. Steps and what clients need:
+[OPERATIONS.md](OPERATIONS.md), section 5.18.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `cert_file` | absolute path | required | The server's certificate, then those between it and its CA (PEM). Only root or the server's user may write to it |
+| `key_file` | absolute path | required | Its private key (PEM): a secret file, `root:nerofs` with mode `0640` or the server's user with `0600`, no symlink |
+| `required` | boolean | `true` | Refuse every NFS call in clear text (`AUTH_TOOWEAK`). Mounting itself (the MOUNT protocol) stays possible in clear text, because Linux clients do it that way. `false` serves both kinds |
+| `client_ca_file` | absolute path | none | Only clients with a certificate of one of these CAs (PEM) get at files. Needs `required = true` |
+
+TLS 1.3 only (RFC 9289), on the same port. `check` and the start refuse files that are missing, open to others or do not belong together. Changed
+files are taken over within half a minute by new connections; if they cannot be used, the log says so and the old ones stay. Open connections go on with
+what they began with, also after a CA was taken out of `client_ca_file`: restart the server to end them.
+
 ### Health and metrics: `protocol = "metrics"`
 
 Off unless a listener names it. One more `[[listener]]` key applies to it:
@@ -712,5 +728,5 @@ example is `config/console.example.toml`.
 | `state_dir` | absolute path | `/var/lib/nerofs-console` | Accounts, the log, the certificate and 400 days of history. It must belong to the user that runs the page, mode 0700 |
 | `certificate`, `key` | paths to PEM files | none | A certificate that browsers trust already. Without them the page makes its own |
 | `time_zone` | name such as `Europe/Rome` | that of the system | The clock of the page |
-| `language` | `"en"` or `"it"` | `"en"` | For a browser that asks for neither |
+| `language` | `"en"` or `"it"` | `"en"` | For a browser that asks for neither, until somebody chooses one in the page |
 | `[names]` | uid = name | none | Names of the people; without one the page shows the number |
