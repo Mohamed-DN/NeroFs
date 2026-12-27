@@ -249,7 +249,8 @@ Decoders reject unknown versions, states, flags, origins and modes, non-zero res
 | `0x0151` | `SNAPSHOT_DELETE` | `S` record post-image, state `Deleting` |
 | `0x0152` | `SNAPSHOT_RESTORE` | `snapshot_id(8) ‖ new_restore_epoch(4)` |
 | `0x0153` | `SNAPSHOT_SEAL` | `S` record post-image with the root; `count(4)`; `count` × (`domain_id(16)`, `inode_count(8)`, `subroot(32)`) |
-| `0x0154` | reserved for hold changes (Phase 6) | decoders refuse it, as they do `0x0155..=0x015F` |
+| `0x0154` | reserved for hold changes (Phase 6) | decoders refuse it, as they do `0x0156..=0x015F` |
+| `0x0155` | `SNAPSHOT_KEEP` | `S` record post-image of a snapshot of the schedule; only `keep_until` differs (`WP-3-SNAPSHOTS`, step 6) |
 
 Post-images follow the rule of the existing records: replay sets values and never increments. Their
 preconditions compare every immutable field with the stored row.

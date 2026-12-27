@@ -49,6 +49,7 @@ use crate::vfs::{
     RestoreOptions, SemanticProfile, SetAttr, SetXattrFlags, SnapshotOrigin, SnapshotRecord,
     SnapshotState, SnapshotView, SpecialFileKind, Vfs, VfsOptions, XattrNamespace,
 };
+use nerofs_metadata::snapshot::KEPT_FOR_GOOD;
 
 const ROOT: InodeId = InodeId::ROOT;
 const CHANGE_MASK: u64 = (1 << 48) - 1;
@@ -550,7 +551,11 @@ fn snapshots_keep_every_view_through_any_history() {
                 let mut check_all = true;
                 match op {
                     0..=3 if snaps.len() < 6 => {
-                        let rec = v.create_snapshot(&format!("s{step}")).unwrap();
+                        // Who took it makes no difference to what it shows.
+                        let by = SnapshotOrigin::Schedule;
+                        let rec = v
+                            .create_snapshot_for(&format!("s{step}"), by, None)
+                            .unwrap();
                         snaps.insert(rec.snapshot_id, live_state(&v));
                         *seen.entry("create").or_default() += 1;
                     }
@@ -590,6 +595,11 @@ fn snapshots_keep_every_view_through_any_history() {
                         if let Some(id) = pick(&mut rng, &keys) {
                             let rec = v.seal_snapshot(id).unwrap();
                             assert!(rec.sealed.is_some());
+                            let (kept, changed) = v.keep_snapshot(id, !rec.is_kept()).unwrap();
+                            // Not the one that a restore took before it.
+                            let ours = rec.origin == SnapshotOrigin::Schedule;
+                            assert_eq!((changed, kept.is_kept() != rec.is_kept()), (ours, ours));
+                            *seen.entry("keep").or_default() += 1;
                         }
                     }
                     9 if !snaps.is_empty() => {
@@ -850,6 +860,31 @@ fn crash_during_delete_and_cleanup_and_gc() {
             v.run_gc(&gc_now()).unwrap();
             assert_eq!(s.rows(PREFIX_PRESERVED), Vec::new(), "{ctx}");
             assert_eq!(live_state(v), *before, "{ctx}");
+        },
+    );
+}
+
+#[test]
+fn crash_while_a_snapshot_is_kept() {
+    at_every_crash_point(
+        false,
+        |s| {
+            let (v, _, want) = seeded(s);
+            let by = SnapshotOrigin::Schedule;
+            let id = v.create_snapshot_for("auto", by, None).unwrap().snapshot_id;
+            (v, id, want)
+        },
+        |v, id| v.keep_snapshot(id, true).is_ok(),
+        |_, v, id, _, before, done, ctx| {
+            assert_eq!(live_state(v), *before, "{ctx}");
+            assert_eq!(view_state(v, id), *before, "{ctx}");
+            let find = || {
+                let mut all = v.list_snapshots().unwrap().into_iter();
+                all.find(|r| r.snapshot_id == id).unwrap()
+            };
+            assert!(find().is_kept() || !done, "{ctx}");
+            v.keep_snapshot(id, true).unwrap();
+            assert!(find().is_kept(), "{ctx}");
         },
     );
 }
@@ -1443,6 +1478,19 @@ fn preconditions_refuse_records_that_do_not_fit() {
     refused(delete(&|d| d.name.push('x')));
     refused(delete(&|d| d.snapshot_id += 1));
 
+    // The one here was taken by hand, and the codec refuses to keep that.
+    let kept = |f: &dyn Fn(&mut SnapshotRecord)| {
+        let mut rec = SnapshotRecord {
+            origin: SnapshotOrigin::Schedule,
+            keep_until: Some(KEPT_FOR_GOOD),
+            ..live.clone()
+        };
+        f(&mut rec);
+        check(&Record::SnapshotKeep(rec), last + 1)
+    };
+    refused(kept(&|_| {}));
+    refused(kept(&|k| k.snapshot_id += 1));
+
     let restore = |snapshot_id, new_restore_epoch, lsn| {
         let rec = Record::SnapshotRestore {
             snapshot_id,
@@ -1801,6 +1849,75 @@ fn a_restore_stopped_within_a_manifest_is_completed() {
             cursor = restore_step(&mut w, id, &cursor, 1).unwrap();
             w.commit(Commit::Checkpoint).unwrap();
         }
+    }
+}
+
+/// What a person keeps of a schedule stays kept through a restart from the journal alone, a restart after a clean
+/// stop, a seal and a restore, and nothing else of the record changes.
+#[test]
+fn a_kept_snapshot_is_only_marked() {
+    for encrypted in [false, true] {
+        let s = Stack::new(encrypted.then(|| make_crypto(0x25C_2003)));
+        let v = s.open();
+        let f = file(&v, b"f", b"then");
+        let taken = v
+            .create_snapshot_for("auto", SnapshotOrigin::Schedule, None)
+            .unwrap();
+        let id = taken.snapshot_id;
+        let by_hand = v.create_snapshot("by hand").unwrap();
+        assert!(!taken.is_kept() && !by_hand.is_kept());
+        let want = SnapshotRecord {
+            keep_until: Some(KEPT_FOR_GOOD),
+            ..taken.clone()
+        };
+        assert_eq!(v.keep_snapshot(id, true).unwrap(), (want.clone(), true));
+        assert_eq!(v.keep_snapshot(id, true).unwrap(), (want.clone(), false));
+        assert_eq!(
+            v.keep_snapshot(by_hand.snapshot_id, true).unwrap(),
+            (by_hand.clone(), false)
+        );
+        assert_eq!(kind(v.keep_snapshot(1 << 40, true)), ErrorKind::NotFound);
+        v.write(&root(), f, 0, b"now!", Durability::LocalDurable)
+            .unwrap();
+        let r = s.engine.inner.read().unwrap();
+        let again = |name: &str| {
+            let rec = Record::SnapshotKeep(SnapshotRecord {
+                name: name.to_owned(),
+                keep_until: None,
+                ..want.clone()
+            });
+            let crypto = v.inner.crypto.as_deref();
+            crate::vfs::apply::check_preconditions(&r, &rec, Lsn::new(1 << 40), crypto)
+        };
+        again("auto").unwrap();
+        assert_eq!(kind(again("other")), ErrorKind::Corrupt);
+        drop(r);
+        // The power goes: the journal has it.
+        drop(v);
+        let v = s.open();
+        assert_eq!(v.list_snapshots().unwrap()[0], want);
+        let sealed = v.seal_snapshot(id).unwrap();
+        v.close().unwrap();
+        let v = s.open();
+        assert_eq!(v.list_snapshots().unwrap()[0], sealed);
+        let (back, changed) = v.keep_snapshot(id, false).unwrap();
+        assert!(changed && !back.is_kept());
+        assert_eq!(v.keep_snapshot(id, true).unwrap(), (sealed.clone(), true));
+        assert_eq!(
+            v.verify_snapshot(id, true).unwrap().root_matches,
+            Some(true)
+        );
+        assert_eq!(
+            v.snapshot_view(id).unwrap().read(&root(), f, 0, 9).unwrap(),
+            b"then"
+        );
+        v.restore_snapshot(by_hand.snapshot_id, RestoreOptions::default())
+            .unwrap();
+        let v = s.open();
+        assert_eq!(v.list_snapshots().unwrap()[0], sealed);
+        // It is no hold.
+        v.delete_snapshot(id).unwrap();
+        assert_eq!(kind(v.keep_snapshot(id, false)), ErrorKind::Stale);
     }
 }
 

@@ -34,6 +34,7 @@ use crate::maintenance::SNAPSHOT_PATIENCE;
 use crate::metrics::{DatasetSample, HealthSource};
 use crate::nfs_stack::NfsStack;
 use crate::snapshots::{LOOK_AGAIN, SnapshotSample, SnapshotTrouble};
+use crate::store_answers;
 
 /// Time between two looks.
 const TICK: Duration = Duration::from_secs(15);
@@ -88,6 +89,18 @@ const SNAPSHOTS_LONG_AGO: i64 = 7 * 86_400;
 const CLOCK_SET: Duration = Duration::from_secs(300);
 /// 2020: an earlier date comes from a clock that is not set.
 const NO_DATE: i64 = 1_577_836_800;
+
+/// A machine that was off is given so long after the start for the check that it missed. A check that is late by
+/// [`CHECK_TOO_OLD`] is worth a word at once: some machines never run for long.
+const CHECK_GRACE: Duration = Duration::from_secs(86_400);
+const CHECK_TOO_OLD: i64 = 30 * 86_400;
+/// For how long a repair is worth a notice.
+const REPAIRED_IS_NEWS: i64 = 30 * 86_400;
+/// So long the S3 store must have failed.
+const STORE_GONE: Duration = Duration::from_secs(3600);
+
+/// How many codes there are.
+const CODES: usize = 24;
 
 const GIB: u64 = 1 << 30;
 
@@ -156,6 +169,16 @@ pub enum AlertCode {
     AuditCrowded,
     /// A disk says that it expects to fail, or counts new errors.
     DiskWorn,
+    /// The check of the stored data found damage that is not repaired.
+    DamageFound,
+    /// So much was damaged at once that the server repairs nothing more by itself.
+    RepairStopped,
+    /// The stored data has not been checked completely for too long.
+    CheckLate,
+    /// Something was damaged and is repaired.
+    DamageRepaired,
+    /// The S3 store does not answer, or refuses.
+    StoreUnreachable,
 }
 
 impl AlertCode {
@@ -182,6 +205,11 @@ impl AlertCode {
             Self::AuditShort => "audit-short",
             Self::AuditCrowded => "audit-crowded",
             Self::DiskWorn => "disk-worn",
+            Self::DamageFound => "damage-found",
+            Self::RepairStopped => "repair-stopped",
+            Self::CheckLate => "check-late",
+            Self::DamageRepaired => "damage-repaired",
+            Self::StoreUnreachable => "store-unreachable",
         }
     }
 
@@ -195,10 +223,12 @@ impl AlertCode {
             | Self::SnapshotsStopped
             | Self::KeyCopyFailed
             | Self::DiskWorn
+            | Self::CheckLate
+            | Self::StoreUnreachable
             | Self::AuditBroken
             | Self::AuditDamaged
             | Self::AuditCrowded => Severity::Warning,
-            Self::BackupUnknown | Self::AuditShort => Severity::Notice,
+            Self::BackupUnknown | Self::AuditShort | Self::DamageRepaired => Severity::Notice,
             _ => Severity::Urgent,
         }
     }
@@ -233,7 +263,8 @@ impl AlertCode {
             Self::DiskErrors => (
                 "one of its disks keeps answering with errors, so some files cannot be read",
                 "Check that you have a backup, then look at the disk and its cables (dmesg, smartctl). After \
-                 the repair open a file on the share: the alert ends about 5 minutes later.",
+                 the repair open a file on the share: the alert ends about 5 minutes later, or after an hour if the \
+                 check of the stored data found it.",
             ),
             Self::DiskFull => (
                 "one of its disks is full, or has no room for more files",
@@ -283,6 +314,34 @@ impl AlertCode {
                 "one of its disks says that it may fail soon",
                 "Everything still works. Check that you have a backup that passed its drill, and plan a new disk. This says \
                  which disk it is and why: sudo nerofs-disks",
+            ),
+            Self::DamageFound => (
+                "a part of its stored data is damaged on the disk",
+                "Do not delete older backups or snapshots now: they may hold the last good copy. This says what is damaged: \
+                 sudo nerofs scrub status. Then look at the disk and its cables (dmesg, smartctl), and read \
+                 docs/OPERATIONS.md, section 5.10",
+            ),
+            Self::RepairStopped => (
+                "so much of its stored data was damaged at once that nothing more is repaired by itself",
+                "This points at the disk, its cable, the controller or the memory, not at single files. Check that you have a \
+                 backup that passed its drill, keep the older ones, and find the cause first (dmesg, smartctl). What is \
+                 damaged: sudo nerofs scrub status",
+            ),
+            Self::CheckLate => (
+                "its stored data has not been checked completely for more than twice the time it should take",
+                "Damage would go unnoticed. The check needs the server to run for some hours or days. This says how far it \
+                 is: sudo nerofs scrub status. If the machine is often off, start it when it stays on: \
+                 sudo nerofs scrub start",
+            ),
+            Self::DamageRepaired => (
+                "something in its stored data was damaged, and the server repaired it",
+                "Nothing is lost. If it comes back, look at the disk (smartctl). This notice goes away after 30 days.",
+            ),
+            Self::StoreUnreachable => (
+                "its S3 store has not answered for an hour, or refuses what the server asks for",
+                "The files here are served as usual, but what is new is not copied to S3, and a file whose data is only there \
+                 cannot be read. Check the internet connection, the store and its access keys. The reason: \
+                 journalctl -u nerofs. The server tries again by itself.",
             ),
             // The reason is in `AuditSample`.
             Self::AuditBroken => (
@@ -440,6 +499,10 @@ struct Seen<'a> {
     backup: [(AlertCode, Sign); 3],
     snapshots: Sign,
     worn: Sign,
+    /// How long the server runs, or since the machine was last asleep or its clock was set forward.
+    up: Duration,
+    /// Seconds since 1970.
+    wall: i64,
 }
 
 /// What the file of `nerofs-disks` says.
@@ -584,7 +647,7 @@ impl<T: Send + 'static> NoteFile<T> {
 }
 
 /// The rules: what `seen` says about every code.
-fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 19] {
+fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); CODES] {
     let is = |yes: bool| if yes { Sign::On } else { Sign::Off };
     // The worst disk decides. One that cannot say keeps the alert it has.
     let worst = |of: fn(Space) -> Sign| {
@@ -599,6 +662,7 @@ fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 19] {
     if seen.health.is_some_and(|h| h.refuses_new_files) {
         late.1 = Sign::Off;
     }
+    let [damage, stopped, check_late, repaired] = judge_check(seen);
     let failures = seen.health.map_or(&[][..], |h| h.failures.as_slice());
     let audit = seen.health.and_then(|h| h.audit.as_ref());
     let unwritten = |strict| is(audit.is_some_and(|a| a.broken.is_some() && a.strict == strict));
@@ -646,7 +710,68 @@ fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); 19] {
             is(audit.is_some_and(|a| a.crowded)),
         ),
         (AlertCode::DiskWorn, seen.worn),
+        damage,
+        stopped,
+        check_late,
+        repaired,
+        (AlertCode::StoreUnreachable, judge_store(seen.health)),
     ]
+}
+
+/// What the check of the stored data says.
+fn judge_check(seen: &Seen<'_>) -> [(AlertCode, Sign); 4] {
+    use AlertCode::{CheckLate, DamageFound, DamageRepaired, RepairStopped};
+    let Some(health) = seen.health.filter(|h| h.failures.is_empty()) else {
+        // Nobody checks, and another alert says so.
+        return [DamageFound, RepairStopped, CheckLate, DamageRepaired].map(|c| (c, Sign::Between));
+    };
+    let Some(check) = health.scrub.as_ref().map(|s| &s.health) else {
+        return [DamageFound, RepairStopped, CheckLate, DamageRepaired].map(|c| (c, Sign::Off));
+    };
+    let is = |yes: bool| if yes { Sign::On } else { Sign::Off };
+    // Before that the clock may not be set.
+    let no_date = seen.up < CLOCK_SET;
+    let late_by = check.late_at.map(|at| seen.wall.saturating_sub(at.secs()));
+    // A machine that was off for long first gets the time to do what it missed.
+    let late = match late_by {
+        None => Sign::Off,
+        Some(_) if no_date => Sign::Between,
+        Some(by) if by >= CHECK_TOO_OLD || by >= 0 && seen.up >= CHECK_GRACE => Sign::On,
+        Some(by) if by >= 0 => Sign::Between,
+        Some(_) => Sign::Off,
+    };
+    let repaired = match check.last_repaired {
+        None => Sign::Off,
+        Some(_) if no_date => Sign::Between,
+        Some(at) => {
+            let ago = seen.wall.saturating_sub(at.secs());
+            is((-CLOCK_SLACK..REPAIRED_IS_NEWS).contains(&ago))
+        }
+    };
+    [
+        (
+            DamageFound,
+            is(check.open_damage > 0 || check.findings_lost),
+        ),
+        (RepairStopped, is(check.repair_stopped)),
+        (CheckLate, late),
+        (DamageRepaired, repaired),
+    ]
+}
+
+/// What the requests to the S3 store say.
+fn judge_store(health: Option<&DatasetSample>) -> Sign {
+    let Some(health) = health.filter(|h| h.failures.is_empty()) else {
+        return Sign::Between;
+    };
+    match health.store {
+        None => Sign::Off,
+        Some(s) if s.failing.is_some_and(|d| d >= STORE_GONE) => Sign::On,
+        Some(s) if s.failing.is_some() => Sign::Between,
+        // After a start nothing is known before the first request.
+        Some(s) if !s.asked && s.quiet < store_answers::FORGOTTEN => Sign::Between,
+        Some(_) => Sign::Off,
+    }
 }
 
 /// What the last look at the copy of the keys says.
@@ -1045,7 +1170,7 @@ impl Watched {
         wall: i64,
         backup: [(AlertCode, Sign); 3],
         worn: Sign,
-    ) -> [(AlertCode, Sign); 19] {
+    ) -> [(AlertCode, Sign); CODES] {
         let health = self.health.as_ref().and_then(|h| h.sample());
         let pieces = health.as_ref().map_or([None; 4], |h| {
             let [applying, changing, appending] = h.disk_work;
@@ -1073,6 +1198,13 @@ impl Watched {
         let errors = health
             .as_ref()
             .map_or(Sign::Between, |_| self.errors.look(count, failing, now));
+        // The check of the stored data reads what nobody else does, and asks again within an hour.
+        let check = health.as_ref().and_then(|h| h.scrub.as_ref());
+        let errors = if check.is_some_and(|s| s.health.disk_silent) {
+            Sign::On
+        } else {
+            errors
+        };
         let snapshots = judge_snapshots(health.as_ref(), &mut self.stalled, up, wall);
         judge(&Seen {
             snapshots,
@@ -1083,6 +1215,8 @@ impl Watched {
             space: &space,
             backup,
             worn,
+            up,
+            wall,
         })
     }
 }
@@ -1618,8 +1752,10 @@ impl Drop for Alerts {
 #[cfg(test)]
 mod tests {
     use nerofs_core::time::Timestamp;
+    use nerofs_vfs::vfs::scrub::{ScrubHealth, ScrubMetrics};
 
     use super::*;
+    use crate::{ScrubSample, StoreSample};
 
     const S: fn(u64) -> Duration = Duration::from_secs;
 
@@ -1653,10 +1789,12 @@ mod tests {
             backup: Backups::NotAsked.judge("d", None, Duration::ZERO, 0),
             worn: Sign::Off,
             snapshots: Sign::Off,
+            up: S(900_000),
+            wall: 0,
         }
     }
 
-    fn on(signs: [(AlertCode, Sign); 19]) -> Vec<AlertCode> {
+    fn on(signs: [(AlertCode, Sign); CODES]) -> Vec<AlertCode> {
         let on = signs.into_iter().filter(|(_, s)| *s == Sign::On);
         on.map(|(c, _)| c).collect()
     }
@@ -1716,6 +1854,169 @@ mod tests {
                 AlertCode::AuditCrowded
             ]
         );
+    }
+
+    /// A dataset whose check says `health`, seen `up` seconds after the start.
+    fn checked(health: ScrubHealth, up: u64, wall: i64) -> Vec<(AlertCode, Sign)> {
+        let sample = DatasetSample {
+            scrub: Some(ScrubSample {
+                health,
+                metrics: ScrubMetrics::default(),
+            }),
+            ..healthy()
+        };
+        let signs = judge(&Seen {
+            up: S(up),
+            wall,
+            ..seen(&sample, &[])
+        });
+        let of_disks = [AlertCode::DiskFull, AlertCode::DiskLow];
+        let mut signs = signs.to_vec();
+        signs.retain(|(c, s)| *s != Sign::Off && !of_disks.contains(c));
+        signs
+    }
+
+    #[test]
+    fn damage_is_an_alert_until_nothing_is_damaged() {
+        use AlertCode::{DamageFound, RepairStopped};
+        let good = ScrubHealth::default();
+        assert_eq!(checked(good, 900_000, 0), []);
+        // What could not be judged is no damage.
+        assert_eq!(checked(ScrubHealth { unclear: 3, ..good }, 900_000, 0), []);
+        for bad in [
+            ScrubHealth {
+                open_damage: 1,
+                ..good
+            },
+            ScrubHealth {
+                findings_lost: true,
+                ..good
+            },
+        ] {
+            assert_eq!(checked(bad, 0, 0), [(DamageFound, Sign::On)]);
+        }
+        let stopped = ScrubHealth {
+            repair_stopped: true,
+            ..good
+        };
+        assert_eq!(checked(stopped, 0, 0), [(RepairStopped, Sign::On)]);
+        for code in [DamageFound, RepairStopped] {
+            assert_eq!(code.severity(), Severity::Urgent);
+        }
+    }
+
+    #[test]
+    fn a_check_that_is_late_gets_a_day_after_the_start() {
+        const DAY: i64 = 86_400;
+        let now = NO_DATE + 1000 * DAY;
+        let at = |late_by: i64, up: u64| {
+            let late_at = Timestamp::new(now - late_by, 0);
+            assert!(late_at.is_some());
+            let health = ScrubHealth {
+                late_at,
+                ..ScrubHealth::default()
+            };
+            let signs = checked(health, up, now);
+            assert!(signs.iter().all(|(c, _)| *c == AlertCode::CheckLate));
+            signs.first().map_or(Sign::Off, |(_, s)| *s)
+        };
+        assert_eq!(at(-1, 900_000), Sign::Off);
+        assert_eq!(at(0, 86_399), Sign::Between);
+        assert_eq!(at(0, 86_400), Sign::On);
+        assert_eq!(at(30 * DAY, 300), Sign::On);
+        // The clock may not be set yet.
+        assert_eq!(at(30 * DAY, 299), Sign::Between);
+        assert_eq!(at(-1, 299), Sign::Between);
+    }
+
+    #[test]
+    fn a_repair_is_a_notice_for_a_month() {
+        const DAY: i64 = 86_400;
+        let now = NO_DATE + 1000 * DAY;
+        let at = |ago: i64| {
+            let last_repaired = Timestamp::new(now - ago, 0);
+            assert!(last_repaired.is_some());
+            let health = ScrubHealth {
+                last_repaired,
+                ..ScrubHealth::default()
+            };
+            checked(health, 900_000, now)
+        };
+        let notice = [(AlertCode::DamageRepaired, Sign::On)];
+        assert_eq!(at(0), notice);
+        assert_eq!(at(30 * DAY - 1), notice);
+        assert_eq!(at(30 * DAY), []);
+        // A date that a wrong clock wrote would never pass.
+        assert_eq!(at(-DAY), []);
+        assert_eq!(AlertCode::DamageRepaired.severity(), Severity::Notice);
+    }
+
+    #[test]
+    fn a_read_only_dataset_keeps_what_its_check_had_found() {
+        let failed = DatasetSample {
+            failures: vec![FailureCause::Engine],
+            ..healthy()
+        };
+        let signs = judge(&seen(&failed, &[]));
+        for code in [
+            AlertCode::DamageFound,
+            AlertCode::RepairStopped,
+            AlertCode::CheckLate,
+            AlertCode::DamageRepaired,
+            AlertCode::StoreUnreachable,
+        ] {
+            assert!(signs.contains(&(code, Sign::Between)), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn a_disk_that_the_check_cannot_read_has_errors() {
+        let (mut watched, fake) = watched("d");
+        let look = |w: &mut Watched, now: u64| {
+            let backup = Backups::NotAsked.judge("d", None, Duration::ZERO, 0);
+            on(w.look(S(now), S(now), 0, backup, Sign::Off))
+        };
+        let set = |disk_silent| {
+            let health = ScrubHealth {
+                disk_silent,
+                ..ScrubHealth::default()
+            };
+            fake.1.lock().unwrap().as_mut().unwrap().scrub = Some(ScrubSample {
+                health,
+                metrics: ScrubMetrics::default(),
+            });
+        };
+        assert_eq!(look(&mut watched, 0), []);
+        set(true);
+        assert_eq!(look(&mut watched, 15), [AlertCode::DiskErrors]);
+        set(false);
+        assert_eq!(look(&mut watched, 30), []);
+    }
+
+    #[test]
+    fn a_store_that_fails_for_an_hour_is_an_alert() {
+        let at = |store| {
+            let health = DatasetSample { store, ..healthy() };
+            let signs = judge(&seen(&health, &[]));
+            let found = signs
+                .iter()
+                .find(|(c, _)| *c == AlertCode::StoreUnreachable);
+            found.unwrap().1
+        };
+        let store = |failing: Option<u64>, quiet, asked| {
+            Some(StoreSample {
+                failing: failing.map(S),
+                quiet: S(quiet),
+                asked,
+            })
+        };
+        assert_eq!(at(None), Sign::Off);
+        assert_eq!(at(store(Some(3600), 5, true)), Sign::On);
+        assert_eq!(at(store(Some(3599), 5, true)), Sign::Between);
+        assert_eq!(at(store(None, 5, true)), Sign::Off);
+        // Nothing is known right after a start, and nothing will be if nobody asks.
+        assert_eq!(at(store(None, 5, false)), Sign::Between);
+        assert_eq!(at(store(None, 86_400, false)), Sign::Off);
     }
 
     #[test]
@@ -1786,6 +2087,8 @@ mod tests {
             backup: Backups::NotAsked.judge("d", None, Duration::ZERO, 0),
             worn: Sign::Off,
             snapshots: Sign::Between,
+            up: S(900_000),
+            wall: 0,
         };
         assert_eq!(on(judge(&closed)), [DatasetClosed]);
         let h = healthy();

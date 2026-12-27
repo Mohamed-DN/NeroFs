@@ -90,6 +90,8 @@ impl Record {
 const QUEUE: usize = 65_536;
 /// Room above it for administrative changes, and for changes of files with `strict`, whose number is limited anyway.
 const QUEUE_KEPT: usize = 8192;
+/// Reads and refusals cost nothing and need no right. They find room only up to here, so that the rest is for changes.
+const QUEUE_REST: usize = QUEUE / 2;
 /// With `strict`, so many calls wait for their record at the same time.
 const WAITING: usize = 1024;
 /// With `strict`, nothing new begins when the disk has not answered for so long.
@@ -350,7 +352,11 @@ impl Shared {
 
     /// Puts an event into the queue. Its number, or 0 if there is no room: then it is counted.
     fn push(&self, entry: Entry, important: bool) -> u64 {
-        let most = if important { QUEUE + QUEUE_KEPT } else { QUEUE };
+        let most = match Record::of(entry.kind()) {
+            _ if important => QUEUE + QUEUE_KEPT,
+            Record::Changes => QUEUE,
+            Record::Rest => QUEUE_REST,
+        };
         let mut q = lock(&self.queue);
         if q.entries.len() >= most || q.ended {
             let now = self.clock.now();

@@ -24,7 +24,7 @@ use nerofs_core::principal::Principal;
 use nerofs_core::time::MonoInstant;
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_metadata::acl::Acl;
-use nerofs_metadata::engine::{Entry, ReadTxn, bounds_valid};
+use nerofs_metadata::engine::{Entry, ReadTxn, bounds_valid, range_with_changes};
 use nerofs_metadata::erase::{
     DomainRoot, EraseJob, domain_root_key, erase_job_key, erase_job_range, parse_erase_job_key,
 };
@@ -131,6 +131,7 @@ pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
         | Record::SnapshotDelete(_)
         | Record::SnapshotRestore { .. }
         | Record::SnapshotSeal(_)
+        | Record::SnapshotKeep(_)
         | Record::SetQuotaAccounting { .. }
         | Record::SetQuota { .. }
         // Never the inner record of anything.
@@ -732,30 +733,14 @@ impl<R: ReadTxn> ReadTxn for View<'_, R> {
         if !bounds_valid(start, end) || limit == 0 {
             return Ok(Vec::new());
         }
-        // Each overlay entry in range hides at most one engine entry, so fetching that many
-        // more from the engine is enough to fill `limit` after the merge.
-        let changes: Vec<(&Vec<u8>, &Option<Vec<u8>>)> = self
-            .overlay
-            .keys
-            .range::<[u8], _>((start, end))
-            .map(|(k, (_, v))| (k, v))
-            .collect();
-        let base = self
-            .snap
-            .range(start, end, limit.saturating_add(changes.len()))?;
-        // PERF (1.7): every range read builds a merged map, even when no overlay key is in range.
-        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = base.into_iter().collect();
-        for (k, v) in changes {
-            match v {
-                Some(v) => {
-                    merged.insert(k.clone(), v.clone());
-                }
-                None => {
-                    merged.remove(k);
-                }
-            }
-        }
-        Ok(merged.into_iter().take(limit).collect())
+        let changes = self.overlay.keys.range::<[u8], _>((start, end));
+        range_with_changes(
+            changes.map(|(k, (_, v))| (k.as_slice(), v.as_deref())),
+            start,
+            end,
+            limit,
+            |s, e, n| self.snap.range(s, e, n),
+        )
     }
 
     fn applied_lsn(&self) -> Result<Lsn> {

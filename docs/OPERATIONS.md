@@ -392,6 +392,9 @@ sudo nerofs audit list main --kind deleted    # who deleted what (section 5.17)
   - In the dataset of the spaces (section 5.11), what is in a space comes back, not a whole space at once: only the server makes folders there.
   - One that you take stays until you delete it. It keeps the space of everything that is deleted or changed after it. A name has up to 64
     letters without accents, digits, `-`, `_` and `.`, and does not begin with `auto-`, as those of the schedule do.
+  - `keep` keeps one of the schedule in the same way, for example the one from before a mistake: `sudo nerofs snapshot keep main auto-2026-12-24-0800Z`.
+    It takes no place of those that the schedule keeps, but one of the 256. `release` gives it back, and then it may go at once.
+    If the power fails in the middle of one of the two and you then start an **older** NeroFS, it can refuse the dataset ("unknown VFS record kind"). Nothing is lost: start the newer one once and stop it in order.
   - `delete` removes any of them for good, also one of the schedule, and asks you to type its name; in a script, add `--confirm NAME`. `--yes` does not
     help here. Today's files stay as they are. If the newest one of the schedule goes, it soon takes another, two in an hour at most.
   - **The disk is nearly full:** `delete` works when even deleting a file is refused. Begin with the oldest, **then wait before you delete more**: with the
@@ -580,6 +583,7 @@ sudo nerofs scrub stop main         # stop for a day, for example while a disk i
 
 **If something is damaged**, `scrub status` says so and its exit status is 4. The log names each part:
 `journalctl -u nerofs --grep 'scrub finding'`.
+The alert `damage-found` comes up as well, on the page and on your phone if they are set up, and `check-late` when a complete check is overdue (`CONFIGURATION.md` has all alerts).
 
 Start with two things, whatever it is. Look at the disk: `sudo smartctl -a /dev/...`, `journalctl -k`, its cable; one damaged part is often the
 first of several. And check that you have a backup that passed its drill: `sudo nerofs-backup status`. Do not delete older ones now.
@@ -709,6 +713,9 @@ and tells the result. NeroNet never connects to this server.
 3. In NeroNet add this file server. It shows a token once.
 4. `sudo nerofs-spaces connect https://neronet.example.org`, with the address of your NeroNet, and paste the token. It is tried before anything is saved.
 
+*"this machine does not trust the certificate"*: your NeroNet has a certificate of an authority of its own. Copy the certificate of that authority to
+`/usr/local/share/ca-certificates/neronet.crt`, run `sudo update-ca-certificates` and connect again.
+
 `systemctl status nerofs-spaces` shows whether it works, and `journalctl -u nerofs-spaces` what it did. `sudo nerofs-spaces disconnect` stops it and forgets the token; the spaces stay.
 
 - **The ceilings are yours.** Whatever NeroNet orders, `max_spaces`, `max_space_gib` and `max_total_gib` hold.
@@ -722,6 +729,11 @@ and tells the result. NeroNet never connects to this server.
   Without this file the spaces go on, but NeroNet can no longer change them.
 - **Another NeroNet.** With spaces already here, `connect` to another address stops and asks which it is: `--moved` for the same NeroNet at a new address, which keeps its spaces, or
   `--another`, which gets none of them. Add `--another` also when a new, empty NeroNet has the old address.
+- **When an older copy of this server comes back,** it would give numbers a second time that NeroNet knows as other spaces. Before `nerofs` starts, set `first_id` in `[spaces]` to a
+  number well above all that were given, for example 1000 above the highest that `sudo nerofs space list` or NeroNet shows. If you forget it, NeroNet refuses the new space, it is closed here
+  again, and `journalctl -u nerofs-spaces` names `first_id`. Spaces made after the copy are gone here, and NeroNet says so beside each.
+- **When an older copy of NeroNet comes back,** it does not know the spaces made since. They stay open, and nobody closes them when their person goes. Go through `sudo nerofs space list`, and close
+  what NeroNet does not show.
 - While an order waits because `nerofs` does not answer, do not make a space of the same name by hand: the order would take yours as its own work.
 - `sudo nerofs space list` shows every space of this server, also one that NeroNet does not know. That can happen when this server was away for more than a day, and somebody asked for the
   same name again meanwhile. Close it with `sudo nerofs space close NAME`; its files stay.
@@ -1071,14 +1083,14 @@ sudo sh -c 'runuser -u nerofs -- nerofs-server key-copy check --config /etc/nero
 ```
 
 It refuses the file that the server uses. It cannot know where another file came from: a copy that you make now, beside
-the original, passes too and proves nothing. Until a check has passed, the drill of such a backup ends with an error, and the backup does not count as
+the original, passes too and proves nothing. It fails too when this key opens a copy but not one that may be newer, as an older root key would. Until a check has passed, the drill of such a backup ends with an error, and the backup does not count as
 proven. After six months `nerofs status` asks you to try it again.
 
 **Restore.** `sudo nerofs-backup restore` as in section 7, with `--original-is-gone`: the restored dataset takes over the keys of its original,
 so the two must never be in use together. The root key must be at `kek_file` first (owner `nerofs`, mode 0600) and the disk with the key copy
 mounted; `--keys DIR` names it if it is somewhere else now. What was erased for good after the backup was made
 is erased again, if the key copy was good at the time of that erase: while `key-copy-failed` is open it is not. A key holder that still knows newer keys
-makes the restore refuse such an old copy; `--accept-older-keys` overrules that. If the restore stops half way, the dataset stays closed and the message names the command that ends it, `nerofs-server key-copy restore`; it can be repeated. Then make the
+makes the restore refuse such an old copy; `--accept-older-keys` overrules that. It names every key copy that may be newer and does not open. If the restore stops half way, the dataset stays closed and the message names the command that ends it, `nerofs-server key-copy restore`; it can be repeated. Then make the
 place yours, before you start the server:
 
 ```sh
@@ -1101,7 +1113,8 @@ What this cannot do:
 
 ### 6.3 What the backup does not hold
 
-`nerofs-backup` saves the datasets and `nerofs.toml`. Save the rest yourself if you want it back, as root and to a place that only root can read: some of it are secrets.
+`nerofs-backup` saves the datasets, `nerofs.toml` and, if there is one, the record of the orders from NeroNet: which spaces NeroNet made (`/var/lib/nerofs-orders/orders.json`). A restore puts
+that record back where there is none, and never over a newer one. It holds the names of the spaces in clear text, also when the dataset is encrypted. Save the rest yourself if you want it back, as root and to a place that only root can read: some of it are secrets.
 
 | What | Where | Without it |
 |---|---|---|
@@ -1109,9 +1122,8 @@ What this cannot do:
 | The record of who changed what, silenced alerts | `/var/lib/nerofs/state` | the record begins anew |
 | The other settings | `/etc/nerofs/console.toml`, `/etc/nerofs/backup.env`, what you added with `systemctl edit` | set them again |
 | The people of the web console, its certificate | `/var/lib/nerofs-console` | invite them again |
-| Names, passwords and settings of the SMB bridge | `/etc/nerosmb` | add the users again, with new passwords |
+| Names, passwords and settings of the SMB bridge | `/etc/nerosmb`, whole: with its `private/spaces.json` alone, nobody whose account is gone could get a first password again | add the users again, with new passwords |
 | **The number of the user `nerosmb`** | `id nerosmb`; also `anon_uid` in `nerofs.toml` if you added the bridge as it printed | **all files from phones belong to this number** |
-| Which orders of NeroNet were done, which spaces are its own | `/var/lib/nerofs-orders/orders.json` | NeroNet does not manage the spaces that it had made |
 | The token for NeroNet | `/etc/nerofs-spaces` | make a new one: that is better than a copy |
 
 The files that people deleted on the bridge and the old versions of snapshots are in the dataset, so the backup has them.
@@ -1128,6 +1140,8 @@ sudo nerofs-backup restore --from /mnt/backup/nerofs-20260101T020000Z
 sudo mv /var/lib/nerofs.old/state /var/lib/nerofs/   # what the server knows of itself: the record of who changed what, alerts
 sudo systemctl start nerofs
 ```
+
+If this server has spaces (section 5.11), raise `first_id` in `[spaces]` before that last command: section 5.12 says to what, and why.
 
 Without the `mv` of `state` the record of who changed what (section 5.17) begins anew, and the old one stays in `nerofs.old`: do not delete that then.
 

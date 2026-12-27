@@ -585,6 +585,9 @@ pub struct Snapshot {
     /// The schedule does not need it and removes it in time.
     #[serde(default)]
     pub goes: bool,
+    /// The schedule took it, and somebody wants to keep it: it stays until a person deletes it.
+    #[serde(default)]
+    pub kept: bool,
 }
 
 /// Who took a [`Snapshot`].
@@ -696,6 +699,15 @@ pub struct SnapshotCreate {
 pub struct SnapshotDelete {
     /// `DATASET@NAME`, so that a wrong id deletes nothing.
     pub confirm: String,
+}
+
+/// `POST /v1/datasets/{name}/snapshots/{id}/keep`: whether the schedule leaves one of its own alone. The answer is a
+/// [`Job`]; its result has `changed` false for one that no schedule took, which stays anyway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotKeep {
+    /// `false` gives it back to the schedule, which removes it when it does not need it.
+    pub keep: bool,
 }
 
 /// `POST /v1/datasets/{name}/snapshots/{id}/recover`: copies a file or folder back. Nothing that exists is
@@ -831,6 +843,8 @@ pub enum JobAction {
     SnapshotCreate,
     /// Deletes a snapshot.
     SnapshotDelete,
+    /// Keeps a snapshot from the schedule, or gives it back.
+    SnapshotKeep,
     /// Copies a file or folder of a snapshot back.
     SnapshotRecover,
     /// Looks whether the record of who changed what is whole.
@@ -851,6 +865,7 @@ impl JobAction {
             Self::QuotaCheck => "quota_check",
             Self::SnapshotCreate => "snapshot_create",
             Self::SnapshotDelete => "snapshot_delete",
+            Self::SnapshotKeep => "snapshot_keep",
             Self::SnapshotRecover => "snapshot_recover",
             Self::AuditVerify => "audit_verify",
             Self::Unknown => "unknown",
