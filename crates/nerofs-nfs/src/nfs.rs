@@ -1373,6 +1373,17 @@ fn entry_size(plus: bool, name_len: usize, with_attr: bool) -> (usize, usize) {
     (total, names)
 }
 
+/// How many entries to ask of the VFS: as many as fit in the reply if every name has one byte. More
+/// would be read, and in an encrypted dataset opened, only to be thrown away.
+fn page_rows(ask: &DirAsk, with_attr: bool) -> u32 {
+    let (entry, names) = entry_size(ask.plus, 1, with_attr);
+    let mut rows = ask.maxcount.saturating_sub(DIR_REPLY_FIXED) / entry;
+    if ask.plus {
+        rows = rows.min(ask.dircount / names);
+    }
+    u32::try_from(rows).unwrap_or(MAX_PAGE).clamp(1, MAX_PAGE)
+}
+
 type DirError = Box<(u32, Option<Attr>)>;
 
 fn read_dir(
@@ -1399,10 +1410,14 @@ fn read_dir(
     } else {
         dir
     };
-    let min_entry = if ask.plus { 36 } else { 28 };
-    let limit = u32::try_from(ask.maxcount.saturating_sub(DIR_REPLY_FIXED) / min_entry)
-        .unwrap_or(MAX_PAGE)
-        .clamp(1, MAX_PAGE);
+    // Names need `r` on the directory; attributes and handles are a LOOKUP, which needs `x`.
+    // Without it READDIRPLUS answers names only (both fields are optional, RFC 1813 §3.3.17).
+    let may_lookup = ask.plus
+        && ds
+            .access(who, dir.ino, AccessMask::LOOKUP)
+            .map_err(|e| fail(&e))?
+            .contains(AccessMask::LOOKUP);
+    let limit = page_rows(&ask, may_lookup);
     let vfs_cookie = if ask.cookie <= COOKIE_DOTDOT {
         0
     } else {
@@ -1411,13 +1426,6 @@ fn read_dir(
     let page = ds
         .readdir(who, dir.ino, vfs_cookie, ask.verifier, limit)
         .map_err(|e| fail(&e))?;
-    // Names need `r` on the directory; attributes and handles are a LOOKUP, which needs `x`.
-    // Without it READDIRPLUS answers names only (both fields are optional, RFC 1813 §3.3.17).
-    let may_lookup = ask.plus
-        && ds
-            .access(who, dir.ino, AccessMask::LOOKUP)
-            .map_err(|e| fail(&e))?
-            .contains(AccessMask::LOOKUP);
 
     let mut entries: Vec<OutEntry> = Vec::new();
     let mut total = DIR_REPLY_FIXED;
@@ -1502,8 +1510,8 @@ pub(crate) mod tests {
     use tokio::sync::{Semaphore, watch};
 
     use super::{
-        BlockingGate, CallCtx, Export, ExportTable, NfsProgram, NodeRef, ProcOutcome, fail_body,
-        procs,
+        BlockingGate, CallCtx, DirAsk, Export, ExportTable, MAX_PAGE, NfsProgram, NodeRef,
+        ProcOutcome, fail_body, page_rows, procs,
     };
     use crate::export::{CREATE_VERIFIER_LEN, ConnContext, Dataset, Resolved, SharedExports};
     use crate::handle::{FileHandle, HandleKeys, HandleRegistry, export_id};
@@ -2204,6 +2212,29 @@ pub(crate) mod tests {
         exp.extend_from_slice(&zero); // no more entries
         exp.extend_from_slice(&one); // eof = true
         assert_eq!(got, exp, "READDIR golden");
+    }
+
+    #[test]
+    fn a_directory_page_asks_for_what_fits_and_no_more() {
+        let rows = |plus, dircount, maxcount, with_attr| {
+            let ask = DirAsk {
+                cookie: 0,
+                verifier: 0,
+                dircount,
+                maxcount,
+                plus,
+            };
+            page_rows(&ask, with_attr)
+        };
+        // Hand computed: 108 fixed bytes; entry3 with a name of one byte has 28 bytes, entryplus3
+        // 176, or 36 without attributes and handle; 24 of them count for `dircount`.
+        assert_eq!(rows(false, 4096, 4096, false), (4096 - 108) / 28);
+        assert_eq!(rows(true, 32768, 32768, true), (32768 - 108) / 176);
+        assert_eq!(rows(true, 32768, 32768, false), (32768 - 108) / 36);
+        assert_eq!(rows(true, 2400, 32768, true), 100);
+        // Something is asked for even when nothing fits (the reply is TOOSMALL), and never too much.
+        assert_eq!(rows(true, 0, 0, true), 1);
+        assert_eq!(rows(true, usize::MAX, usize::MAX, true), MAX_PAGE);
     }
 
     #[test]
