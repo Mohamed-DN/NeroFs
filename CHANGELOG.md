@@ -711,3 +711,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   users and addresses have shares of the room. In an encrypted dataset names are sealed and go with a secure erase. Five new alerts (`audit-...`). `docs/OPERATIONS.md`, section 5.17.
 - 2026-12-26 — Fix (`nerofs`): a line break in the name of a file could begin a line of its own in `snapshot files` and `snapshot versions`. It is now shown as `\u{a}`.
 - 2026-12-26 — Fix (`nerofs-server`): bringing a file back from a snapshot of an encrypted dataset wrote its path into the system log, where a secure erase does not reach it. The path is now left out there.
+- 2026-12-27 — The story of a folder (`nerofs-server`, `nerofs-vfs`, `nerofs-api`; `plan/phase-3/WP-3-STORY.md`), Experimental: how many files below it are new, changed, moved
+  and gone from one snapshot to the next, and which ones between a snapshot and today. For a person through `versions_socket`, with their rights then and today;
+  for owners through the `[audit]` socket, where each question is recorded. A renamed file is one move, and a whole folder that is gone is one line. No page shows it yet.

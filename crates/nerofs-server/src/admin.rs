@@ -15,6 +15,7 @@ mod audit;
 mod my;
 mod permissions;
 mod recover;
+mod story;
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -98,6 +99,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 const MAX_WORK: u32 = 1024;
 /// How long a reading waits for its turn.
 const READ_TURN: Duration = Duration::from_secs(5);
+
+/// Longest search through many files. Somebody waits for it, and gets what was found by then.
+const SEARCH_TIME: Duration = Duration::from_secs(3);
 /// Pause after a failed `accept()`, so that the loop cannot spin.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(50);
 
@@ -792,13 +796,15 @@ impl State {
         }
         let reads = matches!(
             path.as_slice(),
-            ["v1", "audit"] | ["v1", "datasets", _, "audit" | "permissions"]
+            ["v1", "audit"]
+                | ["v1", "datasets", _, "audit" | "permissions" | "story"]
+                | ["v1", "datasets", _, "snapshots", _, "changes"]
         );
         if door == Door::Audit && !(reads && head.method == Method::GET) {
             return Err(caller.refuse(
                 StatusCode::FORBIDDEN,
                 "audit_only",
-                "this socket only shows the record of who changed what, and permissions",
+                "this socket only shows the record of who changed what, permissions, and the story of a folder",
                 "Everything else is done with the command `nerofs`, as root.",
             ));
         }
@@ -822,10 +828,10 @@ impl State {
                 "v1",
                 "datasets",
                 _,
-                "quotas" | "versions" | "audit" | "permissions"
-            ] | ["v1", "datasets", _, "snapshots", _, "folder"]
-                | ["v1", "my", _, "versions" | "find"]
-                | ["v1", "my", _, "days", _, "folder"]
+                "quotas" | "versions" | "audit" | "permissions" | "story"
+            ] | ["v1", "datasets", _, "snapshots", _, "folder" | "changes"]
+                | ["v1", "my", _, "versions" | "find" | "story"]
+                | ["v1", "my", _, "days", _, "folder" | "changes"]
         );
         if query.is_some() && !takes_query {
             return Err(caller.bad_request("this path takes no query parameters"));
@@ -959,6 +965,18 @@ impl State {
                     let job = self.my_job(caller, share, id)?;
                     Ok(json(my_job_status(&job), &job))
                 }
+                [share, "story"] => {
+                    only(Method::GET)?;
+                    let asked = story::question(caller, query, false)?;
+                    let story = self.my_story(caller, share, asked).await?;
+                    Ok(json(StatusCode::OK, &story))
+                }
+                [share, "days", id, "changes"] => {
+                    only(Method::GET)?;
+                    let asked = story::question(caller, query, true)?;
+                    let page = self.my_changes(caller, share, id, asked).await?;
+                    Ok(json(StatusCode::OK, &page))
+                }
                 [share, "find"] => {
                     only(Method::GET)?;
                     let list = self.my_find(caller, share, query).await?;
@@ -1070,6 +1088,19 @@ impl State {
                         let asked = permissions::question(caller, query)?;
                         let found = self.permissions(caller, &slot, asked).await?;
                         Ok(json(StatusCode::OK, &found))
+                    }
+                    ["story"] if matches!(door, Door::Admin | Door::Audit) => {
+                        only(Method::GET)?;
+                        let asked = story::question(caller, query, false)?;
+                        let story = self.story(caller, &slot, asked).await?;
+                        Ok(json(StatusCode::OK, &story))
+                    }
+                    ["snapshots", id, "changes"] if matches!(door, Door::Admin | Door::Audit) => {
+                        only(Method::GET)?;
+                        let id = snapshot_id(caller, id)?;
+                        let asked = story::question(caller, query, true)?;
+                        let page = self.changes(caller, &slot, id, asked).await?;
+                        Ok(json(StatusCode::OK, &page))
                     }
                     ["audit", "verify"] => {
                         only(Method::POST)?;

@@ -38,6 +38,8 @@ mod schedule;
 mod scrub;
 mod sim_keys;
 mod small_writes;
+mod story;
+mod story_model;
 mod tiers;
 mod unit;
 mod v2;

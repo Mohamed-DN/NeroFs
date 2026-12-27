@@ -2578,6 +2578,9 @@ fn audit_what(e: &AuditEntry, zone: &TimeZone) -> String {
         AuditKind::RecordRead if text().starts_with("permissions") => {
             format!("somebody looked who may open a path: {}", text())
         }
+        AuditKind::RecordRead if text().starts_with("story") => {
+            "somebody looked at what changed in a folder".to_owned()
+        }
         AuditKind::RecordRead => format!("somebody read it: {}", text()),
         AuditKind::Unknown => {
             "damaged, or written by a newer version than this command knows".to_owned()

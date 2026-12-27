@@ -790,6 +790,7 @@ versions_shares = ["spaces"]        # all spaces; or the names of exports, such 
 - The old version lies beside the file of today, which is never replaced. It counts against their limit.
 - **One search for everything that is gone**: in a space it also finds what the SMB bridge still has among the deleted files. Those are moved back to where they were, which works also when the space is full, 60 an hour.
 - 6 things an hour from the snapshots for each share, and none in the first hour after the server started. With `nerofs snapshot recover` you can always do it for them.
+- **What changed in a folder**: from one snapshot to the next, and what differs between a snapshot and today. It follows the same rules: what somebody may not see is not counted either.
 - **Whoever is in the group `nerofs-versions` sees the names of files in these shares**, also of deleted ones. The user of the web console is, and nobody else should be. List only the shares that need it.
 - **Do not list a share that several people use**, for example a folder of the SMB bridge with more than one account: they all have the same number, so each of them would be shown everything in it. What the
   bridge keeps of deleted files is left out there, because nothing says whose it is.
@@ -872,6 +873,15 @@ works only at home or through NeroNet. Your viewers never see it. All owners tog
 closed. "Depends on group 50" means that the device says in which groups its user is, and this server cannot know that before. It is about NFS. Whoever comes through the SMB bridge
 counts as the one user of that share. The page changes nothing.
 "Deletion of the file: yes" stands beside somebody who may not change a file but may write in its folder: they can delete it, or put another one in its place.
+
+**The story of a folder** comes through the same socket: how many files are new, changed, moved and gone from one snapshot to the next, and which ones between a snapshot and today. As root you can ask for it too:
+
+```sh
+sudo curl -s --unix-socket /run/nerofs/admin.sock 'http://x/v1/datasets/main/story?path=/projects'
+sudo curl -s --unix-socket /run/nerofs/admin.sock 'http://x/v1/datasets/main/snapshots/12/changes?path=/projects&change=gone'
+```
+
+An answer takes at most about 3 seconds. In a very large folder the older snapshots then have `null` instead of numbers, and a list says `partial`: that means "not looked at", never "nothing". Each question is in the record, without the path.
 
 - **Who** is a user number and the address of the machine. A client can claim any number that the rules of the share let it have, so the address stands beside it. People who
   share a folder of the SMB bridge are one user here; each space has its own.

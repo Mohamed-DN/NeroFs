@@ -4,7 +4,11 @@
 
 //! The story of one folder: how much changed in it from one snapshot to the next, and what differs between one of
 //! them and today. Everything below the folder counts, and files are told apart by their number and not by their
-//! name, so a renamed file is one move and not one that is gone and another that is new.
+//! name, so a renamed file is one move and not one that is gone and another that is new. A program that saves by
+//! writing another file and giving it the old name leaves one that is gone and one that is new.
+//!
+//! A file with several names in the folder is one thing. What the SMB bridge keeps of deleted files counts as gone.
+//! For a person only what they see counts, at each of the two moments: what somebody opened to them since is new.
 //!
 //! The names come from other people's programs: whoever shows them must not let them control anything.
 
@@ -91,16 +95,18 @@ pub struct Difference {
     pub inode: Option<String>,
     /// As it was then; `None` for what is new.
     pub then: Option<Side>,
-    /// As it is today; `None` for what is gone, and for what is now where the caller may not look.
+    /// As it is today; `None` for what is gone, and for what is now where the caller may not look. Then the size is
+    /// not told either.
     pub now: Option<Side>,
-    /// For a folder that is gone or new, how many files are in it.
+    /// For a folder that is gone or new, how many things are in it that are no folders and are gone or new with it.
     pub files: Option<u64>,
 }
 
 /// What differs between a moment and today below a folder.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Compared {
-    /// How many of each, on all pages together.
+    /// How many of each, on all pages together and whatever `change` was asked for. More than there are lines if a
+    /// whole folder is gone or new: everything in it counts and has no line of its own.
     pub total: Differences,
     /// Gone first, then changed, moved and new; by path within each.
     pub differences: Vec<Difference>,

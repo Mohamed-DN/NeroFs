@@ -64,6 +64,7 @@ mod restore;
 mod schedule;
 pub mod scrub;
 mod snapshot;
+mod story;
 #[cfg(test)]
 mod tests;
 
@@ -117,6 +118,9 @@ pub use schedule::{
     CLOCK_SLACK, Expired, Expiry, MAX_SCHEDULED_SNAPSHOTS, ScheduleReport, SnapshotSchedule, Taken,
 };
 pub use snapshot::{MAX_LIVE_SNAPSHOTS, SnapshotSpaceReport, SnapshotVerifyReport, SnapshotView};
+pub use story::{
+    FolderChange, FolderChanges, FolderCompared, FolderDifference, FolderSide, FolderStory,
+};
 
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataSpace, DataStore};

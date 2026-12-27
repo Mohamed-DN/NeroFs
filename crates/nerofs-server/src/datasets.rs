@@ -56,8 +56,8 @@ use nerofs_vfs::data::DataStore;
 use nerofs_vfs::data_native::NativeData;
 use nerofs_vfs::data_object::{DEFAULT_OBJECT_MAX_FILE_SIZE, ObjectData};
 use nerofs_vfs::vfs::{
-    FoundList, InBin, MAX_READDIR, PathVersion, Person, QuotaMismatch, QuotaStatus, RecoverRequest,
-    Recovered, SnapshotRecord, SnapshotSchedule, SnapshotState,
+    FolderCompared, FolderStory, FoundList, InBin, MAX_READDIR, PathVersion, Person, QuotaMismatch,
+    QuotaStatus, RecoverRequest, Recovered, SnapshotRecord, SnapshotSchedule, SnapshotState,
 };
 use nerofs_vfs::{
     Attr, DirPage, FailureCause, FileType, Gone, Limits, Moved, PathConf, SetAttr, StatFs, Vfs,
@@ -1576,6 +1576,29 @@ pub trait AdminDataset: Send + Sync + 'static {
         name: &str,
         stop: &dyn Fn() -> bool,
     ) -> Result<FoundList>;
+    /// See [`Vfs::folder_story`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn folder_story(
+        &self,
+        person: Option<&Person>,
+        path: &[Vec<u8>],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<FolderStory>;
+    /// See [`Vfs::folder_changes`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn folder_changes(
+        &self,
+        person: Option<&Person>,
+        path: &[Vec<u8>],
+        id: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<FolderCompared>;
     /// See [`Vfs::take_from_bin`].
     ///
     /// # Errors
@@ -1849,6 +1872,25 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
         stop: &dyn Fn() -> bool,
     ) -> Result<FoundList> {
         self.with(|vfs| vfs.find_for(person, bin, name, stop))
+    }
+
+    fn folder_story(
+        &self,
+        person: Option<&Person>,
+        path: &[Vec<u8>],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<FolderStory> {
+        self.with(|vfs| vfs.folder_story(person, path, stop))
+    }
+
+    fn folder_changes(
+        &self,
+        person: Option<&Person>,
+        path: &[Vec<u8>],
+        id: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<FolderCompared> {
+        self.with(|vfs| vfs.folder_changes(person, path, id, stop))
     }
 
     fn take_from_bin(
