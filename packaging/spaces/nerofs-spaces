@@ -87,7 +87,11 @@ class Refused(Exception):
 
 
 class Unwanted(OSError):
-    """NeroNet understood and does not take it. The same again would not help."""
+    """NeroNet understood and does not take it. The same again would not help. `code` is its reason, if it gave one."""
+
+    def __init__(self, text, reason=None):
+        super().__init__(text)
+        self.code = reason
 
 
 NOT_THERE = "this NeroNet does not take alerts from a file server yet; update it"
@@ -95,6 +99,14 @@ NOT_THERE = "this NeroNet does not take alerts from a file server yet; update it
 
 def log(text):
     print(text, file=sys.stderr, flush=True)
+
+
+def reason_in(answer):
+    """The code in a refusal of NeroNet. A proxy in front of it answers with something else."""
+    try:
+        return code(json.loads(answer)["code"])
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 def code(value):
@@ -121,6 +133,9 @@ def nerofs(method, path, body=None):
     if reply.status >= 300:
         refusal = answer["error"]
         log(f"NeroFS says: {refusal['message'][:300]}")
+        if refusal["code"] == "busy":
+            # Nothing was done. The order stays and comes again, so that a closing is not lost.
+            raise OSError("NeroFS is busy with other work on the spaces")
         raise Refused(code(refusal["code"]))
     return answer
 
@@ -181,6 +196,9 @@ class NeroNet:
             connection.request(method, API + path, data, headers)
             reply = connection.getresponse()
             answer = reply.read(MOST_BYTES + 1)
+        except ssl.SSLCertVerificationError as error:
+            raise OSError(f"this machine does not trust the certificate of {self.host}: {error.verify_message}. "
+                          "docs/OPERATIONS.md, section 5.12, says what to do") from None
         finally:
             connection.close()
         if len(answer) > MOST_BYTES:
@@ -188,7 +206,7 @@ class NeroNet:
         if reply.status == 401:
             raise PermissionError("NeroNet does not know this token; make a new one there and connect again")
         if reply.status in (400, 404, 409):
-            raise Unwanted(f"NeroNet answers {reply.status}")
+            raise Unwanted(f"NeroNet answers {reply.status}", reason_in(answer))
         if reply.status not in (200, 204):
             raise OSError(f"NeroNet answers {reply.status}")
         return json.loads(answer) if answer else None
@@ -237,6 +255,14 @@ class Record:
         self.orders[order] = {"time": time.time(), "answer": None}
         self.save()
         return True
+
+    def highest_before(self, order):
+        """The highest number of a space before this order was first tried, or None."""
+        return self.orders[order].get("highest")
+
+    def remember_highest(self, order, number):
+        self.orders[order]["highest"] = number
+        self.save()
 
     def finish(self, order, answer):
         self.orders[order]["answer"] = answer
@@ -429,22 +455,32 @@ def tell_bridge(number=None):
     return next((s.get("reason") for s in spaces if s.get("id") == number), None)
 
 
+def close_again(name, number):
+    """Ends a space that was just made and that nobody could use, so that it does not stay open without anybody knowing."""
+    try:
+        nerofs("POST", f"/{name}/close", {"id": number})
+    except Refused as refusal:
+        if str(refusal) != "no_such_space":
+            # Too many closings in this hour. The order stays and comes again, so that no open space is left behind.
+            raise OSError(f"{name} cannot be closed yet: {refusal}") from None
+
+
 def make(record, order, new):
     name, size = order["name"], order["size_gib"]
+    if (highest := record.highest_before(order["id"])) is None:
+        # Written down before the first try reaches NeroFS. Numbers only go up, so what this order made has a higher one.
+        highest = max((s["id"] for s in nerofs("GET", "")["spaces"]), default=0)
+        record.remember_highest(order["id"], highest)
     answer = nerofs("POST", "", {"name": name, "space_limit": str(size * GIB)})
     number = answer["space"]["id"]
-    # It was there already. That is this order's own work only if a run of it was cut short, never somebody else's.
-    if not answer["changed"] and (new or record.spaces.get(str(number), name) != name):
+    # It was there already. That is this order's own work only if a try of it was cut short, never somebody else's.
+    if not answer["changed"] and number <= highest:
         raise Refused("name_taken")
     record.spaces[str(number)] = name
     record.save()
     if tell_bridge(number) == "name_taken":
         # Something else on this machine has the name, so nobody could ever open the space.
-        try:
-            nerofs("POST", f"/{name}/close", {"id": number})
-        except Refused as refusal:
-            # Too many closings in this hour. The order stays and comes again, so that no open space is left behind.
-            raise OSError(f"{name} cannot be closed yet: {refusal}") from None
+        close_again(name, number)
         raise Refused("name_taken")
     log(f"made the space {name} ({number}) with {size} GiB")
     return {"done": True, "number": number}
@@ -487,6 +523,27 @@ def is_order(order):
             and all(type(order.get(k)) is int and 0 < order[k] < 2 ** 32 for k in whole))
 
 
+def tell(record, neronet, order, answer):
+    """The answer to an order, other than a password."""
+    path = f"/orders/{order}"
+    try:
+        neronet.request("POST", path, answer)
+    except Unwanted as error:
+        if error.code != "number_taken" or "number" not in answer:
+            raise
+        # NeroNet has another space with this number or name: this server came back from an older copy, and gives numbers a
+        # second time. Nobody there can use or close this one.
+        number = answer["number"]
+        name = record.spaces[str(number)]
+        log(f"NeroNet knows another space as {name} or {number}. If this server was restored, raise first_id: "
+            "docs/OPERATIONS.md, section 5.12")
+        close_again(name, number)
+        tell_bridge()
+        record.finish(order, {"done": False, "refusal": "number_taken"})
+        neronet.request("POST", path, record.orders[order]["answer"])
+    record.told(order)
+
+
 def handle(record, neronet, order):
     """Does one order and tells the result. Without an answer from NeroFS it stays, and comes again."""
     known = record.orders.get(order["id"])
@@ -505,11 +562,10 @@ def handle(record, neronet, order):
         # The password is not written down. Asked again, the order is one that was used.
         kept = {"done": False, "refusal": "used"} if "password" in answer else answer
         record.finish(order["id"], kept)
-    path = f"/orders/{order['id']}"
     if "password" not in answer:
-        neronet.request("POST", path, answer)
-        record.told(order["id"])
+        tell(record, neronet, order["id"], answer)
         return
+    path = f"/orders/{order['id']}"
     # It exists only here now, and somebody waits for it.
     end = time.monotonic() + PASSWORD_WITHIN
     while True:
@@ -565,7 +621,8 @@ def turn(record, neronet, state):
     listed = [order.get("id") for order in orders if isinstance(order, dict)]
     for order in [key for key, o in record.orders.items() if o.get("untold") and key not in listed]:
         try:
-            neronet.request("POST", f"/orders/{order}", record.orders[order]["answer"])
+            tell(record, neronet, order, record.orders[order]["answer"])
+            continue
         except Unwanted as error:
             log(f"NeroNet does not take the answer to {order}: {error}")
         except (OSError, http.client.HTTPException) as error:

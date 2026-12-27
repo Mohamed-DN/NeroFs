@@ -40,6 +40,35 @@ pub struct Trail<'a> {
     pub past: bool,
 }
 
+/// How the server and this page open the door for the record.
+pub(crate) fn begin(w: &Words) -> Html {
+    html! {
+            ol.steps {
+                li { (w.t("In /etc/nerofs/nerofs.toml scrivi, con il nome che sta sotto [[dataset]]:", "In /etc/nerofs/nerofs.toml write, with the name below [[dataset]]:")) pre { code { "[audit]\ndatasets = [\"" (w.t("NOME", "NAME")) "\"]\nsocket = \"/run/nerofs-audit/audit.sock\"" } } }
+                li { (w.t("In /etc/nerofs/console.toml, prima della prima riga tra parentesi quadre:", "In /etc/nerofs/console.toml, before the first line in square brackets:")) pre { code { "audit = \"/run/nerofs-audit/audit.sock\"" } } }
+                li { (w.t("Poi:", "Then:")) pre { code { "sudo systemctl restart nerofs nerofs-console" } } }
+            }
+    }
+}
+
+/// Password and code before anything is shown, for the pages behind that door. `to`: where the form goes, with `fields`.
+pub(crate) fn locked(
+    w: &Words,
+    to: &str,
+    fields: &[(&'static str, String)],
+    about: &str,
+    trouble: Option<&str>,
+) -> Html {
+    let title = w.t("Conferma", "Confirm");
+    html! { form method="post" action=(to) {
+        @if let Some(t) = trouble { p.trouble role="alert" { (t) } }
+        @for (name, value) in fields { input type="hidden" name=(name) value=(value); }
+        (beside(html! { h2 { (title) } }, info(w, "open", title, about)))
+        (forms::proof(w))
+        button.go type="submit" { (w.t("Apri", "Open")) }
+    } }
+}
+
 /// The parts of a known name: the last one, and the folders if they are known.
 struct Place {
     name: String,
@@ -90,27 +119,16 @@ impl Trail<'_> {
         let body = html! { section {
             p { (w.t("Spento. Acceso, scrive chi cancella, crea, cambia o rinomina i file.", "Off. Turned on, it writes who deletes, makes, changes or renames files.")) }
             p.lead { strong { (w.t("Prima dillo a chi usa i file.", "Tell the people who use the files first.")) } }
-            ol.steps {
-                li { (w.t("In /etc/nerofs/nerofs.toml scrivi, con il nome che sta sotto [[dataset]]:", "In /etc/nerofs/nerofs.toml write, with the name below [[dataset]]:")) pre { code { "[audit]\ndatasets = [\"" (w.t("NOME", "NAME")) "\"]\nsocket = \"/run/nerofs-audit/audit.sock\"" } } }
-                li { (w.t("In /etc/nerofs/console.toml, prima della prima riga tra parentesi quadre:", "In /etc/nerofs/console.toml, before the first line in square brackets:")) pre { code { "audit = \"/run/nerofs-audit/audit.sock\"" } } }
-                li { (w.t("Poi:", "Then:")) pre { code { "sudo systemctl restart nerofs nerofs-console" } } }
-            }
+            (begin(w))
         } };
         self.page(html! { h1 { (self.title()) } }, body)
     }
-
     /// Password and code before anything is shown. `q`: what they came for.
     #[must_use]
     pub fn locked(&self, q: &Question, trouble: Option<&str>) -> Html {
         let w = self.w;
-        let title = w.t("Conferma", "Confirm");
-        let body = html! { form method="post" action="/record/open" {
-            @if let Some(t) = trouble { p.trouble role="alert" { (t) } }
-            @for (name, value) in q.fields() { input type="hidden" name=(name) value=(value); }
-            (beside(html! { h2 { (title) } }, info(w, "open", title, w.t("Mostra i nomi dei file di tutti. Resta aperto 15 minuti, e scrive anche che l'hai guardato.", "It shows the names of everybody's files. It stays open for 15 minutes, and notes that you looked."))))
-            (forms::proof(w))
-            button.go type="submit" { (w.t("Apri", "Open")) }
-        } };
+        let about = w.t("Mostra i nomi dei file di tutti. Resta aperto 15 minuti, e scrive anche che l'hai guardato.", "It shows the names of everybody's files. It stays open for 15 minutes, and notes that you looked.");
+        let body = locked(w, "/record/open", &q.fields(), about, trouble);
         self.page(html! { h1 { (self.title()) } }, body)
     }
 
@@ -500,6 +518,13 @@ impl Trail<'_> {
                     "Oldest part removed, for its age or its size",
                 )
                 .to_owned(),
+            AuditKind::RecordRead
+                if e.text
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("permissions")) =>
+            {
+                w.t("Permessi letti", "Permissions read").to_owned()
+            }
             AuditKind::RecordRead => w.t("Registro letto", "Log read").to_owned(),
             _ => w
                 .t(

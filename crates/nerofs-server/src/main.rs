@@ -336,6 +336,7 @@ async fn serve_async(config: Config) -> Result<(), String> {
             .map(|a| {
                 let datasets = stack.admin_datasets();
                 let mut channel = AdminChannel::start(&a.socket, datasets, stack.failed())?;
+                channel.publish_exports(&config, stack.exports());
                 if let Some(view) = &a.view_socket {
                     channel.open_view(view, shares(&config))?;
                 }

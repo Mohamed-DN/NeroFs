@@ -7,14 +7,20 @@
 //! plain and the encrypted dataset.
 //!
 //! ```text
-//! nfs_lookup_bench populate|warm|lookup --server IP:PORT --export NAME --files N --dirs N
+//! nfs_lookup_bench populate|warm|lookup|list --server IP:PORT --export NAME --files N --dirs N
 //!                  --threads N [--secs N] [--seed N] [--server-pid PID]
+//!                  [--page BYTES] [--creators N]
 //! ```
 //!
 //! - `populate`: creates `--dirs` directories and `--files` empty files. A lookup reads the
 //!   directory entry and the attributes, never the content.
 //! - `warm`: looks up every file once.
 //! - `lookup`: looks up files in a random order for `--secs` seconds.
+//! - `list`: opens whole directories for `--secs` seconds, as a file manager does: READDIRPLUS to the
+//!   end, with replies of up to `--page` bytes (64 KiB). One operation is one directory. Every listing
+//!   must hold every file of `populate` once, with its mode. Meanwhile `--creators` more connections
+//!   create files in the first directory; they stay there, so start each such run from a fresh data
+//!   set. With creators, a second row tells how fast they were.
 //!
 //! Every thread has its own connection and one call in flight, like a program that waits for each
 //! answer. There is no client cache: every lookup reaches the server, unlike with a mounted file
@@ -22,7 +28,7 @@
 //! answer stops the program.
 //!
 //! Output: `ops,seconds,ops_per_s,p50_us,p99_us,max_us,server_cpu_us_per_op`. The last value
-//! covers all threads of the server process and is empty without `--server-pid`.
+//! covers all threads of the server process and is empty without `--server-pid` or with `--creators`.
 
 #![allow(
     clippy::disallowed_methods,
@@ -49,6 +55,7 @@ const MNT: u32 = 1;
 const LOOKUP: u32 = 3;
 const CREATE: u32 = 8;
 const MKDIR: u32 = 9;
+const READDIRPLUS: u32 = 17;
 /// An ordinary user: the server checks its permission on every lookup.
 const UID: u32 = 1000;
 /// `utime`/`stime` ticks per second in `/proc/<pid>/stat` (USER_HZ, 100 on x86-64 and aarch64).
@@ -64,6 +71,8 @@ struct Args {
     secs: u64,
     seed: u64,
     server_pid: Option<u32>,
+    page: u32,
+    creators: u64,
 }
 
 impl Args {
@@ -82,6 +91,8 @@ impl Args {
             secs: 3,
             seed: 1,
             server_pid: None,
+            page: 64 * 1024,
+            creators: 0,
         };
         for pair in rest.chunks(2) {
             let [key, value] = pair else {
@@ -96,6 +107,8 @@ impl Args {
                 "--secs" => a.secs = value.parse()?,
                 "--seed" => a.seed = value.parse()?,
                 "--server-pid" => a.server_pid = Some(value.parse()?),
+                "--page" => a.page = value.parse()?,
+                "--creators" => a.creators = value.parse()?,
                 _ => return Err(format!("unknown option {key}").into()),
             }
         }
@@ -198,6 +211,39 @@ impl Client {
         Ok((handle, r.u32()? & 0o7777))
     }
 
+    /// READDIRPLUS to the end of a directory: calls `each` with the name and the permission bits.
+    fn list(&mut self, dir: &[u8], page: u32, mut each: impl FnMut(&[u8], u32)) -> Res<()> {
+        let (mut cookie, mut verifier) = (0u64, vec![0u8; 8]);
+        loop {
+            let mut w = XdrWriter::new();
+            w.opaque(dir).u64(cookie).fixed_opaque(&verifier);
+            w.u32(page).u32(page);
+            let rest = self.call(NFS, READDIRPLUS, &w.finish()?)?;
+            let mut r = XdrReader::new(&rest);
+            if r.bool()? {
+                r.fixed_opaque(84)?;
+            }
+            verifier = r.fixed_opaque(8)?.to_vec();
+            while r.bool()? {
+                let _fileid = r.u64()?;
+                let name = r.opaque(255)?;
+                cookie = r.u64()?;
+                if !r.bool()? {
+                    return Err("an entry without attributes".into());
+                }
+                let mut attr = XdrReader::new(r.fixed_opaque(84)?);
+                let _type = attr.u32()?;
+                each(name, attr.u32()? & 0o7777);
+                if r.bool()? {
+                    r.opaque(64)?;
+                }
+            }
+            if r.bool()? {
+                return Ok(());
+            }
+        }
+    }
+
     /// MKDIR, or CREATE in GUARDED mode: fails if the name exists.
     fn make(&mut self, procedure: u32, dir: &[u8], name: &str, mode: u32) -> Res<()> {
         let mut w = XdrWriter::new();
@@ -297,6 +343,73 @@ fn print_row(seconds: f64, lat: &[f64], server_cpu_s: Option<f64>) {
     );
 }
 
+/// The job `list`.
+fn list(a: &Args, dirs: &[Vec<u8>]) -> Res<()> {
+    let per_dir = a.files / a.dirs;
+    let one = |c: &mut Client, n: u64| -> Res<()> {
+        let d = mix(n ^ mix(a.seed)) % a.dirs;
+        let dir = dirs.get(usize::try_from(d)?).ok_or("no such directory")?;
+        let (first, mut seen, mut wrong) = (d * per_dir, 0u64, false);
+        let mut found = vec![false; usize::try_from(per_dir)?];
+        c.list(dir, a.page, |name, mode| {
+            // Files of the creators have other names.
+            let number = std::str::from_utf8(name)
+                .ok()
+                .and_then(|n| n.strip_prefix('f')?.parse::<u64>().ok());
+            if let Some(i) = number {
+                let slot = i
+                    .checked_sub(first)
+                    .and_then(|k| found.get_mut(usize::try_from(k).ok()?));
+                match slot {
+                    Some(f) if !*f && mode == mode_of_file(i) => *f = true,
+                    _ => wrong = true,
+                }
+                seen += 1;
+            }
+        })?;
+        if wrong || seen != per_dir {
+            return Err(format!("directory {d}: {seen} files listed, or a wrong one").into());
+        }
+        Ok(())
+    };
+    let cpu = |pid: Option<u32>| pid.map(cpu_seconds).transpose();
+    let time = Duration::from_secs(a.secs);
+    let before = cpu(a.server_pid)?;
+    let (seconds, lat, made) = std::thread::scope(|s| -> Res<_> {
+        let creators = (a.creators > 0).then(|| {
+            s.spawn(|| {
+                let c = Args {
+                    export: a.export.clone(),
+                    job: a.job.clone(),
+                    threads: a.creators,
+                    ..*a
+                };
+                let dir = dirs.first().ok_or("no such directory")?;
+                load(&c, u64::MAX, Some(time), |c, n| {
+                    c.make(CREATE, dir, &format!("new{:x}-{n}", a.seed), 0o600)
+                })
+            })
+        });
+        let (seconds, lat) = load(a, u64::MAX, Some(time), one)?;
+        let made = creators
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("a creator thread panicked".into()))
+            })
+            .transpose()?;
+        Ok((seconds, lat, made))
+    })?;
+    let used = cpu(a.server_pid)?
+        .zip(before)
+        .map(|(end, start)| end - start);
+    // The server worked for the creators too, so no CPU time per listing with them.
+    print_row(seconds, &lat, used.filter(|_| made.is_none()));
+    if let Some((seconds, lat)) = made {
+        print_row(seconds, &lat, None);
+    }
+    Ok(())
+}
+
 fn run(a: &Args) -> Res<()> {
     let mut first = Client::connect(a)?;
     let root = first.mount(&a.export)?;
@@ -339,6 +452,7 @@ fn run(a: &Args) -> Res<()> {
             print_row(seconds, &lat, used);
             return Ok(());
         }
+        "list" => return list(a, &dirs),
         other => return Err(format!("unknown job {other}").into()),
     };
     print_row(seconds, &lat, None);

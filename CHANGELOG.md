@@ -686,6 +686,11 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-26 — Web console (`nerofs-console`): titles, labels and buttons are names and verbs instead of sentences, in Italian and English, and use the words of NeroNet and NeroID. The theme is chosen as light, dark or like the device.
 - 2026-12-26 — Web console (`nerofs-console`), page "Log", off without `audit` in `console.toml`: owners see who deleted, made, changed or renamed what, first of all what was
   deleted in the last 7 days, and search by name, person and time. At home or through NeroNet only, after the password and a new code, for a quarter of an hour. The server records who looked.
+- 2026-12-26 — Web console (`nerofs-console`), page "Permissions", beside "Log" and behind the same door: for a folder or file, who can read and change it through which share, and which folder on the way is
+  closed to the others. The server answers with the check that a client meets (`GET /v1/datasets/{name}/permissions`), and says so where the groups of a user decide that only the client knows.
+- 2026-12-26 — **Security** (`nerofs-console`): an owner who is made viewer or person, and is connected with a shared sign-in that everybody must use, is signed out of the sessions with a password: nobody asks
+  NeroID about those, so a block there did not end them for up to a day. When NeroID ends a session at the renewal, the new token that came with that answer is given back too,
+  as are those of somebody who becomes an owner.
 - 2026-12-26 — Web console: turning NeroID off, and disconnecting one's own account, now also give the renewal tokens of the sessions that end back to it; the page of the connection says
   that a block there leaves the password for the files. A space shows the name of whoever has it, to owners, and says when it is chosen for somebody else already. A second
   `nerofs-console` on the same `state_dir` does not start: it would have written old accounts back.
@@ -729,3 +734,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   only gets the alert. New metric `nerofs_dataset_old_files_changed_total`. An older `nerofs-backup` refuses a configuration with this table, so upgrade the whole package. `docs/OPERATIONS.md`, section 5.18.
 - 2026-12-26 — NFS on a small machine: the two memory bounds, for large requests and for replies that wait, are an eighth of the memory each where the server may use less than 2 GiB
   (at least 16 MiB). A limit of the control group, such as `MemoryMax=` of systemd, counts. With 2 GiB or more nothing changes: 256 MiB each.
+- 2026-12-26 — **Fixed** (`nerofs-spaces`): after an older copy of the server came back, a new space could get a number that NeroNet knows as another space. NeroNet then showed it as not
+  made while it stayed open here. It is now closed again and the reason is told. A certificate that this machine does not trust is said in plain words. The guide has the steps for spaces after
+  a restore of NeroFS or of NeroNet, and the port of the bridge for spaces.
+- 2026-12-26 — **Fixed** (`nerofs-spaces`, `nerofs-server`): an order for a new space takes only a space that it made itself, also when it is tried again. An order that finds the server busy
+  stays and comes again. A change to a space does not wait for a person who brings back old files, and closing a space ends the recovery that runs in it.

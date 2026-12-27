@@ -2721,6 +2721,9 @@ fn audit_what(e: &AuditEntry, zone: &TimeZone) -> String {
             e.what.map_or("of some kind", audit_word)
         ),
         AuditKind::Retired => "the oldest part was removed, for its age or its size".to_owned(),
+        AuditKind::RecordRead if text().starts_with("permissions") => {
+            format!("somebody looked who may open a path: {}", text())
+        }
         AuditKind::RecordRead => format!("somebody read it: {}", text()),
         AuditKind::Unknown => {
             "damaged, or written by a newer version than this command knows".to_owned()
