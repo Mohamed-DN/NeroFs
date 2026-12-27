@@ -17,8 +17,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::Duration;
 
-use nerofs_core::id::{InodeId, Lsn};
+use nerofs_core::id::{DomainId, InodeId, Lsn};
 use nerofs_core::principal::Principal;
 use nerofs_core::time::Timestamp;
 use nerofs_core::{Error, ErrorKind, Result};
@@ -35,7 +37,6 @@ use nerofs_metadata::snapshot::{
     preserved_key, protected_inode,
 };
 
-use super::Vfs;
 use super::my_versions::{Person, is_private, nothing_there};
 use super::ops::corrupt;
 use super::overlay::{
@@ -45,6 +46,7 @@ use super::perm::{self, R, X};
 use super::read::Reader;
 use super::recover::is_missing;
 use super::snapshot::{live_snapshot, load_snapshot_records, load_snapshot_set};
+use super::{ApplierState, Vfs, poisoned};
 use crate::data::DataStore;
 
 /// Preserved rows that are looked at for one answer, those of the newest snapshots first.
@@ -59,6 +61,10 @@ const MOST_BYTES: usize = 16 << 20;
 const MOST_DEEP: usize = 100;
 /// Folders on the way up from a thing that is somewhere else.
 const MOST_UP: usize = 4_096;
+/// Pairs of snapshots of which the numbers are remembered.
+const MOST_STORIES: usize = 4_096;
+/// Between two tries for the applier's lock, if nobody says earlier that it is free.
+const NAP: Duration = Duration::from_millis(5);
 /// Rows read at a time.
 const PAGE: usize = 512;
 
@@ -137,7 +143,7 @@ pub struct FolderDifference {
     pub ino: InodeId,
     /// As it was; `None` for what is new.
     pub then: Option<FolderSide>,
-    /// As it is; `None` for what is gone, and for what is now where the person may not look.
+    /// As it is; `None` for what is gone.
     pub now: Option<FolderSide>,
     /// For a folder that is gone or new, what is in it and is no folder.
     pub files: Option<u64>,
@@ -446,6 +452,60 @@ impl Found {
     }
 }
 
+/// Two snapshots, each with the folder of the question in it.
+type Between = [(u64, u64); 2];
+
+/// What the administrator was told about two snapshots. It never changes, until something is erased for good. It
+/// holds numbers only, no name and no path, and nothing that was worked out for a person.
+#[derive(Default)]
+pub(super) struct Stories(Mutex<BTreeMap<Between, FolderChanges>>);
+
+impl Stories {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<Between, FolderChanges>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn between(moments: &[(Moment, u64)]) -> impl Iterator<Item = Between> {
+        let both =
+            |w: &[(Moment, u64)]| Some([w.first()?, w.get(1)?].map(|(at, dir)| (at.id, *dir)));
+        moments.windows(2).filter_map(both)
+    }
+
+    /// What is known of each of `moments` and the next one. Of the last and today nothing is.
+    fn of(&self, moments: &[(Moment, u64)]) -> Vec<Option<FolderChanges>> {
+        let all = self.lock();
+        let mut known: Vec<_> = Self::between(moments)
+            .map(|b| all.get(&b).copied())
+            .collect();
+        known.resize(moments.len(), None);
+        known
+    }
+
+    /// Keeps `known` if nothing was erased meanwhile. That is asked under the lock, and an erase empties this after
+    /// it closed its domains, so nothing old can come in behind it.
+    fn keep(
+        &self,
+        moments: &[(Moment, u64)],
+        known: &[Option<FolderChanges>],
+        is_same: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
+        let mut all = self.lock();
+        if is_same()? {
+            let new = Self::between(moments).zip(known);
+            all.extend(new.filter_map(|(b, known)| Some((b, (*known)?))));
+            while all.len() > MOST_STORIES {
+                all.pop_first();
+            }
+        }
+        Ok(())
+    }
+
+    /// Something was erased, or a snapshot was deleted.
+    pub(super) fn clear(&self) {
+        self.lock().clear();
+    }
+}
+
 /// What one answer reads. All of it is one state of the dataset: later changes play no part.
 struct Look<'a, E, D, S>
 where
@@ -459,12 +519,16 @@ where
     kept: Kept,
     /// Files with content that is in no manifest yet.
     unsaved: &'a BTreeSet<InodeId>,
+    /// The erase domains that were closed when the look began.
+    closed: &'a [DomainId],
     person: Option<&'a Person>,
     /// Where paths begin.
     top: u64,
     /// The path of the question.
     path: &'a [Vec<u8>],
     stop: &'a dyn Fn() -> bool,
+    /// The time was over before the work began.
+    is_late: bool,
     shown: RefCell<HashMap<(u64, u64), Shown>>,
     ways: RefCell<HashMap<(u64, u64), Fate>>,
 }
@@ -521,7 +585,7 @@ where
     }
 
     fn go_on(&self) -> Step<()> {
-        if (self.stop)() {
+        if self.is_late || (self.stop)() {
             Err(Halt::Stopped)
         } else {
             Ok(())
@@ -1161,14 +1225,16 @@ where
         }
     }
 
-    /// What differs between today and the last of `moments`, then between that and the one before, and so on.
+    /// Fills `known`: what differs between each of `moments` and the next one, and between the last and today. What is
+    /// there already is right and costs nothing.
     fn story(
         &mut self,
         now: Option<u64>,
         moments: &[(Moment, u64)],
-        changes: &mut Vec<FolderChanges>,
+        known: &mut [Option<FolderChanges>],
     ) -> Step<()> {
-        let Some((oldest, _)) = moments.first() else {
+        let missing = |(_, known): &(_, &Option<FolderChanges>)| known.is_none();
+        let Some(((oldest, _), _)) = moments.iter().zip(&*known).find(missing) else {
             return Ok(());
         };
         // With too many rows the newer snapshots are still known.
@@ -1176,19 +1242,29 @@ where
             Ok(()) | Err(Halt::Stopped) => {}
             failed => return failed,
         }
-        let (mut tree, mut later) = (Tree::default(), TODAY);
+        let mut tree = Tree::default();
         self.begin(&mut tree, now)?;
-        for (at, root) in moments.iter().rev() {
+        // The moment of the tree, and that after the pair.
+        let (mut stands, mut next) = (TODAY, (TODAY, now));
+        for ((at, root), known) in moments.iter().zip(known).rev() {
+            let (later, later_root) = std::mem::replace(&mut next, (*at, Some(*root)));
+            if known.is_some() {
+                continue;
+            }
             if at.id < self.kept.from {
                 break;
+            }
+            if stands != later {
+                let mut passed = Found::new(false);
+                self.compare(&mut tree, [later, stands], later_root, &mut passed)?;
             }
             let mut found = Found::new(false);
             self.compare(&mut tree, [*at, later], Some(*root), &mut found)?;
             if tree.is_cut {
                 break;
             }
-            changes.push(found.total);
-            later = *at;
+            *known = Some(found.total);
+            stands = *at;
         }
         Ok(())
     }
@@ -1414,9 +1490,8 @@ where
                     return Ok(());
                 }
             }
-            ([Fate::Elsewhere(Some(path)), Fate::Elsewhere(None)], _) => {
-                (FolderChange::Moved, [Some(path), None])
-            }
+            // It lives on where the person may not look. It is not gone, and that it is somewhere is not told.
+            ([_, Fate::Elsewhere(None)], _) if self.person.is_some() => return Ok(()),
             // It came from where the person cannot look: they do not hear that it was there.
             (
                 [
@@ -1510,6 +1585,26 @@ where
     D: JournalDir + 'static,
     S: DataStore + 'static,
 {
+    /// The applier's lock; `None` if there is no time left before a checkpoint lets it go.
+    fn applier_until(
+        &self,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<MutexGuard<'_, ApplierState>>> {
+        loop {
+            match self.inner.applier.try_lock() {
+                Ok(applier) => return Ok(Some(applier)),
+                Err(TryLockError::Poisoned(_)) => return Err(poisoned("applier")),
+                Err(TryLockError::WouldBlock) if stop() => return Ok(None),
+                // The applier says when it is through with a step. Others that hold the lock do not.
+                Err(TryLockError::WouldBlock) => {
+                    let control = self.inner.lock_control()?;
+                    let woken = self.inner.drained.wait_timeout(control, NAP);
+                    drop(woken.map_err(|_| poisoned("applier control"))?);
+                }
+            }
+        }
+    }
+
     /// Runs `f` on one state of the dataset: that of now, with what is logged and not applied yet. No lock is held
     /// meanwhile, except for a moment for each name.
     fn look<T>(
@@ -1530,9 +1625,12 @@ where
         let closed = self.closed_domains()?;
         let (mut overlay, mut keys) = (Overlay::default(), BTreeSet::new());
         let mut unsaved = BTreeSet::new();
+        let is_late;
         let (pending, snap) = {
-            // No checkpoint runs meanwhile, so what is unsaved is so in this state too.
-            let _applier = self.inner.lock_applier()?;
+            // No checkpoint runs meanwhile, so what is unsaved is so in this state too. Without the lock nothing is
+            // compared.
+            let applier = self.applier_until(stop)?;
+            is_late = applier.is_none();
             let logged = self.overlay_read()?;
             unsaved.append(&mut self.inner.data.unsaved_files()?);
             (
@@ -1560,10 +1658,12 @@ where
             set,
             kept,
             unsaved: &unsaved,
+            closed: &closed,
             person,
             top: 0,
             path,
             stop,
+            is_late,
             shown: RefCell::default(),
             ways: RefCell::default(),
         };
@@ -1613,9 +1713,14 @@ where
             if moments.is_empty() && now.is_none() {
                 return Err(nothing_there());
             }
-            let mut changes = Vec::new();
             let places: Vec<_> = moments.iter().map(|(_, at, root)| (*at, *root)).collect();
-            match look.story(now, &places, &mut changes) {
+            // For a person the rights of today decide also about what was between two snapshots: nothing is kept.
+            let mut known = if person.is_none() {
+                self.inner.stories.of(&places)
+            } else {
+                vec![None; places.len()]
+            };
+            match look.story(now, &places, &mut known) {
                 Ok(()) | Err(Halt::Stopped) => {}
                 Err(Halt::Failed(e)) => return Err(e),
             }
@@ -1624,12 +1729,15 @@ where
                     .into_iter()
                     .map(|(record, ..)| (record, None))
                     .collect(),
-                today: changes.first().copied(),
+                today: known.last().copied().flatten(),
                 there_today: now.is_some(),
             };
-            let newest_first = story.moments.iter_mut().rev();
-            for ((_, since), change) in newest_first.zip(changes.into_iter().skip(1)) {
-                *since = Some(change);
+            if person.is_none() {
+                let is_same = || Ok(self.closed_domains()? == look.closed);
+                self.inner.stories.keep(&places, &known, is_same)?;
+            }
+            for ((_, since), change) in story.moments.iter_mut().skip(1).zip(known) {
+                *since = change;
             }
             Ok(story)
         })

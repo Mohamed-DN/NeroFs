@@ -895,6 +895,7 @@ where
                 crypto.bar_all();
                 self.inner.fail(FailureCause::Precondition, e);
             })?;
+            self.inner.stories.clear();
             job
         };
         // Every operation holds the overlay while it uses a key. One that found a domain still open

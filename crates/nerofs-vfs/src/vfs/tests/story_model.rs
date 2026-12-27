@@ -226,7 +226,8 @@ impl Case<'_> {
                 }
                 (Some(a), None) => match self.fate(1, ino, &all) {
                     Fate::Nowhere => ([Some(a), None], false),
-                    Fate::Elsewhere(None) => ([Some(a), None], true),
+                    // It lives on where Anna may not look: she hears nothing of it.
+                    Fate::Elsewhere(None) => continue,
                     Fate::Elsewhere(b) => ([Some(a), b], true),
                     Fate::Carried(None) => continue,
                     Fate::Carried(b) => ([Some(a), b], false),
@@ -653,6 +654,9 @@ impl History {
             assert_eq!(found, want, "{what}");
             let today = shown.last().map(|(_, w)| case(w, &self.now).compare().0);
             assert_eq!(story.today, today, "{what}");
+            // Once more, with what is remembered.
+            let again = v.folder_story(person, &path, &|| false).unwrap();
+            assert_eq!(again, story, "{what}");
         }
         for (id, w) in &self.moments {
             let answer = v.folder_changes(person, &path, *id, &|| false);

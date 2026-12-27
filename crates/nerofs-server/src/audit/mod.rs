@@ -504,6 +504,13 @@ impl Recorder {
         self.shared.push(Entry::Note(Box::new(event)), true);
     }
 
+    /// Whether events reach the disk now.
+    pub(crate) fn is_writing(&self) -> bool {
+        let s = &self.shared;
+        let is_broken = lock(&s.status).sample.broken.is_some();
+        !(is_broken || s.progress.borrow().ended || s.is_slow(SLOW))
+    }
+
     /// Asks for the end, without waiting.
     pub(crate) fn request_stop(&self) {
         lock(&self.shared.queue).stop = true;
@@ -546,8 +553,7 @@ impl FileAudit for Recorder {
 
     fn admit(&self) -> Option<Admission> {
         let s = &self.shared;
-        let broken = lock(&s.status).sample.broken.is_some();
-        if broken || s.progress.borrow().ended || s.is_slow(SLOW) {
+        if !self.is_writing() {
             return None;
         }
         let place = Arc::clone(&s.waiting).try_acquire_owned().ok()?;

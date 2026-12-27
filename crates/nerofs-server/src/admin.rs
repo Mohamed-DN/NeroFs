@@ -102,6 +102,28 @@ const READ_TURN: Duration = Duration::from_secs(5);
 
 /// Longest search through many files. Somebody waits for it, and gets what was found by then.
 const SEARCH_TIME: Duration = Duration::from_secs(3);
+
+/// The story of a folder is told so soon after it was asked for, with what is known by then: the web console waits
+/// 6 seconds.
+const STORY_TIME: Duration = Duration::from_secs(5);
+
+/// Ends work on the blocking pool when nobody waits for it any more: hyper drops the request with its connection, and
+/// that drops this.
+struct EndsWithCaller(Arc<AtomicBool>);
+
+impl EndsWithCaller {
+    /// And what the work asks.
+    fn new() -> (Self, Arc<AtomicBool>) {
+        let is_gone = Arc::new(AtomicBool::new(false));
+        (Self(Arc::clone(&is_gone)), is_gone)
+    }
+}
+
+impl Drop for EndsWithCaller {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
 /// Pause after a failed `accept()`, so that the loop cannot spin.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(50);
 

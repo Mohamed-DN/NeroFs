@@ -6,6 +6,7 @@
 
 use nerofs_api::story::{Compared, Story};
 
+use super::super::STORY_TIME;
 use super::super::story::{Asked, page_of, story_of};
 use super::*;
 
@@ -16,13 +17,15 @@ impl State {
         share: &str,
         asked: Asked,
     ) -> Answer<Story> {
+        let end = Instant::now() + STORY_TIME;
         let found = self.search_mine(
             caller,
             share,
             |my| &my.story_turns,
             move |mine, stop| {
                 let dataset = mine.slot.dataset.as_ref();
-                dataset.folder_story(Some(&mine.person), &asked.path, stop)
+                let stop = || stop() || Instant::now() >= end;
+                dataset.folder_story(Some(&mine.person), &asked.path, &stop)
             },
         );
         Ok(story_of(&found.await?))
@@ -37,13 +40,15 @@ impl State {
     ) -> Answer<Compared> {
         let id = snapshot_id(caller, id)?;
         let page = asked.page;
+        let end = Instant::now() + STORY_TIME;
         let found = self.search_mine(
             caller,
             share,
             |my| &my.story_turns,
             move |mine, stop| {
                 let dataset = mine.slot.dataset.as_ref();
-                dataset.folder_changes(Some(&mine.person), &asked.path, id, stop)
+                let stop = || stop() || Instant::now() >= end;
+                dataset.folder_changes(Some(&mine.person), &asked.path, id, &stop)
             },
         );
         Ok(page_of(&found.await?, page, false))
@@ -57,6 +62,7 @@ mod tests {
     use nerofs_nfs::Dataset;
     use serde_json::{Value, json};
 
+    use super::super::SEARCHES;
     use super::super::find::tests::{Served, folder, serve};
     use super::super::tests::{SPACE, call, find, write};
     use super::*;
@@ -78,7 +84,7 @@ mod tests {
         let ds = &*held;
         let files = find(ds, "open/anna/files");
         let docs = folder(ds, files, "docs ä", ANNA);
-        for name in ["a", "b", "c"] {
+        for name in ["a", "b", "c", "hid"] {
             write(ds, docs, name, ANNA, "then");
         }
         let trip = folder(ds, docs, "trip", ANNA);
@@ -92,6 +98,7 @@ mod tests {
         unlink(ds, trip, "photo");
         ds.rmdir(&root, docs, b"trip").unwrap();
         ds.rename(&root, docs, b"b", files, b"b2").unwrap();
+        ds.rename(&root, docs, b"hid", his, b"hid").unwrap();
         write(ds, docs, "new", ANNA, "new!!");
         unlink(ds, his, "secret");
         write(ds, his, "more", BRUNO, "secret");
@@ -154,6 +161,26 @@ mod tests {
             (vec![want[1].to_owned()], &Value::Null)
         );
 
+        // As if a minute had passed.
+        let my = served.channel.state.my.get().unwrap();
+        let rest = || my.story_turns.lock().unwrap().clear();
+        rest();
+        // `next` is there only if something follows, of the kind that was asked for.
+        for (more, next) in [
+            ("&limit=4", json!(null)),
+            ("&limit=3", json!("3")),
+            ("&change=gone&limit=2", json!(null)),
+            ("&change=gone&limit=1", json!("1")),
+            ("&change=moved&limit=1", json!(null)),
+            ("&change=changed", json!(null)),
+            ("&after=4", json!(null)),
+            ("&after=9999&limit=1", json!(null)),
+        ] {
+            let (_, page) = ask(SPACE, &format!("{days}{more}")).await;
+            assert_eq!((&page["next"], &page["total"]), (&next, &total), "{more}");
+        }
+
+        rest();
         // One answer for what is not there, not hers, not today's and no snapshot.
         let (_, whole) = ask(SPACE, "story?path=/").await;
         assert_eq!(
@@ -174,7 +201,9 @@ mod tests {
         ] {
             let (status, e) = ask(share, &rest).await;
             assert_eq!(status, 404, "{rest} {e}");
-            refused.push((e["error"]["code"].clone(), e["error"]["message"].clone()));
+            let mut e = e["error"].clone();
+            e.as_object_mut().unwrap().remove("request_id");
+            refused.push(e);
         }
         refused.dedup();
         assert_eq!(refused.len(), 1, "{refused:?}");
@@ -226,6 +255,99 @@ mod tests {
         assert_eq!(status, 200);
         let find = format!("/v1/my/{SPACE}/find");
         assert_eq!(call(socket, "GET", &find, "").await.0, 200);
+
+        let Served { channel, stack, .. } = served;
+        assert!(channel.stop(Duration::from_secs(10)).await);
+        stack.close().unwrap();
+    }
+
+    /// Work for somebody who went away ends, whether it waits for its turn or runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn work_ends_with_the_caller() {
+        use tokio::io::AsyncWriteExt;
+
+        let served = serve(Duration::ZERO);
+        let state = Arc::clone(&served.channel.state);
+        let my = state.my.get().unwrap();
+        let until = async |is_so: &dyn Fn() -> bool| {
+            let begun = Instant::now();
+            while !is_so() {
+                assert!(begun.elapsed() < Duration::from_secs(2));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let is_free = || my.search_of(SPACE).available_permits() == 1;
+
+        // Over the socket: the server sees that the connection is closed.
+        let all = Arc::clone(&my.searches);
+        let all = all.acquire_many_owned(SEARCHES as u32).await.unwrap();
+        let mut stream = tokio::net::UnixStream::connect(&served.socket)
+            .await
+            .unwrap();
+        let ask = format!("GET /v1/my/{SPACE}/story?path=/ HTTP/1.1\r\nHost: x\r\n\r\n");
+        stream.write_all(ask.as_bytes()).await.unwrap();
+        until(&|| !is_free()).await;
+        drop(stream);
+        until(&is_free).await;
+        drop(all);
+
+        // The work itself, which would run for as long as it may.
+        let caller = Caller {
+            uid: 0,
+            pid: None,
+            request_id: String::new(),
+            door: super::super::super::Door::Versions,
+        };
+        let (runs, has_begun) = tokio::sync::oneshot::channel();
+        let theirs = Arc::clone(&state);
+        let work = tokio::spawn(async move {
+            let done = theirs.search_mine(
+                &caller,
+                SPACE,
+                |my| &my.story_turns,
+                |_, stop| {
+                    let _ = runs.send(());
+                    while !stop() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(())
+                },
+            );
+            done.await.is_ok()
+        });
+        has_begun.await.unwrap();
+        assert!(!is_free());
+        work.abort();
+        until(&is_free).await;
+
+        drop(state);
+        let Served { channel, stack, .. } = served;
+        assert!(channel.stop(Duration::from_secs(10)).await);
+        stack.close().unwrap();
+    }
+
+    /// When no turn comes free in time there is still an answer, before the page gives up: the days without numbers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_story_has_its_days() {
+        let served = serve(Duration::ZERO);
+        let people = served.stack.dataset("people").unwrap();
+        for name in ["one", "two"] {
+            people.admin().create_snapshot(name).unwrap();
+        }
+        let my = served.channel.state.my.get().unwrap();
+        let held = Arc::clone(&my.searches).acquire_many_owned(SEARCHES as u32);
+        let held = held.await.unwrap();
+        let url = format!("/v1/my/{SPACE}/story?path=/");
+        let begun = Instant::now();
+        let free = async {
+            // Little time is left then.
+            tokio::time::sleep(STORY_TIME - Duration::from_millis(400)).await;
+            drop(held);
+        };
+        let ((status, story), ()) = tokio::join!(call(&served.socket, "GET", &url, ""), free);
+        assert!(begun.elapsed() < Duration::from_secs(6));
+        assert_eq!(status, 200, "{story}");
+        assert_eq!(story["moments"].as_array().unwrap().len(), 2);
 
         let Served { channel, stack, .. } = served;
         assert!(channel.stop(Duration::from_secs(10)).await);

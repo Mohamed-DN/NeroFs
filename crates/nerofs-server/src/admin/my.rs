@@ -33,8 +33,8 @@ use tokio::sync::Semaphore;
 
 use super::recover::{Question, kind, label, names};
 use super::{
-    Answer, Caller, Change, READ_TURN, Refusal, SEARCH_TIME, Slot, State, audited, new_job,
-    snapshot_id,
+    Answer, Caller, Change, EndsWithCaller, READ_TURN, Refusal, SEARCH_TIME, Slot, State, audited,
+    new_job, snapshot_id,
 };
 use crate::datasets::AdminDataset;
 use crate::spaces::FILES;
@@ -297,10 +297,15 @@ impl State {
         };
         let permit = self.work_permit(caller)?;
         let state = Arc::clone(self);
+        let (_waits, is_gone) = EndsWithCaller::new();
         let done = tokio::task::spawn_blocking(move || {
             let _held = (own, turn, permit);
             let end = Instant::now() + SEARCH_TIME;
-            let stop = || Instant::now() >= end || state.stopping.load(Ordering::SeqCst);
+            let stop = || {
+                Instant::now() >= end
+                    || is_gone.load(Ordering::SeqCst)
+                    || state.stopping.load(Ordering::SeqCst)
+            };
             f(&mine, &stop)
         });
         super::flatten(done.await.ok()).map_err(|e| {

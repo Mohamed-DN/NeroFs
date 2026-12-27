@@ -23,7 +23,10 @@ use nerofs_vfs::vfs::{
 };
 
 use super::audit::has_record;
-use super::{Answer, Caller, Door, Refusal, SEARCH_TIME, Slot, State, audit, recover};
+use super::{
+    Answer, Caller, Door, EndsWithCaller, Refusal, SEARCH_TIME, STORY_TIME, Slot, State, audit,
+    recover,
+};
 use crate::datasets::AdminDataset;
 use crate::logging::AUDIT_TARGET;
 
@@ -200,6 +203,14 @@ impl State {
             // Whoever comes in here is written down.
             has_record(caller, slot)?;
             self.take_page(caller, Instant::now())?;
+            if !slot.dataset.recorder().is_some_and(|r| r.is_writing()) {
+                return Err(caller.refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "record_not_written",
+                    "the record cannot say now who asked, so there is no answer",
+                    "Look at the disk of the record and at the server's log: journalctl -u nerofs",
+                ));
+            }
         }
         tracing::info!(
             target: AUDIT_TARGET, event = "folder_story_read", request_id = %caller.request_id, uid = caller.uid,
@@ -209,12 +220,18 @@ impl State {
         let state = Arc::clone(self);
         // A person of the console is no user of the file server.
         let uid = by.is_none().then_some(caller.uid);
+        let last = Instant::now() + STORY_TIME;
+        let (_waits, is_gone) = EndsWithCaller::new();
         let found = self.read(caller, slot, move |dataset| {
             if let Some(record) = dataset.recorder() {
                 record.note(EventKind::RecordRead, uid, by, format!("{what} path=..."));
             }
-            let end = Instant::now() + SEARCH_TIME;
-            let stop = || Instant::now() >= end || state.stopping.load(Ordering::SeqCst);
+            let end = last.min(Instant::now() + SEARCH_TIME);
+            let stop = || {
+                Instant::now() >= end
+                    || is_gone.load(Ordering::SeqCst)
+                    || state.stopping.load(Ordering::SeqCst)
+            };
             match f(dataset, &stop) {
                 // No fault of the dataset.
                 Err(e) if is_an_answer(&e) => Ok(Err(e)),
@@ -408,6 +425,16 @@ mod tests {
         }
         // No name is taken from anybody on another socket.
         assert_eq!(ask(&admin, "main/story?path=/&by=Ada").await.0, 400);
+        // What an answer says about an error holds no path.
+        let (_, e) = ask(&audit, "main/story?path=/secret-name&by=Ada").await;
+        assert!(!e.to_string().contains("secret-name"), "{e}");
+        // Nobody writes any more: no answer.
+        record.recorder().unwrap().stop();
+        let (status, e) = ask(&audit, "main/story?path=/docs&by=Ada").await;
+        assert_eq!(
+            (status, &e["error"]["code"]),
+            (503, &refused("record_not_written"))
+        );
 
         drop((held, record, main));
         assert!(channel.stop(Duration::from_secs(10)).await);

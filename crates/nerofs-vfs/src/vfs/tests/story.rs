@@ -174,7 +174,6 @@ fn a_person_hears_only_of_what_they_see() {
         lines(&answer),
         [
             "Gone gone > -",
-            "Moved away > -",
             "New - > comes",
             "New - > was-closed",
             "New - > was-his",
@@ -182,7 +181,6 @@ fn a_person_hears_only_of_what_they_see() {
     );
     let total = FolderChanges {
         new: 3,
-        moved: 1,
         gone: 1,
         ..NOTHING
     };
@@ -198,6 +196,157 @@ fn a_person_hears_only_of_what_they_see() {
     let owner = compared(&v, None, id, "open/anna").unwrap();
     assert_eq!(owner.total.changed, 1);
     assert!(lines(&owner).contains(&"Moved open/anna/away > elsewhere/away".to_owned()));
+}
+
+/// What is hers and lives on where she may not look is in no list and no number, also not in those of the folders
+/// that are gone, and also not between two snapshots.
+#[test]
+fn what_went_out_of_sight_is_not_told() {
+    let t = Setup::new(0x570_000B);
+    let v = t.open();
+    let home = home(&v);
+    let out = folder(&v, ROOT, "out", 0, 0o700);
+    let dark = folder(&v, home, "dark", BRUNO, 0o700);
+    let dir = folder(&v, home, "dir", ANNA, 0o755);
+    let sub = folder(&v, dir, "sub", ANNA, 0o755);
+    file(&v, sub, "carried", ANNA, 0o600);
+    for name in ["gone", "away", "changed"] {
+        file(&v, dir, name, ANNA, 0o600);
+    }
+    let changed = find(&v, "open/anna/dir/changed");
+    let one = snap(&v, "one");
+    rename(&v, (dir, "sub"), (out, "sub"));
+    rename(&v, (dir, "away"), (dark, "away"));
+    rename(&v, (dir, "changed"), (out, "changed"));
+    write(&v, changed, b"another");
+    v.unlink(&root(), dir, b"gone").unwrap();
+    v.rmdir(&root(), home, b"dir").unwrap();
+    let two = snap(&v, "two");
+
+    let answer = compared(&v, Some(&anna()), one, "").unwrap();
+    assert_eq!(lines(&answer), ["Gone dir > - 1"]);
+    let total = FolderChanges { gone: 2, ..NOTHING };
+    assert_eq!((answer.total, answer.complete), (total, true));
+    assert_eq!(hers(&v, two, ""), [""; 0]);
+    let story = v.folder_story(Some(&anna()), &[], &|| false).unwrap();
+    assert_eq!(story.moments[1].1, Some(total));
+    assert_eq!(story.today, Some(NOTHING));
+    // The administrator sees where it all is.
+    let owner = compared(&v, None, one, "open/anna").unwrap();
+    assert_eq!((owner.total.moved, owner.total.changed), (2, 1));
+    // No answer has a side that is missing without a reason.
+    for d in answer.differences.iter().chain(&owner.differences) {
+        assert_eq!(d.then.is_none(), d.change == FolderChange::New);
+        assert_eq!(d.now.is_none(), d.change == FolderChange::Gone);
+    }
+}
+
+/// What is remembered between two snapshots is right for as long as it is told: not after an erase, not for a
+/// person, and it costs no second look.
+#[test]
+fn numbers_between_snapshots_are_remembered_for_the_owner_only() {
+    let t = Setup::new(0x570_000C);
+    let v = t.open();
+    let home = home(&v);
+    let dir = folder(&v, home, "secret", ANNA, 0o755);
+    let domain = v.set_directory_domain(&admin(), dir).unwrap();
+    snap(&v, "one");
+    let f = file(&v, home, "f", ANNA, 0o600);
+    file(&v, dir, "name", ANNA, 0o600);
+    let two = snap(&v, "two");
+    snap(&v, "three");
+    let at = path("open/anna");
+    let who = anna();
+    let numbers = |who: Option<&Person>, at: &[Vec<u8>], stop: &dyn Fn() -> bool| {
+        let story = v.folder_story(who, at, stop).unwrap();
+        let since = story.moments.iter().map(|m| m.1).collect::<Vec<_>>();
+        (since, story.today)
+    };
+    let new = |new| Some(FolderChanges { new, ..NOTHING });
+    let quiet = Some(NOTHING);
+    // Without any time: nothing, then what is remembered.
+    assert_eq!(numbers(None, &at, &|| true), (vec![None; 3], None));
+    let all = (vec![None, new(2), quiet], quiet);
+    assert_eq!(numbers(None, &at, &|| false), all);
+    let known = (vec![None, new(2), quiet], None);
+    assert_eq!(numbers(None, &at, &|| true), known);
+    assert_eq!(numbers(Some(&who), &[], &|| true), (vec![None; 3], None));
+
+    // The rights of today decide for a person, also about the past.
+    assert_eq!(numbers(Some(&who), &[], &|| false), all);
+    v.setattr(&root(), f, owned(BRUNO, BRUNO, 0o600)).unwrap();
+    assert_eq!(numbers(Some(&who), &[], &|| false).0, [None, new(1), quiet]);
+    assert_eq!(numbers(None, &at, &|| false).0, all.0);
+
+    // A deleted snapshot takes its numbers with it, and an erase all of them.
+    v.delete_snapshot(two).unwrap();
+    assert_eq!(numbers(None, &at, &|| true), (vec![None; 2], None));
+    assert_eq!(numbers(None, &at, &|| false).0, [None, new(2)]);
+    seal(&v, domain);
+    assert_eq!(numbers(None, &at, &|| true), (vec![None; 2], None));
+    assert_eq!(numbers(None, &at, &|| false).0, [None, new(1)]);
+}
+
+/// Whoever writes is not held up, and each answer is one state: every round keeps the number of files, so what is
+/// gone is always as much as what is new.
+#[test]
+fn answers_beside_writers_are_of_one_state() {
+    const FILES: usize = 40;
+    let t = Setup::new(0x570_000D);
+    let v = t.open();
+    let home = home(&v);
+    let dir = folder(&v, home, "dir", ANNA, 0o755);
+    let name = |n: usize| format!("f{n}");
+    for n in 0..FILES {
+        file(&v, dir, &name(n), ANNA, 0o600);
+    }
+    let one = snap(&v, "one");
+    let is_over = std::sync::atomic::AtomicBool::new(false);
+    let over = std::sync::atomic::Ordering::SeqCst;
+    std::thread::scope(|s| {
+        let writers = [0, 1].map(|odd| {
+            let (v, t) = (&v, &t);
+            s.spawn(move || {
+                for round in 0..150 {
+                    let n = (round * 2 + odd) % FILES;
+                    let new = format!("new{round}-{odd}");
+                    let ino = put_file(v, home, new.as_bytes(), new.as_bytes());
+                    v.setattr(&root(), ino, owned(ANNA, ANNA, 0o600)).unwrap();
+                    // One step: a file takes the place of another one.
+                    rename(v, (home, &new), (dir, &name(n)));
+                    t.s.clock.advance(Duration::from_millis(1));
+                }
+            })
+        });
+        s.spawn(|| {
+            while !is_over.load(over) {
+                v.sync().unwrap();
+                v.checkpoint().unwrap();
+                std::thread::yield_now();
+            }
+        });
+        let mut asked = 0;
+        while asked < 3 || writers.iter().any(|w| !w.is_finished()) {
+            for who in [Some(&anna()), None] {
+                let at = path(if who.is_some() {
+                    "dir"
+                } else {
+                    "open/anna/dir"
+                });
+                let answer = v.folder_changes(who, &at, one, &|| false).unwrap();
+                let total = answer.total;
+                assert!(answer.complete);
+                assert_eq!((total.gone, total.changed, total.moved), (total.new, 0, 0));
+                let story = v.folder_story(who, &at, &|| false).unwrap();
+                let today = story.today.unwrap();
+                assert!(today.gone == today.new && today.gone >= total.gone);
+            }
+            asked += 1;
+        }
+        is_over.store(true, over);
+    });
+    let total = compared(&v, Some(&anna()), one, "dir").unwrap().total;
+    assert_eq!((total.gone, total.new), (FILES as u64, FILES as u64));
 }
 
 /// Two worlds that differ only in what Anna does not see give her the same answers.

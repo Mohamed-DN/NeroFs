@@ -679,6 +679,8 @@ struct Inner<E, D: JournalDir, S> {
     no_good_read: AtomicBool,
     /// One run of a snapshot schedule at a time. Taken before every other lock.
     schedule_lock: Mutex<schedule::Paces>,
+    /// What changed in folders between two snapshots, as told before.
+    stories: story::Stories,
     /// Held by the one recovery of a file or folder that may run.
     recover_lock: Mutex<()>,
     /// The snapshot it reads, or 0. The schedule does not remove that one.
