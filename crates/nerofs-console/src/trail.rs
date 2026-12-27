@@ -42,7 +42,7 @@ pub struct Trail<'a> {
 
 /// A door that is not open: the state alone, what turning it on does behind the "i".
 pub(crate) fn off_state(w: &Words, what: &str) -> Html {
-    let off = w.t("Spento", "Off");
+    let off = w.t("Non attivo", "Off");
     beside(html! { p { (off) } }, info(w, "off", off, what))
 }
 
@@ -50,8 +50,8 @@ pub(crate) fn off_state(w: &Words, what: &str) -> Html {
 pub(crate) fn begin(w: &Words) -> Html {
     html! {
             ol.steps {
-                li { (w.t("In /etc/nerofs/nerofs.toml scrivi, con il nome che sta sotto [[dataset]]:", "In /etc/nerofs/nerofs.toml write, with the name below [[dataset]]:")) pre { (command(&format!("[audit]\ndatasets = [\"{}\"]\nsocket = \"/run/nerofs-audit/audit.sock\"", w.t("NOME", "NAME")))) } }
-                li { (w.t("In /etc/nerofs/console.toml, prima della prima riga tra parentesi quadre:", "In /etc/nerofs/console.toml, before the first line in square brackets:")) pre { (command("audit = \"/run/nerofs-audit/audit.sock\"")) } }
+                li { (w.t("In /etc/nerofs/nerofs.toml aggiungi, con il nome indicato sotto [[dataset]]:", "In /etc/nerofs/nerofs.toml add, with the name shown under [[dataset]]:")) pre { (command(&format!("[audit]\ndatasets = [\"{}\"]\nsocket = \"/run/nerofs-audit/audit.sock\"", w.t("NOME", "NAME")))) } }
+                li { (w.t("In /etc/nerofs/console.toml aggiungi, prima della prima riga tra parentesi quadre:", "In /etc/nerofs/console.toml add, before the first line in square brackets:")) pre { (command("audit = \"/run/nerofs-audit/audit.sock\"")) } }
                 li { (w.t("Poi:", "Then:")) pre { (command("sudo systemctl restart nerofs nerofs-console")) } }
             }
     }
@@ -115,7 +115,7 @@ impl Trail<'_> {
     }
 
     const fn title(&self) -> &'static str {
-        self.w.t("Registro", "Log")
+        self.w.t("Registro attività", "Audit log")
     }
 
     /// The server keeps no record: how to begin.
@@ -123,8 +123,8 @@ impl Trail<'_> {
     pub fn off(&self) -> Html {
         let w = self.w;
         let body = html! { section {
-            (off_state(w, w.t("Acceso, scrive chi cancella, crea, cambia o rinomina i file.", "Turned on, it writes who deletes, makes, changes or renames files.")))
-            p.lead { strong { (w.t("Prima dillo a chi usa i file.", "Tell the people who use the files first.")) } }
+            (off_state(w, w.t("Quando è attivo, registra chi elimina, crea, modifica o rinomina i file.", "When on, it records who deletes, creates, changes or renames files.")))
+            p.lead { strong { (w.t("Informa prima gli utenti.", "Inform the users first.")) } }
             (begin(w))
         } };
         self.page(html! { h1 { (self.title()) } }, body)
@@ -133,7 +133,7 @@ impl Trail<'_> {
     #[must_use]
     pub fn locked(&self, q: &Question, trouble: Option<&str>) -> Html {
         let w = self.w;
-        let about = w.t("Mostra i nomi dei file di tutti. Resta aperto 15 minuti, e scrive anche che l'hai guardato.", "It shows the names of everybody's files. It stays open for 15 minutes, and notes that you looked.");
+        let about = w.t("Mostra i nomi dei file di tutti gli utenti. Resta aperto 15 minuti e la consultazione viene registrata.", "Shows the names of all users' files. It stays open for 15 minutes and the access is logged.");
         let body = locked(w, "/record/open", &q.fields(), about, trouble);
         self.page(html! { h1 { (self.title()) } }, body)
     }
@@ -154,9 +154,9 @@ impl Trail<'_> {
         let found_none = q.what != What::Record && found.events.iter().all(|e| hides(q, e));
         let about = format!(
             "{} {days} {}",
-            w.t("Chi è, lo dice il dispositivo: guarda anche l'indirizzo. Il nome è quello di oggi: prima il numero poteva essere di un altro. Chi divide una cartella dell'app File risulta una persona sola. Il registro tiene fino a", "Who it is, the device says: look at the address too. The name is the one of today: the number may have been somebody else's before. Whoever shares a folder of the app Files shows as one person. The log keeps up to"
+            w.t("L'utente è quello dichiarato dal dispositivo: controlla anche l'indirizzo. I nomi sono quelli attuali: in passato lo stesso UID poteva appartenere a un altro utente. Chi condivide una cartella dell'app File compare come un unico utente. Il registro conserva fino a", "The user is the one reported by the device: check the address too. Names are current: in the past the same UID may have belonged to another user. Users who share a folder in the Files app appear as one user. The log keeps up to"
             ),
-            w.t("giorni, meno se è pieno, e scrive anche che l'hai guardato.", "days, fewer if it is full, and notes that you looked."
+            w.t("giorni, meno se è pieno, e la consultazione viene registrata.", "days, fewer if it is full, and the access is logged."
             )
         );
         let head = beside(
@@ -171,13 +171,13 @@ impl Trail<'_> {
                         a href=(Question { what, before: None, ..q.clone() }.link()) aria-current=[(what == q.what).then_some("page")] { (self.kind(what)) }
                     }
                 }
-                @if let Some(uid) = q.uid { p.lead { (w.t("Solo", "Only")) " " strong { bdi { (self.person(uid)) } } ". " a href=(Question { uid: None, before: None, ..q.clone() }.link()) { (w.t("Mostra tutti", "Show everybody")) } } }
-                @if damaged { p.lead role="alert" { strong { (w.t("Registro rovinato in parte: qui può mancare qualcosa.", "Log partly damaged: something may be missing here.")) } } }
+                @if let Some(uid) = q.uid { p.lead { (w.t("Solo", "Only")) " " strong { bdi { (self.person(uid)) } } ". " a href=(Question { uid: None, before: None, ..q.clone() }.link()) { (w.t("Mostra tutti gli utenti", "Show all users")) } } }
+                @if damaged { p.lead role="alert" { strong { (w.t("Registro attività danneggiato in parte: alcuni eventi potrebbero mancare.", "Audit log partly damaged: some events may be missing.")) } } }
                 @if found_none {
-                    p.lead role="status" { @if found.next.is_some() { (w.t("Finora niente", "Nothing so far")) } @else { (w.t("Nessun risultato", "No results")) } }
+                    p.lead role="status" { @if found.next.is_some() { (w.t("Nessun risultato finora", "No results so far")) } @else { (w.t("Nessun risultato", "No results")) } }
                 }
                 @if !found.events.is_empty() { (self.list(q, found)) }
-                @if let Some(next) = &found.next { p.lead { a.button.quiet href=(Question { before: Some(next.clone()), ..q.clone() }.link()) { @if found_none { (w.t("Continua", "Go on")) } @else { (w.t("Più vecchi", "Older ones")) } } } }
+                @if let Some(next) = &found.next { p.lead { a.button.quiet href=(Question { before: Some(next.clone()), ..q.clone() }.link()) { @if found_none { (w.t("Continua", "Continue")) } @else { (w.t("Meno recenti", "Older")) } } } }
             }
         };
         self.page(head, body)
@@ -185,13 +185,13 @@ impl Trail<'_> {
 
     const fn kind(&self, what: What) -> &'static str {
         match what {
-            What::Deleted => self.w.t("Cancellati", "Deleted"),
-            What::Made => self.w.t("Creati", "Made"),
+            What::Deleted => self.w.t("Eliminati", "Deleted"),
+            What::Made => self.w.t("Creati", "Created"),
             What::Changed => self.w.t("Modificati", "Changed"),
             What::Renamed => self.w.t("Rinominati", "Renamed"),
-            What::Refused => self.w.t("Rifiutati", "Refused"),
+            What::Refused => self.w.t("Accesso negato", "Access denied"),
             What::Read => self.w.t("Letti", "Read"),
-            What::All => self.w.t("Tutto", "Everything"),
+            What::All => self.w.t("Tutto", "All"),
             What::Record => self.w.t("Sistema", "System"),
         }
     }
@@ -199,7 +199,7 @@ impl Trail<'_> {
     fn asks(&self, q: &Question, all: &[Audited]) -> Html {
         let w = self.w;
         let span = |days: u16| match days {
-            0 => w.t("sempre", "any time").to_owned(),
+            0 => w.t("tutto il periodo", "all time").to_owned(),
             1 => w.t("da ieri", "since yesterday").to_owned(),
             n => format!("{n} {}", w.t("giorni", "days")),
         };
@@ -213,7 +213,7 @@ impl Trail<'_> {
             }
             div.choices {
                 label { (w.t("Quando", "When")) select name="days" { @for d in DAYS { option value=(d) selected[d == q.days] { (span(d)) } } } }
-                @if all.len() > 1 { label { (w.t("Dove", "Where")) select name="dataset" { @for d in all { option value=(d.name) selected[d.name == q.dataset] { (d.name) } } } } }
+                @if all.len() > 1 { label { (w.t("Posizione", "Location")) select name="dataset" { @for d in all { option value=(d.name) selected[d.name == q.dataset] { (d.name) } } } } }
             }
         } }
     }
@@ -222,7 +222,7 @@ impl Trail<'_> {
         let mut runs: Vec<(String, Vec<&AuditEntry>)> = Vec::new();
         for e in &found.events {
             let day = e.at.map_or_else(
-                || self.w.t("Ora sconosciuta", "Time unknown").to_owned(),
+                || self.w.t("Ora sconosciuta", "Unknown time").to_owned(),
                 |at| self.w.date(at, self.now),
             );
             match runs.last_mut() {
@@ -306,7 +306,7 @@ impl Trail<'_> {
             (Some(uid), _) if link && q.uid != Some(uid) => a href=(Question { uid: Some(uid), before: None, ..q.clone() }.link()) { (self.person(uid)) },
             (Some(uid), _) => (self.person(uid)),
             (None, Some(caller)) => (shown(caller.as_bytes())),
-            (None, None) => (w.t("Qualcuno", "Somebody")),
+            (None, None) => (w.t("Utente sconosciuto", "Unknown user")),
         } } }
     }
 
@@ -316,7 +316,7 @@ impl Trail<'_> {
         html! {
             @if let Some(a) = &e.address { (w.t("da", "from")) " " bdi { (shown(a.as_bytes())) } }
             @if let Some(c) = e.caller.as_ref().filter(|_| e.uid.is_some()) { @if e.address.is_some() { ", " } bdi { (shown(c.as_bytes())) } }
-            @if let Some(c) = e.claimed_uid { @if e.address.is_some() || e.caller.is_some() { ", " } (w.t("il dispositivo diceva di essere", "the device said to be")) " " bdi { (self.person(c)) } }
+            @if let Some(c) = e.claimed_uid { @if e.address.is_some() || e.caller.is_some() { ", " } (w.t("identità dichiarata dal dispositivo:", "identity reported by the device:")) " " bdi { (self.person(c)) } }
         }
     }
 
@@ -324,18 +324,18 @@ impl Trail<'_> {
         let w = self.w;
         let more = e.count.is_some();
         match e.kind {
-            AuditKind::Renamed if e.into_bin => w.t("ha cancellato", "deleted"),
+            AuditKind::Renamed if e.into_bin => w.t("ha eliminato", "deleted"),
             AuditKind::Renamed if e.replaced => w.t("ha sostituito", "replaced"),
             AuditKind::Renamed if moved(e) => w.t("ha spostato", "moved"),
             AuditKind::Renamed => w.t("ha rinominato", "renamed"),
-            AuditKind::Created | AuditKind::FolderCreated => w.t("ha creato", "made"),
-            AuditKind::SpecialCreated => w.t("ha creato il collegamento", "made the link"),
-            AuditKind::Linked => w.t("ha dato un altro nome a", "gave another name to"),
-            AuditKind::Deleted | AuditKind::FolderDeleted => w.t("ha cancellato", "deleted"),
-            AuditKind::Changed => w.t("ha cambiato", "changed"),
-            AuditKind::Written if more => w.t("ha continuato a scrivere", "went on writing"),
+            AuditKind::Created | AuditKind::FolderCreated => w.t("ha creato", "created"),
+            AuditKind::SpecialCreated => w.t("ha creato il link", "created the link"),
+            AuditKind::Linked => w.t("ha creato un hard link per", "created a hard link for"),
+            AuditKind::Deleted | AuditKind::FolderDeleted => w.t("ha eliminato", "deleted"),
+            AuditKind::Changed => w.t("ha modificato", "changed"),
+            AuditKind::Written if more => w.t("ha continuato a scrivere", "continued writing"),
             AuditKind::Written => w.t("ha scritto", "wrote"),
-            AuditKind::Read if more => w.t("ha continuato a leggere", "went on reading"),
+            AuditKind::Read if more => w.t("ha continuato a leggere", "continued reading"),
             AuditKind::Read => w.t("ha letto", "read"),
             AuditKind::Refused => match e.what {
                 Some(AuditKind::Read) => w.t("non ha potuto leggere", "was not allowed to read"),
@@ -343,10 +343,10 @@ impl Trail<'_> {
                     w.t("non ha potuto scrivere", "was not allowed to write")
                 }
                 Some(AuditKind::Changed) => {
-                    w.t("non ha potuto cambiare", "was not allowed to change")
+                    w.t("non ha potuto modificare", "was not allowed to change")
                 }
                 Some(AuditKind::Deleted | AuditKind::FolderDeleted) => {
-                    w.t("non ha potuto cancellare", "was not allowed to delete")
+                    w.t("non ha potuto eliminare", "was not allowed to delete")
                 }
                 Some(AuditKind::Renamed) => {
                     w.t("non ha potuto rinominare", "was not allowed to rename")
@@ -356,7 +356,7 @@ impl Trail<'_> {
                     | AuditKind::FolderCreated
                     | AuditKind::SpecialCreated
                     | AuditKind::Linked,
-                ) => w.t("non ha potuto creare", "was not allowed to make"),
+                ) => w.t("non ha potuto creare", "was not allowed to create"),
                 _ => w.t("non ha potuto usare", "was not allowed to use"),
             },
             _ => "",
@@ -368,12 +368,11 @@ impl Trail<'_> {
         match place(name) {
             Some(p) => html! { bdi { (p.name) } },
             None => html! { span.quiet { (match name {
-                AuditName::None => w.t("qualcosa", "something"),
+                AuditName::None => w.t("un elemento", "an item"),
                 AuditName::Erased => w.t(
-                    "un file, il nome è stato eliminato per sempre",
-                    "a file whose name was erased for good",
+                    "un file con nome eliminato definitivamente", "a file whose name was permanently erased",
                 ),
-                _ => w.t("un file, il nome non si legge", "a file whose name cannot be read"),
+                _ => w.t("un file con nome illeggibile", "a file with an unreadable name"),
             }) } },
         }
     }
@@ -402,12 +401,12 @@ impl Trail<'_> {
         let wide = matches!(e.kind, AuditKind::Renamed) && moved(e);
         let details: Vec<String> = [
             e.mode
-                .map(|m| format!("{} {m:04o}", w.t("permessi", "rights"))),
+                .map(|m| format!("{} {m:04o}", w.t("autorizzazioni", "permissions"))),
             e.owner
                 .map(|o| format!("{} {}", w.t("proprietario", "owner"), self.person(o))),
             e.group.map(|g| format!("{} {g}", w.t("gruppo", "group"))),
             e.size
-                .map(|s| format!("{} {}", w.t("grandezza", "size"), w.size(bytes(s)))),
+                .map(|s| format!("{} {}", w.t("dimensione", "size"), w.size(bytes(s)))),
             e.count
                 .map(|n| format!("{} {}", w.count(n), w.t("volte", "times"))),
             e.count
@@ -427,11 +426,11 @@ impl Trail<'_> {
             div {
                 @if let Some(shared) = group {
                     strong { (what) }
-                    @if let Some(p) = place(it).filter(|p| shared.is_none() || p.folder.as_deref() != shared) { span { @match p.folder { Some(f) => bdi { (f) }, None => (w.t("cartella non nota", "folder not known")) } } }
+                    @if let Some(p) = place(it).filter(|p| shared.is_none() || p.folder.as_deref() != shared) { span { @match p.folder { Some(f) => bdi { (f) }, None => (w.t("cartella sconosciuta", "unknown folder")) } } }
                 } @else {
                     strong { (self.who(q, e, true)) " " (self.verb(e)) " " @if folder { (w.t("la cartella", "the folder")) " " } (what) }
                     span {
-                        @if let Some(p) = place(it) { @match p.folder { Some(f) => bdi { (f) }, None => (w.t("cartella non nota", "folder not known")) } @if e.address.is_some() || e.caller.is_some() || e.claimed_uid.is_some() { ", " } }
+                        @if let Some(p) = place(it) { @match p.folder { Some(f) => bdi { (f) }, None => (w.t("cartella sconosciuta", "unknown folder")) } @if e.address.is_some() || e.caller.is_some() || e.claimed_uid.is_some() { ", " } }
                         (self.from(e))
                     }
                 }
@@ -452,18 +451,18 @@ impl Trail<'_> {
         let verb = match e.kind {
             AuditKind::Read => w.t("ha letto", "read"),
             AuditKind::Written => w.t("ha scritto", "wrote"),
-            AuditKind::SpecialCreated => w.t("ha creato", "made"),
+            AuditKind::SpecialCreated => w.t("ha creato", "created"),
             _ => self.verb(e),
         };
         let more = if e.uid.is_some() {
             w.t(
-                "Solo contati: erano tanti.",
-                "Only counted: there were many.",
+                "Molti eventi: viene mostrato solo il numero.",
+                "Many events: only the number is shown.",
             )
         } else {
             w.t(
-                "Solo contati: erano tanti, forse di più persone.",
-                "Only counted: there were many, perhaps of several people.",
+                "Molti eventi, forse di più utenti: viene mostrato solo il numero.",
+                "Many events, perhaps by several users: only the number is shown.",
             )
         };
         html! {
@@ -471,8 +470,8 @@ impl Trail<'_> {
                 strong { (self.who(q, e, true)) " " (verb) " " @if calls { (w.t("più file", "several files")) ", " (n) " " (w.t("volte", "times")) } @else { (n) " " (self.things(e.kind)) } }
                 @if e.address.is_some() { span { (self.from(e)) } }
                 span { (more) }
-                @if place(&e.path).is_some() || place(&e.to_path).is_some() { span { (w.t("Il primo:", "The first:")) " " (self.name(&e.path)) ". " (w.t("L'ultimo:", "The last:")) " " (self.name(&e.to_path)) "." } }
-                @if let Some(at) = e.since { span { (w.t("Inizio:", "Began:")) " " (w.moment(at, self.now)) } }
+                @if place(&e.path).is_some() || place(&e.to_path).is_some() { span { (w.t("Primo:", "First:")) " " (self.name(&e.path)) ". " (w.t("Ultimo:", "Last:")) " " (self.name(&e.to_path)) "." } }
+                @if let Some(at) = e.since { span { (w.t("Inizio:", "Start:")) " " (w.moment(at, self.now)) } }
             }
             (self.time(e, None))
         }
@@ -492,47 +491,42 @@ impl Trail<'_> {
                 .to_owned(),
             AuditKind::Started if e.since.is_some() => w
                 .t(
-                    "Registro riavviato dopo un arresto brusco: possono mancare gli ultimi secondi",
-                    "Log restarted after a hard stop: the last seconds may be missing",
+                    "Registro attività riavviato dopo un arresto imprevisto: gli ultimi secondi potrebbero mancare", "Audit log restarted after an unexpected stop: the last seconds may be missing",
                 )
                 .to_owned(),
             AuditKind::Started if e.text.is_some() => w
                 .t(
-                    "Registro riavviato: una parte di prima è rovinata",
-                    "Log restarted: a part before it is damaged",
+                    "Registro attività riavviato: una parte precedente è danneggiata", "Audit log restarted: an earlier part is damaged",
                 )
                 .to_owned(),
-            AuditKind::Started => w.t("Registro avviato", "Log started").to_owned(),
-            AuditKind::Ended => w.t("Registro fermato", "Log stopped").to_owned(),
+            AuditKind::Started => w.t("Registro attività avviato", "Audit log started").to_owned(),
+            AuditKind::Ended => w.t("Registro attività arrestato", "Audit log stopped").to_owned(),
             // A part that the server cannot read. How much was in it, nobody knows.
             AuditKind::Lost if e.count.is_none() && e.since.is_some() => w
                 .t(
-                    "Parte illeggibile: qui può mancare qualcosa",
-                    "Part not readable: something may be missing here",
+                    "Sezione illeggibile: alcuni eventi potrebbero mancare", "Unreadable section: some events may be missing",
                 )
                 .to_owned(),
             AuditKind::Lost if e.count.is_none() => w
                 .t(
-                    "Parte illeggibile: prima può mancare qualcosa",
-                    "Part not readable: something may be missing before this",
+                    "Sezione illeggibile: gli eventi precedenti potrebbero mancare", "Unreadable section: earlier events may be missing",
                 )
                 .to_owned(),
             AuditKind::Lost => format!(
                 "{} {count} {}",
-                w.t("Qui mancano", "Missing here:"),
+                w.t("Eventi mancanti:", "Missing events:"),
                 match e.what {
                     Some(AuditKind::Deleted | AuditKind::FolderDeleted) =>
-                        w.t("cancellazioni", "deletions"),
+                        w.t("eliminazioni", "deletions"),
                     Some(AuditKind::Read) => w.t("letture", "reads"),
                     Some(AuditKind::Written) => w.t("scritture", "writes"),
-                    Some(AuditKind::Refused) => w.t("rifiuti", "refusals"),
+                    Some(AuditKind::Refused) => w.t("accessi negati", "access denials"),
                     _ => w.t("eventi", "events"),
                 }
             ),
             AuditKind::Retired => w
                 .t(
-                    "Parte più vecchia tolta, per età o per spazio",
-                    "Oldest part removed, for its age or its size",
+                    "Eventi meno recenti rimossi, per data o per spazio", "Oldest events removed, by age or size",
                 )
                 .to_owned(),
             AuditKind::RecordRead
@@ -540,13 +534,12 @@ impl Trail<'_> {
                     .as_deref()
                     .is_some_and(|t| t.starts_with("permissions")) =>
             {
-                w.t("Permessi letti", "Permissions read").to_owned()
+                w.t("Autorizzazioni consultate", "Permissions viewed").to_owned()
             }
-            AuditKind::RecordRead => w.t("Registro letto", "Log read").to_owned(),
+            AuditKind::RecordRead => w.t("Registro attività consultato", "Audit log viewed").to_owned(),
             _ => w
                 .t(
-                    "Evento illeggibile: rovinato, o di una versione più nuova",
-                    "Event not readable: damaged, or of a newer version",
+                    "Evento illeggibile: danneggiato, o creato da una versione più recente", "Unreadable event: damaged, or created by a newer version",
                 )
                 .to_owned(),
         };
@@ -557,7 +550,7 @@ impl Trail<'_> {
                 strong { (what) }
                 @if e.kind == AuditKind::RecordRead && e.uid.is_none() { @if let Some(c) = &caller { span { (w.t("da questa console, per", "from this console, for")) " " bdi { (c) } } } }
                 @else if e.uid.is_some() || caller.is_some() || e.address.is_some() { span { @if let Some(uid) = e.uid { bdi { (self.person(uid)) } " " } @else if let Some(c) = &caller { bdi { (c) } " " } (self.from(e)) } }
-                @if let Some(at) = e.since { span { @if e.kind == AuditKind::Started { (w.t("Ultimo segno prima:", "Last sign before:")) } @else { (w.t("Inizio:", "Began:")) } " " (w.moment(at, self.now)) } }
+                @if let Some(at) = e.since { span { @if e.kind == AuditKind::Started { (w.t("Ultimo evento precedente:", "Last event before:")) } @else { (w.t("Inizio:", "Start:")) } " " (w.moment(at, self.now)) } }
                 @if let Some(t) = text.filter(|_| e.kind != AuditKind::Started) { span lang="en" { bdi { (t) } } }
             }
             (self.time(e, None))
@@ -570,16 +563,16 @@ impl Trail<'_> {
         let w = self.w;
         let ours = match e.code.as_str() {
             "too_many" => w.t(
-                "Per ora basta: ogni ora si legge un numero limitato di pagine.",
-                "That is enough for now: only so many pages are read in an hour.",
+                "Limite orario di pagine raggiunto. Riprova più tardi.",
+                "Hourly page limit reached. Try again later.",
             ),
             "busy" => w.t(
-                "Il server ha già molto da fare. Riprova tra poco.",
-                "The server is busy already. Try again soon.",
+                "Il server è occupato. Riprova tra poco.",
+                "The server is busy. Try again shortly.",
             ),
             _ => w.t(
-                "Il server dice di no. Queste sono le sue parole:",
-                "The server says no. These are its words:",
+                "Il server ha rifiutato l'operazione. Messaggio:",
+                "The server rejected the operation. Message:",
             ),
         };
         let body = html! {

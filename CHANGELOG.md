@@ -713,11 +713,13 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-26 — Fix (`nerofs-server`): bringing a file back from a snapshot of an encrypted dataset wrote its path into the system log, where a secure erase does not reach it. The path is now left out there.
 - 2026-12-27 — Fix (`nerofs-console`): accepting other keys of the shared sign-in now ends the sessions that came in from there before; password sessions stay. A `login.json` that cannot be read no
   longer keeps the console from starting: the shared sign-in is off, owners come in with their password and read why. The log says "turned on" or "turned off" only after it was done.
+- 2026-12-27 — Web console (`nerofs-console`): every text uses the standard terms of enterprise products, in Italian and English, the same as in the other Nero consoles: "People" is now "Users", "Shares" "Shared folders",
+  "Log" "Audit log", "Story" "History", "Find a file again" "Restore files", "New access" "Reset sign-in". No function moved. The bar of a phone stays on one line.
 - 2026-12-27 — Web console (`nerofs-console`): every answer carries `X-Nero-Console: 1`, by which NeroNet knows a console and never opens it through a shared link.
 - 2026-12-27 — Web console (`nerofs-console`): the shown names of the products stand in one place, `src/names.rs`, and a test keeps it so. Nothing on a page changes.
 - 2026-12-27 — Web console (`nerofs-console`): an alert about a known state, such as "no backup", can be put aside for 30 days (a late backup for 7); it comes back earlier if it gets worse. An invitation is one link, with copy
   and QR code. A page with changes that are not saved names them and asks before it is left. Each share leads to its story and its permissions, and both offer the shares to begin with. Permissions
-  say "Reads and changes" first and the numbers under "Details". Earlier versions say from when to when the file was like that. When something was asked too often, the page says when to try again.
+  say "Read and write" first and the numbers under "Details". Earlier versions say from when to when the file was like that. When something was asked too often, the page says when to try again.
 - 2026-12-27 — Web console (`nerofs-console`): the story of a folder. A calendar of six weeks shows how much was deleted, changed, moved and added on each day; a day shows what is different today, and a
   person brings back their own files from there. Owners see it for every folder after password and code. It needs a server that counts; with an older one the days stay as they were.
 - 2026-12-27 — Web console (`nerofs-console`): after signing in the page that was asked for opens, also through the shared sign-in and with an invitation; only pages of the console count. The

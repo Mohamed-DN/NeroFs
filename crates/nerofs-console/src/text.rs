@@ -345,7 +345,7 @@ impl Words {
         let (from, to) = (self.zoned(a), self.zoned(b));
         let (first, last) = (self.date(a, now), self.date(b, now));
         let named = |at: Time| self.date(at, now) != self.day(at, now);
-        // What stands before a day: `il 3`, `l'8`; `ieri` alone.
+        // What stands before a day: `del 3`, `dell'8`, `di ieri`.
         let lean = |at: Time, name: &str, number: &str, vowel: &str| {
             let word = if named(at) {
                 name
@@ -364,7 +364,7 @@ impl Words {
                 format!("{begin}–{end}")
             };
             let word = match self.lang {
-                Lang::It => lean(a, "", "il ", "l'"),
+                Lang::It => lean(a, "di ", "del ", "dell'"),
                 Lang::En => lean(a, "", "on ", "on "),
             };
             return format!("{word}{first}, {clock}");
@@ -441,16 +441,16 @@ mod tests {
                 "from 11 December to yesterday",
             ),
             (1, 0, "da ieri a oggi", "from yesterday to today"),
-            (24, 24, "il 3 dicembre, 12:00", "on 3 December, 12:00"),
-            (19, 19, "l'8 dicembre, 12:00", "on 8 December, 12:00"),
-            (0, 0, "oggi, 12:00", "today, 12:00"),
+            (24, 24, "del 3 dicembre, 12:00", "on 3 December, 12:00"),
+            (19, 19, "dell'8 dicembre, 12:00", "on 8 December, 12:00"),
+            (0, 0, "di oggi, 12:00", "today, 12:00"),
         ] {
             assert_eq!(it.between(ago(a), ago(b), NOW), italian);
             assert_eq!(en.between(ago(a), ago(b), NOW), english);
         }
         assert_eq!(
             it.between(ago(24), ago(24) + 7200, NOW),
-            "il 3 dicembre, 12:00–14:00"
+            "del 3 dicembre, 12:00–14:00"
         );
         assert_eq!(it.until(NOW + 12 * DAY, NOW), "fino all'8 gennaio 2027");
     }

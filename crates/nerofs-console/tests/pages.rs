@@ -98,15 +98,15 @@ fn today(datasets: Vec<Dataset>) -> String {
 
 #[test]
 fn nothing_to_do_is_said_only_if_it_is_so() {
-    assert!(today(vec![good("a")]).contains("Nothing to do"));
+    assert!(today(vec![good("a")]).contains("No issues"));
     // As the server sends it to everybody who never made a backup.
     let mut d = good("a");
     d.backup.proven = None;
     d.alerts = vec![alert("backup-unknown", Severity::Notice)];
     let page = today(vec![d.clone()]);
-    assert!(page.contains("One thing to do"), "{page}");
+    assert!(page.contains("1 issue"), "{page}");
     d.alerts.clear();
-    assert!(today(vec![d]).contains("One thing to do"));
+    assert!(today(vec![d]).contains("1 issue"));
     // Nobody looks for alerts, and a dataset does not work.
     for state in [
         DatasetState::NotOpen,
@@ -123,7 +123,7 @@ fn nothing_to_do_is_said_only_if_it_is_so() {
         }];
         let page = today(vec![good("b"), d]);
         assert!(
-            page.contains("One thing to do in “a”")
+            page.contains("1 issue in “a”")
                 && page.contains("the &lt;reason&gt;. Make a copy first."),
             "{page}"
         );
@@ -131,7 +131,7 @@ fn nothing_to_do_is_said_only_if_it_is_so() {
     let mut v = view(vec![good("a")]);
     v.alerts_checked_at = Some(NOW - 500);
     let page = pages::today(&words(), &me(Role::Owner), &v, &[], true).into_string();
-    assert!(page.contains("State unknown"), "{page}");
+    assert!(page.contains("Unknown status"), "{page}");
 }
 
 #[test]
@@ -144,7 +144,7 @@ fn nobody_is_sent_to_a_restart_before_saving_what_is_new() {
     b.alerts = vec![alert("new-files-refused", Severity::Urgent)];
     let page = today(vec![a, b]);
     assert_eq!(
-        page.matches("First save what is new in b:").count(),
+        page.matches("First save the new data in b:").count(),
         1,
         "{page}"
     );
@@ -163,13 +163,13 @@ fn how_long_the_disk_lasts_is_said_only_if_it_is_known() {
     };
     let few = space(days(4, 100 * GB));
     assert!(
-        few.contains("Forecast in a few days")
+        few.contains("Forecast available in a few days")
             && !few.contains("two years")
             && !few.contains("a month")
             && !few.contains("class=\"ahead\""),
         "{few}"
     );
-    assert!(space(days(20, GB)).contains("Full around"));
+    assert!(space(days(20, GB)).contains("Out of space around"));
     assert!(space(days(20, 0)).contains("over two years"));
 }
 
@@ -193,12 +193,12 @@ fn not_counted_not_read_and_empty_are_three_things() {
     let (space, own) = page(&|_| {});
     assert!(space.contains("No files") && own.contains("No files"));
     let (space, own) = page(&|d| d.people = None);
-    assert!(space.contains("did not say who uses") && own.contains("Space unknown"));
+    assert!(space.contains("Usage per user isn't available") && own.contains("Unknown space"));
     let (space, own) = page(&|d| (d.people, d.counted) = (None, false));
-    assert!(space.contains("nerofs quota on a") && own.contains("Space unknown"));
+    assert!(space.contains("nerofs quota on a") && own.contains("Unknown space"));
     let (space, _) =
         page(&|d| (d.people, d.counted, d.state) = (None, false, DatasetState::NotOpen));
-    assert!(space.contains("did not open") && !space.contains("quota on"));
+    assert!(space.contains("unavailable") && !space.contains("quota on"));
 }
 
 #[test]
@@ -239,7 +239,7 @@ fn a_share_can_be_mounted_as_the_page_says() {
     let page = pages::shares(&words(), &me(Role::Viewer), &v).into_string();
     assert!(!typed(&page).contains("mount -t"), "nobody can reach it");
     // The SMB bridge may let them in, which this page does not know.
-    assert!(page.contains("Other devices, over NFS"));
+    assert!(page.contains("Other devices (NFS)"));
 }
 
 #[test]
@@ -252,9 +252,9 @@ fn the_disk_that_is_nearly_full_is_named() {
     });
     let page = today(vec![d.clone()]);
     assert!(
-        page.contains("Left for the catalogue of names: 2\u{a0}GB")
+        page.contains("Left for the metadata: 2\u{a0}GB")
             && !page.contains("Left for files")
-            && !page.contains("Remove files"),
+            && !page.contains("Delete files"),
         "{page}"
     );
     d.metadata = None;
@@ -263,14 +263,14 @@ fn the_disk_that_is_nearly_full_is_named() {
         free: 3 * GB,
     });
     let page = today(vec![d.clone()]);
-    assert!(page.contains("Left for files: 3\u{a0}GB") && page.contains("Remove files"));
+    assert!(page.contains("Left for files: 3\u{a0}GB") && page.contains("Delete files"));
     assert!(!page.contains("snapshot"));
     d.snapshots = 54;
     for code in ["disk-low", "disk-full"] {
         d.alerts = vec![alert(code, Severity::Warning)];
         let page = today(vec![d.clone()]);
         assert!(
-            page.contains("Snapshots now: 54.") && page.contains("nerofs snapshot list a"),
+            page.contains("Current snapshots: 54.") && page.contains("nerofs snapshot list a"),
             "{page}"
         );
     }
@@ -295,7 +295,7 @@ fn the_bin_is_promised_only_if_somebody_said_that_it_is_there() {
         pages::own(&words(), &me(Role::Person), &v, Some(7), &files).into_string()
     };
     let (with, without) = (own(Some(7)), own(None));
-    let tell = "Tell whoever runs the server at once";
+    let tell = "Contact an administrator right away";
     assert!(with.contains("href=\"/past\"") && !with.contains(tell));
     assert!(!without.contains("/past") && without.contains(tell));
     let find = |deleted_days| {
@@ -346,13 +346,13 @@ fn a_late_backup_is_called_late_and_missed_nights_are_counted_in_sight() {
     };
     let seen = copies(&late);
     assert!(
-        seen.contains(">late<") && seen.contains("2 nights missed"),
+        seen.contains(">overdue<") && seen.contains("2 missed backups"),
         "{seen}"
     );
     // Nights that nobody knows about may be missing, so nothing is promised.
     let seen = copies(&fine);
     assert!(
-        !seen.contains(">late<") && !seen.contains("missed"),
+        !seen.contains(">overdue<") && !seen.contains("missed"),
         "{seen}"
     );
     let files = pages::Files::default();
@@ -365,7 +365,7 @@ fn a_late_backup_is_called_late_and_missed_nights_are_counted_in_sight() {
     );
     let own = own.into_string();
     assert!(
-        own.contains(">late<") && !own.contains("sign good"),
+        own.contains(">overdue<") && !own.contains("sign good"),
         "{own}"
     );
 }
@@ -392,10 +392,10 @@ fn what_a_choice_gives_or_takes_is_in_sight() {
     let page = page.into_string();
     let seen = in_sight(&page);
     for text in [
-        "Sees everything and decides who comes in",
-        "Sees everything, changes nothing",
-        "Sees their own space and earlier files",
-        "will also see the names of old and deleted files",
+        "Full access, including user management",
+        "Views everything, without changing it",
+        "Views only their own space and previous versions of their files",
+        "will also see the names of previous versions and deleted files",
     ] {
         assert!(seen.contains(text), "{text}");
     }
@@ -566,8 +566,8 @@ fn the_rule_of_a_password_and_what_off_means_are_tied_to_what_they_are_about() {
     };
     let off = trail.off().into_string();
     let seen = in_sight(&off);
-    assert!(seen.contains("<p>Off</p>") && !seen.contains("Turned on"));
-    assert!(off.contains("Turned on, it writes"));
+    assert!(seen.contains("<p>Off</p>") && !seen.contains("When on"));
+    assert!(off.contains("When on, it records"));
 }
 
 #[test]
@@ -594,7 +594,7 @@ fn an_alert_that_waits_comes_back_when_it_is_worse_or_its_time_is_over() {
     };
     let waits = page(&d, true);
     assert!(
-        waits.contains("Nothing new") && !waits.contains("Nothing to do"),
+        waits.contains("Nothing new") && !waits.contains("No issues"),
         "{waits}"
     );
     assert!(waits.contains("/alert/back") && !waits.contains("/alert/aside"));
@@ -603,10 +603,10 @@ fn an_alert_that_waits_comes_back_when_it_is_worse_or_its_time_is_over() {
         "from the internet nothing is changed"
     );
     d.data = room(11 << 30);
-    assert!(page(&d, true).contains("One thing to do"));
+    assert!(page(&d, true).contains("1 issue"));
     d.data = room(16 << 30);
     d.alerts[0].severity = Severity::Urgent;
-    assert!(page(&d, true).contains("One thing to do"));
+    assert!(page(&d, true).contains("1 issue"));
     d.alerts[0].severity = Severity::Warning;
     let holds = |now| aside.holds(&d, &d.alerts[0], now);
     assert!(holds(NOW) && holds(NOW - 60) && holds(NOW + 30 * 86_400 - 1));

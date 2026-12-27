@@ -479,33 +479,33 @@ private networks, and runs as a user that cannot reach your files or keys.
 
 Changed `hosts` later? Restart the console: it makes a certificate for the new names, and browsers ask once more.
 
-Invite others from the page, under *People*. An **owner** sees everything and decides who comes in. A **viewer** sees everything. Somebody with
-**own space only** sees how much they use, the time of the last backup and, if `files` is set in `console.toml`, how to open their files. Choose their space by its name. These roles are about the page; who opens which file is decided by the shares and their permissions.
+Invite others from the page, under *Users*. An **owner** has full access, including user management. Somebody with **read-only** sees everything and changes nothing. Somebody with
+**personal space only** sees how much they use, the time of the last backup and, if `files` is set in `console.toml`, how to open their files. Choose their space by its name. These roles are about the page; who opens which file is decided by the shares and their permissions.
 
   Deciding about people needs your password and a new code of the app each time, so an open browser is not enough.
 
 - **You want another password:** choose your name, top right, then under *Password* choose *Change*, at home or through NeroNet. Your other browsers are signed out.
-- **Somebody lost their password or phone:** *People*, their name, *New access* From that moment the old password, app and connection
+- **Somebody lost their password or phone:** *Users*, their name, *Reset sign-in*. From that moment the old password, app and connection
   with NeroID no longer open this page, so whoever has the lost phone is out at once. You get a code for them, for 24 hours, or one hour if they are an owner. Role and space stay. If the code
-  ends unused or you withdraw it, they stay out until you make another. An older version of `nerofs-console` does not start while somebody is out like this.
-  If the page says that it was not saved, make the new access again before you trust that the old one is closed.
+  ends unused or you revoke it, they stay out until you make another. An older version of `nerofs-console` does not start while somebody is out like this.
+  If the page says that it was not saved, reset the sign-in again before you trust that the old one is closed.
   The password for opening files is another one: if the lost phone had it, change it on the server with `sudo nerofs-smb-bridge add-user NAME`, or `space-password NAME` for a space of
   their own. The log of the page keeps when the old access was closed and when the new one was used.
 - **You remove an owner, or give them another role:** the open codes that they made in the page end with it.
 - **You lost yours, and there is no other owner:** run step 3 again with the same name, on the server. A second owner spares you this.
-- **Somebody left a browser open somewhere:** *People*, their name, *Sign out everywhere*. Their password and app still work; for a lost phone make a new access.
+- **Somebody left a browser open somewhere:** *Users*, their name, *Sign out of all sessions*. Their password and app still work; for a lost phone reset their sign-in.
 - **Never forward this port from the internet.** From outside, use NeroNet or another VPN, or a public name as in section 5.9.
-- **Somebody deleted or spoiled a file:** if `versions` is set in `console.toml` and `versions_socket` and `versions_shares` in `nerofs.toml`, a person with *own space only*
-  finds *Find a file again* on their page: what they deleted lately, a search by name, and every moment that was kept, with the folder as it was. One click brings a file or a folder back. Nothing is replaced; if the name is taken, the
+- **Somebody deleted or spoiled a file:** if `versions` is set in `console.toml` and `versions_socket` and `versions_shares` in `nerofs.toml`, a person with *personal space only*
+  finds *Restore files* on their page: what they deleted recently, a search by name, and every moment that was kept, with the folder as it was. One click brings a file or a folder back. Nothing is replaced; if the name is taken, the
   copy has the date in its name. It works only at home or through NeroNet, for a share that opens with their own number, and only in object mode, which is experimental.
   With `files` and `deleted_days` the same page says where the SMB bridge keeps what they deleted.
   Owners and viewers do not see that page; use `nerofs snapshot recover` (section 5.7).
-- **You want to know who deleted or changed something:** *Shares*, then *Log* (section 5.17).
+- **You want to know who deleted or changed something:** *Shared folders*, then *Audit log* (section 5.17).
 - **Light, dark, Italiano, English:** choose your name, top right. The language can be chosen on the sign-in page too. Both are kept in that browser only.
 - *"another nerofs-console uses ... already"* in its log: two of them were started with the same `state_dir`. Stop one. The command `invite` works beside a running page.
-- *"The server does not answer"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
+- *"The server isn't responding"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
 - *Nights* are known while the console runs and the backups are checked. Of other nights the page shows nothing rather than a guess.
-- Its own log: `journalctl -u nerofs-console`. Who signed in and what they changed is on the page, under *People*.
+- Its own log: `journalctl -u nerofs-console`. Who signed in and what they changed is on the page, under *Users*.
 
 ### 5.9 The web console on a public name
 
@@ -554,7 +554,7 @@ router is opened: `cloudflared` connects from the server to Cloudflare.
 
    Each line must be a redirect to `YOUR-TEAM.cloudflareaccess.com`, or a refusal.
 
-From outside you can look, sign out, end sessions and withdraw an invitation. Who may come in is decided at home or through NeroNet: invitations,
+From outside you can look, sign out, end sessions and revoke an invitation. Who may come in is decided at home or through NeroNet: invitations,
 roles, removing somebody. You sign in apart at each of the two.
 
 *"From the internet this account is blocked"*: somebody typed 10 wrong codes with the right password. Sign in once at home to unblock it. If it
@@ -766,19 +766,19 @@ one owner with a password here: that is the way in when the shared sign-in is do
    ```
 
    If a firewall on this machine keeps the user `nerofs-console` from making connections, allow it this one address and port and no other.
-4. Sign in with your password here. Under *People*, *NeroID*, choose *Read the key*. Compare it with `sudo neroid-product show nerofs` on the other server, and turn it on.
-5. People who have an account here already connect it on their own page (their name, top right). Everybody else just signs in; they get the role of their group. For *own space only* an
-   owner then chooses their space under *People*.
+4. Sign in with your password here. Under *Users*, *NeroID*, choose *Read keys*. Compare it with `sudo neroid-product show nerofs` on the other server, and turn it on.
+5. People who have an account here already connect it on their own page (their name, top right). Everybody else just signs in; they get the role of their group. For *personal space only* an
+   owner then chooses their space under *Users*.
    A space that is closed stands last in that list, with "closed" beside it: a new space can have the same name, and the files in the closed one are somebody else's.
 
-- **Block somebody**: at the shared sign-in. They are out here after 15 minutes at the latest, or at once with *Sign out everywhere* on their page under *People*. An owner has a password here as well, so
+- **Block somebody**: at the shared sign-in. They are out here after 15 minutes at the latest, or at once with *Sign out of all sessions* on their page under *Users*. An owner has a password here as well, so
   remove an owner here too.
-- **"NeroID comes with a key that nobody accepted"**: if somebody renewed the key there, compare and accept the new one under *People*, *NeroID*: whoever came in from there signs in again. If nobody did, do not.
-- **"NeroID refuses this console"**: the secret is wrong or was changed. Repeat step 2 and restart the page.
-- **"The file with its secret ... is missing or cannot be read"**: the page works, but only with passwords here, and connected people who are not owners wait. Repeat step 2 and restart the page.
-- **"The file login.json ... cannot be read"**: owners come in with their password; connected people who are not owners wait. Put back the copy of `/var/lib/nerofs-console/login.json` and restart
-  the page, or compare and accept the keys again under *People*, *NeroID*. Turning it off there lets connected people use their password here again.
-- **"With NeroID this account is blocked"**: an owner typed 10 wrong codes of the app after the shared sign-in, or somebody who uses theirs did. Their password here still works, and signing in with it unblocks this way.
+- **"NeroID is using a signing key that hasn't been accepted"**: if somebody renewed the key there, compare and accept the new one under *Users*, *NeroID*: whoever came in from there signs in again. If nobody did, do not.
+- **"NeroID rejects this console"**: the secret is wrong or was changed. Repeat step 2 and restart the page.
+- **"The client secret file ... is missing or unreadable"**: the page works, but only with passwords here, and connected people who are not owners wait. Repeat step 2 and restart the page.
+- **"The file login.json ... can't be read"**: owners come in with their password; connected people who are not owners wait. Put back the copy of `/var/lib/nerofs-console/login.json` and restart
+  the page, or compare and accept the keys again under *Users*, *NeroID*. Turning it off there lets connected people use their password here again.
+- **"Sign-in with NeroID is blocked"**: an owner typed 10 wrong codes of the app after the shared sign-in, or somebody who uses theirs did. Their password here still works, and signing in with it unblocks this way.
 - **Turn it off** in the page, or remove `[login]`. Whoever came in from there is signed out, and connected people can use their password here again, also those who are blocked there.
 - **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of
   `/var/lib/nerofs-console` that you made before.
@@ -881,7 +881,7 @@ socket = "/run/nerofs-audit/audit.sock"
 audit = "/run/nerofs-audit/audit.sock"
 ```
 
-Owners then find the *Log* under *Shares*. It opens with what was deleted in the last 7 days. It asks for the password and a new code, stays open for a quarter of an hour in that browser, and
+Owners then find the *Audit log* under *Shared folders*. It opens with what was deleted in the last 7 days. It asks for the password and a new code, stays open for a quarter of an hour in that browser, and
 works only at home or through NeroNet. Your viewers never see it. All owners together have 240 pages an hour.
 
 *Permissions* stands beside it and opens the same way. Type a folder or a file, or go down from the top: for each share that leads there you see who can read and change it, and for those without access which folder on the way is
@@ -889,9 +889,9 @@ closed. "Depends on group 50" means that the device says in which groups its use
 counts as the one user of that share. The page changes nothing.
 "Can delete the file" stands beside somebody who may not change a file but may write in its folder: they can delete it, or put another one in its place.
 
-*Story*, under *Shares*, opens the same way and shows a folder over the last six weeks: a taller patch means more files changed on that day, an orange dot means that ten or more were deleted. Choose a day to
+*History*, under *Shared folders*, opens the same way and shows a folder over the last six weeks: a taller patch means more files changed on that day, an orange dot means that ten or more were deleted. Choose a day to
 see what is different today. It compares the snapshots that are kept, so it knows nothing of a file that came and went between two of them. People with a space of their own find the same page for
-their own files under *Find a file again*, and can bring back what they see there.
+their own files under *Restore files*, and can bring back what they see there.
 
 The numbers come through the same socket: how many files are new, changed, moved and gone from one snapshot to the next, and which ones between a snapshot and today. As root you can ask for it too:
 

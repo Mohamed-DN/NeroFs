@@ -506,7 +506,7 @@ impl Home {
         let page = self
             .post(&mut b, "/welcome", &format!("invitation={code}"))
             .await;
-        let key = page.body.split("Type this key into the app:").nth(1);
+        let key = page.body.split("Enter this key in the app:").nth(1);
         let key = key.unwrap().split("<code>").nth(1).unwrap();
         key.split('<').next().unwrap().clone_into(&mut b.key);
         let six = app(&b.key, -1);
@@ -650,7 +650,7 @@ async fn somebody_new_gets_the_role_of_their_group_and_no_space() {
     assert!(!b.session.is_empty() && b.attempt.is_empty());
     let page = h.get(&mut b, "/").await;
     assert!(
-        page.body.contains("anna") && page.body.contains("Space not chosen"),
+        page.body.contains("anna") && page.body.contains("Space not assigned"),
         "{}",
         page.body
     );
@@ -790,7 +790,8 @@ async fn a_server_that_errs_lets_nobody_in() {
     h.iam.mood(Mood::Good);
     let page = h.get(&mut ada, "/people").await;
     assert!(
-        page.body.contains("a key that nobody accepted"),
+        page.body
+            .contains("a signing key that hasn't been accepted"),
         "{}",
         page.body
     );
@@ -821,7 +822,7 @@ async fn an_account_is_connected_only_by_whoever_is_signed_in_to_it() {
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(r.body.contains("v.rossi") && !r.body.contains("http-equiv"));
     let page = h.get(&mut vera, "/me").await;
-    assert!(page.body.contains("Connected with"), "{}", page.body);
+    assert!(page.body.contains("Connected to"), "{}", page.body);
     // From now on a block there counts here, so the password alone is no way around it.
     let form = format!("name=Vera&{}", proof(&vera, 1));
     let r = h.post(&mut Browser::default(), "/sign-in", &form).await;
@@ -857,7 +858,7 @@ async fn an_account_is_connected_only_by_whoever_is_signed_in_to_it() {
     let back = h.iam.signs_in(&to);
     assert_eq!(h.get(&mut carl, &back).await.status, 409);
     let page = h.get(&mut carl, "/me").await;
-    assert!(!page.body.contains("Connected with"));
+    assert!(!page.body.contains("Connected to"));
 }
 
 /// A lost phone is often signed in at the shared sign-in too.
@@ -891,7 +892,7 @@ async fn a_new_access_closes_the_way_through_the_shared_sign_in_too() {
     assert_eq!(r.status, 403, "{}", r.body);
     let r = h.through(&mut phone).await;
     assert_eq!(r.status, 403, "{}", r.body);
-    assert!(r.body.contains("A new access is waiting"), "{}", r.body);
+    assert!(r.body.contains("Your sign-in was reset"), "{}", r.body);
     assert!(h.log().contains("{\"not_welcome\":\"closed\"}"));
     // Taken back, it opens nothing again, and the page of the people says so.
     let r = h.post(&mut ada, "/people/cancel", "name=Vera").await;
@@ -902,7 +903,7 @@ async fn a_new_access_closes_the_way_through_the_shared_sign_in_too() {
         .await;
     assert_eq!(r.status, 403);
     let page = h.get(&mut ada, "/people").await.body;
-    assert!(page.contains("out, new access to be used"), "{page}");
+    assert!(page.contains("sign-in reset pending"), "{page}");
     let page = h.get(&mut ada, "/person?name=Vera").await.body;
     assert!(page.contains("action=\"/people/again\""), "{page}");
 }
@@ -930,14 +931,14 @@ async fn without_the_secret_owners_still_come_in_and_nobody_gets_around_it() {
     for path in ["/people", "/people/shared"] {
         let page = again.get(&mut b, path).await;
         assert!(
-            page.body.contains("the file with its secret"),
+            page.body.contains("the client secret file"),
             "{}",
             page.body
         );
     }
     let r = again.post(&mut b, "/people/shared/look", "").await;
     assert!(
-        r.status == 502 && r.body.contains("The file with the secret of NeroID"),
+        r.status == 502 && r.body.contains("The NeroID client secret file"),
         "{}",
         r.body
     );
@@ -991,7 +992,7 @@ async fn nobody_connects_a_session_that_somebody_else_left_open() {
         let r = h.get(&mut vera, &back).await;
         assert_eq!(r.status, 403, "{}", r.body);
         let page = h.get(&mut vera, "/me").await;
-        assert!(!page.body.contains("Connected with"));
+        assert!(!page.body.contains("Connected to"));
     }
 }
 
@@ -1187,9 +1188,9 @@ async fn signing_out_gives_the_token_back_and_turning_off_ends_everything() {
     assert_eq!(h.get(&mut b, "/me").await.status, 200);
     // What this does to a block at the shared sign-in stands before the button, not behind an "i".
     let page = h.get(&mut ada, "/people/shared").await.body;
-    assert!(page.contains("<p>Whoever came in from there is signed out at once. Whoever has a NeroFS password can use it again, even if they are blocked there.</p>"));
+    assert!(page.contains("<p>Sessions opened that way end at once. Users with a NeroFS password can use it again, even if they are blocked there.</p>"));
     // Nor that a block there leaves the password for the files.
-    assert!(page.contains("their password for opening files still works"));
+    assert!(page.contains("their file password still works"));
     let form = proof(&ada, 1);
     let r = h.post(&mut ada, "/people/shared/off", &form).await;
     assert_eq!(r.status, 303, "{}", r.body);
@@ -1253,7 +1254,7 @@ async fn new_keys_end_what_began_with_the_old_ones() {
 
     h.iam.theirs.lock().unwrap().key = pair();
     let page = h.post(&mut ada, "/people/shared/look", "").await.body;
-    assert!(page.contains("has to sign in again"), "{page}");
+    assert!(page.contains("have to sign in again"), "{page}");
     let r = h.turn_on(&mut ada, 1, true).await;
     assert_eq!(r.status, 303, "{}", r.body);
     assert_eq!(h.get(&mut carl, "/me").await.location, "/sign-in?to=%2Fme");
@@ -1362,7 +1363,7 @@ async fn an_owner_sees_that_the_log_did_not_take_what_was_done() {
     let r = h.post(&mut ada, "/people/shared/off", &form).await;
     assert_eq!(r.status, 500);
     assert!(
-        r.body.contains("It is done, but it is not in the log"),
+        r.body.contains("Done, but not recorded in the audit log"),
         "{}",
         r.body
     );

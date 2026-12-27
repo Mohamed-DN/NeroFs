@@ -736,7 +736,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &v.server,
                     v.now,
                     &people,
-                    Some(("NeroID", w.t("Acceso", "On"))),
+                    Some(("NeroID", w.t("Attivo", "On"))),
                 ),
             ),
             ("own", pages::own(&w, &anna, &v, Some(own.uid), &files)),

@@ -43,7 +43,7 @@ Option 3, with HTML made on the server.
    a fixed list count, none of which changes anything, and the query is read and written again; anything else leads to the first page. Such an address may name files, so it goes into no log, and the
    shared sign-in never hears of it: it waits here, in the attempt. The log and the permissions still ask for password and code. That a session is over is said only to a browser that still has its cookie.
    Every answer carries `X-Nero-Console: 1`, before any sign-in too. NeroNet can share one page of a service by a link, and refuses to do so for a console: it knows one by this header.
-6. **Roles.** Owner, viewer, and own space only. The role is read again at each request, so a change counts at once. An operator role exists in the model and is offered when there is
+6. **Roles.** Owner, viewer (*Read-only* on the page), and *Personal space only*. The role is read again at each request, so a change counts at once. An operator role exists in the model and is offered when there is
    something it may do. The last owner cannot be removed. No role reads files.
    Inviting, changing a role, removing somebody and giving a new access need the password and a new code each time, because a session can be stolen or left open. So does a
    new password; it ends the other sessions of that person. A password that people try first (common words, years, the own name, rows of keys) is refused when it is chosen.
@@ -57,7 +57,7 @@ Option 3, with HTML made on the server.
    keep one for the day on which that person becomes an owner. Whoever has to come in through the shared sign-in gets none.
 7. **The page never claims more than is known.** Unknown is shown as unknown (also a night of which no later check of the backups was seen), a dataset without a proven backup or one that does not work is something to do until an owner puts that alert aside (below), and a silent server is said to be silent instead of
    showing its last numbers. It does not say that all files are intact, and it does not promise a single file back, because `nerofs-backup restore` restores a dataset.
-   An owner can put four alerts about known states aside: no known backup, a late one, an incomplete one, and a disk that is getting full. The alert then stands below under "Set aside", with who did it and until
+   An owner can put four alerts about known states aside: no known backup, a late one, an incomplete one, and a disk that is getting full. The alert then stands below under *Snoozed*, with who did it and until
    when, and the page no longer counts it. It comes back after 30 days (a late backup after 7, because it gets later each day), when it gets more severe, when a quarter of the free space of that moment is gone, and when the clock was turned back. Everything else, damage above
    all, cannot be put aside. It changes only this page: the server, its log and its other ways to warn go on. At home only, and the activity names who did it.
 8. **History belongs to the page**: used space of each day for 400 days, the largest twenty users of each of the last 30 days, and the backups it has seen. What was before its first look is empty.
@@ -159,7 +159,7 @@ Owners can ask who may open a folder or file, through which share, and what stop
   list names.
 - **One machine, ready for several.** Nothing is kept: every answer comes from the dataset and the shares of the server that is asked. With several servers, the one that has the dataset answers.
 
-### Story: a folder over time
+### Story: a folder over time (*History* on the page)
 A folder shows its last six weeks as a calendar: how much was deleted, changed, moved and added on each day, and for a chosen day what is different today. It answers "when did this disappear?", which a
 list of versions leaves to trial and error.
 
@@ -179,7 +179,10 @@ each is a word that is pressed and counts at once, kept in a cookie that holds o
 
 A page says little by itself. What explains something stands in a bubble behind a small "i", one for a group: a tap, the mouse or the keyboard opens it, Escape or a tap elsewhere closes it, and it
 works without the script (the popover of HTML). A state is its value alone, such as a date, with an "i" that says what it is; whoever cannot see it hears
-the whole words. What is wrong is named in two or three words, such as "3 nights missed", and all well needs none. Errors, warnings that are true now, the next step, and what an action gives or takes away stay in sight.
+the whole words. What is wrong is named in two or three words, such as "3 missed backups", and all well needs none. Errors, warnings that are true now, the next step, and what an action gives or takes away stay in sight.
+
+The words are those of enterprise products, one term for one thing and the same in all Nero consoles, in Italian and in English: *Users*, *Permissions*, *Audit log*, *History*, *Previous versions*, *Restore*, *Revoke*, *Snooze*.
+A title is a noun, a button a verb, a state one or two words. A term never says more than the page knows: a server that does not know of a backup says *No backup detected*, not that there is none.
 
 A form that decides something says what is not saved yet, by name, and "Save" can be pressed only then. Whoever leaves such a page is asked first. There is no countdown, because haste makes mistakes about who may
 come in. Without the script the forms work as before, without the question. A password is never kept in the browser for later.

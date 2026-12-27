@@ -72,10 +72,9 @@ impl Files<'_> {
     pub(crate) fn bin(&self, w: &Words, folded: bool) -> Option<Html> {
         let (host, _) = self.address?.strip_prefix("smb://")?.split_once('/')?;
         let days = self.deleted_days?;
-        let title = w.t("Cestino", "Bin");
+        let title = w.t("Cestino", "Recycle bin");
         let how = w.t(
-            "Quello che cancelli dall'app File, dal Mac o da Windows resta qui per questi giorni, o meno se il disco si riempie. Ti colleghi come ai tuoi file, con la stessa password, e copi il file dove ti serve.",
-            "What you delete in the app Files, on a Mac or on Windows stays here for these days, or less long if the disk fills up. Connect as you do to your files, with the same password, and copy the file to where you need it.",
+            "I file eliminati dall'app File, da Mac o da Windows restano qui per questi giorni, o meno se lo spazio si esaurisce. Per recuperarli connettiti a questo indirizzo con la password dei file e copiali dove ti servono.", "Files deleted in the Files app, on a Mac or on Windows stay here for these days, or less if space runs out. To recover them, connect to this address with your file password and copy them where you need them.",
         );
         let more = info(w, "bin", title, how);
         let kept = html! { p.lead { (days) " " @if days == 1 { (w.t("giorno", "day")) } @else { (w.t("giorni", "days")) } (w.t(", con il tuo nome al posto di NOME:", ", with your name in place of NAME:")) } };
@@ -121,7 +120,7 @@ pub(crate) fn leading(
             body class=(class) data-live[matches!(class, "today" | "space" | "shares" | "copies" | "own" | "silent")]
                 data-copy-word=(w.t("Copia", "Copy")) data-copied-word=(w.t("Copiato", "Copied")) {
                 // First, so that it pushes the page down instead of covering its top.
-                p #stale role="status" hidden { (w.t("La console non risponde: quello che vedi può essere vecchio.", "The console does not answer: what you see may be old.")) }
+                p #stale role="status" hidden { (w.t("La console non risponde: i dati mostrati potrebbero non essere aggiornati.", "The console isn't responding: the data shown may be out of date.")) }
                 (body)
             }
         }
@@ -131,11 +130,15 @@ pub(crate) fn leading(
 /// The pages for owners and viewers.
 pub(crate) const fn menu<'a>(w: &Words) -> [(Page, &'a str, &'a str); 5] {
     [
-        (Page::Today, "/", w.t("Oggi", "Today")),
-        (Page::Space, "/space", w.t("Dischi", "Disks")),
-        (Page::Shares, "/shares", w.t("Cartelle", "Shares")),
-        (Page::Copies, "/copies", w.t("Copie", "Backups")),
-        (Page::People, "/people", w.t("Persone", "People")),
+        (Page::Today, "/", w.t("Panoramica", "Overview")),
+        (Page::Space, "/space", w.t("Archiviazione", "Storage")),
+        (
+            Page::Shares,
+            "/shares",
+            w.t("Cartelle condivise", "Shared folders"),
+        ),
+        (Page::Copies, "/copies", w.t("Backup", "Backups")),
+        (Page::People, "/people", w.t("Utenti", "Users")),
     ]
 }
 
@@ -176,7 +179,11 @@ pub(crate) fn top(
             @if !pages.is_empty() { nav aria-label=(w.t("Pagine", "Pages")) {
                 // Who comes in is for owners; the door behind it checks that again.
                 @for (page, href, name) in pages.iter().filter(|p| p.0 != Page::People || me.role == Role::Owner) {
-                    a href=(href) aria-current=[(Some(*page) == active).then_some("page")] { (name) }
+                    // Its whole name would break the bar of a phone into two lines.
+                    @let short = (*page == Page::Shares).then(|| w.t("Cartelle", "Folders"));
+                    a href=(href) aria-label=[short.map(|_| *name)] aria-current=[(Some(*page) == active).then_some("page")] {
+                        @if let Some(short) = short { span.wide-only { (name) } span.phone-only { (short) } } @else { (name) }
+                    }
                 }
             } }
             a.me href="/me" title=(server) aria-current=[(active == Some(Page::Me)).then_some("page")] { (me.name) }
@@ -189,7 +196,7 @@ pub(crate) fn top(
 pub(crate) fn info(w: &Words, id: &str, about: &str, text: &str) -> Html {
     let id = format!("i-{id}");
     html! {
-        button.i type="button" popovertarget=(id) aria-describedby=(id) aria-label={ (w.t("Spiegazione:", "Explanation:")) " " (about) } { "i" }
+        button.i type="button" popovertarget=(id) aria-describedby=(id) aria-label={ (w.t("Informazioni:", "About:")) " " (about) } { "i" }
         span.bubble #(id) popover { (text) }
     }
 }
@@ -223,58 +230,43 @@ pub(crate) fn sign(kind: &str) -> Html {
 
 /// What to type on the server, and what for. It stands apart, so that the sentences before it are for everybody.
 fn typed<'w>(w: &'w Words, a: &Alert) -> Vec<(&'w str, &'static str)> {
-    let why = |command| (w.t("Il motivo:", "The reason:"), command);
+    let why = |command| (w.t("Motivo:", "Reason:"), command);
     match a.code.as_str() {
         "disk-low" | "disk-full" => vec![(
-            w.t(
-                "Quale disco è, e quanto è pieno:",
-                "Which disk it is, and how full:",
-            ),
+            w.t("Disco e spazio usato:", "Disk and space used:"),
             "df -h",
         )],
         "backup-late" | "backup-incomplete" => vec![why("journalctl -u nerofs-backup")],
         "damage-found" | "repair-stopped" => vec![
             (
-                w.t("Che cosa è rovinato:", "What is damaged:"),
+                w.t("Dati danneggiati:", "Damaged data:"),
                 "sudo nerofs scrub status",
             ),
-            (
-                w.t("Gli errori del disco:", "The errors of the disk:"),
-                "sudo dmesg",
-            ),
+            (w.t("Errori del disco:", "Disk errors:"), "sudo dmesg"),
         ],
-        "check-late" => vec![(
-            w.t("A che punto è:", "How far it is:"),
-            "sudo nerofs scrub status",
-        )],
+        "check-late" => vec![(w.t("Avanzamento:", "Progress:"), "sudo nerofs scrub status")],
         "store-unreachable" => vec![why("journalctl -u nerofs")],
         "audit-damaged" => vec![(
-            w.t("Che cosa manca:", "What is missing:"),
+            w.t("Elementi mancanti:", "Missing items:"),
             "sudo nerofs audit verify",
         )],
-        "audit-crowded" => vec![(w.t("Chi lo fa:", "Who does it:"), "sudo nerofs audit list")],
+        "audit-crowded" => vec![(w.t("Utente:", "User:"), "sudo nerofs audit list")],
         "snapshots-stopped" | "audit-broken" | "audit-stops-changes" | UNKNOWN => vec![(
-            w.t("Il motivo e cosa fare:", "The reason and what to do:"),
+            w.t("Motivo e soluzione:", "Reason and solution:"),
             "sudo nerofs status",
         )],
         "dataset-read-only" => vec![
             why("journalctl -u nerofs"),
             (
-                w.t("Dopo aver tolto la causa:", "Once the cause is gone:"),
+                w.t("Dopo aver risolto la causa:", "After fixing the cause:"),
                 "sudo systemctl restart nerofs",
             ),
         ],
-        "disk-hangs" => vec![(
-            w.t("Gli errori del disco:", "The errors of the disk:"),
-            "sudo dmesg",
-        )],
+        "disk-hangs" => vec![(w.t("Errori del disco:", "Disk errors:"), "sudo dmesg")],
         "disk-errors" => vec![
+            (w.t("Errori del disco:", "Disk errors:"), "sudo dmesg"),
             (
-                w.t("Gli errori del disco:", "The errors of the disk:"),
-                "sudo dmesg",
-            ),
-            (
-                w.t("La salute del disco:", "The health of the disk:"),
+                w.t("Stato di integrità del disco:", "Disk health:"),
                 "sudo smartctl -a /dev/DISK",
             ),
         ],
@@ -311,25 +303,24 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                     format!(
                         "{} {}. ",
                         w.t(
-                            "Di questo passo è pieno verso il",
-                            "At this pace it is full around"
+                            "A questo ritmo lo spazio si esaurisce intorno al",
+                            "At this rate space runs out around"
                         ),
                         w.day(at, a.since)
                     )
                 });
             let next = if files {
                 w.t(
-                    "Cancella dalle cartelle quello che non serve, o metti un disco più grande.",
-                    "Remove files nobody needs, or put in a larger disk.",
+                    "Elimina i file che non servono, o installa un disco più grande.",
+                    "Delete files you don't need, or install a larger disk.",
                 )
             } else {
                 w.t(
-                    concat!("Ingrandisci quel disco, o togli altro che ci sta sopra. Mai a mano dentro le cartelle di ", files!(), "."),
-                    concat!("Enlarge that disk, or remove other things on it. Never by hand inside the directories of ", files!(), "."),
+                    concat!("Amplia il disco, o rimuovi altri dati presenti. Non modificare mai manualmente le cartelle interne di ", files!(), "."), concat!("Enlarge the disk, or remove other data on it. Never change the internal directories of ", files!(), " by hand."),
                 )
             };
             (
-                w.t("Un disco si sta riempiendo", "A disk is filling up")
+                w.t("Spazio su disco in esaurimento", "Low disk space")
                     .to_owned(),
                 format!("{left}{when}").trim_end().to_owned(),
                 format!("{next}{}", held(w, d).0),
@@ -337,21 +328,21 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
         }
         "disk-full" => {
             let (title, message, next) = texts(
-                ("Un disco è pieno", "A disk is full"),
+                ("Disco pieno", "Disk full"),
                 (
-                    "I file nuovi vengono rifiutati, o lo saranno tra poco.",
-                    "New files are refused, or will be soon.",
+                    "I nuovi file vengono rifiutati, o lo saranno a breve.",
+                    "New files are rejected, or will be soon.",
                 ),
                 (
                     concat!(
-                        "Togli dalle cartelle condivise quello che non serve, oppure ingrandisci il disco. Mai a mano dentro le cartelle di ",
+                        "Elimina dalle cartelle condivise i file che non servono, o amplia il disco. Non modificare mai manualmente le cartelle interne di ",
                         files!(),
                         "."
                     ),
                     concat!(
-                        "Delete what nobody needs through the shares, or enlarge the disk. Never by hand inside the directories of ",
+                        "Delete files you don't need from the shared folders, or enlarge the disk. Never change the internal directories of ",
                         files!(),
-                        "."
+                        " by hand."
                     ),
                 ),
             );
@@ -359,382 +350,351 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
         }
         "backup-late" => {
             let (title, _, next) = texts(
-                ("La copia di sicurezza è in ritardo", "The backup is late"),
+                ("Backup in ritardo", "Backup overdue"),
                 ("", ""),
                 (
-                    "Controlla che il disco delle copie sia collegato e acceso. Non cancellare le copie che hai.",
-                    "Check that the backup disk is connected and switched on. Do not delete the backups you have.",
+                    "Controlla che il disco di backup sia connesso e acceso. Non eliminare i backup esistenti.",
+                    "Check that the backup disk is connected and on. Don't delete existing backups.",
                 ),
             );
             let last = d.backup.proven.map_or_else(
                 || {
-                    w.t(
-                        "Non c'è nessuna copia controllata. ",
-                        "There is no proven backup. ",
-                    )
-                    .to_owned()
+                    w.t("Nessun backup verificato. ", "No verified backup. ")
+                        .to_owned()
                 },
                 |at| {
                     format!(
                         "{} {}. ",
-                        w.t("Ultima copia controllata:", "Last proven backup:"),
+                        w.t("Ultimo backup verificato:", "Last verified backup:"),
                         w.day(at, a.since)
                     )
                 },
             );
             let then = w.t(
-                "Se il disco si rompe oggi, perdi quello che è arrivato dopo.",
-                "If the disk breaks today, what came later is lost.",
+                "Se il disco si guasta, i dati più recenti andranno persi.",
+                "If the disk fails, more recent data will be lost.",
             );
             (title, format!("{last}{then}"), next)
         }
         "backup-incomplete" => texts(
+            ("Backup incompleto", "Backup incomplete"),
             (
-                "L'ultima copia non comprende questi dati",
-                "The last backup does not hold this data",
+                "L'ultimo backup non include questi dati. Gli altri dati sono stati salvati.",
+                "The last backup doesn't include this data. The other data was saved.",
             ),
             (
-                "Gli altri dati sono stati copiati.",
-                "The other data was saved.",
-            ),
-            (
-                "Non cancellare le copie più vecchie: possono essere le uniche con questi dati.",
-                "Do not delete the older backups: they may be the only ones that hold it.",
+                "Non eliminare i backup meno recenti: potrebbero essere gli unici a contenere questi dati.",
+                "Don't delete older backups: they may be the only ones containing this data.",
             ),
         ),
         "backup-unknown" => texts(
+            ("Nessun backup rilevato", "No backup detected"),
             (
-                "Non risulta nessuna copia di sicurezza",
-                "No backup is known",
+                "Se non esistono backup altrove, un guasto del disco causa la perdita di tutti i dati.",
+                "Unless a backup exists elsewhere, a disk failure means all data is lost.",
             ),
             (
-                "Se non ne hai fatta una tu altrove, un disco rotto porta via tutto.",
-                "Unless you made one elsewhere, a broken disk takes everything with it.",
-            ),
-            (
-                "Accendi la copia di ogni notte: è nella guida, capitolo 6.",
+                "Attiva il backup notturno: guida, capitolo 6.",
                 "Turn on the nightly backup: guide, section 6.",
             ),
         ),
         "snapshots-stopped" => texts(
-            (
-                "Le versioni di prima dei file si sono fermate",
-                "Earlier versions of files have stopped",
-            ),
+            ("Snapshot interrotti", "Snapshots stopped"),
             (
                 concat!(
                     files!(),
-                    " non ne salva più di nuove, o non toglie più le vecchie."
+                    " non crea nuovi snapshot, o non rimuove quelli meno recenti."
                 ),
                 concat!(
                     files!(),
-                    " no longer keeps new ones, or no longer removes the old ones."
+                    " isn't creating new snapshots, or isn't removing old ones."
                 ),
             ),
             (
-                "Fino ad allora un file cambiato o cancellato per sbaglio può non avere una versione di prima.",
-                "Until then a file that is changed or deleted by mistake may have no earlier version.",
+                "Fino ad allora un file modificato o eliminato per errore potrebbe non avere una versione precedente.",
+                "Until then a file changed or deleted by mistake may have no previous version.",
             ),
         ),
         "key-copy-failed" => texts(
-            ("Le chiavi non hanno una copia", "The keys have no copy"),
             (
-                "Questi dati sono cifrati. Senza la copia delle chiavi non si fanno nuove copie di sicurezza.",
-                "This data is encrypted. Without a copy of its keys no new backup is made.",
+                "Chiavi di cifratura senza copia",
+                "Encryption keys not copied",
             ),
             (
-                "Collega il disco delle chiavi e riavvia il server. Il motivo: sudo nerofs status",
-                "Connect the disk for the keys and restart the server. The reason: sudo nerofs status",
+                "Questi dati sono cifrati. Senza una copia delle chiavi non vengono creati nuovi backup.",
+                "This data is encrypted. Without a copy of its keys no new backups are made.",
+            ),
+            (
+                "Connetti il disco delle chiavi e riavvia il server. Motivo: sudo nerofs status",
+                "Connect the key disk and restart the server. Reason: sudo nerofs status",
             ),
         ),
         "disk-worn" => texts(
-            ("Un disco potrebbe rompersi presto", "A disk may fail soon"),
+            ("Possibile guasto del disco", "Disk may fail"),
             (
-                "Funziona ancora tutto, ma il disco stesso conta errori o dice che sta cedendo.",
-                "Everything still works, but the disk itself counts errors or says that it is failing.",
+                "Il disco funziona ancora, ma segnala errori o usura.",
+                "The disk still works, but it reports errors or wear.",
             ),
             (
-                "Controlla di avere una copia provata e prepara un disco nuovo. Quale disco: sudo nerofs-disks",
-                "Check that you have a proven backup and plan a new disk. Which disk it is: sudo nerofs-disks",
+                "Verifica di avere un backup verificato e prepara un disco sostitutivo. Per identificare il disco: sudo nerofs-disks",
+                "Make sure you have a verified backup and prepare a replacement disk. To identify the disk: sudo nerofs-disks",
             ),
         ),
         "damage-found" => texts(
+            ("Dati danneggiati", "Damaged data"),
             (
-                "Una parte dei dati si è rovinata",
-                "A part of the data is damaged",
+                "La verifica di integrità ha rilevato dati diversi da quelli scritti in origine.",
+                "The integrity check found data that differs from what was originally written.",
             ),
             (
-                "Il controllo ha trovato dati che sul disco non sono più come erano stati scritti.",
-                "The check found data that is no longer on the disk as it was written.",
-            ),
-            (
-                "Non cancellare copie di sicurezza vecchie: possono avere l'ultima versione buona. Poi controlla il disco: guida, capitolo 5.10.",
-                "Do not delete older backups: they may hold the last good version. Then look at the disk: guide, section 5.10.",
+                "Non eliminare i backup meno recenti: potrebbero contenere l'ultima versione valida. Poi controlla il disco: guida, capitolo 5.10.",
+                "Don't delete older backups: they may contain the last good version. Then check the disk: guide, section 5.10.",
             ),
         ),
         "repair-stopped" => texts(
             (
-                "Troppi dati rovinati insieme",
-                "Too much is damaged at once",
+                "Riparazione automatica interrotta",
+                "Automatic repair stopped",
             ),
             (
                 concat!(
+                    "Troppi dati danneggiati: ",
                     files!(),
-                    " ha smesso di riparare da solo. Di solito è il disco, il cavo o la memoria, non i singoli file."
+                    " ha interrotto la riparazione. Di solito la causa è il disco, il cavo o la memoria, non i singoli file."
                 ),
                 concat!(
+                    "Too much damaged data: ",
                     files!(),
-                    " has stopped repairing by itself. This is usually the disk, its cable or the memory, not single files."
+                    " has stopped repairing. The cause is usually the disk, its cable or the memory, not individual files."
                 ),
             ),
             (
-                "Controlla di avere una copia provata, tieni anche le più vecchie, e cerca prima la causa.",
-                "Check that you have a proven backup, keep the older ones too, and find the cause first.",
+                "Verifica di avere un backup verificato, conserva anche quelli meno recenti e individua prima la causa.",
+                "Make sure you have a verified backup, keep older ones too, and find the cause first.",
             ),
         ),
         "check-late" => texts(
+            ("Verifica integrità in ritardo", "Integrity check overdue"),
             (
-                "I dati non vengono controllati da troppo",
-                "The data has not been checked for too long",
+                "Eventuali danni ai dati sul disco passerebbero inosservati.",
+                "Damage to data on the disk would go unnoticed.",
             ),
             (
-                "Un dato che si rovina sul disco passerebbe inosservato.",
-                "Data that goes bad on the disk would not be noticed.",
-            ),
-            (
-                "Il controllo va avanti da solo mentre il server è acceso. Se lo spegni spesso, lascialo acceso qualche giorno.",
-                "The check goes on by itself while the server runs. If you often switch it off, let it run for some days.",
+                "La verifica prosegue automaticamente mentre il server è acceso. Se lo spegni spesso, lascialo acceso per qualche giorno.",
+                "The check continues automatically while the server is on. If you often turn it off, leave it on for a few days.",
             ),
         ),
         "damage-repaired" => texts(
+            ("Dati riparati", "Data repaired"),
+            ("Nessun dato è andato perso.", "No data was lost."),
             (
-                "Un dato rovinato è stato riparato",
-                "Damaged data was repaired",
-            ),
-            ("Non si è perso niente.", "Nothing is lost."),
-            (
-                "Se succede ancora, controlla il disco. Questo avviso sparisce dopo 30 giorni.",
-                "If it happens again, look at the disk. This notice goes away after 30 days.",
+                "Se si ripete, controlla il disco. L'avviso scompare dopo 30 giorni.",
+                "If it happens again, check the disk. This alert disappears after 30 days.",
             ),
         ),
         "store-unreachable" => texts(
-            ("La copia su S3 è ferma", "The copy on S3 stands still"),
+            ("Copia su S3 interrotta", "S3 copy stopped"),
             (
-                "Da un'ora il servizio S3 non risponde, o rifiuta. Quello che è nuovo resta solo su questo server.",
-                "The S3 store has not answered for an hour, or refuses. What is new is only on this server.",
+                "Il servizio S3 non risponde da un'ora, o rifiuta le richieste. I dati nuovi sono solo su questo server.",
+                "The S3 service hasn't responded for an hour, or is rejecting requests. New data is only on this server.",
             ),
             (
                 concat!(
-                    "Controlla la connessione a internet e le chiavi di accesso. ",
+                    "Controlla la connessione a Internet e le chiavi di accesso. ",
                     files!(),
-                    " riprova da solo."
+                    " riprova automaticamente."
                 ),
                 concat!(
                     "Check the internet connection and the access keys. ",
                     files!(),
-                    " tries again by itself."
+                    " retries automatically."
                 ),
             ),
         ),
         "audit-broken" => texts(
+            ("Registro attività non scrivibile", "Audit log not writable"),
             (
-                "Non si può scrivere il registro",
-                "The record cannot be written",
-            ),
-            (
-                "I file funzionano come sempre. Chi li cambia adesso potrebbe non comparire nel registro.",
-                "Files work as usual. Who changes them now may be missing in the record.",
+                "I file funzionano normalmente, ma le modifiche potrebbero non essere registrate.",
+                "Files work normally, but changes may not be recorded.",
             ),
             (
                 concat!(
                     "Controlla lo spazio sul disco di sistema del server. ",
                     files!(),
-                    " riprova da solo."
+                    " riprova automaticamente."
                 ),
                 concat!(
-                    "Check the free space on the system disk of the server. ",
+                    "Check the space on the server's system disk. ",
                     files!(),
-                    " tries again by itself."
+                    " retries automatically."
                 ),
             ),
         ),
         "audit-stops-changes" => texts(
+            ("Modifiche ai file bloccate", "File changes blocked"),
             (
-                "Si legge ma non si scrive: manca il registro",
-                "Reading works, writing waits for the record",
-            ),
-            (
-                "Hai chiesto che niente cambi senza finire nel registro, e il registro non si può scrivere.",
-                "You asked that nothing changes without being recorded, and the record cannot be written.",
+                "La configurazione consente modifiche solo se registrate, e il registro attività non è scrivibile. I file si possono leggere.",
+                "The configuration allows changes only if they are recorded, and the audit log isn't writable. Files can be read.",
             ),
             (
                 concat!(
                     "Controlla lo spazio sul disco di sistema del server. ",
                     files!(),
-                    " riprova da solo."
+                    " riprova automaticamente."
                 ),
                 concat!(
-                    "Check the free space on the system disk of the server. ",
+                    "Check the space on the server's system disk. ",
                     files!(),
-                    " tries again by itself."
+                    " retries automatically."
                 ),
             ),
         ),
         "audit-damaged" => texts(
-            (
-                "Una parte del registro è rovinata",
-                "A part of the record is damaged",
-            ),
+            ("Registro attività danneggiato", "Audit log damaged"),
             (
                 concat!(
-                    "I file non c'entrano, e ",
+                    "I file non sono interessati e ",
                     files!(),
                     " continua a registrare."
                 ),
                 concat!(
-                    "Your files are not affected, and ",
+                    "Files are not affected, and ",
                     files!(),
-                    " goes on recording."
+                    " continues recording."
                 ),
             ),
             (
-                "Può essere un disco che si guasta, o qualcuno che ha toccato il registro.",
-                "It can be a disk that is failing, or somebody who changed the record.",
+                "Può dipendere da un disco difettoso o da una modifica non autorizzata del registro.",
+                "The cause may be a failing disk or an unauthorized change to the log.",
             ),
         ),
         "audit-crowded" => texts(
             (
-                "Oggi è stato cancellato o sostituito moltissimo",
-                "Very much was deleted or replaced today",
+                "Molti file eliminati o sostituiti",
+                "Many files deleted or replaced",
             ),
             (
-                "Sono tanti file che il registro ne conta una parte senza elencarla.",
-                "So many files that the record counts a part of them without listing it.",
+                "Il numero di file è così alto che il registro attività ne elenca solo una parte.",
+                "The number of files is so high that the audit log lists only some of them.",
             ),
             (
-                "Se non lo sta facendo nessuno di voi, ferma quel dispositivo. Quello che c'era prima è nelle versioni vecchie, se le hai attivate.",
-                "If none of you is doing this, stop that device. What was there before is in the earlier versions, if you keep them.",
+                "Se nessun utente sta eseguendo questa operazione, disconnetti subito il dispositivo. I dati originali sono nelle versioni precedenti, se attive.",
+                "If no user is doing this, disconnect the device right away. The original data is in the previous versions, if they are on.",
             ),
         ),
         "audit-short" => texts(
             (
-                "Il registro tiene meno giorni di quelli chiesti",
-                "The record keeps fewer days than asked for",
+                "Conservazione del registro ridotta",
+                "Audit log retention reduced",
             ),
             (
-                "È pieno: le parti più vecchie se ne vanno prima.",
-                "It is full: the oldest parts go sooner.",
+                "Il registro attività è pieno: gli eventi meno recenti vengono rimossi prima del previsto.",
+                "The audit log is full: the oldest events are removed earlier than planned.",
             ),
             (
-                "Dagli più spazio, o chiedi meno giorni: è nella configurazione del server, tabella [audit].",
-                "Give it more room, or ask for fewer days: server configuration, table [audit].",
+                "Aumenta lo spazio o riduci i giorni nella configurazione del server, tabella [audit].",
+                "Increase the space or reduce the days in the server configuration, table [audit].",
             ),
         ),
         "dataset-closed" => texts(
-            ("Questi dati non si sono aperti", "This data did not open"),
+            ("Dati non disponibili", "Data unavailable"),
             (
-                "I dispositivi aspettano e tengono quello che non hanno ancora scritto.",
-                "Clients wait and keep what they have not written yet.",
+                "I dispositivi restano in attesa e conservano i dati non ancora scritti.",
+                "Devices are waiting and keep the data they haven't written yet.",
             ),
             (
-                "Per ora non cambiare niente nelle sue cartelle. Cosa fare è nella guida, capitolo 5.6.",
-                "Change nothing in its directories yet. What to do is in the guide, section 5.6.",
+                "Non modificare nulla nelle cartelle dei dati. Procedura: guida, capitolo 5.6.",
+                "Don't change anything in the data directories. Procedure: guide, section 5.6.",
             ),
         ),
         UNKNOWN => texts(
+            ("Stato sconosciuto", "Unknown status"),
             (
-                "Questa pagina non conosce lo stato di questi dati",
-                "This page does not know the state of this data",
+                "Il server ha una versione più recente della console.",
+                "The server has a newer version than the console.",
             ),
-            (
-                "Il server è più nuovo della pagina.",
-                "The server is newer than the page.",
-            ),
-            ("Aggiorna anche la console.", "Update the console too."),
+            ("Aggiorna la console.", "Update the console."),
         ),
         "dataset-newer-format" => texts(
             (
-                concat!("L'ha scritto un ", files!(), " più nuovo"),
-                concat!("A newer ", files!(), " wrote this data"),
+                concat!("Aggiornamento di ", files!(), " richiesto"),
+                concat!(files!(), " update required"),
             ),
             (
-                "Questa versione sa solo leggerlo: non si salva niente di nuovo.",
-                "This version can only read it: nothing new is saved.",
+                "Dati creati da una versione più recente: questa può solo leggerli.",
+                "This data was created by a newer version: this one can only read it.",
             ),
             (
-                "Installa di nuovo la versione più nuova e riavvia il server.",
+                "Installa di nuovo la versione più recente e riavvia il server.",
                 "Install the newer version again and restart the server.",
             ),
         ),
         "new-files-refused" => texts(
-            ("I file nuovi vengono rifiutati", "New files are refused"),
+            ("Nuovi file rifiutati", "New files rejected"),
             (
                 concat!(
-                    "Nella cartella dei dati ci sono file che ",
+                    "La cartella dei dati contiene file non riconosciuti da ",
                     files!(),
-                    " non conosce."
+                    "."
                 ),
                 concat!(
-                    "The data directory holds files that ",
+                    "The data directory contains files that ",
                     files!(),
-                    " does not know."
+                    " doesn't recognize."
                 ),
             ),
             (
-                "Copia su un altro computer, dalla cartella condivisa, quello che c'è di nuovo. Fino ad allora non riavviare il server e ferma la copia di ogni notte: sudo systemctl disable --now nerofs-backup.timer. Poi segui la guida, capitolo 5.6.",
-                "Copy what is new to another computer, through the share. Until then do not restart the server, and stop the nightly backup: sudo systemctl disable --now nerofs-backup.timer. Then follow the guide, section 5.6.",
+                "Copia i dati nuovi su un altro computer, dalla cartella condivisa. Fino ad allora non riavviare il server e disattiva il backup notturno: sudo systemctl disable --now nerofs-backup.timer. Poi segui la guida, capitolo 5.6.",
+                "Copy the new data to another computer, from the shared folder. Until then don't restart the server, and turn off the nightly backup: sudo systemctl disable --now nerofs-backup.timer. Then follow the guide, section 5.6.",
             ),
         ),
         "dataset-read-only" => texts(
-            (
-                "Si legge ma non si scrive",
-                "Reading works, writing does not",
-            ),
+            ("Dati in sola lettura", "Read-only data"),
             (
                 concat!(
-                    "Un disco o un controllo è fallito, e ",
+                    "Errore di un disco o di una verifica: ",
                     files!(),
-                    " si è fermato prima di fare danni."
+                    " ha bloccato le scritture per evitare danni."
                 ),
                 concat!(
-                    "A disk or a check failed, and ",
+                    "A disk or a check failed: ",
                     files!(),
-                    " stopped before doing harm."
+                    " has blocked writes to prevent damage."
                 ),
             ),
             (
                 concat!(
                     "I file si possono ancora aprire e copiare altrove. Riavvia ",
                     files!(),
-                    " solo dopo aver trovato e tolto la causa."
+                    " solo dopo aver individuato e risolto la causa."
                 ),
                 concat!(
                     "Files can still be opened and copied elsewhere. Restart ",
                     files!(),
-                    " only once the cause is found and gone."
+                    " only after finding and fixing the cause."
                 ),
             ),
         ),
         "disk-hangs" => texts(
-            ("Un disco non risponde", "A disk does not answer"),
+            ("Disco che non risponde", "Disk not responding"),
             (
-                "Le scritture sono ferme da almeno due minuti.",
-                "Writes have been stuck for at least two minutes.",
+                "Le scritture sono bloccate da almeno due minuti.",
+                "Writes have been blocked for at least two minutes.",
             ),
             (
-                "Controlla il disco e i suoi cavi, e che ci sia una copia recente.",
-                "Look at the disk and its cables, and check that there is a recent backup.",
+                "Controlla il disco e i cavi, e verifica che esista un backup recente.",
+                "Check the disk and cables, and make sure there is a recent backup.",
             ),
         ),
         "disk-errors" => texts(
-            ("Un disco dà errori di lettura", "A disk has read errors"),
+            ("Errori di lettura del disco", "Disk read errors"),
             (
                 "Alcuni file potrebbero non aprirsi.",
                 "Some files may not open.",
             ),
             (
-                "Controlla che ci sia una copia recente, poi guarda il disco e i suoi cavi.",
-                "Check that there is a recent backup, then look at the disk and its cables.",
+                "Verifica che esista un backup recente, poi controlla il disco e i cavi.",
+                "Make sure there is a recent backup, then check the disk and cables.",
             ),
         ),
         _ => (a.message.clone(), String::new(), a.next_step.clone()),
@@ -742,7 +702,7 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
 }
 
 fn journal(w: &Words) -> &str {
-    w.t("il diario delle modifiche", "the journal of changes")
+    w.t("il journal", "the journal")
 }
 
 /// Why room does not come back when files are deleted, if snapshots hold them: a sentence for everybody, and what
@@ -757,8 +717,7 @@ fn held(w: &Words, d: &Dataset) -> (String, String) {
         let text = format!(
             " {}",
             w.t(
-                "Finché nella configurazione del server c'è gc_interval_secs = 0, cancellare file o istantanee non libera spazio per i file. Se l'hai messo dopo aver ripristinato un backup, controlla prima che i tuoi file ci siano tutti.",
-                "As long as gc_interval_secs = 0 in the server's configuration, deleting files or snapshots frees no room for files. If you set that after restoring a backup, first check that your files are all there."
+                "Finché nella configurazione del server è presente gc_interval_secs = 0, eliminare file o snapshot non libera spazio. Se l'hai impostato dopo il ripristino di un backup, verifica prima che i tuoi file siano tutti presenti.", "While the server's configuration contains gc_interval_secs = 0, deleting files or snapshots doesn't free space. If you set it after restoring a backup, first check that all your files are there."
             )
         );
         return (text, String::new());
@@ -766,16 +725,14 @@ fn held(w: &Words, d: &Dataset) -> (String, String) {
     let short = format!(
         " {} {}.",
         w.t(
-            "Quello che togli libera spazio solo quando nessuna istantanea lo tiene più. Istantanee presenti:",
-            "What you delete frees its room only when no snapshot holds it any more. Snapshots now:"
+            "Lo spazio dei file eliminati si libera solo quando nessuno snapshot li contiene più. Snapshot presenti:", "Space used by deleted files is freed only when no snapshot contains them anymore. Current snapshots:"
         ),
         d.snapshots,
     );
     let long = format!(
         "{} sudo nerofs snapshot list {}",
         w.t(
-            "Cancellando i più vecchi lo spazio torna, di solito in un'ora o due, ma le versioni di prima che solo loro tengono sono perse per sempre. Per vederli:",
-            "Deleting the oldest makes room, usually in an hour or two, but the earlier versions that only they hold are lost for good. To see them:"
+            "Eliminando gli snapshot più vecchi lo spazio si libera, di solito entro una o due ore, ma le versioni precedenti contenute solo lì andranno perse definitivamente. Per visualizzarli:", "Deleting the oldest snapshots frees space, usually within one or two hours, but previous versions stored only there are permanently lost. To view them:"
         ),
         d.name
     );
@@ -787,11 +744,7 @@ fn low<'w>(w: &'w Words, d: &Dataset) -> Vec<(bool, &'w str, Room)> {
     [
         (true, w.t("i file", "files"), d.data),
         (false, journal(w), d.journal),
-        (
-            false,
-            w.t("il catalogo dei nomi", "the catalogue of names"),
-            d.metadata,
-        ),
+        (false, w.t("i metadati", "the metadata"), d.metadata),
     ]
     .into_iter()
     .filter_map(|(files, name, room)| Some((files, name, room?)))
@@ -857,22 +810,22 @@ fn worst(v: &View) -> Vec<(&Dataset, &Alert)> {
 fn looked(w: &Words, v: &View) -> Html {
     let started = v.started_at.map(|at| {
         let text = w.t(
-            concat!(files!(), " è partito l'ultima volta:"),
-            concat!(files!(), " last started:"),
+            concat!("Ultimo avvio di ", files!(), ":"),
+            concat!("Last start of ", files!(), ":"),
         );
         format!("{text} {}.", w.moment(at, v.now))
     });
     match v.alerts_checked_at {
         Some(at) if v.now - at < 120 => {
-            let what = w.t("Ultimo controllo del server", "Last check by the server");
+            let what = w.t("Ultima verifica del server", "Last server check");
             let more = started.map_or_else(String::new, |s| format!("\n{s}"));
             beside(
-                html! { p { (w.t("Controllato", "Checked")) " " time datetime=(Words::iso(at)) { (w.clock(at)) } } },
+                html! { p { (w.t("Verificato", "Checked")) " " time datetime=(Words::iso(at)) { (w.clock(at)) } } },
                 info(w, "looked", what, &format!("{what}.{more}")),
             )
         }
         _ => html! {
-            p { strong { (w.t("Il server non sta controllando: qui può mancare un avviso.", "The server is not checking: an alert may be missing here.")) } }
+            p { strong { (w.t("Il server non esegue controlli: alcuni avvisi potrebbero mancare.", "The server isn't running checks: some alerts may be missing.")) } }
             @if let Some(started) = started { p { (started) } }
         },
     }
@@ -909,9 +862,9 @@ pub(crate) fn to_do(v: &View) -> Vec<(&Dataset, Alert)> {
 /// A button that puts an alert aside or takes it back.
 fn alert_button(w: &Words, to: &str, d: &Dataset, a: &Alert, about: &str) -> Html {
     let label = if to == "/alert/back" {
-        w.t("Riprendi", "Take back")
+        w.t("Riattiva", "Unsnooze")
     } else {
-        w.t("Metti da parte", "Put aside")
+        w.t("Posticipa", "Snooze")
     };
     let of = w.t("Avviso", "Alert");
     html! { form.aside method="post" action=(to) {
@@ -935,13 +888,11 @@ fn save_first(w: &Words, v: &View) -> Option<String> {
         format!(
             "{} {}: {}",
             w.t(
-                "Prima salva quello che c'è di nuovo in",
-                "First save what is new in"
+                "Salva prima i dati nuovi in", "First save the new data in"
             ),
             names.join(", "),
             w.t(
-                "dopo un riavvio resta chiuso, anche dopo quello della copia di ogni notte.",
-                "it stays closed after a restart, also after the one by the nightly backup.",
+                "dopo un riavvio non sarà più disponibile, nemmeno dopo quello del backup notturno.", "it won't be available after a restart, including the one by the nightly backup.",
             )
         )
     })
@@ -972,13 +923,13 @@ pub fn today(w: &Words, me: &Me, v: &View, aside: &[Aside], home: bool) -> Html 
     };
     let title = match count {
         // Nothing heard is not the same as nothing wrong.
-        0 if !looks => w.t("Stato sconosciuto", "State unknown").to_owned(),
+        0 if !looks => w.t("Stato sconosciuto", "Unknown status").to_owned(),
         // What waits is still there.
-        0 if !waiting.is_empty() => w.t("Niente di nuovo", "Nothing new").to_owned(),
-        0 => w.t("Niente da sistemare", "Nothing to do").to_owned(),
-        1 => format!("{}{one}", w.t("Una cosa da sistemare", "One thing to do")),
-        2 => format!("{}{one}", w.t("Due cose da sistemare", "Two things to do")),
-        n => format!("{n} {}{one}", w.t("cose da sistemare", "things to do")),
+        0 if !waiting.is_empty() => w.t("Nessuna novità", "Nothing new").to_owned(),
+        0 => w.t("Nessun problema", "No issues").to_owned(),
+        1 => format!("{}{one}", w.t("1 problema", "1 issue")),
+        2 => format!("{}{one}", w.t("2 problemi", "2 issues")),
+        n => format!("{n} {}{one}", w.t("problemi", "issues")),
     };
     let head = html! {
         h1 { (title) }
@@ -989,22 +940,22 @@ pub fn today(w: &Words, me: &Me, v: &View, aside: &[Aside], home: bool) -> Html 
                     li {
                         span.number { (i + 1) }
                         div {
-                            @let heading = html! { h2 { @if a.severity == Severity::Urgent { strong { (w.t("Subito:", "At once:")) } " " } (title) } };
-                            @if a.code == "disk-low" { (beside(heading, info(w, &format!("low-{i}"), &title, w.t(concat!("Quando il disco è pieno ", files!(), " rifiuta i file nuovi e tiene quelli che ci sono. La pagina Dischi dice chi ne usa di più."), concat!("On a full disk ", files!(), " refuses new files and keeps those it has. The page Disks says who uses most."))))) } @else { (heading) }
+                            @let heading = html! { h2 { @if a.severity == Severity::Urgent { strong { (w.t("Urgente:", "Urgent:")) } " " } (title) } };
+                            @if a.code == "disk-low" { (beside(heading, info(w, &format!("low-{i}"), &title, w.t(concat!("Quando il disco è pieno ", files!(), " rifiuta i nuovi file e conserva quelli esistenti. La pagina Archiviazione mostra l'utilizzo per utente."), concat!("When the disk is full ", files!(), " rejects new files and keeps existing ones. The Storage page shows usage per user."))))) } @else { (heading) }
                             @if one.is_empty() && v.datasets.len() > 1 { p.where { (d.name) } }
                             @if a.code != REFUSED && let Some(first) = &first { p { strong { (first) } } }
                             p { (meaning) @if !meaning.is_empty() { " " } (next) }
                             (terminal(w, &typed(w, a), if a.code.starts_with("disk-") { held(w, d).1 } else { String::new() }))
-                            @if a.code.starts_with("dataset-") { @for p in &d.problems { p.where { (w.t("Il server dice:", "The server says:")) " " span lang="en" { (p.message) ". " (p.next_step) } } } }
-                            @if may && crate::aside::can_wait(a) { (beside(alert_button(w, "/alert/aside", d, a, &title), info(w, &format!("wait-{i}"), &title, &format!("{} {} {}", w.t("Per", "For"), crate::aside::days(&a.code), w.t("giorni al massimo. Torna prima se peggiora.", "days at most. It comes back sooner if it gets worse."))))) }
+                            @if a.code.starts_with("dataset-") { @for p in &d.problems { p.where { (w.t("Messaggio del server:", "Server message:")) " " span lang="en" { (p.message) ". " (p.next_step) } } } }
+                            @if may && crate::aside::can_wait(a) { (beside(alert_button(w, "/alert/aside", d, a, &title), info(w, &format!("wait-{i}"), &title, &format!("{} {} {}", w.t("Per", "For"), crate::aside::days(&a.code), w.t("giorni al massimo. Riappare prima se la situazione peggiora.", "days at most. It comes back sooner if the situation gets worse."))))) }
                         }
                     }
                 }
             }
         }
         @if !waiting.is_empty() { section.apart {
-            @let title = w.t("Da parte", "Put aside");
-            (beside(html! { h2 { (title) } }, info(w, "aside", title, w.t("Un avviso messo da parte torna da solo alla data scritta, o prima se peggiora. Quelli sui dischi rotti e sui dati rovinati non si possono mettere da parte.", "An alert that is put aside comes back by itself on the day that is written, or before if it gets worse. Those about broken disks and damaged data cannot be put aside."))))
+            @let title = w.t("Posticipati", "Snoozed");
+            (beside(html! { h2 { (title) } }, info(w, "aside", title, w.t("Un avviso posticipato riappare alla data indicata, o prima se la situazione peggiora. Gli avvisi su dischi guasti e dati danneggiati non si possono posticipare.", "A snoozed alert comes back on the date shown, or sooner if the situation gets worse. Alerts about failed disks and damaged data can't be snoozed."))))
             ul.kept { @for (d, a) in &waiting { @if let Some(x) = waits(d, a) {
                 @let name = explain(w, a, d).0;
                 li {
@@ -1029,8 +980,8 @@ pub fn today(w: &Words, me: &Me, v: &View, aside: &[Aside], home: bool) -> Html 
             }
         }
         @if !v.datasets.is_empty() {
-            @let how = w.t("Spazio degli ultimi 30 giorni", "Space of the last 30 days");
-            (beside(html! { p.key { (how) } }, info(w, "cloth", how, w.t("Ogni colore è lo spazio di una persona negli ultimi 30 giorni. Dove i fili sono sciolti, quella notte non risulta una copia.", "Each colour is the space of one person over the last 30 days. Where the threads hang loose, no backup is known of that night."))))
+            @let how = w.t("Spazio usato, ultimi 30 giorni", "Space used, last 30 days");
+            (beside(html! { p.key { (how) } }, info(w, "cloth", how, w.t("Ogni colore è lo spazio usato da un utente negli ultimi 30 giorni. I fili sciolti indicano una notte senza backup.", "Each color is the space used by one user over the last 30 days. Loose threads mark a night without a backup."))))
         }
     };
     shell(
@@ -1039,7 +990,7 @@ pub fn today(w: &Words, me: &Me, v: &View, aside: &[Aside], home: bool) -> Html 
         &v.server,
         Page::Today,
         head,
-        w.t("Oggi", "Today"),
+        w.t("Panoramica", "Overview"),
         body,
     )
 }
@@ -1065,7 +1016,7 @@ pub(crate) fn command(text: &str) -> Html {
 /// Commands, folded away: whoever does not use a terminal loses nothing.
 fn terminal(w: &Words, commands: &[(&str, &str)], more: String) -> Html {
     html! { @if !commands.is_empty() {
-        details { summary { (w.t("Dal terminale del server", "From the terminal of the server")) }
+        details { summary { (w.t("Dal terminale del server", "From the server's terminal")) }
             @for (what, typed) in commands { p { (what) " " (command(typed)) } }
             @if !more.is_empty() { p { (more) } }
         }
@@ -1091,16 +1042,16 @@ fn state(w: &Words, v: &View, d: &Dataset) -> String {
         .map(|r| format!("{} {}", w.size(r.free), w.t("liberi", "free")));
     let works = match d.state {
         DatasetState::NotOpen | DatasetState::Closed => {
-            Some(w.t("non si è aperto", "did not open").to_owned())
+            Some(w.t("non disponibile", "unavailable").to_owned())
         }
-        DatasetState::ReadOnly => Some(w.t("si legge soltanto", "read only").to_owned()),
-        DatasetState::Unknown => Some(w.t("stato sconosciuto", "state not known").to_owned()),
+        DatasetState::ReadOnly => Some(w.t("sola lettura", "read only").to_owned()),
+        DatasetState::Unknown => Some(w.t("stato sconosciuto", "unknown status").to_owned()),
         _ => None,
     };
     let copy = d
         .backup
         .proven
-        .map(|at| format!("{} {}", w.t("copia", "backup"), w.moment(at, v.now)));
+        .map(|at| format!("{} {}", w.t("backup", "backup"), w.moment(at, v.now)));
     [works, room, copy]
         .into_iter()
         .flatten()
@@ -1133,11 +1084,11 @@ pub fn space(w: &Words, me: &Me, v: &View) -> Html {
                     h1 { (w.size(r.free)) " " (w.t("liberi", "free")) }
                     p { (w.t("di", "of")) " " (w.size(r.total)) }
                 }
-                None => h1 { (w.t("Spazio sconosciuto", "Space unknown")) },
+                None => h1 { (w.t("Spazio sconosciuto", "Unknown space")) },
             }
         } @else {
-            @let title = w.t("Dischi", "Disks");
-            (beside(html! { h1 { (title) } }, info(w, "space", title, w.t("Due parti sullo stesso disco si dividono lo spazio libero: non sommarlo.", "Two parts on one disk share its free space: do not add it up."))))
+            @let title = w.t("Archiviazione", "Storage");
+            (beside(html! { h1 { (title) } }, info(w, "space", title, w.t("I volumi sullo stesso disco condividono lo spazio libero: non sommarlo.", "Volumes on the same disk share its free space: don't add it up."))))
         }
     };
     let colours = cloth::colours(v);
@@ -1148,7 +1099,7 @@ pub fn space(w: &Words, me: &Me, v: &View) -> Html {
         &v.server,
         Page::Space,
         head,
-        w.t("Dischi", "Disks"),
+        w.t("Archiviazione", "Storage"),
         body,
     )
 }
@@ -1164,19 +1115,19 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset, id: usize, colours: &[u32]) -
             }
             @if d.history.len() > 1 && let Some(r) = d.data { (growth(w, v.now, d, r)) }
             @if matches!(d.state, DatasetState::NotOpen | DatasetState::Closed) {
-                p.empty { (w.t("Questi dati non si sono aperti.", "This data did not open.")) }
+                p.empty { (w.t("Dati non disponibili.", "Data unavailable.")) }
             } @else if d.counted && d.people.is_none() {
-                p.empty { (w.t("Il server non ha detto chi usa quanto. Riprova tra poco.", "The server did not say who uses how much. Try again soon.")) }
+                p.empty { (w.t("Dati di utilizzo per utente non disponibili. Riprova tra poco.", "Usage per user isn't available. Try again shortly.")) }
             } @else if d.counted && people.is_empty() {
                 p.empty { (w.t("Nessun file", "No files")) }
             } @else if people.is_empty() {
-                p.empty { (w.t("Spazio per persona non contato. Si accende con", "Usage per person not counted. Turn it on with")) " " (command(&format!("nerofs quota on {}", d.name))) "." }
+                p.empty { (w.t("Utilizzo per utente non attivo. Attivalo con", "Usage per user is off. Turn it on with")) " " (command(&format!("nerofs quota on {}", d.name))) "." }
             } @else {
                 table {
                     thead { tr {
-                        th { (w.t("Persona", "Person")) }
+                        th { (w.t("Utente", "User")) }
                         th.n { (w.t("Usato", "Used")) }
-                        th.meter { (w.t("Limite", "Limit")) }
+                        th.meter { (w.t("Quota", "Quota")) }
                         th.n { (w.t("File", "Files")) }
                     } }
                     tbody {
@@ -1192,7 +1143,7 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset, id: usize, colours: &[u32]) -
                                             rect.used width=(at(share)) height="100%" {}
                                         }
                                         span { (format!("{share:.0}%")) " " (w.t("di", "of")) " " (w.size(limit)) }
-                                    } @else { span.quiet { (w.t("senza limite", "no limit")) } }
+                                    } @else { span.quiet { (w.t("senza quota", "no quota")) } }
                                 }
                                 td.n.files { (w.count(p.files)) span.unit { " " (w.t("file", "files")) } }
                             }
@@ -1200,17 +1151,17 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset, id: usize, colours: &[u32]) -
                     }
                 }
             }
-            @let what = w.t("Parti interne", "Inner parts");
+            @let what = w.t("Spazio di sistema", "System space");
             (beside(html! { p.rooms {
-                (w.t("Diario:", "Journal:")) " " (room(w, d.journal)) ", " (w.t("catalogo:", "catalogue:")) " " (room(w, d.metadata))
-            } }, info(w, &format!("inner-{id}"), what, w.t(concat!("Diario e catalogo servono a ", files!(), " e non devono riempirsi. La data del disco pieno viene dal ritmo dell'ultimo mese."), concat!(files!(), " needs the journal and the catalogue; they must not fill up. The date of the full disk comes from the pace of the last month.")))))
+                (w.t("Journal:", "Journal:")) " " (room(w, d.journal)) ", " (w.t("metadati:", "metadata:")) " " (room(w, d.metadata))
+            } }, info(w, &format!("inner-{id}"), what, w.t(concat!("Journal e metadati servono al funzionamento di ", files!(), " e non devono riempirsi. La previsione si basa sull'ultimo mese."), concat!(files!(), " needs the journal and metadata, which must not fill up. The forecast is based on the last month.")))))
         }
     }
 }
 
 fn room(w: &Words, r: Option<Room>) -> String {
     r.map_or_else(
-        || w.t("non ha risposto", "did not answer").to_owned(),
+        || w.t("non risponde", "not responding").to_owned(),
         |r| format!("{} {}", w.size(r.free), w.t("liberi", "free")),
     )
 }
@@ -1249,21 +1200,27 @@ fn growth(w: &Words, now: Time, d: &Dataset, r: Room) -> Html {
     let sentence = match full {
         Some(at) => format!(
             "{} {}",
-            w.t("Pieno verso il", "Full around"),
+            w.t("Spazio esaurito intorno al", "Out of space around"),
             w.day(at, now)
         ),
         None if known.is_none() => w
-            .t("Previsione tra qualche giorno", "Forecast in a few days")
+            .t(
+                "Previsione disponibile tra qualche giorno",
+                "Forecast available in a few days",
+            )
             .to_owned(),
         None => w
-            .t("Spazio per più di due anni", "Room for over two years")
+            .t(
+                "Spazio sufficiente per oltre due anni",
+                "Enough space for over two years",
+            )
             .to_owned(),
     };
     html! {
         figure.growth {
             figcaption {
                 strong { (sentence) }
-                @if known.is_some() { span { (w.t("circa", "about")) " " (w.size(monthly)) " " (w.t("in più al mese", "more a month")) } }
+                @if known.is_some() { span { (w.t("circa", "about")) " " (w.size(monthly)) " " (w.t("in più al mese", "more per month")) } }
             }
             svg.chart role="img" aria-label=(sentence) {
                 svg viewBox="0 0 1000 100" preserveAspectRatio="none" width="100%" height="140" {
@@ -1291,16 +1248,16 @@ fn growth(w: &Words, now: Time, d: &Dataset, r: Room) -> Html {
 #[must_use]
 pub fn shares(w: &Words, me: &Me, v: &View) -> Html {
     let title = html! {
-        h1 { (w.t("Cartelle", "Shares")) }
+        h1 { (w.t("Cartelle condivise", "Shared folders")) }
     };
-    let head = beside(title, info(w, "shares", w.t("Cartelle", "Shares"), w.t(concat!("Solo Linux e Mac (NFS). Con NFS ogni dispositivo dice da solo chi è, tranne quelli riconosciuti da ", network!(), ". iPhone e Windows passano dal ponte SMB: qui non si vedono."), concat!("Linux and Mac (NFS) only. Over NFS each device says by itself who it is, except those that ", network!(), " recognizes. iPhone and Windows go through the SMB bridge: they do not show here."))));
+    let head = beside(title, info(w, "shares", w.t("Cartelle condivise", "Shared folders"), w.t(concat!("Solo Linux e Mac (NFS). Con NFS ogni dispositivo dichiara la propria identità, tranne quelli riconosciuti da ", network!(), ". iPhone e Windows usano il bridge SMB e non compaiono qui."), concat!("Linux and Mac (NFS) only. With NFS each device declares its own identity, except those recognized by ", network!(), ". iPhone and Windows use the SMB bridge and are not shown here."))));
     let body = html! {
-    @if me.role == Role::Owner { p.doors { a.button.quiet href="/permissions" { (w.t("Permessi", "Permissions")) } " " a.button.quiet href="/story" { (w.t("Storia", "History")) } " " a.button.quiet href="/record" { (w.t("Registro", "Log")) } } }
+    @if me.role == Role::Owner { p.doors { a.button.quiet href="/permissions" { (w.t("Autorizzazioni", "Permissions")) } " " a.button.quiet href="/story" { (w.t("Cronologia", "History")) } " " a.button.quiet href="/record" { (w.t("Registro attività", "Audit log")) } } }
     @for s in &v.shares { (share(w, me, v, s)) }
     section { ul.arrivals { li.stop {
-                       div.from { strong { (w.t("Altri dispositivi, con NFS", "Other devices, over NFS")) } }
+                       div.from { strong { (w.t("Altri dispositivi (NFS)", "Other devices (NFS)")) } }
                        (rail(false))
-                       div.to { strong { (w.t("Rifiutati", "Refused")) } }
+                       div.to { strong { (w.t("Accesso negato", "Access denied")) } }
                    }
                 } }
     };
@@ -1310,7 +1267,7 @@ pub fn shares(w: &Words, me: &Me, v: &View) -> Html {
         &v.server,
         Page::Shares,
         head,
-        w.t("Cartelle", "Shares"),
+        w.t("Cartelle condivise", "Shared folders"),
         body,
     )
 }
@@ -1332,13 +1289,13 @@ fn share(w: &Words, me: &Me, v: &View, s: &Share) -> Html {
                         (rail(z.port.is_some()))
                         div.to {
                             @if z.port.is_none() {
-                                strong { (w.t("Non risponde", "Not served")) }
+                                strong { (w.t("Non disponibile", "Unavailable")) }
 
                             } @else if let Some(people) = &z.people {
                                 strong { @if people.is_empty() { (w.t("Nessuno", "Nobody")) } @else { (people.join(", ")) } }
                                 span { (w.t(concat!("riconosciuti da ", network!()), concat!("recognized by ", network!()))) }
                             } @else {
-                                strong { (w.t("Chiunque sia su questa rete", "Anybody on this network")) }
+                                strong { (w.t("Tutti i dispositivi di questa rete", "All devices on this network")) }
                                 span { (w.t("senza password", "without a password")) }
                             }
                         }
@@ -1353,13 +1310,13 @@ fn share(w: &Words, me: &Me, v: &View, s: &Share) -> Html {
             }
             @if me.role == Role::Owner { p.also {
                 @let place = Place::typed(&s.dataset, &s.path);
-                a href=(place.address("/story")) aria-label={ (w.t("Storia", "History")) ": " (s.name) } { (w.t("Storia", "History")) }
-                a href=(place.link()) aria-label={ (w.t("Permessi", "Permissions")) ": " (s.name) } { (w.t("Permessi", "Permissions")) }
+                a href=(place.address("/story")) aria-label={ (w.t("Cronologia", "History")) ": " (s.name) } { (w.t("Cronologia", "History")) }
+                a href=(place.link()) aria-label={ (w.t("Autorizzazioni", "Permissions")) ": " (s.name) } { (w.t("Autorizzazioni", "Permissions")) }
             } }
             @if s.all_squash {
-                p.note { (w.t("Tutti contano come un solo account: qui i permessi tra persone non valgono.", "Everybody counts as one account: permissions between people do not apply here.")) }
+                p.note { (w.t("Tutti gli utenti sono trattati come un unico account: le autorizzazioni tra utenti non si applicano.", "All users are treated as a single account: permissions between users don't apply.")) }
             } @else if !s.root_squash {
-                p.note.bad { (w.t("L'amministratore di ogni dispositivo può leggere e cambiare i file di tutti.", "The administrator of every device can read and change everybody's files.")) }
+                p.note.bad { (w.t("L'amministratore di ogni dispositivo può leggere e modificare i file di tutti gli utenti.", "The administrator of each device can read and change all users' files.")) }
             }
         }
     }
@@ -1398,35 +1355,35 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
     let title = html! {
         h1 {
             @match (behind, v.datasets.len()) {
-                (_, 0) => { (w.t("Niente da copiare", "Nothing to back up")) }
-                (0, n) if unknown == n => { (w.t("Nessuna copia di sicurezza controllata", "No checked backup")) }
-                (0, _) if unknown > 0 => { (w.t("Manca una copia di sicurezza controllata", "A checked backup is missing")) }
-                (0, _) => { (w.t("Copie di sicurezza in orario", "Backups on time")) }
-                (1, 1) => { (w.t("Copia di sicurezza in ritardo", "Backup late")) }
-                (1, _) => { (w.t("Una copia di sicurezza in ritardo", "One backup late")) }
-                (n, _) => { (n) " " (w.t("copie di sicurezza in ritardo", "backups late")) }
+                (_, 0) => { (w.t("Nessun dato di cui fare il backup", "No data to back up")) }
+                (0, n) if unknown == n => { (w.t("Nessun backup verificato", "No verified backup")) }
+                (0, _) if unknown > 0 => { (w.t("Manca un backup verificato", "A verified backup is missing")) }
+                (0, _) => { (w.t("Backup regolari", "Backups on schedule")) }
+                (1, 1) => { (w.t("Backup in ritardo", "Backup overdue")) }
+                (1, _) => { (w.t("1 backup in ritardo", "1 backup overdue")) }
+                (n, _) => { (n) " " (w.t("backup in ritardo", "backups overdue")) }
             }
         }
     };
     let head = html! {
         (title)
-        @if behind > 0 { p { (w.t("Controlla che il disco delle copie sia collegato e acceso. Non cancellare le copie che hai.", "Check that the backup disk is connected and switched on. Do not delete the backups you have.")) } }
+        @if behind > 0 { p { (w.t("Controlla che il disco di backup sia connesso e acceso. Non eliminare i backup esistenti.", "Check that the backup disk is connected and on. Don't delete existing backups.")) } }
     };
     let body = html! {
         @for (id, d) in v.datasets.iter().enumerate() {
             section {
                 div.top {
                     h2 { (d.name) }
-                    @let last = w.t("Ultima copia controllata", "Last checked backup");
-                    @let about = w.t("Conta solo la copia che il server ha riaperto e controllato. Quadrato: una notte con la copia. Punto arancione: una notte senza. Le notti sconosciute mancano.", "Only a backup that the server opened again and checked counts. Square: a night with a backup. Orange dot: a night without. Unknown nights are left out.");
-                    (beside(html! { p { @if let Some(at) = d.backup.proven { (value(last, &w.moment(at, v.now))) @if is_behind(d, v.now) { ", " strong { (w.t("in ritardo", "late")) } } } @else { strong { (w.t("nessuna copia controllata", "no checked backup")) } } } }, info(w, &format!("last-{id}"), last, about)))
+                    @let last = w.t("Ultimo backup verificato", "Last verified backup");
+                    @let about = w.t("Sono inclusi solo i backup che il server ha riaperto e verificato. Quadrato: notte con backup. Punto arancione: notte senza backup. Le notti senza dati non compaiono.", "Only backups that the server reopened and verified are included. Square: night with a backup. Orange dot: night without one. Nights with no data are not shown.");
+                    (beside(html! { p { @if let Some(at) = d.backup.proven { (value(last, &w.moment(at, v.now))) @if is_behind(d, v.now) { ", " strong { (w.t("in ritardo", "overdue")) } } } @else { strong { (w.t("nessun backup verificato", "no verified backup")) } } } }, info(w, &format!("last-{id}"), last, about)))
                 }
                 @if !d.backup.nights.is_empty() {
                     @let missed = d.backup.nights.iter().filter(|n| !n.1).count();
                     ol.nights {
                         @for (night, made) in &d.backup.nights {
-                            li class=(if *made { "made" } else { "missed" }) title=(format!("{}: {}", w.day(*night, v.now), if *made { w.t("copiato e controllato", "saved and checked") } else { w.t("nessuna copia", "no backup") })) {
-                                span.hidden { (w.day(*night, v.now)) " " (if *made { w.t("fatta", "made") } else { w.t("mancata", "missed") }) }
+                            li class=(if *made { "made" } else { "missed" }) title=(format!("{}: {}", w.day(*night, v.now), if *made { w.t("salvato e verificato", "saved and verified") } else { w.t("nessun backup", "no backup") })) {
+                                span.hidden { (w.day(*night, v.now)) " " (if *made { w.t("completato", "completed") } else { w.t("non eseguito", "missed") }) }
                             }
                         }
                     }
@@ -1434,21 +1391,20 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
                         span { (w.day(d.backup.nights.first().map_or(v.now, |n| n.0), v.now)) }
                         span { (w.day(d.backup.nights.last().map_or(v.now, |n| n.0), v.now)) }
                     }
-                    @if missed == 1 { p.missing { (w.t("Una notte saltata", "One night missed")) } }
-                    @else if missed > 1 { p.missing { (missed) " " (w.t("notti saltate", "nights missed")) } }
+                    @if missed == 1 { p.missing { (w.t("1 backup non eseguito", "1 missed backup")) } }
+                    @else if missed > 1 { p.missing { (missed) " " (w.t("backup non eseguiti", "missed backups")) } }
                 }
             }
         }
         section {
             details { summary { (w.t("Ripristino", "Restore")) }
             p.lead { (w.t(
-                "Una copia di sicurezza riporta indietro tutto, non un file solo, e quello che è arrivato dopo la copia non c'è. Si fa dal terminale del server.",
-                "A backup brings everything back, not a single file, and what came after the backup is not in it. It is done in the terminal of the server.",
+                "Il ripristino di un backup sostituisce tutti i dati, non un singolo file. I dati successivi al backup non sono inclusi. Si esegue dal terminale del server.", "Restoring a backup replaces all data, not a single file. Data added after the backup isn't included. It's done in the server's terminal.",
             )) }
             ol.steps {
-                li { (w.t("Guarda quali copie ci sono:", "See which backups there are:")) " " (command(&format!("sudo nerofs-backup status --in {}", w.t("DISCO", "DISK")))) }
-                li { (w.t("Metti da parte quello che hai adesso, senza cancellarlo.", "Move what you have now aside, without deleting it.")) }
-                li { (w.t("Riporta la copia. I comandi esatti sono nella guida, capitolo 7.", "Restore the backup. The exact commands are in the guide, section 7.")) }
+                li { (w.t("Visualizza i backup disponibili:", "View the available backups:")) " " (command(&format!("sudo nerofs-backup status --in {}", w.t("DISCO", "DISK")))) }
+                li { (w.t("Sposta i dati attuali in un'altra posizione, senza eliminarli.", "Move the current data to another location, without deleting it.")) }
+                li { (w.t("Ripristina il backup. I comandi esatti sono nella guida, capitolo 7.", "Restore the backup. The exact commands are in the guide, section 7.")) }
             } }
         }
     };
@@ -1458,7 +1414,7 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
         &v.server,
         Page::Copies,
         head,
-        w.t("Copie", "Backups"),
+        w.t("Backup", "Backups"),
         body,
     )
 }
@@ -1467,8 +1423,8 @@ pub(crate) fn role(w: &Words, r: Role) -> &str {
     match r {
         Role::Owner => w.t("Proprietario", "Owner"),
         Role::Operator => w.t("Amministratore", "Administrator"),
-        Role::Viewer => w.t("Osservatore", "Viewer"),
-        Role::Person => w.t("Solo il suo spazio", "Own space only"),
+        Role::Viewer => w.t("Sola lettura", "Read-only"),
+        Role::Person => w.t("Solo spazio personale", "Personal space only"),
     }
 }
 
@@ -1476,7 +1432,10 @@ fn way_in(w: &Words, way: Way) -> &str {
     match way {
         Way::Passkey => "passkey",
         Way::NeroNet => names::NETWORK,
-        Way::PasswordAndCode => w.t("password e codice", "password and code"),
+        Way::PasswordAndCode => w.t(
+            "password e codice di verifica",
+            "password and verification code",
+        ),
         Way::Shared => &w.login,
     }
 }
@@ -1497,44 +1456,44 @@ pub fn people(
         log,
     } = people;
     let title = html! {
-        h1 { (w.t("Persone", "People")) }
+        h1 { (w.t("Utenti", "Users")) }
     };
     let about = w.t(
-        "Chi apre questa console. Chi apre i file si decide nelle cartelle.",
-        "Who opens this console. Who opens files is decided by the shares.",
+        "Ruoli per questa console. L'accesso ai file si gestisce nelle cartelle condivise.",
+        "Roles for this console. Access to files is managed in the shared folders.",
     );
-    let head = beside(title, info(w, "people", w.t("Persone", "People"), about));
+    let head = beside(title, info(w, "people", w.t("Utenti", "Users"), about));
     let rights: [(&str, [bool; 3]); 5] = [
         (
             w.t(
-                "Vede il suo spazio e l'ultima copia",
-                "Sees their own space and the last backup",
+                "Visualizza il proprio spazio e l'ultimo backup",
+                "Views their own space and the last backup",
             ),
             [true, true, true],
         ),
         (
             w.t(
-                "Vede avvisi, dischi, cartelle e lo spazio di tutti",
-                "Sees alerts, disks, shares and everybody's space",
+                "Visualizza avvisi, archiviazione, cartelle condivise e spazio di tutti gli utenti",
+                "Views alerts, storage, shared folders and all users' space",
             ),
             [true, true, false],
         ),
         (
             w.t(
-                "Vede i nomi dei suoi file di prima e li riporta indietro",
-                "Sees the names of their own earlier files and brings them back",
+                "Visualizza e ripristina le versioni precedenti dei propri file",
+                "Views and restores previous versions of their own files",
             ),
             [false, false, true],
         ),
         (
             w.t(
-                "Invita, cambia ruoli, fa uscire le persone",
-                "Invites, changes roles, signs people out",
+                "Invita utenti, modifica ruoli, disconnette sessioni",
+                "Invites users, changes roles, signs users out",
             ),
             [true, false, false],
         ),
         (
-            w.t("Legge i file degli altri", "Reads other people's files"),
+            w.t("Legge i file di altri utenti", "Reads other users' files"),
             [false, false, false],
         ),
     ];
@@ -1542,18 +1501,18 @@ pub fn people(
         section {
             div.top {
                 h2 { (w.t("Account", "Accounts")) }
-                @if me.role == Role::Owner { a.button href="/people/invite" { (w.t("Invita una persona", "Invite a person")) } }
+                @if me.role == Role::Owner { a.button href="/people/invite" { (w.t("Invita utente", "Invite user")) } }
             }
             ul.accounts {
                 @for a in accounts {
                     li {
                         div { strong { (a.name) } span { (role(w, a.role)) } }
-                        div.ways { span { @if a.closed { (w.t("fuori, nuovo accesso da usare", "out, new access to be used")) } @else { (a.ways.iter().map(|x| way_in(w, *x)).collect::<Vec<_>>().join(w.t(" o ", " or "))) } } span {
-                            @if let Some(at) = a.last_seen { (value(w.t("Ultimo accesso", "Last sign-in"), &w.moment(at, now))) } @else { (w.t("mai entrato", "never signed in")) }
+                        div.ways { span { @if a.closed { (w.t("accesso da reimpostare", "sign-in reset pending")) } @else { (a.ways.iter().map(|x| way_in(w, *x)).collect::<Vec<_>>().join(w.t(" o ", " or "))) } } span {
+                            @if let Some(at) = a.last_seen { (value(w.t("Ultimo accesso", "Last sign-in"), &w.moment(at, now))) } @else { (w.t("nessun accesso", "never signed in")) }
                         } }
                         div.act {
                             @if a.sessions > 0 { a href={ "/person?name=" (encoded(&a.name)) } aria-label={ (a.sessions) " browser: " (a.name) } {
-                                (a.sessions) " " (if a.sessions == 1 { w.t("browser", "browser") } else { w.t("browser", "browsers") })
+                                (a.sessions) " " (if a.sessions == 1 { w.t("sessione", "session") } else { w.t("sessioni", "sessions") })
                             } } @else { a href={ "/person?name=" (encoded(&a.name)) } aria-label={ (w.t("Gestisci", "Manage")) ": " (a.name) } { (w.t("Gestisci", "Manage")) } }
                         }
                     }
@@ -1561,8 +1520,8 @@ pub fn people(
                 @for i in open {
                     li.waiting {
                         div { strong { (i.name) } span { (role(w, i.role)) } }
-                        div.ways { span { (if i.again { w.t("nuovo accesso non usato", "new access not used") } else { w.t("invito non usato", "invitation not used") }) } span { (w.t("fino a", "until")) " " (w.moment(i.until, now)) } }
-                        div.act { form method="post" action="/people/cancel" { input type="hidden" name="name" value=(i.name); button type="submit" aria-label={ (w.t("Ritira", "Withdraw")) ": " (i.name) } { (w.t("Ritira", "Withdraw")) } } }
+                        div.ways { span { (if i.again { w.t("codice di reimpostazione non usato", "reset code not used") } else { w.t("invito non usato", "invitation not used") }) } span { (w.t("fino a", "until")) " " (w.moment(i.until, now)) } }
+                        div.act { form method="post" action="/people/cancel" { input type="hidden" name="name" value=(i.name); button type="submit" aria-label={ (w.t("Revoca", "Revoke")) ": " (i.name) } { (w.t("Revoca", "Revoke")) } } }
                     }
                 }
             }
@@ -1590,7 +1549,7 @@ pub fn people(
                 @for e in log {
                     li class=[matches!(e.what, Event::Failed(_) | Event::WrongCode(_) | Event::ClosedOutside | Event::ClosedShared | Event::NotWelcome(_)).then_some("bad")] {
                         time datetime=(Words::iso(e.at)) { (w.moment(e.at, now)) }
-                        span { strong { @if e.who.is_empty() { (w.t("Uno sconosciuto", "Somebody unknown")) } @else { (e.who) } } " " (event(w, &e.what)) }
+                        span { strong { @if e.who.is_empty() { (w.t("Utente sconosciuto", "Unknown user")) } @else { (e.who) } } " " (event(w, &e.what)) }
                         span.addr { (e.from) }
                     }
                 }
@@ -1603,7 +1562,7 @@ pub fn people(
         server,
         Page::People,
         head,
-        w.t("Persone", "People"),
+        w.t("Utenti", "Users"),
         body,
     )
 }
@@ -1617,41 +1576,37 @@ fn event(w: &Words, e: &Event) -> String {
     let text = match e {
         Event::SignedIn(way) => format!(
             "{} {}",
-            w.t("è entrato con", "signed in with"),
+            w.t("ha effettuato l'accesso con", "signed in with"),
             way_in(w, *way)
         ),
         Event::Failed(n) => format!(
             "{}: {n} {}",
-            w.t("accesso rifiutato", "sign-in refused"),
+            w.t("accesso negato", "sign-in denied"),
             w.t("tentativi", "attempts")
         ),
         Event::WrongCode(n) => format!(
             "{}: {n} {}",
             w.t(
-                "password giusta, codice sbagliato",
-                "right password, wrong code"
+                "password corretta, codice di verifica errato", "correct password, incorrect verification code"
             ),
             w.t("tentativi", "attempts")
         ),
         Event::ClosedOutside => w
             .t(
-                "non può più entrare da internet, finché non entra da casa: qualcuno conosce la password e prova i codici",
-                "can no longer sign in from the internet, until they do at home: somebody knows the password and tries codes",
+                "non può accedere da Internet fino al prossimo accesso da casa: qualcuno conosce la password e sta provando i codici", "can't sign in from the internet until the next sign-in at home: someone knows the password and is trying codes",
             )
             .to_owned(),
         Event::Proved => w
             .t(
-                "ha confermato con password e codice",
-                "confirmed with password and code",
+                "ha verificato la propria identità", "verified their identity",
             )
             .to_owned(),
         Event::OpenedRecord => w
-            .t("ha aperto il registro e i permessi", "opened the log and the permissions")
+            .t("ha aperto registro attività e autorizzazioni", "opened the audit log and permissions")
             .to_owned(),
         Event::BroughtBack => w
             .t(
-                "ha riportato indietro un suo file di prima",
-                "brought back an earlier file of theirs",
+                "ha ripristinato una versione precedente di un proprio file", "restored a previous version of one of their files",
             )
             .to_owned(),
         Event::NewPassword => w
@@ -1660,66 +1615,58 @@ fn event(w: &Words, e: &Event) -> String {
         Event::Arrived(r) => format!(
             "{}: {}",
             w.t(
-                concat!("è entrato per la prima volta con ", login!()),
-                concat!("came in through ", login!(), " for the first time")
+                concat!("ha effettuato il primo accesso con ", login!()), concat!("signed in with ", login!(), " for the first time")
             ),
             role(w, *r)
         ),
         Event::RoleGiven(r) => format!(
             "{}: {}",
             w.t(
-                concat!("ha un altro ruolo da ", login!()),
-                concat!("has another role from ", login!())
+                concat!("ha ricevuto un nuovo ruolo da ", login!()), concat!("got a new role from ", login!())
             ),
             role(w, *r)
         ),
         Event::NotWelcome(why) => format!(
             "{}: {}",
             w.t(
-                concat!("non è entrato con ", login!()),
-                concat!("did not come in through ", login!())
+                concat!("non ha potuto accedere con ", login!()), concat!("couldn't sign in with ", login!())
             ),
             match why {
-                Reason::NoRole => w.t("lì non ha un ruolo per questa pagina", "no role for this page there"),
-                Reason::NameTaken => w.t("il nome è già di un'altra persona qui", "the name belongs to somebody else here"),
-                Reason::Closed => w.t("deve prima usare il nuovo accesso", "has to use the new access first"),
-                Reason::NewKey => w.t("la firma ha una chiave che nessuno ha accettato", "signed with a key that nobody accepted"),
-                Reason::BadToken => w.t("la risposta non era valida", "the answer was not valid"),
+                Reason::NoRole => w.t("nessun ruolo assegnato per questa console", "no role assigned for this console"),
+                Reason::NameTaken => w.t("nome già usato da un altro utente", "name already used by another user"),
+                Reason::Closed => w.t("reimpostazione dell'accesso in attesa", "sign-in reset pending"),
+                Reason::NewKey => w.t("chiave di firma non accettata", "signing key not accepted"),
+                Reason::BadToken => w.t("risposta non valida", "invalid response"),
             }
         ),
         Event::SharedEnded => w
             .t(
-                concat!("è uscito, perché ", login!(), " non lo conferma più"),
-                concat!("was signed out, because ", login!(), " no longer confirms them"),
+                concat!("è stato disconnesso: ", login!(), " non conferma più l'account"), concat!("was signed out: ", login!(), " no longer confirms the account"),
             )
             .to_owned(),
         Event::Connected(theirs) => format!(
             "{}: {theirs}",
             w.t(
-                concat!("ha collegato ", login!(), ", dove si chiama"),
-                concat!("connected ", login!(), ", where they are called")
+                concat!("ha connesso ", login!(), ", con il nome utente"), concat!("connected ", login!(), ", with the username")
             )
         ),
         Event::ClosedShared => w
             .t(
-                concat!("non entra più con ", login!(), ", dopo troppi codici sbagliati, finché non usa la password di ", files!()),
-                concat!("cannot use ", login!(), " after too many wrong codes, until they use their ", files!(), " password"),
+                concat!("non può accedere con ", login!(), " per troppi codici errati, fino al prossimo accesso con la password di ", files!()), concat!("can't sign in with ", login!(), " after too many incorrect codes, until they use their ", files!(), " password"),
             )
             .to_owned(),
         Event::Disconnected => w
             .t(
-                concat!("ha scollegato ", login!()),
-                concat!("disconnected ", login!()),
+                concat!("ha disconnesso ", login!()), concat!("disconnected ", login!()),
             )
             .to_owned(),
         Event::SharedOn => w
             .t(
-                concat!("ha acceso ", login!(), " e ne ha accettato le chiavi"),
-                concat!("turned ", login!(), " on and accepted its keys"),
+                concat!("ha attivato ", login!(), " e accettato le chiavi di firma"), concat!("turned on ", login!(), " and accepted its signing keys"),
             )
             .to_owned(),
         Event::SharedOff => w
-            .t(concat!("ha spento ", login!()), concat!("turned ", login!(), " off"))
+            .t(concat!("ha disattivato ", login!()), concat!("turned off ", login!()))
             .to_owned(),
         Event::Invited(who, r) => {
             format!("{} {who}: {}", w.t("ha invitato", "invited"), role(w, *r))
@@ -1727,41 +1674,40 @@ fn event(w: &Words, e: &Event) -> String {
         Event::NewAccess(who) => format!(
             "{} {who}",
             w.t(
-                "ha chiuso il vecchio accesso e ne ha preparato uno nuovo per",
-                "closed the old access and made a new one for"
+                "ha reimpostato l'accesso di", "reset the sign-in of"
             )
         ),
         Event::NewAccessUsed => w
-            .t("ha usato il nuovo accesso", "used the new access")
+            .t("ha completato la reimpostazione dell'accesso", "completed the sign-in reset")
             .to_owned(),
         Event::RoleChanged(who, r) => format!(
             "{} {who}: {}",
-            w.t("ha cambiato il ruolo di", "changed the role of"),
+            w.t("ha modificato il ruolo di", "changed the role of"),
             role(w, *r)
         ),
         Event::SessionsEnded(who) => format!(
             "{} {who}",
-            w.t("ha fatto uscire ovunque", "signed out everywhere")
+            w.t("ha disconnesso tutte le sessioni di", "signed out all sessions of")
         ),
         Event::Joined(r) => format!(
             "{}: {}",
-            w.t("ha usato l'invito", "used the invitation"),
+            w.t("ha accettato l'invito", "accepted the invitation"),
             role(w, *r)
         ),
         Event::InvitationCancelled(who) => format!(
             "{} {who}",
-            w.t("ha ritirato l'invito di", "withdrew the invitation of")
+            w.t("ha revocato l'invito di", "revoked the invitation for")
         ),
         Event::AlertAside(code, dataset) => format!(
             "{}: {code}, {dataset}",
-            w.t("ha messo da parte un avviso", "put an alert aside")
+            w.t("ha posticipato un avviso", "snoozed an alert")
         ),
         Event::AlertBack(code, dataset) => format!(
             "{}: {code}, {dataset}",
-            w.t("ha ripreso un avviso", "took an alert back")
+            w.t("ha riattivato un avviso", "unsnoozed an alert")
         ),
-        Event::Removed(who) => format!("{} {who}", w.t("ha tolto", "removed")),
-        Event::SignedOut => w.t("è uscito", "signed out").to_owned(),
+        Event::Removed(who) => format!("{} {who}", w.t("ha rimosso", "removed")),
+        Event::SignedOut => w.t("si è disconnesso", "signed out").to_owned(),
     };
     called(w, &text)
 }
@@ -1781,13 +1727,13 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: &Files<'_>) ->
         .collect();
     let used = mine.iter().map(|(_, p)| p.space).sum();
     let unsure = v.datasets.is_empty() || v.datasets.iter().any(|d| d.people.is_none());
-    let title = w.t("Il mio spazio", "My space");
+    let title = w.t("Spazio personale", "Personal space");
     let body = html! {
         (top(w, me, &v.server, None, &[]))
         main #main { div.head {
             h1 { (title) }
-            p { @if uid.is_none() { (w.t("Spazio da scegliere", "Space not chosen")) } @else if mine.is_empty() && unsure { (w.t("Spazio sconosciuto", "Space unknown")) } @else if mine.is_empty() { (w.t("Nessun file", "No files")) } @else { (w.size(used)) " " (w.t("su", "on")) " " (v.server) } }
-            @if uid.is_none() { p { (w.t("Chiedi a un proprietario di sceglierlo: tocca il tuo nome nella pagina Persone.", "Ask an owner to choose it: under your name on the page People.")) } }
+            p { @if uid.is_none() { (w.t("Spazio non assegnato", "Space not assigned")) } @else if mine.is_empty() && unsure { (w.t("Spazio sconosciuto", "Unknown space")) } @else if mine.is_empty() { (w.t("Nessun file", "No files")) } @else { (w.size(used)) " " (w.t("su", "on")) " " (v.server) } }
+            @if uid.is_none() { p { (w.t("Chiedi a un proprietario di assegnarlo dalla pagina Utenti.", "Ask an owner to assign it on the Users page.")) } }
         } div.body {
             @for (id, (d, p)) in mine.iter().enumerate() {
                 section {
@@ -1796,19 +1742,19 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: &Files<'_>) ->
                         @let s = percent(p.space, l);
                         svg.gauge.big class=[(s >= 90.0).then_some("near")] aria-hidden="true" { rect.rail width="100%" height="100%" {} rect.used width=(at(s)) height="100%" {} }
                         @let used = html! { p { (w.size(p.space)) " " (w.t("di", "of")) " " (w.size(l)) ", " (w.count(p.files)) " " (w.t("file", "files")) } };
-                        @if p.space >= l { (used) p { strong { (w.t("Il limite è raggiunto: i file nuovi vengono rifiutati, quelli che hai restano.", "The limit is reached: new files are refused, those you have stay.")) } } }
-                        @else { (beside(used, info(w, &format!("limit-{id}"), w.t("Il limite", "The limit"), w.t("Se arrivi al limite, i file nuovi vengono rifiutati e quelli che hai restano.", "If you reach the limit, new files are refused and those you have stay.")))) }
+                        @if p.space >= l { (used) p { strong { (w.t("Quota raggiunta: i nuovi file vengono rifiutati, quelli esistenti restano.", "Quota reached: new files are rejected, existing ones stay.")) } } }
+                        @else { (beside(used, info(w, &format!("limit-{id}"), w.t("Quota", "Quota"), w.t("Se raggiungi la quota, i nuovi file vengono rifiutati e quelli esistenti restano.", "If you reach the quota, new files are rejected and existing ones stay.")))) }
                     } @else { p { (w.size(p.space)) ", " (w.count(p.files)) " " (w.t("file", "files")) } }
-                    (beside(html! { p.state { @if let Some(at) = d.backup.proven { @let late = is_behind(d, v.now); (sign(if late { "warning" } else { "good" })) span { (w.t("Copia di sicurezza", "Backup")) " " (w.moment(at, v.now)) @if late { ", " strong { (w.t("in ritardo", "late")) } } } } @else { (sign("unknown")) span { (w.t("Nessuna copia di sicurezza controllata", "No checked backup")) } } } }, info(w, &format!("backup-{id}"), w.t("La copia di sicurezza", "The backup"), w.t("Serve se il disco si rompe: riporta tutto insieme, non un file solo.", "It is for a broken disk: it brings everything back together, not a single file."))))
+                    (beside(html! { p.state { @if let Some(at) = d.backup.proven { @let late = is_behind(d, v.now); (sign(if late { "warning" } else { "good" })) span { (w.t("Backup", "Backup")) " " (w.moment(at, v.now)) @if late { ", " strong { (w.t("in ritardo", "overdue")) } } } } @else { (sign("unknown")) span { (w.t("Nessun backup verificato", "No verified backup")) } } } }, info(w, &format!("backup-{id}"), w.t("Backup", "Backup"), w.t("Serve in caso di guasto del disco: ripristina tutti i dati insieme, non un singolo file.", "For disk failures: it restores all data together, not a single file."))))
                 }
             }
             @if let Some(address) = files.address.filter(|_| uid.is_some()) { (open_files(w, address)) }
-            @if unsure { p.note { (w.t("Una parte dei dischi non dice chi usa quanto: qui può mancare qualcosa.", "Part of the storage does not say who uses how much: something may be missing here.")) } }
+            @if unsure { p.note { (w.t("Alcuni volumi non comunicano l'utilizzo per utente: i dati potrebbero essere incompleti.", "Some volumes don't report usage per user: the data may be incomplete.")) } }
             @if uid.is_some() { section {
-                h2 { (w.t("File cancellato o rovinato", "Deleted or damaged file")) }
-                @if finds && files.home { p.connect { a.button href="/past" { (w.t("Ritrova un file", "Find a file again")) } } }
-                @else if finds { p.lead { (w.t(concat!("Si ritrova da casa o con ", network!(), ", non da internet."), concat!("You can find it again at home or through ", network!(), ", not from the internet."))) } }
-                @else { p.lead { (w.t("Dillo subito a chi gestisce il server.", "Tell whoever runs the server at once.")) } }
+                h2 { (w.t("File eliminato o danneggiato", "Deleted or damaged file")) }
+                @if finds && files.home { p.connect { a.button href="/past" { (w.t("Ripristina file", "Restore files")) } } }
+                @else if finds { p.lead { (w.t(concat!("Il ripristino è disponibile solo da casa o tramite ", network!(), ", non da Internet."), concat!("Restore is available only at home or through ", network!(), ", not from the internet."))) } }
+                @else { p.lead { (w.t("Contatta subito un amministratore.", "Contact an administrator right away.")) } }
             } }
         } }
     };
@@ -1826,21 +1772,21 @@ fn open_files(w: &Words, address: &str) -> Html {
         p { (command(address)) }
         details { summary { (w.t("Istruzioni", "Instructions")) }
         ul.how {
-            li { strong { "iPhone, iPad" } " " (w.t("App File, Sfoglia, i tre puntini in alto, «Connessione al server». Metti l'indirizzo qui sopra.", "The app Files, Browse, the three dots at the top, “Connect to Server”. Put in the address above.")) }
-            li { strong { "Mac" } " " (w.t("Finder, menu Vai, «Connessione al server». Metti lo stesso indirizzo.", "Finder, menu Go, “Connect to Server”. Put in the same address.")) }
-            li { strong { "Windows" } " " (w.t("Esplora file: nella barra dell'indirizzo metti", "File Explorer: in the address bar put")) " " (command(&windows)) }
+            li { strong { "iPhone, iPad" } " " (w.t("App File, Sfoglia, i tre puntini in alto, «Connessione al server». Inserisci l'indirizzo qui sopra.", "Files app, Browse, the three dots at the top, “Connect to Server”. Enter the address above.")) }
+            li { strong { "Mac" } " " (w.t("Finder, menu Vai, «Connessione al server». Inserisci lo stesso indirizzo.", "Finder, Go menu, “Connect to Server”. Enter the same address.")) }
+            li { strong { "Windows" } " " (w.t("Esplora file: nella barra dell'indirizzo inserisci", "File Explorer: in the address bar enter")) " " (command(&windows)) }
         }
-        p { (w.t(concat!("Nome e password sono quelli dei file, non quelli di questa pagina: li dà chi gestisce il server. Fuori casa accendi prima ", network!(), "."), concat!("The name and password are those for the files, not those of this page: whoever runs the server gives them. Away from home turn ", network!(), " on first."))) }
+        p { (w.t(concat!("Usa il nome utente e la password dei file, diversi da quelli della console: li fornisce un amministratore. Fuori casa attiva prima ", network!(), "."), concat!("Use your file username and password, which are different from the console's: an administrator provides them. Away from home, turn on ", network!(), " first."))) }
     } } }
 }
 
 /// The server does not answer. Nothing old is shown in its place.
 #[must_use]
 pub fn silent(w: &Words, me: &Me, server: &str) -> Html {
-    let title = w.t("Il server non risponde", "The server does not answer");
+    let title = w.t("Il server non risponde", "The server isn't responding");
     let body = html! {
-        p { (w.t(concat!(files!(), " è spento, si sta avviando o è bloccato. Questa pagina riprova da sola."), concat!(files!(), " is off, starting or stuck. This page tries again by itself."))) }
-        p { (w.t("Se dura più di qualche minuto, guarda sul server:", "If this lasts more than a few minutes, look on the server:")) " " (command("systemctl status nerofs")) }
+        p { (w.t(concat!(files!(), " è spento, in avvio o bloccato. La pagina riprova automaticamente."), concat!(files!(), " is off, starting or not responding. This page retries automatically."))) }
+        p { (w.t("Se il problema dura più di qualche minuto, esegui sul server:", "If the problem lasts more than a few minutes, run on the server:")) " " (command("systemctl status nerofs")) }
     };
     if me.role == Role::Person {
         return crate::forms::message(
