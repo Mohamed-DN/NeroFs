@@ -42,6 +42,7 @@ Option 3, with HTML made on the server.
    Whoever has to sign in first comes afterwards to the page that they asked for: with the password, the shared sign-in or an invitation. What the browser brings back may be from anybody, so only pages of
    a fixed list count, none of which changes anything, and the query is read and written again; anything else leads to the first page. Such an address may name files, so it goes into no log, and the
    shared sign-in never hears of it: it waits here, in the attempt. The log and the permissions still ask for password and code. That a session is over is said only to a browser that still has its cookie.
+   Every answer carries `X-Nero-Console: 1`, before any sign-in too. NeroNet can share one page of a service by a link, and refuses to do so for a console: it knows one by this header.
 6. **Roles.** Owner, viewer, and own space only. The role is read again at each request, so a change counts at once. An operator role exists in the model and is offered when there is
    something it may do. The last owner cannot be removed. No role reads files.
    Inviting, changing a role, removing somebody and giving a new access need the password and a new code each time, because a session can be stolen or left open. So does a

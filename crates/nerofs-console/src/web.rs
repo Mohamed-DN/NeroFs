@@ -143,7 +143,9 @@ fn reply(
 ) -> Reply {
     let mut r = Response::new(Full::new(body.into()));
     *r.status_mut() = status;
-    let fixed: [(HeaderName, &'static str); 8] = [
+    let fixed: [(HeaderName, &'static str); 9] = [
+        // NeroNet never opens a console through a link that somebody shares: it knows one by this.
+        (HeaderName::from_static("x-nero-console"), "1"),
         (header::CONTENT_TYPE, kind),
         (header::CACHE_CONTROL, cache),
         (header::CONTENT_SECURITY_POLICY, POLICY),

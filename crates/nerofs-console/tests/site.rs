@@ -645,6 +645,7 @@ async fn what_the_server_says_is_text_and_every_page_is_closed() {
                 && !policy.contains("unsafe")
         );
         assert_eq!(r["x-content-type-options"], "nosniff");
+        assert_eq!(r["x-nero-console"], "1");
         // With `no-referrer` a browser sends `Origin: null`, and no form would ever be accepted.
         assert_eq!(r["referrer-policy"], "same-origin");
         assert_eq!(
@@ -652,6 +653,12 @@ async fn what_the_server_says_is_text_and_every_page_is_closed() {
             !path.starts_with("/assets")
         );
     }
+    let away = h.get("/", "").await;
+    assert_eq!(
+        (away.status, &away.headers["x-nero-console"]),
+        (303, &"1".parse().unwrap()),
+        "NeroNet knows a console before anybody signs in"
+    );
     let person = h.get("/person?name=%3Cb%3E", &ada).await;
     assert!(person.status == 404 && !person.body.contains("<b>"));
 }

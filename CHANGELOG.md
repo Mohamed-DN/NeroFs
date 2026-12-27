@@ -713,6 +713,7 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-26 — Fix (`nerofs-server`): bringing a file back from a snapshot of an encrypted dataset wrote its path into the system log, where a secure erase does not reach it. The path is now left out there.
 - 2026-12-27 — Fix (`nerofs-console`): accepting other keys of the shared sign-in now ends the sessions that came in from there before; password sessions stay. A `login.json` that cannot be read no
   longer keeps the console from starting: the shared sign-in is off, owners come in with their password and read why. The log says "turned on" or "turned off" only after it was done.
+- 2026-12-27 — Web console (`nerofs-console`): every answer carries `X-Nero-Console: 1`, by which NeroNet knows a console and never opens it through a shared link.
 - 2026-12-27 — Web console (`nerofs-console`): the shown names of the products stand in one place, `src/names.rs`, and a test keeps it so. Nothing on a page changes.
 - 2026-12-27 — Web console (`nerofs-console`): an alert about a known state, such as "no backup", can be put aside for 30 days (a late backup for 7); it comes back earlier if it gets worse. An invitation is one link, with copy
   and QR code. A page with changes that are not saved names them and asks before it is left. Each share leads to its story and its permissions, and both offer the shares to begin with. Permissions
