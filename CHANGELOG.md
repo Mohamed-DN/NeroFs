@@ -717,3 +717,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   a restore of NeroFS or of NeroNet, and the port of the bridge for spaces.
 - 2026-12-26 — **Fixed** (`nerofs-spaces`, `nerofs-server`): an order for a new space takes only a space that it made itself, also when it is tried again. An order that finds the server busy
   stays and comes again. A change to a space does not wait for a person who brings back old files, and closing a space ends the recovery that runs in it.
+- 2026-12-27 — **Changed** (`nerofs-spaces`): a space that is ordered as 20 GB gets 20,000,000,000 bytes, as on the box of a disk and as the web console shows it. Before, it got 20 GiB. Spaces that exist
+  keep their limit.

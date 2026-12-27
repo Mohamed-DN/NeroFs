@@ -714,7 +714,7 @@ and tells the result. NeroNet never connects to this server.
 `systemctl status nerofs-spaces` shows whether it works, and `journalctl -u nerofs-spaces` what it did. `sudo nerofs-spaces disconnect` stops it and forgets the token; the spaces stay.
 
 - **The ceilings are yours.** Whatever NeroNet orders, `max_spaces`, `max_space_gib` and `max_total_gib` hold.
-- NeroNet knows whole GiB. If you set another limit here, such as `100GB`, NeroNet shows the whole GiB below it.
+- NeroNet knows whole GB, counted as on the box of a disk: 20 GB are 20,000,000,000 bytes, and `nerofs space list` shows 18.6 GiB. If you set another limit here, such as `100GiB`, NeroNet shows the whole GB below it, 107.
 - It changes and reports only spaces that it made. One that you made by hand is refused as `not_ours`, and NeroNet does not hear of it.
 - It gives one first password for each new, empty space. A later password, and opening a closed space, need you on this server: `nerofs-smb-bridge space-password anna`,
   `nerofs space open anna`.
