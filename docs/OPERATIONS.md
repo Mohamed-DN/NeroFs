@@ -802,7 +802,7 @@ versions_shares = ["spaces"]        # all spaces; or the names of exports, such 
 - **To take a file away from somebody, change its owner or its rights.** Moving it into a folder that is closed to them is not enough: as long as the file is theirs, its old versions are too.
 - The old version lies beside the file of today, which is never replaced. It counts against their limit.
 - **One search for everything that is gone**: in a space it also finds what the SMB bridge still has among the deleted files. Those are moved back to where they were, which works also when the space is full, 60 an hour.
-- 6 things an hour from the snapshots for each share, and none in the first hour after the server started. With `nerofs snapshot recover` you can always do it for them.
+- 60 things an hour from the snapshots for each share, also right after a restart, one at a time. A copy never takes the last hundredth of the room for files (4 GiB at most). With `nerofs snapshot recover` you can always do it for them.
 - **Whoever is in the group `nerofs-versions` sees the names of files in these shares**, also of deleted ones. The user of the web console is, and nobody else should be. List only the shares that need it.
 - **Do not list a share that several people use**, for example a folder of the SMB bridge with more than one account: they all have the same number, so each of them would be shown everything in it. What the
   bridge keeps of deleted files is left out there, because nothing says whose it is.
