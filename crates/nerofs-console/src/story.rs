@@ -234,8 +234,19 @@ impl Telling<'_> {
             .into_iter()
             .filter(|k| many(all, *k) > 0)
             .map(|k| {
-                let count = self.w.count(many(all, k));
-                format!("{count} {}", self.name(k).to_lowercase())
+                let count = many(all, k);
+                let name = if count == 1 {
+                    match k {
+                        Change::Gone | Change::Unknown => self.w.t("cancellato", "deleted"),
+                        Change::Changed => self.w.t("modificato", "changed"),
+                        Change::Moved => self.w.t("spostato", "moved"),
+                        Change::New => self.w.t("nuovo", "new"),
+                    }
+                    .to_owned()
+                } else {
+                    self.name(k).to_lowercase()
+                };
+                format!("{} {name}", self.w.count(count))
             })
             .collect();
         if some.is_empty() {
@@ -884,5 +895,28 @@ mod tests {
         let owner = show(Of::Dataset("main"), None, &found);
         assert!(!owner.contains("<form") && !owner.contains("/past/"));
         assert!(owner.contains("href=\"/record?") && owner.contains("dataset=main"));
+    }
+
+    #[test]
+    fn one_is_said_as_one() {
+        let (w, top) = (
+            Words {
+                lang: Lang::It,
+                ..words()
+            },
+            Way::default(),
+        );
+        let telling = Telling {
+            w: &w,
+            now: NOW,
+            of: Of::Share("anna"),
+            at: &top,
+        };
+        let all = Differences {
+            gone: 1,
+            new: 2,
+            ..Differences::default()
+        };
+        assert_eq!(telling.counts(Some(&all)), "1 cancellato, 2 nuovi");
     }
 }

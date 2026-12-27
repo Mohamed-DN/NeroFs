@@ -208,7 +208,7 @@ details { width: 100%; } section > details:first-child > summary { font-size: 1.
   .rights thead { display: none; } .rights tr { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 12px 0; border-top: 1px solid var(--rule); }
   .rights tbody tr :is(th, td):is(th, td) { border: 0; padding: 0; width: auto; } .rights tbody th { flex: 0 0 100%; } .rights :is(td, th):not(:first-child) { width: auto; } .rights td:has(.no), .rights .yes { display: none; } .rights .as { display: inline; color: var(--soft); }
   .rights tr:not(:has(.as))::after { content: attr(data-none); color: var(--soft); }
-  nav:is(.way, .kinds) { position: static; padding: 0; background: none; } nav.kinds { justify-content: flex-start; gap: 0 14px; margin-bottom: 12px; } nav.kinds a { min-width: 44px; padding: 11px 0; text-align: center; } .kept li { grid-template-columns: 1fr; } .moments li { grid-template-columns: 104px minmax(0, 1fr); gap: 0 14px; } .names .when { grid-column: 1 / -1; text-align: left; }
+  nav:is(.way, .kinds) { position: static; padding: 0; background: none; } nav.kinds { justify-content: flex-start; gap: 0 14px; margin-bottom: 12px; } nav.kinds > :is(a, span) { min-width: 44px; padding: 11px 0; text-align: center; } .kept li { grid-template-columns: 1fr; } .moments li { grid-template-columns: 104px minmax(0, 1fr); gap: 0 14px; } .names .when { grid-column: 1 / -1; text-align: left; }
   .weekdays, .month { gap: 4px; } .month li > * { height: 60px; padding: 4px 4px; font-size: .875rem; } .month .look { top: 8px; right: 4px; width: 8px; height: 8px; }
   /* The past page: 44 pixels for a finger. */
   .past main a:not(.button, .month a, .hours a), .past .way span { display: inline-block; padding-top: 11px; padding-bottom: 11px; }
