@@ -738,4 +738,4 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   stays and comes again. A change to a space does not wait for a person who brings back old files, and closing a space ends the recovery that runs in it.
 - 2026-12-27 — **Security** (NFS): NFS over TLS 1.3 (RFC 9289), off until a listener has a `[listener.tls]` table with a certificate. By default such a listener then answers no NFS
   call in clear text; with `client_ca_file` only computers with a certificate of that CA get at files. A renewed certificate needs no restart. Users are still what the client claims.
-  Not yet tried with the client of Linux. `docs/OPERATIONS.md`, section 5.18.
+  Tried in the lab with the client of Linux. `docs/OPERATIONS.md`, section 5.18.

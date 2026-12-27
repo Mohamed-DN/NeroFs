@@ -943,7 +943,7 @@ the option is `xprtsec=mtls`.
 - Somebody who can change what is on the way can keep the client from TLS. `xprtsec=tls` then fails and does not go on in clear text; a mount without that option would.
 - A renewed certificate needs no restart: replace both files. Certificates of clients cannot be called back one by one; use a CA for this purpose alone, and a new one if a key was lost.
 - The log says `tls_refused` with the reason when a client does not come in.
-- Tried with a client written for the tests. Not yet tried with the client of Linux, so try it before you rely on it.
+- Tried with a client written for the tests and, on 27 December 2026, in the lab with the client of Linux. Try it with your own clients before you rely on it.
 
 ## 6. Backup
 

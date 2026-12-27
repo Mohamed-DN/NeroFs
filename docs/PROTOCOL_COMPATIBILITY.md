@@ -96,7 +96,7 @@ multichannel, RDMA/SMB Direct, QUIC, DFS referrals (DittoFS: `smb.md:120-131`).
 | NFSv4.2 `IO_ADVISE`, labeled NFS (RFC 7204), `COPY_NOTIFY`, inter-server copy | — | Unsupported | `NFS4ERR_NOTSUPP` / `NFS4ERR_OP_ILLEGAL` as the RFC requires for unsupported optional ops. |
 | RPCSEC_GSS (krb5, krb5i, krb5p) | RFC 2203, RFC 7861 | Planned (Phase 3 with `nerofs-gss`, `ARCHITECTURE.md` §4.8) | Weakest flavour allowed is a per-export setting. |
 | AUTH_SYS | RFC 5531 §8.2 | Implemented (MB-2a), **only in zones marked `trusted`** | A listener or an export in any other zone is a configuration error. Section 3.1 (DittoFS lesson). |
-| NFS over TLS | RFC 9289 | NFSv3, off by default (`OPERATIONS.md` 5.18); not yet tried with the client of Linux | `https://www.rfc-editor.org/rfc/rfc9289`. DittoFS documents it (`security.md`). |
+| NFS over TLS | RFC 9289 | NFSv3, off by default (`OPERATIONS.md` 5.18); tried in the lab with the client of Linux | `https://www.rfc-editor.org/rfc/rfc9289`. DittoFS documents it (`security.md`). |
 | NFS over RDMA | RFC 8166 | Unsupported | |
 | Ports | | | 2049 (v4 and v3), rpcbind 111 (optional), MOUNT/NLM/NSM on fixed ports when v3 is enabled. DittoFS defaults to 12049/10111 for rootless operation (`nfs.md:64`); NeroFS: configurable with 2049 as the documented default. |
 
