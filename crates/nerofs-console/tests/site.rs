@@ -1321,11 +1321,15 @@ async fn a_person_brings_an_old_version_back() {
     let more = h.get("/past/job?share=space-1&job=more", &anna).await;
     assert!(
         more.body
-            .contains("content=\"3;url=/past/job?share=space%2D1&amp;job=more\""),
+            .contains("content=\"1;url=/past/job?share=space%2D1&amp;job=more&amp;again=1\""),
         "{}",
         more.body
     );
 
+    let later = h
+        .get("/past/job?share=space-1&job=more&again=1", &anna)
+        .await;
+    assert!(later.body.contains("content=\"3;url="), "{}", later.body);
     let gone = h.get("/past/job?share=space-1&job=gone", &anna).await;
     assert!(gone.body.contains("Bring the whole folder back"));
 

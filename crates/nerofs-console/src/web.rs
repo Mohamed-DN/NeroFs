@@ -630,7 +630,7 @@ async fn past_page(
     let share = versions.share(uid, field(asked, "share")).await?;
     if path == "/past/job" {
         let job = versions.job(&share, field(asked, "job")).await?;
-        return ok(past.job(&share.name, &job));
+        return ok(past.job(&share.name, &job, asked.contains_key("again")));
     }
     if path == "/past/find" {
         // Somebody may paste a whole path; the server looks for one name.

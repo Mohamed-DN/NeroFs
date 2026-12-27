@@ -705,7 +705,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
             (
                 "past-back",
-                past.job("space-1", &job(JobState::Done, Some(back))),
+                past.job("space-1", &job(JobState::Done, Some(back)), false),
             ),
             (
                 "record",

@@ -18,7 +18,9 @@ use crate::versions::{Folder, Hit, Hits, Trouble, Way};
 
 /// The code of a recovery that found no folder to put the copy into.
 const REFUSED: &str = "refused";
-/// Seconds between two looks at a recovery that is running.
+/// Seconds until the first look at a recovery that is running, because most are over in a moment, and between the later
+/// ones.
+const FIRST: u8 = 1;
 const AGAIN: u8 = 3;
 
 /// What every one of these pages needs.
@@ -412,15 +414,15 @@ impl Past<'_> {
         self.page(&title, head, body)
     }
 
-    /// How far a recovery is, and where the copy is.
+    /// How far a recovery is, and where the copy is. `looked`: whether this page has asked before.
     #[must_use]
-    pub fn job(&self, share: &str, job: &MyJob) -> Html {
+    pub fn job(&self, share: &str, job: &MyJob, looked: bool) -> Html {
         let w = self.w;
-        let link = job_link(share, &job.id);
+        let link = format!("{}&again=1", job_link(share, &job.id));
         let mut to = None;
         let (title, body) = match (job.state, &job.result) {
             (JobState::Running, _) => {
-                to = Some((AGAIN, link.as_str()));
+                to = Some((if looked { AGAIN } else { FIRST }, link.as_str()));
                 (
                     w.t("In corso", "In progress"),
                     html! { p role="status" { (w.t("Per una cartella grande ci vuole un po'. Continua anche se chiudi la pagina.", "A large folder takes a while. It goes on even if you close this page.")) } },
@@ -481,8 +483,8 @@ impl Past<'_> {
                 "No earlier versions of these files are kept.",
             ),
             nerofs_api::my::TOO_MANY => w.t(
-                "Per ora basta: ogni ora si possono riportare indietro poche cose. Niente è andato perso.",
-                "That is enough for now: only a few things can be brought back in an hour. Nothing is lost.",
+                "Per ora basta: hai riportato indietro molte cose in un'ora. Niente è andato perso.",
+                "That is enough for now: you brought back many things within an hour. Nothing is lost.",
             ),
             nerofs_api::my::TOO_OFTEN => w.t(
                 "Hai cercato tante volte di fila.",
