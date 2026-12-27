@@ -23,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 loader = importlib.machinery.SourceFileLoader("nerofs_spaces", HERE + "/../spaces/nerofs-spaces")
 program = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
 loader.exec_module(program)
-GIB = 1024 ** 3
+GB = 1000 ** 3
 TOKEN = "nfs_" + "a" * 43
 PASSWORD = "abcd-efgh-jkmn-pqrs-tuvw"
 
@@ -180,7 +180,7 @@ class Orders(unittest.TestCase):
     def test_the_life_of_a_space(self):
         w = self.world
         self.assertEqual(w.turn(order("make", "anna", size=5)), {"done": True, "number": 1900000000})
-        self.assertEqual(w.spaces[0]["space_limit"], str(5 * GIB))
+        self.assertEqual(w.spaces[0]["space_limit"], str(5 * GB))
         self.assertEqual(w.turn(order("limit", "anna", 1900000000, 7)), {"done": True})
         self.assertEqual(w.reports[-1], [
             {"number": 1900000000, "name": "anna", "open": True, "used_bytes": 0, "size_gib": 7}])
@@ -220,7 +220,7 @@ class Orders(unittest.TestCase):
         usual = w.on_nerofs
 
         def busy(method, path, body, headers):
-            if method == "PATCH" and body["space_limit"] == str(6 * GIB):
+            if method == "PATCH" and body["space_limit"] == str(6 * GB):
                 w.waiting += [order("limit", "anna", 1900000000, 7, "last"), order("first-password", "anna", 1900000000, key="second")]
             return usual(method, path, body, headers)
 
@@ -260,10 +260,10 @@ class Orders(unittest.TestCase):
             self.assertEqual(w.answers, [])
             w.waiting.clear()
 
-    def test_a_limit_between_two_gib_is_told(self):
+    def test_a_limit_between_two_gb_is_told(self):
         w = self.world
         w.turn(order("make", "anna", size=5))
-        for limit, told in ((200 * 10 ** 9, 186), (5 * GIB, 5), (GIB - 1, None)):
+        for limit, told in ((200 * GB, 200), (20 * 1024 ** 3, 21), (GB - 1, None)):
             w.spaces[0]["space_limit"] = str(limit)
             program.report(w.record, w.client)
             self.assertEqual(w.reports[-1][0].get("size_gib"), told)
@@ -286,12 +286,12 @@ class Orders(unittest.TestCase):
         # Cut short after the space was made, before that was written down.
         w.record.begin("spo-make-ben")
         w.record.remember_highest("spo-make-ben", 1900000000)
-        w.spaces.append({"name": "ben", "id": 1900000007, "open": True, "space_used": "0", "space_limit": str(5 * GIB)})
+        w.spaces.append({"name": "ben", "id": 1900000007, "open": True, "space_used": "0", "space_limit": str(5 * GB)})
         self.assertEqual(w.turn(order("make", "ben", size=5)), {"done": True, "number": 1900000007})
 
     def test_what_root_made_is_not_neronets(self):
         w = self.world
-        w.spaces.append({"name": "root-made", "id": 1900000005, "open": True, "space_used": "9", "space_limit": str(5 * GIB)})
+        w.spaces.append({"name": "root-made", "id": 1900000005, "open": True, "space_used": "9", "space_limit": str(5 * GB)})
         self.assertEqual(w.turn(order("make", "root-made", size=5)), {"done": False, "refusal": "name_taken"})
         for n, kind in enumerate(("close", "limit", "first-password")):
             self.assertEqual(w.turn(order(kind, "root-made", 1900000005, 5 if kind == "limit" else None)),
@@ -301,7 +301,7 @@ class Orders(unittest.TestCase):
 
     def test_a_second_try_takes_nothing_that_was_there_before(self):
         w = self.world
-        w.spaces.append({"name": "ben", "id": 1900000005, "open": True, "space_used": "9", "space_limit": str(5 * GIB)})
+        w.spaces.append({"name": "ben", "id": 1900000005, "open": True, "space_used": "9", "space_limit": str(5 * GB)})
         # The first try finds no server, as after a start of the machine.
         w.down = True
         with self.assertRaises(OSError):

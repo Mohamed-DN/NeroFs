@@ -39,7 +39,14 @@ All of this must hold. A thing is looked up today by its inode, wherever it is n
 `[admin] versions_socket`, off by default, with a directory and group of its own. `versions_shares` lists the shares, or `"spaces"` for all of them. The requests are
 in `nerofs-api/src/my.rs`. The socket answers nothing else: no status, no snapshots to take or delete, no content of files.
 
-- 6 recoveries an hour for each share. After a start of the server they count as used, because it does not know how many there were.
+- 60 recoveries an hour for each share, from the first moment after a start: the hour after a power cut is when people look for what they lost.
+
+  Until 27 December 2026 there were 6, and none in the first hour after a start, because the server did not know how many there had been. That number protected little: one of the 6 could
+  be the whole share. What a page that somebody took over could use up is limited for each copy instead, and nothing has to be remembered: one recovery at a time in a dataset, the
+  limit of the person, and a hundredth of the room for files (4 GiB at most) that a copy for a person never touches.
+  The 60 only keep a program that asks again and again from filling a folder with names; a restart begins them anew. Counting on disk was tried and dropped: whoever had used up their turns before
+  the power cut would have had to wait, and a lost file or a wrong clock needed rules of their own.
+- A recovery that is cut off leaves nothing that the person sees. What was copied lies in a closed folder, which the next recovery into the same place removes; until then it counts against their limit.
 - The number of a job is random and good for its share only.
 - Each recovery is in the audit log with its share, as `my_recover`.
 

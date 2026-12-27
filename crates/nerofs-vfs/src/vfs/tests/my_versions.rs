@@ -10,6 +10,7 @@ use std::cell::Cell;
 use nerofs_core::durability::Durability;
 use nerofs_core::id::InodeId;
 use nerofs_core::principal::Principal;
+use nerofs_core::rand::{Rng, SeededRng};
 use nerofs_core::{ErrorKind, Result};
 use nerofs_metadata::acl::{AceMask, AceWho, Acl};
 use nerofs_metadata::schema::{QuotaLimits, QuotaSubject};
@@ -481,4 +482,118 @@ fn what_the_bridge_keeps_for_others_is_nowhere() {
     assert_eq!((done.files, done.folders, done.left_out), (1, 2, 0));
     assert_eq!(names(&v, find(&v, "open/anna/files")), ["deep", "photo"]);
     assert_eq!(names(&v, find(&v, "open/anna/files/deep")), [""; 0]);
+}
+
+/// The hour after a power cut is when people look for what they lost. Wherever a recovery was cut off: nothing of it is
+/// half there, the same request works at once, and then nothing is left of the first one.
+#[test]
+fn a_recovery_cut_off_anywhere_works_at_once_after_the_start() {
+    // A power cut keeps a random part of what nobody synced, so one seed proves little.
+    for (power, seed) in [(false, 0), (true, 1), (true, 2), (true, 3), (true, 4)] {
+        let mut is_whole = false;
+        for step in 0.. {
+            let mut t = Setup::new(0x3EC_1010);
+            let mut rng = SeededRng::new(seed * 1000 + step);
+            let v = t.open();
+            let home = home(&v);
+            let docs = folder(&v, home, "docs", ANNA, 0o755);
+            let deep = folder(&v, docs, "deep", ANNA, 0o755);
+            for (dir, name) in [(docs, "a"), (docs, "b"), (deep, "c")] {
+                file(&v, dir, name, ANNA, 0o600);
+            }
+            let id = snap(&v, "one");
+            v.checkpoint().unwrap();
+            for name in [b"a", b"b"] {
+                v.unlink(&root(), docs, name).unwrap();
+            }
+            v.sync().unwrap();
+            // Asked before each step: from the last one on nothing more is written, as after a cut.
+            let asked = Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                asked.get() > step
+            };
+            let first = back_until(&v, &anna(), id, "docs", &stop);
+            drop(v);
+            t.s.crash(power, &mut rng);
+
+            let v = t.open();
+            let what = format!("power {power}, seed {seed}, step {step}");
+            let whole = |name: &str| {
+                for (at, text) in [("a", "old a"), ("b", "old b"), ("deep/c", "old c")] {
+                    let at = format!("open/anna/{name}/{at}");
+                    assert_eq!(body(&v, &at), text.as_bytes(), "{what}: {at}");
+                }
+            };
+            let shown = || {
+                let all = names(&v, find(&v, "open/anna"));
+                all.into_iter()
+                    .filter(|n| !n.starts_with(".nerofs-recovering-"))
+                    .collect::<Vec<_>>()
+            };
+            let before = shown();
+            for copy in before.iter().filter(|n| *n != "docs") {
+                whole(copy);
+            }
+            // What was told is not lost.
+            assert!(first.is_err() || before.len() == 2, "{what}: {before:?}");
+            let done = back(&v, &anna(), id, "docs").unwrap();
+            whole(std::str::from_utf8(&done.name).unwrap());
+            let all = names(&v, find(&v, "open/anna"));
+            assert_eq!(all.len(), before.len() + 1, "{what}: {all:?}");
+            assert_eq!(names(&v, find(&v, "open/anna/docs")), ["deep"], "{what}");
+            v.close().unwrap();
+            if first.is_ok() {
+                is_whole = true;
+                assert!(step > 15, "{step}");
+                break;
+            }
+        }
+        assert!(is_whole);
+    }
+}
+
+/// A person cannot take the last room from everybody else. An administrator decides for themselves.
+#[test]
+fn a_copy_for_a_person_leaves_some_room() {
+    let t = Setup::new(0x3EC_1011);
+    let v = t.open();
+    let home = home(&v);
+    let mut rng = SeededRng::new(7);
+    let mut piece = vec![0; 50_000];
+    let big = put_file(&v, home, b"big", b"");
+    v.setattr(&root(), big, owned(ANNA, ANNA, 0o600)).unwrap();
+    // As large as what is free, except for less than what must stay.
+    let kept = v.statfs().unwrap().total_bytes / 100;
+    let mut size = 0;
+    let free = loop {
+        let free = v.statfs().unwrap().avail_bytes;
+        if size + kept > free {
+            break free;
+        }
+        rng.fill_bytes(&mut piece).unwrap();
+        v.write(&root(), big, size, &piece, Durability::LocalDurable)
+            .unwrap();
+        size += piece.len() as u64;
+        v.sync().unwrap();
+        v.checkpoint().unwrap();
+    };
+    assert!(size < free, "{size} of {free}");
+    let id = snap(&v, "one");
+    let e = back(&v, &anna(), id, "big").unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NoSpace);
+    let said = format!("of which {kept} stay free");
+    assert!(e.message().contains(&said), "{e}");
+    // The room for collections and deletions is another matter, and stays for everybody.
+    let from = path("open/anna/big");
+    let request = RecoverRequest {
+        snapshot: id,
+        path: &from,
+        to: None,
+        label: LABEL,
+    };
+    if let Err(e) = v.recover_path(request, &|| false) {
+        assert!(e.message().contains("no room for this change"), "{e}");
+    }
+    assert_eq!(names(&v, home), ["big"]);
 }

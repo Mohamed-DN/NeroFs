@@ -38,8 +38,10 @@ use crate::spaces::FILES;
 
 /// Searches at the same time.
 const SEARCHES: usize = 2;
-/// Recoveries of one share in [`TURN_TIME`]. Each writes to the disk, and the page is on the network.
-const TURNS: usize = 6;
+/// Recoveries of one share in [`TURN_TIME`]. What they can use up is limited elsewhere, for each of them: one at a time
+/// in a dataset, the limit of the person, and room that stays free. So nothing has to remember them over a restart,
+/// and right after one, when people look for what they lost, everything can be brought back.
+const DAY_TURNS: usize = 60;
 const TURN_TIME: Duration = Duration::from_secs(3600);
 /// Things that one share moves out of the bin in [`TURN_TIME`]. That writes almost nothing.
 const BIN_TURNS: usize = 60;
@@ -77,15 +79,13 @@ pub(super) struct My {
     listed: Vec<String>,
     exports: Weak<SharedExports>,
     /// When the recoveries of each share began.
-    turns: Turns,
+    day_turns: Turns,
     /// When each share moved something out of the bin.
     bin_turns: Turns,
     find_turns: Turns,
     /// One search at a time for each share, and few for all, so that the other questions always get their answer.
     searching: Mutex<HashMap<String, Arc<Semaphore>>>,
     searches: Arc<Semaphore>,
-    /// Nobody knows how many there were before.
-    since: Instant,
     jobs: Mutex<HashMap<String, VecDeque<MyJob>>>,
     /// By dataset.
     running: Mutex<HashMap<String, Running>>,
@@ -114,12 +114,11 @@ impl My {
         Self {
             listed,
             exports,
-            turns: Mutex::default(),
+            day_turns: Mutex::default(),
             bin_turns: Mutex::default(),
             find_turns: Mutex::default(),
             searching: Mutex::default(),
             searches: Arc::new(Semaphore::new(SEARCHES)),
-            since: Instant::now(),
             jobs: Mutex::default(),
             running: Mutex::default(),
         }
@@ -156,16 +155,6 @@ impl My {
         if let Some(running) = all.get(dataset).filter(|r| r.share == share) {
             running.stop.store(true, Ordering::SeqCst);
         }
-    }
-
-    /// Takes one of the turns of `share`, or says how long to wait for the next.
-    fn take_turn(&self, share: &str, now: Instant) -> std::result::Result<(), Duration> {
-        // As if all had been used right before the start.
-        let wait = TURN_TIME.saturating_sub(now.saturating_duration_since(self.since));
-        if !wait.is_zero() {
-            return Err(wait);
-        }
-        spend(&self.turns, share, (TURNS, TURN_TIME), now)
     }
 
     fn search_of(&self, share: &str) -> Arc<Semaphore> {
@@ -478,12 +467,13 @@ impl State {
         let my = self.my(caller)?;
         let theirs = Self::busy_permit(caller, &mine.slot).map_err(|_| busy(caller))?;
         let permit = self.work_permit(caller)?;
-        my.take_turn(&mine.share, Instant::now()).map_err(|wait| {
+        let some = (DAY_TURNS, TURN_TIME);
+        spend(&my.day_turns, &mine.share, some, Instant::now()).map_err(|wait| {
             let minutes = wait.as_secs().div_ceil(60).max(1);
             caller.refuse(
                 StatusCode::TOO_MANY_REQUESTS,
                 TOO_MANY,
-                format!("{TURNS} things an hour can be brought back, also counting those before the server started"),
+                format!("{DAY_TURNS} things an hour can be brought back"),
                 format!("Try again in {minutes} minutes."),
             )
         })?;
@@ -580,23 +570,19 @@ pub(super) mod tests {
     use crate::NfsStack;
 
     #[test]
-    fn turns_are_used_up_at_the_start_and_come_back_one_by_one() {
-        let mut my = My::new(Vec::new(), Weak::new());
-        let start = my.since;
+    fn turns_come_back_one_by_one_and_each_share_has_its_own() {
+        let (turns, start) = (Turns::default(), Instant::now());
         let at = |minutes: u64| start + Duration::from_secs(60 * minutes);
-        let minutes = |n: u64| Err(Duration::from_secs(60 * n));
-        assert_eq!(my.take_turn("a", at(0)), minutes(60));
-        assert_eq!(my.take_turn("a", at(59)), minutes(1));
-        for n in 60..66 {
-            assert_eq!(my.take_turn("a", at(n)), Ok(()));
+        let take = |share: &str, minutes| spend(&turns, share, (3, TURN_TIME), at(minutes));
+        let wait = |minutes: u64| Err(Duration::from_secs(60 * minutes));
+        for n in 0..3 {
+            assert_eq!(take("a", n), Ok(()));
         }
-        assert_eq!(my.take_turn("a", at(70)), minutes(50));
-        // Those that were refused do not count, and each share has its own.
-        assert_eq!(my.take_turn("b", at(70)), Ok(()));
-        assert_eq!(my.take_turn("a", at(120)), Ok(()));
-        assert_eq!(my.take_turn("a", at(120)), minutes(1));
-        my.since = at(200);
-        assert_eq!(my.take_turn("a", at(200)), minutes(60));
+        // Those that were refused do not count.
+        assert_eq!(take("a", 10), wait(50));
+        assert_eq!(take("b", 10), Ok(()));
+        assert_eq!(take("a", 60), Ok(()));
+        assert_eq!(take("a", 60), wait(1));
     }
 
     #[test]
@@ -777,9 +763,7 @@ pub(super) mod tests {
         let id = people.admin().create_snapshot("one").unwrap().snapshot_id;
         let day = id.to_string();
 
-        // The first hour after the start is over.
-        let mut my = My::new(admin.versions_shares, stack.exports());
-        my.since = Instant::now().checked_sub(TURN_TIME).unwrap();
+        let my = My::new(admin.versions_shares, stack.exports());
         assert!(channel.state.my.set(my).is_ok());
         channel
             .open_versions(&socket, Vec::new(), Weak::new())
@@ -900,8 +884,8 @@ pub(super) mod tests {
         let (status, none) = call(&socket, "GET", "/v1/my/plain/days", "").await;
         assert_eq!((status, &none["error"]["code"]), (409, &json!(NO_VERSIONS)));
 
-        // Three were used; each share has six.
-        for _ in 0..3 {
+        // Three were used, right after the start.
+        for _ in 3..DAY_TURNS {
             back(&socket, SPACE, &day, "/never").await;
         }
         let post = format!("{days}/{day}/recover");
