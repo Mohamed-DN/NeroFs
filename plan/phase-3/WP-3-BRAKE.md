@@ -105,7 +105,7 @@ Off for existing configurations; in the example it is part of a dataset in objec
 - The table holds 8192 files. If more are rewritten in turn, one can count again.
 - Time: the windows and the table use the clock that nobody sets. The age of a file needs the other one. If that is set forward, the files of the last hour stay young; if it is set back, some old files can look
   young for up to an hour, and files from more than 5 minutes ahead count as old.
-- **What gets past it:** a folder that is moved into the bin as a whole, a second link made before a file is deleted, a client that may claim any uid and spreads its changes over many (up to 256 are
+- **What gets past it:** a folder that is moved into the bin as a whole or gets its name, a file that first gets a name of the bridge for its streams, in a file below 64 KiB a write over the old content that also makes it longer, a second link made before a file is deleted, a client that may claim any uid and spreads its changes over many (up to 256 are
   counted, the quiet ones go first), and patience. It notices mistakes and common malware, and is no wall.
 - Two servers one day: the counters belong to one server. The mark on the snapshot is in the dataset, the incident is in the state directory of one server.
 

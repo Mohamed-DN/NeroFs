@@ -910,6 +910,7 @@ When the alert comes:
    `sudo nerofs changes ok main --keep` keeps them. After a power cut, or if the table was away meanwhile, they stay kept in any case, and the command says how to give them back.
 3. **If nobody meant it, first stop the device that does it:** switch it off or take it off the network. If you do not know which one it is, stop the service: `sudo systemctl stop nerofs`.
    With a record (section 5.17), `sudo nerofs audit list main --user 1000 --since 1h` shows the address.
+   The user number is what the device says, so it can name somebody who did nothing. Look for the device first, and blame nobody.
 4. Look into the snapshot with `sudo nerofs snapshot files main NAME`, and bring folders back with `sudo nerofs snapshot recover main NAME /FOLDER` (section 5.7). They come back beside what is there now.
    Delete no backup until all is well.
 5. At the end `sudo nerofs changes ok main --keep`.
@@ -924,7 +925,7 @@ When the alert comes:
 - **A dataset in native mode has no snapshots.** There the alert only tells you; a backup is what helps.
 - **What counts:** deleting a file, moving it into the bin of the SMB bridge, replacing it with another file, and writing over what it holds or making it shorter, once a day for each file.
   Not a write at the end, as in a log.
-- **What it does not see:** changes below both limits, a folder that is moved into the bin as a whole, and somebody with root on this server. A client that can claim any user number can spread its changes over many. It does not look into the files.
+- **What it does not see:** changes below both limits, a folder that is moved into the bin or becomes one as a whole, a file under a name that belongs to the bridge, small additions to files below 64 KiB that also change what is there, and somebody with root on this server. A client that can claim any user number can spread its changes over many. It does not look into the files.
 - People who share a folder of the SMB bridge are one user here, and so is everybody behind an export with `all_squash`: their changes add up.
 
 ## 6. Backup
