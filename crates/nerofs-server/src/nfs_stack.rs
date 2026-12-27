@@ -125,6 +125,10 @@ impl ProtocolHandler for NfsHandler {
                 }
                 Ok(Opened::Tls(stream)) => {
                     tracing::debug!(peer = %ctx.peer_ip(), listener = %ctx.listener, "NFS over TLS");
+                    let shown = stream.get_ref().1.peer_certificates();
+                    if let Some(certificate) = shown.and_then(<[_]>::first) {
+                        accepted(&ctx, certificate);
+                    }
                     drive(*stream, ctx, service, options, ends).await;
                 }
                 Err(OpenError::Closed) => {}
@@ -132,6 +136,33 @@ impl ProtocolHandler for NfsHandler {
             }
         })
     }
+}
+
+/// The most bytes of a reason in the log.
+const REASON: usize = 200;
+
+/// The start of what `reason` says. A TLS error repeats fields of the peer's certificate, and those are as long as
+/// the peer likes.
+fn short(reason: &OpenError) -> String {
+    use std::fmt::Write;
+
+    struct Cut(String);
+    impl Write for Cut {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let left = REASON - self.0.len();
+            if s.len() <= left {
+                self.0.push_str(s);
+                return Ok(());
+            }
+            self.0.push_str(&s[..s.floor_char_boundary(left)]);
+            Err(std::fmt::Error)
+        }
+    }
+    let mut cut = Cut(String::new());
+    if write!(cut, "{reason:?}").is_err() {
+        cut.0.push_str("...");
+    }
+    cut.0
 }
 
 /// Records a connection that never came to its first call. Peers of a trusted zone only get here, but
@@ -145,9 +176,29 @@ fn refused(ctx: &ConnContext, reason: &OpenError) {
             listener = %ctx.listener,
             peer = %ctx.peer_ip(),
             zone = %ctx.zone,
-            ?reason,
+            reason = short(reason),
             suppressed_before,
             "no TLS session"
+        );
+    }
+}
+
+/// Records which computer came in, by the SHA-256 of its certificate as `openssl x509 -fingerprint -sha256`
+/// shows it.
+fn accepted(ctx: &ConnContext, certificate: &[u8]) {
+    static LOG: LazyLock<LogLimiter> = LazyLock::new(LogLimiter::new);
+    if let Some(suppressed_before) = LOG.allow() {
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate);
+        let hex: Vec<String> = digest.as_ref().iter().map(|b| format!("{b:02X}")).collect();
+        tracing::info!(
+            target: "audit",
+            event = "tls_client",
+            listener = %ctx.listener,
+            peer = %ctx.peer_ip(),
+            zone = %ctx.zone,
+            certificate = hex.join(":"),
+            suppressed_before,
+            "a computer showed its certificate"
         );
     }
 }
@@ -246,6 +297,9 @@ impl NfsStack {
         }
         // Before anything is opened: with files that are missing or wrong the server does not start.
         let tls = certificates(config)?;
+        for note in beside_tls(config) {
+            tracing::warn!("{note}");
+        }
         let services = StorageServices::open(config)?;
         let max_dirty_files = dirty_files_per_dataset(config);
         let (datasets, mut failed) = open_each(
@@ -539,6 +593,22 @@ fn close_all(datasets: Vec<OpenDataset>) {
     for d in datasets {
         if let Err(e) = d.close() {
             tracing::error!(error = %e, "dataset not closed cleanly");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reason_in_the_log_is_short() {
+        assert_eq!(short(&OpenError::Timeout), "Timeout");
+        for sign in ["x", "\u{e9}", "\u{1f600}"] {
+            let long = OpenError::Handshake(std::io::Error::other(sign.repeat(300_000)));
+            let said = short(&long);
+            assert!(said.starts_with("Handshake(") && said.ends_with("..."));
+            assert!(said.len() <= REASON + 3, "{} bytes", said.len());
         }
     }
 }
