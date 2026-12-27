@@ -16,13 +16,17 @@ use nerofs_api::my::{
     FoundFrom, MyDay, MyDays, MyFind, MyFindRecover, MyFinds, MyJob, MyRecover, MyShare, MyShares,
     MyVersion, MyVersions,
 };
+use nerofs_api::story::{self, Change, Differences, Side, Story};
 use nerofs_api::{ApiError, ErrorReply, FileKind, FolderEntry, FolderPage, path};
 use serde::de::DeserializeOwned;
 
 use crate::source::ask;
+use crate::story::Pick;
 
 /// How long the server may take for one page.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// How long it may take to count the changes of a folder.
+const STORY: Duration = Duration::from_secs(6);
 /// Names on one page. The server may send fewer at a time, because it leaves out what is not for the person.
 const NAMES: usize = 1000;
 /// Questions for one page.
@@ -37,6 +41,17 @@ pub enum Trouble {
     NotThere,
     /// What the server said.
     Said(ApiError),
+}
+
+impl Trouble {
+    /// The words of the server, if it said some.
+    #[must_use]
+    pub const fn said(&self) -> Option<&ApiError> {
+        match self {
+            Self::Said(e) => Some(e),
+            Self::Silent(_) | Self::NotThere => None,
+        }
+    }
 }
 
 /// A place in a share: the names on the way, from its top.
@@ -132,6 +147,45 @@ pub struct Hit {
     pub deleted: bool,
     /// When it was deleted, or the last moment that shows it; `None` if it is still there.
     pub gone_at: Option<i64>,
+}
+
+/// A thing on one side of a comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spot {
+    /// Where it is.
+    pub at: Way,
+    /// Size of a file.
+    pub size: u64,
+    /// When its content was changed.
+    pub changed_at: i64,
+}
+
+/// One difference between a moment and today.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    /// What happened.
+    pub change: Change,
+    /// What it is.
+    pub kind: FileKind,
+    /// As it was then.
+    pub then: Option<Spot>,
+    /// As it is today.
+    pub now: Option<Spot>,
+    /// How many files are in a folder that is gone or new.
+    pub files: Option<u64>,
+}
+
+/// What differs between a moment and today, or a part of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Compared {
+    /// How many of each, on all parts together.
+    pub total: Differences,
+    /// In the order of the server.
+    pub lines: Vec<Line>,
+    /// Where the next part begins, if there is one.
+    pub next: Option<String>,
+    /// Whether the server did not look everywhere.
+    pub partial: bool,
 }
 
 /// What a search found, or a part of it.
@@ -313,6 +367,41 @@ impl Versions {
         Ok(all.versions)
     }
 
+    /// How much changed in the folder `at` from one moment to the next.
+    ///
+    /// # Errors
+    ///
+    /// What the server says.
+    pub async fn story(&self, share: &MyShare, at: &Way) -> Result<Story, Trouble> {
+        let name = path::encode_name(share.name.as_bytes());
+        let ask = format!("/v1/my/{name}/story?path={}", at.text());
+        // The pages have something to show without it, so they do not wait long.
+        let story = tokio::time::timeout(STORY, self.get(&ask)).await;
+        told(story.unwrap_or_else(|_| Err(Trouble::Silent("no story in time".to_owned())))?)
+    }
+
+    /// What differs in the folder `at` between the moment `day` and today.
+    ///
+    /// # Errors
+    ///
+    /// What the server says.
+    pub async fn compared(
+        &self,
+        share: &MyShare,
+        day: &str,
+        at: &Way,
+        pick: &Pick,
+    ) -> Result<Compared, Trouble> {
+        let name = path::encode_name(share.name.as_bytes());
+        let ask = format!(
+            "/v1/my/{name}/days/{}/changes?path={}{}",
+            number(day)?,
+            at.text(),
+            wanted(pick)
+        );
+        compared(self.get(&ask).await?)
+    }
+
     /// Begins to bring `at` back as it was on a day.
     ///
     /// # Errors
@@ -395,6 +484,66 @@ impl Versions {
         let name = path::encode_name(share.name.as_bytes());
         self.get(&format!("/v1/my/{name}/jobs/{id}")).await
     }
+}
+
+/// Differences on one page.
+const LINES: usize = 100;
+
+/// The part of a question about differences that a person picks.
+pub(crate) fn wanted(pick: &Pick) -> String {
+    let mut ask = format!("&limit={LINES}");
+    for (name, value) in pick.fields() {
+        if name != "day" {
+            ask = format!("{ask}&{name}={value}");
+        }
+    }
+    ask
+}
+
+/// A story whose moments have numbers. A server that sends something else is not believed.
+pub(crate) fn told(story: Story) -> Result<Story, Trouble> {
+    for m in &story.moments {
+        number(&m.id)?;
+    }
+    Ok(story)
+}
+
+/// The differences that make sense. What was left out is said.
+pub(crate) fn compared(found: story::Compared) -> Result<Compared, Trouble> {
+    let spot = |s: Side| {
+        let at = Way::read(&s.path).filter(|at| !at.is_top())?;
+        Some(Spot {
+            at,
+            size: u64::try_from(s.size.0).unwrap_or(u64::MAX),
+            changed_at: s.changed_at,
+        })
+    };
+    let line = |d: story::Difference| {
+        let line = Line {
+            change: d.change,
+            kind: d.kind,
+            then: d.then.and_then(spot),
+            now: d.now.and_then(spot),
+            files: d.files,
+        };
+        let whole = match line.change {
+            Change::Gone | Change::Changed | Change::Moved => line.then.is_some(),
+            Change::New => line.now.is_some(),
+            Change::Unknown => false,
+        };
+        whole.then_some(line)
+    };
+    let many = found.differences.len();
+    let lines: Vec<Line> = found.differences.into_iter().filter_map(line).collect();
+    Ok(Compared {
+        total: found.total,
+        partial: found.partial || lines.len() < many,
+        lines,
+        next: match found.next {
+            Some(next) => Some(number(&next)?.to_owned()),
+            None => None,
+        },
+    })
 }
 
 /// A row with a place of its own. The top of the share is none.

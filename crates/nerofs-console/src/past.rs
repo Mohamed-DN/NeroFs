@@ -7,12 +7,14 @@
 
 use maud::{Html, html};
 use nerofs_api::my::{MyDay, MyJob, MyVersion};
+use nerofs_api::story::Story;
 use nerofs_api::{ApiError, FileKind, JobState};
 
 use crate::model::Time;
 use crate::pages::{Files, Me, beside, document, encoded, info, leading, sign, top, value};
+use crate::story::{Found, Of, Pick, Telling};
 use crate::text::Words;
-use crate::versions::{Folder, Hit, Hits, Way};
+use crate::versions::{Folder, Hit, Hits, Trouble, Way};
 
 /// The code of a recovery that found no folder to put the copy into.
 const REFUSED: &str = "refused";
@@ -39,8 +41,8 @@ pub struct Past<'a> {
 pub struct Kept {
     /// Its name in the server.
     pub share: String,
-    /// When it was kept, the newest first; `None` if it cannot keep anything.
-    pub days: Option<Vec<MyDay>>,
+    /// When it was kept, and how much changed; `None` if it cannot keep anything.
+    pub story: Option<Story>,
     /// What was deleted lately; `None` if the server did not say.
     pub gone: Option<Hits>,
 }
@@ -115,7 +117,7 @@ impl Past<'_> {
     fn steps(&self, share: &str, day: &MyDay, at: &Way, below: bool) -> Html {
         let steps = at.steps();
         let last = steps.len();
-        html! { nav.way aria-label=(self.w.t("Dove sei", "Where you are")) { ol {
+        html! { nav.way aria-label=(self.w.t("Percorso", "Path")) { ol {
             li { a href="/past" { (self.w.t("Ritrova un file", "Find a file again")) } }
             li { @if last > 0 || below { a href=(folder_link(share, &day.id, &Way::default())) { (self.w.moment(day.taken_at, self.now)) } } @else { span aria-current="page" { (self.w.moment(day.taken_at, self.now)) } } }
             @for (i, step) in steps.iter().enumerate() {
@@ -135,6 +137,7 @@ impl Past<'_> {
         let how = w.t("Riporti indietro un file com'era quel giorno. Niente viene sostituito. Se il disco si rompe, queste versioni si perdono.", "You bring a file back as it was that day. Nothing is replaced. If the disk breaks, these versions are lost.",
         );
         let gone = w.t("Cancellati da poco", "Deleted lately");
+        let top = Way::default();
         let body = html! {
             @for (id, kept) in all.iter().enumerate() {
                 section {
@@ -154,13 +157,18 @@ impl Past<'_> {
             @for (id, kept) in all.iter().enumerate() {
                 section {
                     @let heading = html! { h2 { (earlier) @if all.len() > 1 { ": " bdi { (shown(kept.share.as_bytes())) } } } };
-                    @match &kept.days {
+                    @match &kept.story {
                         None => {
                             (heading)
                             p.lead { (w.t("Di questi file non si tengono le versioni di prima.", "No earlier versions of these files are kept.")) @if bin.is_none() { " " (w.t("Se ne hai cancellato uno per sbaglio, dillo subito a chi gestisce il server.", "If you deleted one by mistake, tell whoever runs the server at once.")) } }
                         },
-                        Some(days) if days.is_empty() => { (heading) p.lead { (w.t("Nessuna versione di prima", "No earlier versions")) } },
-                        Some(days) => { (beside(heading, info(w, &format!("days-{id}"), earlier, how))) p.lead { (w.t("Non è una copia di sicurezza.", "This is not a backup.")) } (self.calendar(&kept.share, days)) },
+                        Some(story) if story.moments.is_empty() => { (heading) p.lead { (w.t("Nessuna versione di prima", "No earlier versions")) } },
+                        Some(story) => {
+                            @let telling = self.telling(&kept.share, &top);
+                            (beside(heading, info(w, &format!("days-{id}"), earlier, &format!("{how}\n{}", telling.about()))))
+                            p.lead { (w.t("Non è una copia di sicurezza.", "This is not a backup.")) }
+                            (telling.calendar(story, None))
+                        },
                     }
                 }
             }
@@ -268,19 +276,51 @@ impl Past<'_> {
         self.page(title, html! { h1 { (title) } }, body)
     }
 
-    fn calendar(&self, share: &str, days: &[MyDay]) -> Html {
-        let mut dates: Vec<(String, Vec<&MyDay>)> = Vec::new();
-        for day in days {
-            let date = self.w.date(day.taken_at, self.now);
-            match dates.last_mut() {
-                Some((last, moments)) if *last == date => moments.push(day),
-                _ => dates.push((date, vec![day])),
-            }
+    const fn telling<'t>(&'t self, share: &'t str, at: &'t Way) -> Telling<'t> {
+        Telling {
+            w: self.w,
+            now: self.now,
+            of: Of::Share(share),
+            at,
         }
-        html! { ul.moments { @for (date, moments) in &dates { li {
-            strong { (date) }
-            span { @for day in moments { a href=(folder_link(share, &day.id, &Way::default())) aria-label=(self.w.moment(day.taken_at, self.now)) { (self.w.clock(day.taken_at)) } " " } }
-        } } } }
+    }
+
+    /// The story of a folder: how much changed on each day, and what differs from the moment that is picked.
+    #[must_use]
+    pub fn story(
+        &self,
+        share: &str,
+        at: &Way,
+        story: &Story,
+        pick: &Pick,
+        found: Found<'_>,
+    ) -> Html {
+        let w = self.w;
+        let telling = self.telling(share, at);
+        let title = w.t("Storia", "History");
+        let names: Vec<Way> = at.steps();
+        let last = names.len();
+        let step = |at: &Way| self.telling(share, at).link(&Pick::default());
+        let head = html! {
+            nav.way aria-label=(w.t("Percorso", "Path")) { ol {
+                li { a href="/past" { (w.t("Ritrova un file", "Find a file again")) } }
+                li { @if last > 0 { a href=(step(&Way::default())) { (w.t("File", "Files")) } } @else { span aria-current="page" { (w.t("File", "Files")) } } }
+                @for (i, way) in names.iter().enumerate() {
+                    @let name = shown(way.name().unwrap_or_default());
+                    li { @if i + 1 < last { a href=(step(way)) { bdi { (name) } } } @else { span aria-current="page" { bdi { (name) } } } }
+                }
+            } }
+            (beside(html! { h1 { (title) } }, info(w, "story", title, telling.about())))
+        };
+        let body = html! {
+            section {
+                @if !story.there_today { p.lead { (w.t("Oggi la cartella non c'è più", "The folder is not there today")) } }
+                @if story.moments.is_empty() { p.lead { (w.t("Nessuna versione di prima", "No earlier versions")) } }
+                @else { (telling.calendar(story, pick.day.as_deref())) }
+            }
+            (telling.below(pick, found))
+        };
+        self.page(title, head, body)
     }
 
     /// A folder as it was.
@@ -293,7 +333,7 @@ impl Past<'_> {
         let head = html! {
             (self.steps(share, day, at, false))
             h1 { bdi { (title) } }
-            p { (w.t("Com'era", "As it was")) " " (w.moment(day.taken_at, self.now)) }
+            p { (w.t("Com'era", "As it was")) " " (w.moment(day.taken_at, self.now)) ". " a href=(self.telling(share, at).link(&Pick::default())) { (w.t("Storia", "History")) } }
         };
         let kind = |k| match k {
             FileKind::Folder => w.t("cartella", "folder"),
@@ -418,6 +458,14 @@ impl Past<'_> {
         };
         let body = html! { (body) p { a href="/past" { (w.t("Ritrova un altro file", "Find another file")) } } };
         self.waiting(title, to, html! { h1 { (title) } }, body)
+    }
+
+    /// Why there are no differences, in words.
+    pub(crate) fn untold(&self, t: &Trouble) -> Html {
+        t.said().map_or_else(
+            || html! { p.lead { (self.w.t("Il server non li ha contati.", "The server did not count them.")) } },
+            |e| self.said(e),
+        )
     }
 
     /// What the server said, in words for everybody where there are some.

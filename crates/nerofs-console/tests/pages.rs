@@ -5,13 +5,22 @@
 //! What the pages say when something is wrong or not known: never that all is well.
 #![allow(clippy::unwrap_used, reason = "a failure is a failed test")]
 
+use std::collections::BTreeMap;
+
 use jiff::tz::TimeZone;
 use nerofs_api::DatasetState;
+use nerofs_api::audit::Audited;
+use nerofs_console::audit::Question;
+use nerofs_console::auth::People;
 use nerofs_console::forms::{self, Typed};
+use nerofs_console::goal::Goal;
 use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
 use nerofs_console::past::Past;
+use nerofs_console::secret::AppSecret;
+use nerofs_console::store::Invitation;
 use nerofs_console::text::{Lang, Theme, Words};
+use nerofs_console::trail::Trail;
 
 const DAY: i64 = 86_400;
 const NOW: Time = 20_000 * DAY + 40_000;
@@ -222,12 +231,12 @@ fn a_share_can_be_mounted_as_the_page_says() {
     v.shares = vec![share(vec![zone(None), zone(Some(2050))])];
     let page = pages::shares(&words(), &me(Role::Viewer), &v).into_string();
     assert!(
-        page.contains("vers=3,proto=tcp,nolock,port=2050,mountport=2050 nero:/photos"),
+        typed(&page).contains("vers=3,proto=tcp,nolock,port=2050,mountport=2050 nero:/photos"),
         "{page}"
     );
     v.shares = vec![share(vec![zone(None)])];
     let page = pages::shares(&words(), &me(Role::Viewer), &v).into_string();
-    assert!(!page.contains("mount -t"), "nobody can reach it");
+    assert!(!typed(&page).contains("mount -t"), "nobody can reach it");
     // The SMB bridge may let them in, which this page does not know.
     assert!(page.contains("Other devices, over NFS"));
 }
@@ -305,7 +314,8 @@ fn the_bin_is_promised_only_if_somebody_said_that_it_is_there() {
     };
     let with = find(Some(7));
     assert!(
-        with.contains("7 days, with your name") && with.contains("smb://nero.local/NAME-deleted")
+        with.contains("7 days, with your name")
+            && typed(&with).contains("smb://nero.local/NAME-deleted")
     );
     assert!(!find(None).contains("-deleted"));
 }
@@ -359,6 +369,13 @@ fn a_late_backup_is_called_late_and_missed_nights_are_counted_in_sight() {
     );
 }
 
+/// A page with its commands in one piece, without the marks that say where a line may break.
+fn typed(page: &str) -> String {
+    page.replace("<wbr>", "")
+        .replace("<span class=\"w\">", "")
+        .replace("</span>", "")
+}
+
 /// A page without what stands behind an "i".
 fn in_sight(page: &str) -> String {
     let mut parts = page.split("<span class=\"bubble\"");
@@ -382,4 +399,169 @@ fn what_a_choice_gives_or_takes_is_in_sight() {
         assert!(seen.contains(text), "{text}");
     }
     assert!(!seen.contains("must not decide who comes in"));
+}
+
+#[test]
+fn a_copy_is_offered_for_commands_and_invitations_and_not_for_secrets() {
+    let v = view(vec![good("a")]);
+    let page = pages::copies(&words(), &me(Role::Owner), &v).into_string();
+    assert!(typed(&page).contains("<code data-copy>sudo nerofs-backup status --in DISK</code>"));
+    let (owner, code) = (me(Role::Owner), "ABCDE-FGHJK");
+    let page =
+        forms::invited(&words(), &owner, "nero", "nero.local", "Sara", code, None).into_string();
+    assert!(page.contains("<p data-copy><code class=\"big\">ABCDE-FGHJK</code></p>"));
+    assert!(typed(&page).contains("<code data-copy>https://nero.local/welcome</code>"));
+    // What console.js writes on the button comes with the page.
+    assert!(page.contains("data-copy-word=\"Copy\" data-copied-word=\"Copied\""));
+    let invitation = Invitation {
+        name: "Sara".into(),
+        role: Role::Person,
+        uid: None,
+        code: String::new(),
+        until: NOW,
+        again: false,
+        by: None,
+    };
+    let app = AppSecret::new().unwrap();
+    let page = forms::join(
+        &words(),
+        "nero",
+        code,
+        &invitation,
+        &app,
+        &Goal::default(),
+        None,
+    )
+    .into_string();
+    assert!(page.contains(&app.text()) && !page.contains("data-copy>"));
+    assert!(!page.contains("<p data-copy"));
+}
+
+#[test]
+fn the_warning_of_a_silent_console_comes_before_the_page() {
+    let page = today(vec![good("a")]);
+    assert!(page.find("id=\"stale\"").unwrap() < page.find("<header").unwrap());
+}
+
+/// The inside of the opened line of the log for these deeds of Marco.
+fn opened(folders: [&str; 4]) -> String {
+    let events: Vec<String> = folders
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            format!(
+                r#"{{"number":"{i}","kind":"deleted","at":{NOW},"uid":1001,"address":"192.168.1.21","path":{{"known":"/{f}/{i}.jpg"}}}}"#
+            )
+        })
+        .collect();
+    let found = serde_json::from_str(&format!(
+        r#"{{"events":[{}],"next":null}}"#,
+        events.join(",")
+    ))
+    .unwrap();
+    let dataset = Audited {
+        name: "a".into(),
+        opened: false,
+        strict: false,
+        keep_days: 90,
+    };
+    let known = BTreeMap::from([(1001, "Marco".to_owned())]);
+    let trail = Trail {
+        w: &words(),
+        me: &me(Role::Owner),
+        server: "nero",
+        now: NOW,
+        known: &known,
+        past: false,
+    };
+    let page = trail
+        .events(
+            &Question::default(),
+            &dataset,
+            std::slice::from_ref(&dataset),
+            &found,
+            false,
+        )
+        .into_string();
+    let (_, inside) = page.split_once("</summary>").unwrap();
+    inside.split_once("</details>").unwrap().0.to_owned()
+}
+
+#[test]
+fn an_opened_line_of_the_log_says_only_what_differs() {
+    let (link, lines) = {
+        let inside = opened(["Old"; 4]);
+        let (link, lines) = inside.split_once("<ol>").unwrap();
+        (link.to_owned(), lines.to_owned())
+    };
+    // Who, once, as the way to their deeds alone.
+    assert!(link.contains("uid=1001") && link.contains("Marco (1001)"));
+    assert!(lines.contains("0.jpg") && lines.contains("class=\"when\""));
+    for said in ["Marco", "deleted", "192.168.1.21", "Old"] {
+        assert!(!lines.contains(said), "{said}: {lines}");
+    }
+    let lines = opened(["Old", "Old", "Old", "New"]);
+    assert!(lines.contains(">Old<") && lines.contains(">New<"));
+    assert!(!lines.contains("192.168.1.21"));
+}
+
+#[test]
+fn links_that_read_the_same_are_named_apart() {
+    let account = Account {
+        name: "Anna".into(),
+        role: Role::Person,
+        uid: None,
+        ways: vec![Way::PasswordAndCode],
+        last_seen: None,
+        sessions: 0,
+        closed: false,
+    };
+    let people = People {
+        accounts: vec![account],
+        open: vec![],
+        log: vec![],
+    };
+    let shared = Some(("NeroID", "On"));
+    let page = pages::people(&words(), &me(Role::Owner), "nero", NOW, &people, shared);
+    let page = page.into_string();
+    assert!(page.contains("aria-label=\"Manage: Anna\""));
+    assert!(page.contains("aria-label=\"Manage: NeroID\""));
+}
+
+#[test]
+fn the_rule_of_a_password_and_what_off_means_are_tied_to_what_they_are_about() {
+    let invitation = Invitation {
+        name: "Sara".into(),
+        role: Role::Person,
+        uid: None,
+        code: String::new(),
+        until: NOW,
+        again: false,
+        by: None,
+    };
+    let app = AppSecret::new().unwrap();
+    let page = forms::join(
+        &words(),
+        "nero",
+        "x",
+        &invitation,
+        &app,
+        &Goal::default(),
+        None,
+    )
+    .into_string();
+    assert!(page.contains("aria-describedby=\"rule\""));
+    assert!(page.contains("id=\"rule\">At least 12 characters<"));
+    let trail = Trail {
+        w: &words(),
+        me: &me(Role::Owner),
+        server: "nero",
+        now: NOW,
+        known: &BTreeMap::new(),
+        past: false,
+    };
+    let off = trail.off().into_string();
+    let seen = in_sight(&off);
+    assert!(seen.contains("<p>Off</p>") && !seen.contains("Turned on"));
+    assert!(off.contains("Turned on, it writes"));
 }

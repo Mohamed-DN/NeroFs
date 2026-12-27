@@ -711,6 +711,19 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   users and addresses have shares of the room. In an encrypted dataset names are sealed and go with a secure erase. Five new alerts (`audit-...`). `docs/OPERATIONS.md`, section 5.17.
 - 2026-12-26 — Fix (`nerofs`): a line break in the name of a file could begin a line of its own in `snapshot files` and `snapshot versions`. It is now shown as `\u{a}`.
 - 2026-12-26 — Fix (`nerofs-server`): bringing a file back from a snapshot of an encrypted dataset wrote its path into the system log, where a secure erase does not reach it. The path is now left out there.
+- 2026-12-27 — Fix (`nerofs-console`): accepting other keys of the shared sign-in now ends the sessions that came in from there before; password sessions stay. A `login.json` that cannot be read no
+  longer keeps the console from starting: the shared sign-in is off, owners come in with their password and read why. The log says "turned on" or "turned off" only after it was done.
+- 2026-12-27 — Web console (`nerofs-console`): the story of a folder. A calendar of six weeks shows how much was deleted, changed, moved and added on each day; a day shows what is different today, and a
+  person brings back their own files from there. Owners see it for every folder after password and code. It needs a server that counts; with an older one the days stay as they were.
+- 2026-12-27 — Web console (`nerofs-console`): after signing in the page that was asked for opens, also through the shared sign-in and with an invitation; only pages of the console count. The
+  language can be chosen, on one's own page and on the sign-in page. A theme is saved when it is pressed. The sign-in page says when a session is over. Words as in NeroNet and NeroID: an open
+  invitation is withdrawn, an account is blocked, "My access", "Page not found".
+- 2026-12-26 — **Fixed** (keys): a disk for the key copies that hangs no longer holds up NeroFS. A process of its own writes the copies, so a
+  restart waits 5 seconds at most and not 8 minutes, and `KillMode=process` in the unit leaves that process behind. If you followed section 6.2 of
+  `docs/OPERATIONS.md` before, change `ReadWritePaths=` in your drop-in to the place where the disk is **mounted** (`-/mnt/keys`, not
+  `-/mnt/keys/nerofs`): with the old line systemd itself waits for a disk that hangs, and NeroFS does not start.
+- 2026-12-26 — NFS on a small machine: the two memory bounds, for large requests and for replies that wait, are an eighth of the memory each where the server may use less than 2 GiB
+  (at least 16 MiB). A limit of the control group, such as `MemoryMax=` of systemd, counts. With 2 GiB or more nothing changes: 256 MiB each.
 - 2026-12-27 — The story of a folder (`nerofs-server`, `nerofs-vfs`, `nerofs-api`; `plan/phase-3/WP-3-STORY.md`), Experimental: how many files below it are new, changed, moved
   and gone from one snapshot to the next, and which ones between a snapshot and today. For a person through `versions_socket`, with their rights then and today;
-  for owners through the `[audit]` socket, where each question is recorded. A renamed file is one move, and a whole folder that is gone is one line. No page shows it yet.
+  for owners through the `[audit]` socket, where each question is recorded. A renamed file is one move, and a whole folder that is gone is one line. The page is the one of the web console above.

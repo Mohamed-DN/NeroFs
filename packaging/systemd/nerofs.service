@@ -31,6 +31,9 @@ RestartSteps=6
 RestartMaxDelaySec=1min
 # The server drains requests for up to 30 s, then syncs the journal and checkpoints.
 TimeoutStopSec=120s
+# Only the server itself is stopped and waited for. The one process that it starts writes the copies of the keys;
+# when their disk hangs, nothing can end that process, and systemd would wait for it for minutes.
+KillMode=process
 # Files written since the last sync stay open (up to 512 per dataset), next to client connections.
 LimitNOFILE=65536
 # Memory holds the keys that sign file handles.

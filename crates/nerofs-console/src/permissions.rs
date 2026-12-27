@@ -66,7 +66,13 @@ impl Place {
     /// Its address.
     #[must_use]
     pub fn link(&self) -> String {
-        let mut link = "/permissions".to_owned();
+        self.address("/permissions")
+    }
+
+    /// The address of another page for the same place.
+    #[must_use]
+    pub fn address(&self, page: &str) -> String {
+        let mut link = page.to_owned();
         for (i, (name, value)) in self.fields().into_iter().enumerate() {
             let sign = if i == 0 { '?' } else { '&' };
             // Writing to a String cannot fail.
@@ -168,6 +174,46 @@ fn list(groups: &[u32]) -> String {
     groups.join(", ")
 }
 
+/// The field for a path, for the page `page`.
+pub(crate) fn asks(
+    w: &Words,
+    page: &str,
+    datasets: &[String],
+    to: &Place,
+    trouble: Option<&str>,
+) -> Html {
+    let names = to.at.steps();
+    let names: Vec<String> = names.iter().filter_map(|s| s.name().map(shown)).collect();
+    html! { form.find method="get" action=(page) role="search" {
+        @if let Some(t) = trouble { p.trouble role="alert" { (t) } }
+        label for="path" { (w.t("Cartella o file", "Folder or file")) }
+        div.ask {
+            input #path type="search" name="path" value={ "/" (names.join("/")) } maxlength="4000" autocomplete="off" autocapitalize="none" spellcheck="false";
+            button.go type="submit" { (w.t("Mostra", "Show")) }
+        }
+        @if datasets.len() > 1 { div.choices {
+            label { (w.t("Dove", "Where")) select name="dataset" { @for d in datasets { option value=(d) selected[*d == to.dataset] { (d) } } } }
+        } }
+    } }
+}
+
+/// Every folder on the way to `to`, each with the address that `link` gives it.
+pub(crate) fn way(w: &Words, to: &Place, link: &dyn Fn(&Place) -> String) -> Html {
+    let steps = to.at.steps();
+    let top = if to.dataset.is_empty() {
+        "/"
+    } else {
+        &to.dataset
+    };
+    html! { nav.way aria-label=(w.t("Percorso", "Path")) { ol {
+        li { @if steps.is_empty() { span aria-current="page" { bdi { (top) } } } @else { a href=(link(&to.to(Way::default()))) { bdi { (top) } } } }
+        @for (i, step) in steps.iter().enumerate() {
+            @let name = shown(step.name().unwrap_or_default());
+            li { @if i + 1 < steps.len() { a href=(link(&to.to(step.clone()))) { bdi { (name) } } } @else { span aria-current="page" { bdi { (name) } } } }
+        }
+    } } }
+}
+
 /// What the page needs.
 #[derive(Debug, Clone, Copy)]
 pub struct View<'a> {
@@ -206,7 +252,7 @@ impl View<'_> {
     pub fn off(&self) -> Html {
         let w = self.w;
         self.plain(html! { section {
-            p { (w.t("Spento. Si accende insieme al registro, che scrive chi cancella, crea, cambia o rinomina i file.", "Off. It is turned on together with the log, which writes who deletes, makes, changes or renames files.")) }
+            (trail::off_state(w, w.t("Si accende insieme al registro, che scrive chi cancella, crea, cambia o rinomina i file.", "It is turned on together with the log, which writes who deletes, makes, changes or renames files.")))
             p.lead { strong { (w.t("Prima dillo a chi usa i file.", "Tell the people who use the files first.")) } }
             (trail::begin(w))
         } })
@@ -234,7 +280,7 @@ impl View<'_> {
         let w = self.w;
         let about = w.t(
             "Per chi arriva con NFS. Con NFS il dispositivo dice da solo chi è, tranne quelli riconosciuti da NeroNet. iPhone e Windows passano dal ponte SMB: lì decide la password, e poi contano tutti come la persona della condivisione.\nI file dentro una cartella hanno permessi propri, e il proprietario può cambiare i suoi.",
-            "For whoever comes over NFS. Over NFS the device says by itself who it is, except those that NeroNet recognises. iPhone and Windows go through the SMB bridge: there the password decides, and then everybody counts as the person of the share.\nThe files in a folder have permissions of their own, and an owner can change theirs.",
+            "For whoever comes over NFS. Over NFS the device says by itself who it is, except those that NeroNet recognizes. iPhone and Windows go through the SMB bridge: there the password decides, and then everybody counts as the person of the share.\nThe files in a folder have permissions of their own, and an owner can change theirs.",
         );
         let head = beside(
             html! { h1 { (self.title()) } },
@@ -244,8 +290,8 @@ impl View<'_> {
         let left_out = self.known.len().saturating_sub(MAX_USERS);
         let body = html! {
             section {
-                (self.asks(to, None))
-                (self.way(to))
+                (asks(w, "/permissions", self.datasets, to, None))
+                (way(w, to, &Place::link))
                 @if let Some(end) = found.steps.last().filter(|_| decides) { (self.facts(end)) }
             }
             @if !decides {
@@ -259,39 +305,6 @@ impl View<'_> {
             @if !found.folders.is_empty() || found.more_folders { (self.folders(to, found)) }
         };
         self.page(head, body)
-    }
-
-    fn asks(&self, to: &Place, trouble: Option<&str>) -> Html {
-        let w = self.w;
-        let names = to.at.steps();
-        let names: Vec<String> = names.iter().filter_map(|s| s.name().map(shown)).collect();
-        html! { form.find method="get" action="/permissions" role="search" {
-            @if let Some(t) = trouble { p.trouble role="alert" { (t) } }
-            label for="path" { (w.t("Cartella o file", "Folder or file")) }
-            div.ask {
-                input #path type="search" name="path" value={ "/" (names.join("/")) } maxlength="4000" autocomplete="off" autocapitalize="none" spellcheck="false";
-                button.go type="submit" { (w.t("Mostra", "Show")) }
-            }
-            @if self.datasets.len() > 1 { div.choices {
-                label { (w.t("Dove", "Where")) select name="dataset" { @for d in self.datasets { option value=(d) selected[*d == to.dataset] { (d) } } } }
-            } }
-        } }
-    }
-
-    fn way(&self, to: &Place) -> Html {
-        let steps = to.at.steps();
-        let top = if to.dataset.is_empty() {
-            "/"
-        } else {
-            &to.dataset
-        };
-        html! { nav.way aria-label=(self.w.t("Percorso", "Path")) { ol {
-            li { @if steps.is_empty() { span aria-current="page" { bdi { (top) } } } @else { a href=(to.to(Way::default()).link()) { bdi { (top) } } } }
-            @for (i, step) in steps.iter().enumerate() {
-                @let name = shown(step.name().unwrap_or_default());
-                li { @if i + 1 < steps.len() { a href=(to.to(step.clone()).link()) { bdi { (name) } } } @else { span aria-current="page" { bdi { (name) } } } }
-            }
-        } } }
     }
 
     fn person(&self, uid: u32) -> String {
@@ -462,7 +475,7 @@ impl View<'_> {
         };
         let other = w.t("Il server ha rifiutato:", "The server refused:");
         let body = html! { section {
-            (self.asks(to, Some(ours.unwrap_or(other))))
+            (asks(w, "/permissions", self.datasets, to, Some(ours.unwrap_or(other))))
             @if e.code != "no_such_path" { p.note lang="en" { bdi { (shown(e.message.as_bytes())) " " (shown(e.next_step.as_bytes())) } } }
         } };
         self.plain(body)

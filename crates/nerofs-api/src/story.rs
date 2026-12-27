@@ -95,8 +95,8 @@ pub struct Difference {
     pub inode: Option<String>,
     /// As it was then; `None` for what is new.
     pub then: Option<Side>,
-    /// As it is today; `None` for what is gone, and for what is now where the caller may not look. Then the size is
-    /// not told either.
+    /// As it is today; `None` for what is gone. For a person, what is now where they may not look is left out
+    /// altogether, here and in every number.
     pub now: Option<Side>,
     /// For a folder that is gone or new, how many things are in it that are no folders and are gone or new with it.
     pub files: Option<u64>,
@@ -110,7 +110,7 @@ pub struct Compared {
     pub total: Differences,
     /// Gone first, then changed, moved and new; by path within each.
     pub differences: Vec<Difference>,
-    /// For `after`, if there is more. Each page is a comparison of its own, which can find something else by then.
+    /// For `after`, if there is more: how many come before, of the kind that was asked for, or of all. Each page is a comparison of its own, which can find something else by then.
     pub next: Option<String>,
     /// Whether the server stopped before it had looked everywhere. Then the totals are too low.
     pub partial: bool,
