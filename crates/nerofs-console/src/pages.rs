@@ -1121,7 +1121,7 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset, id: usize, colours: &[u32]) -
             } @else if d.counted && people.is_empty() {
                 p.empty { (w.t("Nessun file", "No files")) }
             } @else if people.is_empty() {
-                p.empty { (w.t("Utilizzo per utente non attivo. Attivalo con", "Usage per user is off. Turn it on with")) " " (command(&format!("nerofs quota on {}", d.name))) "." }
+                p.empty { (w.t("Utilizzo per utente non attivo. Attivalo con", "Usage per user is off. Turn it on with")) " " (command(&format!("nerofs quota on {}", d.name))) }
             } @else {
                 table {
                     thead { tr {
