@@ -313,14 +313,19 @@ async fn only_clients_with_a_certificate_of_the_ca_come_in_if_it_is_set() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_handshake_for_another_protocol_or_none_is_not_served() {
+async fn a_handshake_for_another_protocol_is_not_served() {
     let ca = ca();
     let running = start(&ca, "").await;
-    for alpn in [vec![], vec![b"h2".to_vec()]] {
-        let mut config = client(&ca, None);
-        config.alpn_protocols = alpn;
-        assert!(running.tls(config).await.is_err());
-    }
+    let mut config = client(&ca, None);
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    assert!(running.tls(config).await.is_err());
+    // The client of Linux names none.
+    let mut config = client(&ca, None);
+    config.alpn_protocols.clear();
+    let mut tls = running.tls(config).await.unwrap();
+    let handle = mount(&mut tls).await;
+    assert_eq!(user(&mut tls, NFS, 1, of(&handle)).await[..4], [0; 4]);
+    drop(tls);
     // Clear text where the handshake should be.
     let mut stream = running.plain().await;
     call(&mut stream, NFS, 0, (AUTH_TLS, &[]), &[])
@@ -354,7 +359,18 @@ async fn files_that_do_not_fit_stop_the_start_and_the_check() {
     };
     fails("cert.pem");
     write_server(dir.path(), &ca);
-    check_datasets(&config).unwrap();
+    let is_clear = |c: &Config| {
+        let notes = check_datasets(c).unwrap();
+        notes.iter().any(|n| n.contains("in clear text too"))
+    };
+    assert!(!is_clear(&config));
+    // The same zone at another door without TLS.
+    let mut two = config.clone();
+    two.listeners.push(two.listeners[0].clone());
+    two.listeners[1].name = "old".to_owned();
+    assert!(!is_clear(&two));
+    two.listeners[1].tls = None;
+    assert!(is_clear(&two));
     let key = dir.path().join("key.pem");
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
     fails("must not be open to others");

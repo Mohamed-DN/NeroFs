@@ -905,13 +905,15 @@ key_file = "/etc/nerofs/tls/nas.key"
 required = false
 ```
 
-Run `nerofs-server check`, then restart. `required = false` serves old and new clients side by side. Once all of them use TLS, take that line out: from then on files are reachable through TLS only.
+Run `sudo -u nerofs nerofs-server check --config /etc/nerofs/nerofs.toml`, as the user of the service, because root could read a key that the service cannot. Then restart. `required = false` serves
+old and new clients side by side. Once all of them use TLS, take that line out: from then on files are reachable through TLS only **on this listener**. Another NFS listener for the same zone needs the
+table too, or it serves the same files in clear text; `check` says so.
 
 A Linux client needs a kernel with TLS for RPC (6.5 or newer), and the service `tlshd` of the package `ktls-utils`, which must trust your CA (`x509.truststore` in
 `/etc/tlshd.conf`) if the system does not. Then:
 
 ```sh
-sudo mount -t nfs -o vers=3,xprtsec=tls nas.example:/proj /mnt
+sudo mount -t nfs -o vers=3,proto=tcp,nolock,port=2049,mountport=2049,xprtsec=tls nas.example:/proj /mnt
 ```
 
 With `client_ca_file` in the table only computers with a certificate of that CA get at files. On the client the certificate and key go under `[authenticate.client]` in `/etc/tlshd.conf`, and
@@ -924,7 +926,7 @@ the option is `xprtsec=mtls`.
 - Somebody who can change what is on the way can keep the client from TLS. `xprtsec=tls` then fails and does not go on in clear text; a mount without that option would.
 - A renewed certificate needs no restart: replace both files. Certificates of clients cannot be called back one by one; use a CA for this purpose alone, and a new one if a key was lost.
 - The log says `tls_refused` with the reason when a client does not come in.
-- Tried with a client written for the tests. Not yet tried with the client of Linux.
+- Tried with a client written for the tests. Not yet tried with the client of Linux, so try it before you rely on it.
 
 ## 6. Backup
 

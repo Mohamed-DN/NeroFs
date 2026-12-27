@@ -613,6 +613,7 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
     let mut notes = Vec::new();
     check_services(config)?;
     crate::nfs_stack::certificates(config)?;
+    notes.extend(crate::nfs_stack::beside_tls(config));
     for d in config
         .datasets
         .iter()

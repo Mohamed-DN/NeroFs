@@ -3,7 +3,7 @@
 > Status: **Proposed** (Phase 0, 2026-11-29). Threats and their tests are in `THREAT_MODEL.md`.
 > This document describes the target. **Built today:** trusted zones and exports, `AUTH_SYS` with squashing
 > and reserved ports, signed file handles, permission checks (mode bits and ACLs), bounded parsers with fuzz targets, a
-> crash-safe journal. **Not built, or not reachable from the server:** Kerberos, TLS, users and login, the
+> crash-safe journal. **Not built, or not reachable from the server:** Kerberos, users and login, the
 > policy engine, encryption at rest, the audit trail, signed releases. `THREAT_MODEL.md` §4.0 has the
 > state of every threat.
 

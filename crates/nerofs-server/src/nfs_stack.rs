@@ -12,7 +12,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Weak};
 
-use nerofs_core::config::{Config, Protocol, SpacesConfig};
+use nerofs_core::config::{Config, ListenerConfig, Protocol, SpacesConfig};
 use nerofs_core::rand::{OsRng, Rng};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_nfs::audit::LogLimiter;
@@ -477,6 +477,29 @@ pub(crate) fn certificates(config: &Config) -> Result<HashMap<String, Arc<Certif
             Ok((l.name.clone(), Arc::new(open)))
         })
         .collect()
+}
+
+/// Listeners that give in clear text what another one gives through TLS only, for the owner: which files somebody
+/// gets at depends on the zone, not on the listener.
+pub(crate) fn beside_tls(config: &Config) -> Vec<String> {
+    let nfs = || {
+        let all = config.listeners.iter();
+        all.filter(|l| l.protocol == Protocol::Nfs)
+    };
+    let is_strict = |l: &ListenerConfig| l.tls.as_ref().is_some_and(|t| t.required);
+    let mut notes = Vec::new();
+    for clear in nfs().filter(|l| !is_strict(l)) {
+        for strict in nfs().filter(|l| is_strict(l)) {
+            if let Some(zone) = clear.zones.iter().find(|z| strict.zones.contains(z)) {
+                notes.push(format!(
+                    "listener \"{}\" serves zone \"{zone}\" in clear text too, with the same files that listener \"{}\" gives \
+                     through TLS only",
+                    clear.name, strict.name
+                ));
+            }
+        }
+    }
+    notes
 }
 
 fn open_spaces(

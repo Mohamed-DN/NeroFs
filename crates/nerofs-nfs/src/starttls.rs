@@ -23,7 +23,9 @@ use tokio_rustls::server::TlsStream;
 use crate::program::RpcService;
 use crate::rpc::{AUTH_TLS, parse_call, reply_starttls};
 
-/// The protocol name both sides must agree on in the handshake (RFC 9289 section 8.2).
+/// The protocol name in the handshake (RFC 9289 section 8.2). A client that names only others is refused by the
+/// handshake. One that names none comes in: `tlshd`, which does the handshake for the Linux client, names one only
+/// for QUIC.
 pub const ALPN: &[u8] = b"sunrpc";
 /// Time for the rest of the probe, the answer and the handshake together.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -113,8 +115,6 @@ pub enum OpenError {
     Timeout,
     /// The handshake failed, for example because of a missing or unknown client certificate.
     Handshake(io::Error),
-    /// The client did not name the protocol `sunrpc` in the handshake.
-    Alpn,
 }
 
 /// Whether `head` can still become the probe.
@@ -184,10 +184,6 @@ where
             .accept(stream)
             .await
             .map_err(OpenError::Handshake)?;
-        // Without this a client of another protocol could be led here with a certificate that fits both.
-        if tls.get_ref().1.alpn_protocol() != Some(ALPN) {
-            return Err(OpenError::Alpn);
-        }
         Ok(Opened::Tls(Box::new(tls)))
     };
     tokio::time::timeout(limit, rest)

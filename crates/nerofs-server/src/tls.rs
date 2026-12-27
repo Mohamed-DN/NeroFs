@@ -9,6 +9,7 @@
 
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -113,6 +114,17 @@ struct Loaded {
 pub(crate) struct Certificates {
     tls: ListenerTls,
     now: Mutex<Loaded>,
+    /// Somebody is looking at the files. On a disk that hangs that can last, and must not hold more than one thread.
+    looking: AtomicBool,
+}
+
+/// Ends a look, however it ends.
+struct Looking(Arc<Certificates>);
+
+impl Drop for Looking {
+    fn drop(&mut self) {
+        self.0.looking.store(false, Ordering::Release);
+    }
 }
 
 impl Certificates {
@@ -137,6 +149,7 @@ impl Certificates {
                 looked: Instant::now(),
             }),
             tls: tls.clone(),
+            looking: AtomicBool::new(false),
         })
     }
 
@@ -184,9 +197,9 @@ impl Certificates {
             }
             due
         };
-        if due {
-            let this = Arc::clone(&self);
-            let look = tokio::task::spawn_blocking(move || this.look());
+        if due && !self.looking.swap(true, Ordering::AcqRel) {
+            let looking = Looking(Arc::clone(&self));
+            let look = tokio::task::spawn_blocking(move || looking.0.look());
             let _ = tokio::time::timeout(LOOK_LIMIT, look).await;
         }
         Arc::clone(&self.lock().config)
@@ -206,26 +219,36 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    #[test]
-    fn a_renewed_certificate_is_used_once_both_files_fit() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let (cert, key) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
-        let make = || {
-            let k = KeyPair::generate().unwrap();
-            let c = CertificateParams::new(vec!["nas.test".to_owned()]).unwrap();
-            (c.self_signed(&k).unwrap().pem(), k.serialize_pem())
-        };
-        let first = make();
-        write(&cert, &first.0);
-        write(&key, &first.1);
+    /// The certificates in `dir`, and a function that writes new ones there: the certificate, the key or both.
+    fn opened(dir: &Path) -> (Certificates, impl Fn(bool, bool)) {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (cert, key) = (dir.join("c.pem"), dir.join("k.pem"));
         let text = format!(
             "config_version = 2\n[[zone]]\nname = \"lan\"\ntrusted = true\ncidrs = [\"127.0.0.1/32\"]\n\
              [[listener]]\nname = \"nfs\"\nprotocol = \"nfs\"\naddress = \"127.0.0.1\"\nport = 0\nzones = [\"lan\"]\n\
              [listener.tls]\ncert_file = {cert:?}\nkey_file = {key:?}\n"
         );
+        let k = std::cell::RefCell::new(KeyPair::generate().unwrap());
+        let renew = move |with_cert: bool, with_key: bool| {
+            if with_cert {
+                k.replace(KeyPair::generate().unwrap());
+                let c = CertificateParams::new(vec!["nas.test".to_owned()]).unwrap();
+                write(&cert, &c.self_signed(&*k.borrow()).unwrap().pem());
+            }
+            if with_key {
+                write(&key, &k.borrow().serialize_pem());
+            }
+        };
+        renew(true, true);
         let config = nerofs_core::config::Config::from_toml_str(&text).unwrap();
         let open = Certificates::open(config.listeners[0].tls.as_ref().unwrap()).unwrap();
+        (open, renew)
+    }
+
+    #[test]
+    fn a_renewed_certificate_is_used_once_both_files_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (open, renew) = opened(dir.path());
         let now = || {
             open.look();
             Arc::clone(&open.lock().config)
@@ -235,16 +258,37 @@ mod tests {
             Arc::ptr_eq(&old, &now()),
             "unchanged files are not read again"
         );
-        let second = make();
-        write(&cert, &second.0);
+        renew(true, false);
         assert!(Arc::ptr_eq(&old, &now()), "the key is still the old one");
-        write(&key, &second.1);
+        renew(false, true);
         assert!(!Arc::ptr_eq(&old, &now()));
-        std::fs::remove_file(&cert).unwrap();
+        std::fs::remove_file(dir.path().join("c.pem")).unwrap();
         now();
         assert_eq!(
             open.lock().config.alpn_protocols,
             [nerofs_nfs::starttls::ALPN]
+        );
+    }
+
+    /// A look that hangs holds one thread, not another one every 30 seconds until none is left for the files.
+    #[tokio::test]
+    async fn there_is_one_look_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (open, renew) = opened(dir.path());
+        let open = Arc::new(open);
+        let due = || open.lock().looked = Instant::now().checked_sub(LOOK_AGAIN).unwrap();
+        let old = Arc::clone(&open).current().await;
+        renew(true, true);
+        assert!(!open.looking.swap(true, Ordering::AcqRel));
+        let hangs = Looking(Arc::clone(&open));
+        due();
+        assert!(Arc::ptr_eq(&old, &Arc::clone(&open).current().await));
+        drop(hangs);
+        due();
+        assert!(!Arc::ptr_eq(&old, &Arc::clone(&open).current().await));
+        assert!(
+            !open.looking.load(Ordering::Acquire),
+            "the next one can begin"
         );
     }
 }
