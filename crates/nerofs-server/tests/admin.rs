@@ -21,7 +21,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use nerofs_api::{Job, JobState, Status};
+use nerofs_api::{BackupImage, Job, JobState, Status};
 use nerofs_core::config::Config;
 use nerofs_core::id::{DatasetId, InodeId};
 use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
@@ -1018,6 +1018,8 @@ impl Slow {
 
 struct SlowDataset(&'static str, Arc<Slow>);
 
+const IMAGE: &str = "0123456789abcdef0123456789abcdef";
+
 impl AdminDataset for SlowDataset {
     fn name(&self) -> &str {
         self.0
@@ -1101,6 +1103,35 @@ impl AdminDataset for SlowDataset {
                 inodes: 1,
             }),
         }])
+    }
+    fn make_backup_image(&self, stop: &dyn Fn() -> bool) -> Result<BackupImage> {
+        self.1.wait();
+        if stop() {
+            return Err(Error::new(ErrorKind::Unavailable, "the server is stopping"));
+        }
+        if self.1.refuses {
+            return Err(Error::new(ErrorKind::NoSpace, "so many bytes are missing"));
+        }
+        Ok(BackupImage {
+            id: IMAGE.to_owned(),
+            lsn: 7,
+            taken: 1_766_577_840,
+            metadata_dir: "/m".to_owned(),
+            journal_dir: "/j".to_owned(),
+            data_dir: "/d".to_owned(),
+            packs: 2,
+            pack_bytes: 3,
+            metadata_bytes: 4,
+            keys: None,
+            root_key_checked: None,
+        })
+    }
+    fn release_backup_image(&self, id: &str) -> Result<bool> {
+        if id == IMAGE {
+            Ok(true)
+        } else {
+            Err(Error::new(ErrorKind::NotFound, "another image"))
+        }
     }
     fn snapshots(&self) -> Result<SnapshotsNow> {
         // Quiet for two hours beside a long upload, which is no problem.
@@ -1467,6 +1498,103 @@ fn everybody_who_asks_at_once_learns_the_free_space() {
 }
 
 #[test]
+fn a_backup_image_is_a_job_and_is_released_at_once() {
+    let slow = Arc::new(Slow::default());
+    let mut channel = Channel::slow(&slow);
+    let base = "/v1/datasets/slow/backup-image";
+    let (status, job) = channel.call("POST", base, "");
+    assert_eq!(
+        (status, &job["action"]),
+        (202, &json!("backup_image")),
+        "{job}"
+    );
+    let done = channel.finished("slow", job["id"].as_str().unwrap());
+    assert_eq!(done.state, JobState::Done);
+    let image = serde_json::to_value(done.result.unwrap().image.unwrap()).unwrap();
+    // Just these: a dataset that is not encrypted has no keys.
+    assert_eq!(
+        image,
+        json!({"id": IMAGE, "lsn": 7, "taken": 1_766_577_840, "metadata_dir": "/m", "journal_dir": "/j",
+               "data_dir": "/d", "packs": 2, "pack_bytes": 3, "metadata_bytes": 4})
+    );
+    // The status does not repeat where it is.
+    let (_, status) = channel.call("GET", "/v1/status", "");
+    assert_eq!(
+        status["datasets"][0]["last_job"]["result"]["image"],
+        Value::Null
+    );
+
+    let out = nerofs(&channel.socket, "backup-image make slow --output json");
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(said["result"]["image"]["id"], IMAGE, "{said}");
+    let out = nerofs(&channel.socket, "backup-image make slow");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains(&format!("backup-image release slow {IMAGE}")),
+        "{text}"
+    );
+
+    let (status, job) = channel.call("DELETE", &format!("{base}/{IMAGE}"), "");
+    assert_eq!(
+        (status, &job["result"]["changed"]),
+        (200, &json!(true)),
+        "{job}"
+    );
+    let other = "f".repeat(32);
+    let (status, e) = channel.call("DELETE", &format!("{base}/{other}"), "");
+    assert_eq!(
+        (status, &e["error"]["code"]),
+        (404, &json!("not_found")),
+        "{e}"
+    );
+    let out = nerofs(
+        &channel.socket,
+        &format!("backup-image release slow {IMAGE}"),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    for (method, path, expected) in [
+        ("GET", base.to_owned(), 405),
+        ("POST", format!("{base}/{IMAGE}"), 405),
+    ] {
+        assert_eq!(
+            channel.call(method, &path, "").0,
+            expected,
+            "{method} {path}"
+        );
+    }
+    assert!(channel.stop(Duration::from_secs(5)));
+}
+
+#[test]
+fn a_backup_image_without_room_says_what_is_missing() {
+    let mut channel = Channel::slow(&Arc::new(Slow {
+        refuses: true,
+        ..Slow::default()
+    }));
+    let out = nerofs(&channel.socket, "backup-image make slow");
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("so many bytes are missing"), "{text}");
+    assert!(channel.stop(Duration::from_secs(5)));
+}
+
+#[test]
+fn a_stop_ends_the_making_of_a_backup_image() {
+    let slow = Slow::held();
+    let mut channel = Channel::slow(&slow);
+    let (status, _) = channel.call("POST", "/v1/datasets/slow/backup-image", "");
+    assert_eq!(status, 202);
+    let theirs = Arc::clone(&slow);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        theirs.release();
+    });
+    // It ends because it is told, not only because the disk answered.
+    assert!(channel.stop(Duration::from_secs(10)));
+    release.join().unwrap();
+}
+
+#[test]
 fn a_command_that_loses_sight_of_its_work_says_so() {
     let slow = Slow::held();
     let mut channel = Channel::slow(&slow);
@@ -1824,6 +1952,19 @@ fn the_view_shows_everything_and_changes_nothing() {
         );
         assert_eq!(raw(&view, &request).0, 403, "{method} {path}");
     }
+    // Nor are they saved without a stop, and the page cannot ask.
+    let (status, e) = call(&server.socket, "POST", "/v1/datasets/main/backup-image", "");
+    assert_eq!(
+        (status, &e["error"]["code"]),
+        (409, &json!("needs_object_mode")),
+        "{e}"
+    );
+    let step = e["error"]["next_step"].as_str().unwrap();
+    assert!(step.contains("nerofs-backup create"), "{step}");
+    assert_eq!(
+        call(&view, "POST", "/v1/datasets/main/backup-image", "").0,
+        403
+    );
     // Plain files have no snapshots, and it says what to do instead.
     for (method, body) in [("GET", ""), ("POST", "{\"name\":\"x\"}")] {
         let path = "/v1/datasets/main/snapshots";

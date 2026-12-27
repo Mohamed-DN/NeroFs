@@ -143,14 +143,29 @@ impl KeyCopySample {
 
 /// Where the last result is left. Whoever reads it waits for no disk.
 #[derive(Debug, Clone)]
-pub(crate) struct KeyCopyShown(Arc<Mutex<KeyCopySample>>);
+pub(crate) struct KeyCopyShown(
+    Arc<Mutex<KeyCopySample>>,
+    /// What the last copy that was saved holds.
+    Arc<Mutex<Option<KeysPrint>>>,
+);
 
 impl KeyCopyShown {
     fn new(state: KeyCopyState) -> Self {
-        Self(Arc::new(Mutex::new(KeyCopySample {
-            state,
-            root_key_checked: None,
-        })))
+        Self(
+            Arc::new(Mutex::new(KeyCopySample {
+                state,
+                root_key_checked: None,
+            })),
+            Arc::default(),
+        )
+    }
+
+    /// The fingerprint of what was saved last since the start.
+    pub(crate) fn saved(&self) -> Option<KeysPrint> {
+        self.1
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn get(&self) -> KeyCopySample {
@@ -227,6 +242,12 @@ impl LocalHolder {
                     ..theirs.get()
                 },
             });
+            if saved.is_ok() {
+                // An erase must not fail because of it.
+                let print = KeyStoreFingerprint::of(contents).ok();
+                *theirs.1.lock().unwrap_or_else(PoisonError::into_inner) =
+                    print.as_ref().map(KeysPrint::of);
+            }
             saved.map(drop)
         };
         Ok((Some(Box::new(save)), shown))
@@ -398,6 +419,17 @@ impl KeysPrint {
         }
     }
 
+    /// The same for the admin channel.
+    pub(crate) fn into_api(self) -> nerofs_api::ImageKeys {
+        nerofs_api::ImageKeys {
+            dataset_id: self.dataset_id,
+            epoch: self.epoch,
+            hash: self.hash,
+            live: self.live,
+            erased: self.erased,
+        }
+    }
+
     fn fingerprint(&self) -> Result<KeyStoreFingerprint> {
         let ids = |list: &[String]| -> Result<BTreeSet<DomainId>> {
             list.iter().map(|d| DomainId::from_str(d)).collect()
@@ -461,12 +493,15 @@ fn holder_of<'a>(config: &'a Config, cfg: &DatasetConfig) -> Result<&'a KeyHolde
     };
     match holder.backend()? {
         KeyHolderBackend::LocalFile { .. } => Ok(holder),
-        _ => Err(invalid(format!(
-            "the keys of dataset \"{}\" are in another key service, which has backups of its own; key copies are for \
-             kind = \"local-file\"",
-            cfg.name
-        ))),
+        _ => Err(other_key_service(&cfg.name)),
     }
+}
+
+pub(crate) fn other_key_service(dataset: &str) -> Error {
+    invalid(format!(
+        "the keys of dataset \"{dataset}\" are in another key service, which has backups of its own; key copies are \
+         for kind = \"local-file\""
+    ))
 }
 
 /// The holder `name`, or the only one that can have copies.

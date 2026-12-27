@@ -848,6 +848,8 @@ pub enum JobAction {
     SnapshotRecover,
     /// Looks whether the record of who changed what is whole.
     AuditVerify,
+    /// Makes or removes an image of the dataset for a backup.
+    BackupImage,
     /// Something a newer server knows. A server never sends it.
     #[serde(other)]
     Unknown,
@@ -867,6 +869,7 @@ impl JobAction {
             Self::SnapshotKeep => "snapshot_keep",
             Self::SnapshotRecover => "snapshot_recover",
             Self::AuditVerify => "audit_verify",
+            Self::BackupImage => "backup_image",
             Self::Unknown => "unknown",
         }
     }
@@ -902,6 +905,56 @@ pub struct Job {
     pub error: Option<ApiError>,
 }
 
+/// The keys that an image of an encrypted dataset needs, as `nerofs-server key-copy save` prints them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageKeys {
+    /// The id of the dataset.
+    pub dataset_id: String,
+    /// The wrapping epoch.
+    pub epoch: u64,
+    /// Hash of the key store.
+    pub hash: String,
+    /// Domains with a key.
+    pub live: Vec<String>,
+    /// Domains whose key was deleted.
+    pub erased: Vec<String>,
+}
+
+/// An image of a dataset at one moment, on its own disks, for a backup
+/// (`POST /v1/datasets/{name}/backup-image`, on the administrator's socket only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupImage {
+    /// 32 hex digits.
+    pub id: String,
+    /// The last change that it has.
+    pub lsn: u64,
+    /// When it was taken, in seconds since 1970.
+    pub taken: i64,
+    /// Its metadata directory.
+    pub metadata_dir: String,
+    /// Its journal directory.
+    pub journal_dir: String,
+    /// Its data directory.
+    pub data_dir: String,
+    /// Pack files in it.
+    pub packs: u64,
+    /// Their size in bytes.
+    pub pack_bytes: u64,
+    /// Size of its metadata file in bytes.
+    pub metadata_bytes: u64,
+    /// Only for an encrypted dataset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<ImageKeys>,
+    /// Only for an encrypted dataset: when a root key from elsewhere last opened the key copies, in seconds since
+    /// 1970, or `null`.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub root_key_checked: Option<Option<i64>>,
+}
+
 /// What a [`Job`] did or found.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct JobResult {
@@ -914,6 +967,9 @@ pub struct JobResult {
     /// The snapshot that was taken, deleted or read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Snapshot>,
+    /// The image that was made ([`JobAction::BackupImage`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<BackupImage>,
     /// What was brought back ([`JobAction::SnapshotRecover`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovered: Option<RecoveredPath>,

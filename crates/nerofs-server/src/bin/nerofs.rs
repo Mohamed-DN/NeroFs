@@ -64,6 +64,8 @@ Usage: nerofs status [DATASET]
        nerofs quota on | off | check | repair DATASET
        nerofs quota set DATASET (--total | --user UID | --group GID)
                         [--space SIZE|none] [--files NUMBER|none]
+       nerofs backup-image make DATASET
+       nerofs backup-image release DATASET ID
        nerofs snapshot list DATASET
        nerofs snapshot create DATASET NAME
        nerofs snapshot delete DATASET NAME [--confirm NAME]
@@ -95,6 +97,9 @@ Commands:
   quota repair  Count again and correct the numbers. Writing waits, as for `on`
   quota set     Limit space, or the number of files, folders and links. What you leave
                 out stays as it is; `none` removes a limit
+  backup-image make     Keep the dataset as it is now in directories that a backup reads, without a stop.
+                        It takes the place of the one before and is removed after 24 hours
+  backup-image release  Remove it, when the backup has read it
   snapshot list    Every snapshot, who took it and when, and what the schedule does next
   snapshot create  Keep the dataset as it is now. It is on the same disks, so it is no backup
   snapshot delete  Delete one for good, also one of the schedule. Asks for its name first
@@ -167,6 +172,9 @@ enum Action {
     QuotaShow(String, Subject),
     QuotaSet(String, Subject, LimitsPatch),
     QuotaJob(String, JobAction),
+    ImageMake(String),
+    /// Dataset and id.
+    ImageRelease(String, String),
     SnapshotList(String),
     SnapshotCreate(String, String),
     /// Dataset, name, and the name once more.
@@ -567,6 +575,22 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
                 clean(verb)
             ));
         }
+        ["backup-image", "make", dataset] => Action::ImageMake(name(dataset)?),
+        ["backup-image", "release", dataset, id] => {
+            Action::ImageRelease(name(dataset)?, image_id(id)?)
+        }
+        ["backup-image", "release", _] => {
+            return Err("which image? Give its id after the name of the dataset".to_owned());
+        }
+        ["backup-image", "make" | "release"] => {
+            return Err(
+                "backup-image needs the name of a dataset; `nerofs status` lists them".to_owned(),
+            );
+        }
+        ["backup-image"] => return Err("backup-image needs make or release".to_owned()),
+        ["backup-image", verb, ..] if !matches!(*verb, "make" | "release") => {
+            return Err(format!("unknown command: backup-image {}", clean(verb)));
+        }
         ["snapshot", "list", dataset] => Action::SnapshotList(name(dataset)?),
         ["snapshot", "create", dataset, new] => {
             Action::SnapshotCreate(name(dataset)?, (*new).to_owned())
@@ -717,7 +741,8 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
             return Err(format!("unknown command: alerts {}", clean(other)));
         }
         [
-            "status" | "quota" | "snapshot" | "scrub" | "alerts" | "space" | "audit",
+            "status" | "quota" | "snapshot" | "scrub" | "alerts" | "space" | "audit"
+            | "backup-image",
             ..,
         ] => {
             return Err("too many words".to_owned());
@@ -784,6 +809,15 @@ fn command(words: &[&str], options: &Options) -> Result<Action, String> {
         );
     }
     Ok(action)
+}
+
+/// As for a dataset: it goes into a request path.
+fn image_id(text: &str) -> Result<String, String> {
+    if text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(text.to_owned())
+    } else {
+        Err(format!("{} is not the id of a backup image", clean(text)))
+    }
 }
 
 /// A dataset name goes into a request path, so it has to be one.
@@ -1235,6 +1269,7 @@ const fn doing(action: JobAction) -> &'static str {
         JobAction::SnapshotKeep => "changing whether a snapshot is kept",
         JobAction::SnapshotRecover => "bringing back a file or folder from a snapshot",
         JobAction::AuditVerify => "checking the record of changes",
+        JobAction::BackupImage => "making an image for a backup",
         JobAction::Unknown => "something this command does not know",
     }
 }
@@ -1395,6 +1430,7 @@ fn job_text(dataset: &str, job: &Job) -> String {
         | JobAction::SnapshotKeep
         | JobAction::SnapshotRecover
         | JobAction::AuditVerify
+        | JobAction::BackupImage
         | JobAction::Unknown => "Done.\n".to_owned(),
         JobAction::QuotaCheck if result.differences_total == 0 => {
             format!("The numbers of dataset {dataset} are correct.\n")
@@ -1770,6 +1806,18 @@ async fn run(invocation: &Invocation) -> Result<Output, Failure> {
             let done = client.call(Method::POST, &path, Some(which)).await?;
             Ok(space_output(action, done))
         }
+        Action::ImageMake(dataset) => make_image(&client, dataset, invocation).await,
+        Action::ImageRelease(dataset, id) => {
+            let path = format!("/v1/datasets/{dataset}/backup-image/{id}");
+            let job: Reply<Job> = client.call(Method::DELETE, &path, None::<&()>).await?;
+            let Reply { known, all } = finished(&client, dataset, job, invocation).await?;
+            let text = if known.result.is_some_and(|r| r.changed) {
+                format!("The backup image of dataset {dataset} is removed.\n")
+            } else {
+                format!("Dataset {dataset} has no backup image any more.\n")
+            };
+            Ok(Output::new(all, text, false))
+        }
         Action::SnapshotList(dataset) => {
             let list = snapshots(&client, dataset).await?;
             let text = snapshots_text(dataset, &list.known, &TimeZone::system());
@@ -2041,6 +2089,7 @@ async fn quota_job(
         | JobAction::SnapshotKeep
         | JobAction::SnapshotRecover
         | JobAction::AuditVerify
+        | JobAction::BackupImage
         | JobAction::Unknown => {
             return Err(Failure::new(
                 EXIT_FAILURE,
@@ -2089,6 +2138,34 @@ async fn snapshots(client: &Client, dataset: &str) -> Result<Reply<SnapshotList>
     client
         .get(&format!("/v1/datasets/{dataset}/snapshots"))
         .await
+}
+
+async fn make_image(
+    client: &Client,
+    dataset: &str,
+    invocation: &Invocation,
+) -> Result<Output, Failure> {
+    let path = format!("/v1/datasets/{dataset}/backup-image");
+    let job = client.call(Method::POST, &path, None::<&()>).await?;
+    let job = finished(client, dataset, job, invocation).await?;
+    let Some(image) = job.known.result.and_then(|r| r.image) else {
+        return Err(Failure::new(
+            EXIT_FAILURE,
+            "not_understood",
+            "the server did not say what it made",
+            "Use the `nerofs` of the same version as the server.",
+        ));
+    };
+    let id = clean(&image.id);
+    let text = format!(
+        "Backup image {id} of dataset {dataset} is made:\n  metadata  {}\n  journal   {}\n  data      {}\n\
+         It is on the same disks, so it is no backup. When the backup has read it:\n  \
+         sudo nerofs backup-image release {dataset} {id}\n",
+        clean(&image.metadata_dir),
+        clean(&image.journal_dir),
+        clean(&image.data_dir),
+    );
+    Ok(Output::new(job.all, text, false))
 }
 
 async fn create_snapshot(
@@ -3023,6 +3100,15 @@ mod tests {
                 Action::SnapshotKeep("main".into(), "old".into(), keep)
             );
         }
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            action("backup-image make main"),
+            Action::ImageMake("main".into())
+        );
+        assert_eq!(
+            action(&format!("backup-image release main {id}")),
+            Action::ImageRelease("main".into(), id.into())
+        );
         assert_eq!(action("alerts neronet"), Action::NeroNet(None));
         let setting = |enabled, socket: Option<&str>| {
             Action::NeroNet(Some(NeroNetSetting {
@@ -3046,6 +3132,14 @@ mod tests {
     fn mistakes_are_named() {
         for (line, why) in [
             ("", "no command"),
+            ("backup-image", "needs make or release"),
+            ("backup-image make", "needs the name of a dataset"),
+            ("backup-image release main", "which image"),
+            ("backup-image release main ../x", "not the id"),
+            (
+                "backup-image drop main",
+                "unknown command: backup-image drop",
+            ),
             ("frob", "unknown command: frob"),
             ("quota", "quota needs"),
             ("quota list", "name of a dataset"),
