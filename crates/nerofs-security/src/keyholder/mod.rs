@@ -21,7 +21,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 
 pub use local_file::{
     Fit, KeyCopies, KeyCopy, KeyCopyNote, KeyCopyPlace, KeyCopyPlan, KeyStoreFingerprint,
-    LocalSealedKeyHolder, NoCopies, PendingKeyCopy,
+    LocalSealedKeyHolder, NoCopies, PassedOver, PendingKeyCopy,
 };
 pub use openbao::{
     LabHttpTransport, OpenBaoConfig, OpenBaoTransitKeyHolder, OpenBaoTransport, TlsHttpTransport,

@@ -136,7 +136,7 @@ unfinished erase, or see the log.
 | `nerofs snapshot list DATASET` | Time in the local zone, name, who took it (by schedule, by hand, before a restore, by a backup), hold, "goes by itself". Above: the schedule, next due time, what is in its way, "54 of 256". The id is only in the JSON |
 | `nerofs snapshot create DATASET NAME` | By hand; never removed automatically. Warns from 240 on |
 | `nerofs snapshot delete DATASET NAME` | Asks for the name, also for automatic ones, and sends it with the id, because a name can come back: the schedule may take a new one within the same minute. Says so |
-| `nerofs snapshot keep DATASET NAME` (step 6) | Turns an automatic one into one that stays. It must not be a hold, because that would block an erase |
+| `nerofs snapshot keep DATASET NAME`, `release` (step 6) | Keeps an automatic one until a person deletes it, and gives it back. It is no hold, because that would block an erase |
 
 People who do not use a terminal get the same from the owner's page later; it uses the same calls.
 
@@ -151,7 +151,7 @@ Each is one small pull request with its own review.
 | 3 | Alert `snapshots-stopped` and the extra sentence of the disk alerts | 2 |
 | 4 | `nerofs snapshot list, create, delete` | 2, with the commands thread |
 | 5 | Lab run, then the block in the packaged example; guide for owners | 2 to 4, and the owner's yes to §2 |
-| 6 | `snapshot keep` | 4; needs a journal record, so a review of the format first |
+| 6 | `snapshot keep` and `release`: **implemented** (2026-12-26). The record keeps its origin and gets `keep_until` at the end of the year 9999, which R7 already leaves alone, in every version. So the rows on disk have no new form; only the journal has a new kind, `0x0155` | 4 |
 
 Restore from a snapshot stays offline (`WP-3A.2`, step C). Seeing old versions from a computer is the next item of the roadmap.
 

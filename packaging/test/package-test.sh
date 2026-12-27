@@ -397,7 +397,12 @@ snapshot > "$work/second"
 umount "$mnt"
 systemctl kill --signal=KILL nerofs
 systemctl stop nerofs
+# As nerofs-spaces.service: a user that exists only while it runs, and a directory that systemd gives it.
+as_orders() { systemd-run --wait --pipe --quiet --collect -p DynamicUser=yes -p User=nerofs-orders -p StateDirectory=nerofs-orders -p StateDirectoryMode=0700 -p UMask=0077 "$@"; }
+orders='{"address": "https://neronet.example", "orders": {}, "spaces": {"1900000000": "anna"}}'
+as_orders sh -c 'cat > /var/lib/nerofs-orders/orders.json' <<< "$orders"
 crashed="$(nerofs-backup create --to "$work/backups" | grep "^$work/backups/")"
+rm -r /var/lib/nerofs-orders /var/lib/private/nerofs-orders
 nerofs-backup drill --from "$crashed" --workdir "$work"
 ok "a dataset that needs journal recovery can be backed up"
 
@@ -405,6 +410,9 @@ step "restore after losing the dataset"
 refused "is not empty" nerofs-backup restore --from "$crashed"
 mv /var/lib/nerofs "$work/lost"
 nerofs-backup restore --from "$crashed"
+[[ "$(as_orders sh -c 'cat /var/lib/nerofs-orders/orders.json && touch /var/lib/nerofs-orders/orders.json')" == "$orders" ]] \
+    || die "the program for NeroNet cannot use the restored record of its orders"
+rm -r /var/lib/nerofs-orders /var/lib/private/nerofs-orders
 keys=/var/lib/nerofs/metadata/main/nfs-handle-keys
 [ ! -e "$keys" ] || die "the restore brought back the handle keys"
 start_service
@@ -412,7 +420,7 @@ wait_ready
 [ -s "$keys" ] || die "the server made no new handle keys"
 ! cmp -s "$keys" "$work/lost/metadata/main/nfs-handle-keys" || die "the handle keys did not change"
 same_tree second
-ok "the restored tree is identical, contents and attributes"
+ok "the restored tree is identical, contents and attributes, and the orders of NeroNet are back"
 systemctl stop nerofs
 rm -r /var/lib/nerofs
 nerofs-backup restore --from "$backup" --dataset main

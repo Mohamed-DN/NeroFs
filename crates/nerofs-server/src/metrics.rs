@@ -95,6 +95,8 @@ pub struct DatasetSample {
     pub snapshots: Option<SnapshotSample>,
     /// The copy of its keys; `None` if it has none that could be copied.
     pub key_copy: Option<crate::KeyCopySample>,
+    /// Whether its S3 store does what it is asked for; `None` without one.
+    pub store: Option<crate::StoreSample>,
     /// The record of who changed what; `None` if none is kept.
     pub audit: Option<crate::AuditSample>,
 }

@@ -36,7 +36,8 @@ pub use held_store::{HeldKeyStore, SaveCopy};
 pub use keyholder::{
     DestroyReceipt, Fit, KeyCopies, KeyCopy, KeyCopyNote, KeyCopyPlace, KeyCopyPlan, KeyHolder,
     KeyHolderCaps, KeyStoreFingerprint, LocalSealedKeyHolder, MemoryKeyHolder, NoCopies,
-    OpenBaoConfig, OpenBaoTransitKeyHolder, OpenBaoTransport, PendingKeyCopy, TlsHttpTransport,
+    OpenBaoConfig, OpenBaoTransitKeyHolder, OpenBaoTransport, PassedOver, PendingKeyCopy,
+    TlsHttpTransport,
 };
 pub use keystore::{
     DomainKeyStatus, FlatKeyStore, MAX_INTERRUPTED_ROLLS, MAX_LIVE_DOMAINS, RetiredWekOutcome,

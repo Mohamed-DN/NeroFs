@@ -45,7 +45,7 @@ use nerofs_metadata::schema::{
 };
 use nerofs_metadata::snapshot::{
     HoldMode, MAX_SNAPSHOT_NAME, SNAPSHOT_DOMAIN_LEN, SNAPSHOT_RECORD_LEN, SnapshotDomainRoot,
-    SnapshotGlobal, SnapshotRecord, SnapshotState,
+    SnapshotGlobal, SnapshotOrigin, SnapshotRecord, SnapshotState,
 };
 
 use crate::crypto::DatasetCrypto;
@@ -145,6 +145,9 @@ pub const KIND_SNAPSHOT_DELETE: u16 = 0x0151;
 pub const KIND_SNAPSHOT_RESTORE: u16 = 0x0152;
 /// Store the Merkle root of a metadata snapshot (`WP-2.5c`, I-01).
 pub const KIND_SNAPSHOT_SEAL: u16 = 0x0153;
+/// Take a snapshot out of the schedule that took it, or give it back (`WP-3-SNAPSHOTS`). `0x0154` stays free for
+/// changes of a hold.
+pub const KIND_SNAPSHOT_KEEP: u16 = 0x0155;
 /// Largest restore epoch: it is the upper 16 bits of the reported change attribute.
 pub const MAX_RESTORE_EPOCH: u32 = 0xFFFF;
 /// Largest number of erase domains one [`SnapshotSeal`] can hold.
@@ -638,6 +641,8 @@ pub enum Record {
     },
     /// Store the Merkle root of a snapshot (`WP-2.5c`, I-01).
     SnapshotSeal(SnapshotSeal),
+    /// Post-image of a snapshot record of a schedule with another `keep_until` (`WP-3-SNAPSHOTS`).
+    SnapshotKeep(SnapshotRecord),
     /// Turn quota accounting on or off (`WP-2.5a`). `on` while it is on recounts the usage.
     SetQuotaAccounting {
         /// Whether usage is counted afterwards.
@@ -964,6 +969,7 @@ fn record_domain_and_epoch(record: &Record) -> (DomainId, KeyEpoch) {
         | Record::SnapshotDelete(_)
         | Record::SnapshotRestore { .. }
         | Record::SnapshotSeal(_)
+        | Record::SnapshotKeep(_)
         | Record::ReclaimOrphan { .. }
         | Record::SetDomain(_)
         | Record::EraseRequest(_)
@@ -1197,6 +1203,7 @@ pub fn decode(
         && !(KIND_SNAPSHOT_CREATE..=KIND_SNAPSHOT_SEAL).contains(&kind)
         && !(KIND_SET_QUOTA_ACCOUNTING..=KIND_CHARGED).contains(&kind)
         && !(KIND_SET_DOMAIN..=KIND_ERASE_PROGRESS).contains(&kind)
+        && kind != KIND_SNAPSHOT_KEEP
         && kind != KIND_SET_PROFILE
         && kind != KIND_CASEFOLD_RENAME
         && kind != KIND_REMOTE_COMMIT
@@ -1391,6 +1398,7 @@ pub fn decode(
                 new_restore_epoch: r.u32()?,
             },
             KIND_SNAPSHOT_SEAL => Record::SnapshotSeal(decode_snapshot_seal(&mut r)?),
+            KIND_SNAPSHOT_KEEP => Record::SnapshotKeep(read_snapshot(&mut r)?),
             KIND_SET_PROFILE => {
                 let profile = SemanticProfile::from_u8(r.u8()?)?;
                 let unicode_version = r.u16()?;
@@ -2094,6 +2102,16 @@ fn validate(record: &Record) -> Result<()> {
             "SNAPSHOT_RESTORE id or epoch out of range",
         ),
         Record::SnapshotSeal(e) => validate_snapshot_seal(e),
+        Record::SnapshotKeep(s) => {
+            check(
+                s.state == SnapshotState::Live && s.origin == SnapshotOrigin::Schedule,
+                "SNAPSHOT_KEEP of a deleted snapshot or of one that no schedule took",
+            )?;
+            check(
+                s.keep_until.is_none() || s.is_kept(),
+                "SNAPSHOT_KEEP with an end that nobody can choose",
+            )
+        }
         Record::SetProfile {
             profile,
             unicode_version,
@@ -2875,6 +2893,10 @@ fn encode_unchecked(
             }
             KIND_SNAPSHOT_SEAL
         }
+        Record::SnapshotKeep(s) => {
+            put_snapshot(&mut body, s)?;
+            KIND_SNAPSHOT_KEEP
+        }
         Record::SetProfile {
             profile,
             unicode_version,
@@ -3220,7 +3242,7 @@ pub fn effects(record: &Record) -> Effects {
             fx.engine.push(EngineEffect::DeleteInode(*id));
             fx.data.push(DataEffect::Remove(*id));
         }
-        Record::SnapshotCreate(s) | Record::SnapshotDelete(s) => {
+        Record::SnapshotCreate(s) | Record::SnapshotDelete(s) | Record::SnapshotKeep(s) => {
             fx.engine.push(EngineEffect::PutSnapshot(s.clone()));
         }
         Record::SnapshotRestore {
@@ -3538,7 +3560,7 @@ mod tests {
     use nerofs_core::rand::{Rng, SeededRng};
     use nerofs_core::time::Timestamp;
     use nerofs_metadata::schema::{FormatRecord, Mode};
-    use nerofs_metadata::snapshot::SnapshotRoot;
+    use nerofs_metadata::snapshot::{KEPT_FOR_GOOD, SnapshotRoot};
 
     use super::*;
 
@@ -3734,6 +3756,16 @@ mod tests {
                 new_restore_epoch: 1,
             },
             Record::SnapshotSeal(seal()),
+            Record::SnapshotKeep(SnapshotRecord {
+                origin: SnapshotOrigin::Schedule,
+                keep_until: Some(KEPT_FOR_GOOD),
+                ..snapshot(SnapshotState::Live, Some(ROOT_OF_TWO))
+            }),
+            Record::SnapshotKeep(SnapshotRecord {
+                origin: SnapshotOrigin::Schedule,
+                keep_until: None,
+                ..snapshot(SnapshotState::Live, None)
+            }),
             Record::SetQuotaAccounting {
                 on: true,
                 format: fmt.with_quota(true),
@@ -3883,6 +3915,24 @@ mod tests {
             hold_until: Some(Timestamp::from_unix_nanos(9)),
             state: SnapshotState::Deleting,
             ..live.clone()
+        }));
+        // The alarm took it, a schedule took it but it is deleted, and an end other than never.
+        let kept = SnapshotRecord {
+            origin: SnapshotOrigin::Schedule,
+            keep_until: Some(KEPT_FOR_GOOD),
+            ..live.clone()
+        };
+        refused(&Record::SnapshotKeep(SnapshotRecord {
+            origin: SnapshotOrigin::Alarm,
+            ..kept.clone()
+        }));
+        refused(&Record::SnapshotKeep(SnapshotRecord {
+            state: SnapshotState::Deleting,
+            ..kept.clone()
+        }));
+        refused(&Record::SnapshotKeep(SnapshotRecord {
+            keep_until: Timestamp::new(9, 0),
+            ..kept
         }));
         for (snapshot_id, new_restore_epoch) in [(0, 1), (41, 0), (41, MAX_RESTORE_EPOCH + 1)] {
             refused(&Record::SnapshotRestore {

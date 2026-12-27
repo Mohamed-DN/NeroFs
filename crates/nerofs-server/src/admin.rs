@@ -39,8 +39,8 @@ use nerofs_api::{
     JobAction, JobResult, JobState, LimitsPatch, MAX_PAGE, NeroNetSetting, NeroNetSubject,
     NoOptions, Overview, Places, Problem, Quota, QuotaAccounting, QuotaChange, QuotaPage, Scrub,
     ScrubActivity as Activity, ScrubCheck, ScrubResult, ScrubStart, Share, ShareZone,
-    SnapshotCreate, SnapshotDelete, SnapshotList, SnapshotPlan, SnapshotRecover, Space,
-    SpaceChange, SpaceCreate, SpaceLimit, SpaceWhich, Status, Subject, Usage,
+    SnapshotCreate, SnapshotDelete, SnapshotKeep, SnapshotList, SnapshotPlan, SnapshotRecover,
+    Space, SpaceChange, SpaceCreate, SpaceLimit, SpaceWhich, Status, Subject, Usage,
 };
 use nerofs_core::audit::EventKind;
 use nerofs_core::config::{Config, ExportConfig, Protocol};
@@ -1043,6 +1043,13 @@ impl State {
                         let job = self.delete_snapshot(caller, &slot, id, &wanted).await?;
                         Ok(job_answer(&job))
                     }
+                    ["snapshots", id, "keep"] => {
+                        only(Method::POST)?;
+                        let id = snapshot_id(caller, id)?;
+                        let wanted: SnapshotKeep = read_body(caller, body).await?;
+                        let job = self.keep_snapshot(caller, &slot, id, wanted).await?;
+                        Ok(job_answer(&job))
+                    }
                     // Names of files are not for the page, which has no login of its own.
                     ["versions"] if door == Door::Admin => {
                         only(Method::GET)?;
@@ -1756,6 +1763,34 @@ impl State {
         )
     }
 
+    async fn keep_snapshot(
+        &self,
+        caller: &Caller,
+        slot: &Arc<Slot>,
+        id: u64,
+        SnapshotKeep { keep }: SnapshotKeep,
+    ) -> Answer<Job> {
+        let busy = Self::busy_permit(caller, slot)?;
+        let now = self.snapshots(caller, slot).await?;
+        let Some(found) = now.records.into_iter().find(|s| s.snapshot_id == id) else {
+            return Err(caller.no_such_snapshot(slot.dataset.name()));
+        };
+        let change = Change {
+            action: JobAction::SnapshotKeep.as_str(),
+            subject: found.name,
+            values: format!("id={id} keep={keep}"),
+        };
+        let job = new_job(caller, JobAction::SnapshotKeep);
+        let run = move |dataset: &dyn AdminDataset| {
+            let (now, changed) = dataset.keep_snapshot(id, keep)?;
+            Ok(JobResult {
+                changed,
+                ..snapshot_result(&now)
+            })
+        };
+        self.work(caller, slot, busy, job, change, run, Caller::snapshot_error)
+    }
+
     async fn delete_snapshot(
         &self,
         caller: &Caller,
@@ -1892,6 +1927,7 @@ fn to_api(s: &SnapshotRecord) -> nerofs_api::Snapshot {
         },
         held_until: s.hold_until.map(|t| t.secs()),
         goes: false,
+        kept: s.is_kept(),
     }
 }
 
@@ -1956,6 +1992,7 @@ fn run_quota_job(dataset: &dyn AdminDataset, action: JobAction) -> Result<JobRes
         }
         JobAction::SnapshotCreate
         | JobAction::SnapshotDelete
+        | JobAction::SnapshotKeep
         | JobAction::SnapshotRecover
         | JobAction::AuditVerify
         | JobAction::Unknown => Err(panicked()),
