@@ -12,6 +12,7 @@ use std::str::FromStr;
 use jiff::tz::TimeZone;
 use serde::Deserialize;
 
+use crate::names;
 use crate::oidc;
 use crate::text::Lang;
 
@@ -137,7 +138,7 @@ impl Login {
 }
 
 fn login_name() -> String {
-    "NeroID".to_owned()
+    names::LOGIN.to_owned()
 }
 
 fn login_client() -> String {
@@ -266,7 +267,8 @@ impl FromStr for Network {
         if !private {
             return Err(format!(
                 "networks: {s} is not a private network, and this page must not be open to the internet. Reach it from \
-                 home or through NeroNet"
+                 home or through {}",
+                names::NETWORK
             ));
         }
         Ok(network)

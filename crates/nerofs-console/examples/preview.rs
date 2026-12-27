@@ -605,22 +605,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Question::default()
         };
         let datasets = ["casa".to_owned()];
+        let starts = [
+            ("foto".to_owned(), Spot::typed("casa", "/Foto")),
+            ("documenti".to_owned(), Spot::typed("casa", "/Documenti")),
+        ];
         let may = permissions::View {
             w: &w,
             me: &me,
             server: "nero",
             known: &known,
             datasets: &datasets,
+            starts: &starts,
         };
         let spot = Spot {
             dataset: "casa".into(),
             at: Place::read("/Foto/Vacanze%202026").unwrap_or_default(),
         };
         let [rights, at_top, closed] = rights();
-        let shut = Spot::read(&std::collections::HashMap::from([(
-            "path".to_owned(),
-            "/Privato/Lettere".to_owned(),
-        )]));
+        let shut = Spot {
+            dataset: "casa".into(),
+            at: Place::read("/Privato/Lettere").unwrap_or_default(),
+        };
         let nothing = ApiError {
             code: "no_such_path".into(),
             message: "there is nothing at that path".into(),
@@ -659,6 +664,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             server: "nero",
             now: NOW,
             datasets: &datasets,
+            starts: &starts,
         };
         for (name, page) in [
             ("past", past.days(&[kept])),
@@ -699,7 +705,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
             (
                 "past-back",
-                past.job("space-1", &job(JobState::Done, Some(back))),
+                past.job("space-1", &job(JobState::Done, Some(back)), false),
             ),
             (
                 "record",
@@ -717,8 +723,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("permissions-locked", may.locked(&spot, None)),
             ("permissions-off", may.off()),
             ("permissions-nothing", may.refused(&spot, &nothing)),
-            ("today", pages::today(&w, &me, &v)),
-            ("calm", pages::today(&w, &me, &calm)),
+            ("today", pages::today(&w, &me, &v, &[], true)),
+            ("calm", pages::today(&w, &me, &calm, &[], true)),
             ("space", pages::space(&w, &me, &v)),
             ("shares", pages::shares(&w, &me, &v)),
             ("copies", pages::copies(&w, &me, &v)),
@@ -730,7 +736,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &v.server,
                     v.now,
                     &people,
-                    Some(("NeroID", w.t("Acceso", "On"))),
+                    Some(("NeroID", w.t("Attivo", "On"))),
                 ),
             ),
             ("own", pages::own(&w, &anna, &v, Some(own.uid), &files)),

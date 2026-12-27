@@ -31,6 +31,7 @@ use tokio_rustls::TlsAcceptor;
 use nerofs_api::my::{FIND_LEAST, FIND_MOST, MyShare};
 use nerofs_api::story::Story;
 
+use crate::aside::Aside;
 use crate::audit::{Question, Record};
 use crate::auth::{Arrived, Came, Denied, Door, Moment, Stay, Who, place};
 use crate::config::Config;
@@ -38,6 +39,7 @@ use crate::forms::{self, Entry, Typed};
 use crate::goal::Goal;
 use crate::iam::{self, Attempt, CODES, Iam, NoKeys, Purpose, Refused, Trouble};
 use crate::model::{Reason, Role, View};
+use crate::names::{self, files, login, network};
 use crate::oidc::{self, Connection, Secrets};
 use crate::pages::{self, Files, Me, called};
 use crate::past::{self, Past};
@@ -86,6 +88,8 @@ const GATE: HeaderName = HeaderName::from_static("cf-access-jwt-assertion");
 const MAX_FIELDS: usize = 16;
 /// The browser sends a cookie with this prefix only over TLS, and only to the name that set it.
 const COOKIE: &str = "__Host-nerofs";
+/// What the sign-in page is asked with after a form that came without a session.
+const NOT_DONE: &str = "not-done";
 /// The cookie of an attempt at the shared sign-in. The browser comes back from another site, so it is not as strict
 /// as the one of the session; it is worth nothing after ten minutes or one use.
 const ATTEMPT: &str = "__Host-nerofs-login";
@@ -141,7 +145,9 @@ fn reply(
 ) -> Reply {
     let mut r = Response::new(Full::new(body.into()));
     *r.status_mut() = status;
-    let fixed: [(HeaderName, &'static str); 8] = [
+    let fixed: [(HeaderName, &'static str); 9] = [
+        // NeroNet never opens a console through a link that somebody shares: it knows one by this.
+        (HeaderName::from_static("x-nero-console"), "1"),
         (header::CONTENT_TYPE, kind),
         (header::CACHE_CONTROL, cache),
         (header::CONTENT_SECURITY_POLICY, POLICY),
@@ -330,22 +336,27 @@ fn language(headers: &HeaderMap, otherwise: Lang) -> Lang {
     ours.next().unwrap_or(otherwise)
 }
 
+/// The cookies are compared as bytes: a neighbour under the same domain may set one that is not ASCII, and it must not hide ours.
 fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    let all = headers
+    let mut all = headers
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|v| v.to_str().ok());
-    let found = all
-        .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('='))?;
-    Some(found.to_owned())
+        .flat_map(|v| v.as_bytes().split(|b| *b == b';'));
+    all.find_map(|c| {
+        let value = c.trim_ascii().strip_prefix(name.as_bytes())?;
+        let value = std::str::from_utf8(value.strip_prefix(b"=")?).ok()?;
+        value
+            .bytes()
+            .all(|b| b.is_ascii_graphic())
+            .then(|| value.to_owned())
+    })
 }
 
 impl Visit {
     fn why(&self, d: &Denied) -> (StatusCode, String) {
         let w = &self.words;
         let (status, text) = match d {
-            Denied::Wrong => (StatusCode::FORBIDDEN, w.t("Nome utente, password o codice sbagliati. Riprova.", "Username, password or code is wrong. Try again.")),
+            Denied::Wrong => (StatusCode::FORBIDDEN, w.t("Nome utente, password o codice errati. Riprova.", "Incorrect username, password or code. Try again.")),
             Denied::Wait(d) => {
                 let minutes = d.as_secs().div_ceil(60);
                 let text = if minutes <= 1 {
@@ -355,39 +366,39 @@ impl Visit {
                 };
                 return (StatusCode::TOO_MANY_REQUESTS, text);
             }
-            Denied::Busy => (StatusCode::SERVICE_UNAVAILABLE, w.t("Troppi accessi insieme. Riprova tra poco.", "Too many sign-ins at once. Try again soon.")),
-            Denied::OnlyHome => (StatusCode::FORBIDDEN, w.t("Da internet questo accesso è bloccato: troppi codici sbagliati con la password giusta. Entra una volta da casa e si sblocca. Se non eri tu, qualcuno conosce la tua password.", "From the internet this account is blocked: too many wrong codes with the right password. Sign in once at home to unblock it. If it was not you, somebody knows your password.")),
-            Denied::OnlyShared => (StatusCode::FORBIDDEN, w.t("Il tuo accesso è collegato: da casa entra con il pulsante «Entra con NeroID».", "Your account is connected: at home, use the button “Sign in with NeroID”.")),
-            Denied::SharedLost => (StatusCode::FORBIDDEN, w.t("Il tuo accesso passa da NeroID, che qui adesso è spento per un guasto. Chiedi a un proprietario.", "You come in through NeroID, which is off here now because of a fault. Ask an owner.")),
-            Denied::OnlyPassword => (StatusCode::FORBIDDEN, w.t("Con NeroID questo accesso è bloccato: troppi codici sbagliati. Entra una volta con la password di NeroFS e si sblocca. Se non eri tu, qualcuno usa il tuo accesso di NeroID.", "With NeroID this account is blocked: too many wrong codes. Sign in once with your NeroFS password to unblock it. If it was not you, somebody uses your NeroID.")),
-            Denied::NotFresh => (StatusCode::FORBIDDEN, w.t("NeroID non ti ha chiesto di nuovo chi sei. Esci anche lì e riprova.", "NeroID did not ask you again who you are. Sign out there too and try again.")),
-            Denied::OnlyLocal => (StatusCode::FORBIDDEN, w.t("Sei entrato con NeroID. Per questo esci ed entra con la password di NeroFS.", "You signed in with NeroID. For this, sign out and sign in with your NeroFS password.")),
-            Denied::NoRole => (StatusCode::FORBIDDEN, w.t("NeroID ti conosce, ma lì nessuno ti ha dato un ruolo per questa console. Chiedilo a chi gestisce NeroID.", "NeroID knows you, but nobody gave you a role for this console there. Ask whoever manages NeroID.")),
-            Denied::NameTaken => (StatusCode::CONFLICT, w.t("Qui c'è già una persona con il tuo nome. Se sei tu, entra con la password di NeroFS, poi collega NeroID nella tua pagina.", "Somebody with your name is here already. If that is you, sign in with your NeroFS password, then connect NeroID on your own page.")),
-            Denied::Closed => (StatusCode::FORBIDDEN, w.t("Per te c'è un nuovo accesso da usare: entra con quel codice. Se non ce l'hai, chiedilo a un proprietario.", "A new access is waiting for you: come in with that code. If you do not have it, ask an owner.")),
-            Denied::NewKey => (StatusCode::BAD_GATEWAY, w.t("NeroID si presenta con una chiave nuova. Un proprietario deve prima controllarla, entrando con la password di NeroFS.", "NeroID comes with a new key. An owner has to check it first, signed in with the NeroFS password.")),
-            Denied::NotValid => (StatusCode::BAD_REQUEST, w.t("Questo tentativo non vale più. Ricomincia da qui.", "This attempt no longer counts. Begin again here.")),
-            Denied::Away => (StatusCode::BAD_GATEWAY, w.t("NeroID non risponde. Chi ha una password di NeroFS può usarla.", "NeroID does not answer. Whoever has a NeroFS password can use it.")),
-            Denied::Refused(Refusal::NoPassword) => (StatusCode::CONFLICT, w.t("Prima serve una password di NeroFS. Chi gestisce il server la dà con un invito allo stesso nome.", "A NeroFS password is needed first. Whoever runs the server gives one with an invitation for the same name.")),
-            Denied::Refused(Refusal::Linked) => (StatusCode::CONFLICT, w.t("È già collegato con una persona.", "It is connected with a person already.")),
-            Denied::NotForOneself => (StatusCode::FORBIDDEN, w.t("Per te stesso lo fa un altro proprietario. Se non c'è, si fa sul server: guida, capitolo 5.8.", "For yourself another owner has to do this. If there is none, it is done on the server: guide, section 5.8.")),
+            Denied::Busy => (StatusCode::SERVICE_UNAVAILABLE, w.t("Troppi accessi contemporanei. Riprova tra poco.", "Too many sign-ins at once. Try again shortly.")),
+            Denied::OnlyHome => (StatusCode::FORBIDDEN, w.t("Accesso da Internet bloccato: troppi codici errati con la password corretta. Accedi una volta da casa per sbloccarlo. Se non sei stato tu, qualcuno conosce la tua password.", "Sign-in from the internet is blocked: too many incorrect codes with the correct password. Sign in once at home to unblock it. If this wasn't you, someone knows your password.")),
+            Denied::OnlyShared => (StatusCode::FORBIDDEN, w.t(concat!("Il tuo account è connesso: da casa usa il pulsante «Accedi con ", login!(), "»."), concat!("Your account is connected: at home, use the button “Sign in with ", login!(), "”."))),
+            Denied::SharedLost => (StatusCode::FORBIDDEN, w.t(concat!("Il tuo account accede con ", login!(), ", al momento non disponibile per un errore. Contatta un proprietario."), concat!("Your account signs in with ", login!(), ", which is unavailable because of an error. Contact an owner."))),
+            Denied::OnlyPassword => (StatusCode::FORBIDDEN, w.t(concat!("Accesso con ", login!(), " bloccato: troppi codici errati. Accedi una volta con la password di ", files!(), " per sbloccarlo. Se non sei stato tu, qualcuno sta usando il tuo account ", login!(), "."), concat!("Sign-in with ", login!(), " is blocked: too many incorrect codes. Sign in once with your ", files!(), " password to unblock it. If this wasn't you, someone is using your ", login!(), " account."))),
+            Denied::NotFresh => (StatusCode::FORBIDDEN, w.t(concat!(login!(), " non ha verificato di nuovo la tua identità. Esci anche da ", login!(), " e riprova."), concat!(login!(), " didn't verify your identity again. Sign out of ", login!(), " too and try again."))),
+            Denied::OnlyLocal => (StatusCode::FORBIDDEN, w.t(concat!("Hai effettuato l'accesso con ", login!(), ". Per questa operazione esci e accedi con la password di ", files!(), "."), concat!("You signed in with ", login!(), ". For this action, sign out and sign in with your ", files!(), " password."))),
+            Denied::NoRole => (StatusCode::FORBIDDEN, w.t(concat!("Il tuo account ", login!(), " non ha un ruolo per questa console. Contatta un amministratore di ", login!(), "."), concat!("Your ", login!(), " account has no role for this console. Contact a ", login!(), " administrator."))),
+            Denied::NameTaken => (StatusCode::CONFLICT, w.t(concat!("Esiste già un utente con il tuo nome. Se sei tu, accedi con la password di ", files!(), ", poi connetti ", login!(), " da Il mio account."), concat!("A user with your name already exists. If that's you, sign in with your ", files!(), " password, then connect ", login!(), " in My account."))),
+            Denied::Closed => (StatusCode::FORBIDDEN, w.t("Il tuo accesso è stato reimpostato: usa il codice di reimpostazione. Se non ce l'hai, chiedilo a un proprietario.", "Your sign-in was reset: use the reset code. If you don't have it, ask an owner.")),
+            Denied::NewKey => (StatusCode::BAD_GATEWAY, w.t(concat!(login!(), " usa una nuova chiave di firma. Un proprietario deve prima verificarla, accedendo con la password di ", files!(), "."), concat!(login!(), " is using a new signing key. An owner has to verify it first, signed in with the ", files!(), " password."))),
+            Denied::NotValid => (StatusCode::BAD_REQUEST, w.t("Tentativo scaduto. Ricomincia da qui.", "This attempt has expired. Start again here.")),
+            Denied::Away => (StatusCode::BAD_GATEWAY, w.t(concat!(login!(), " non risponde. Se hai una password di ", files!(), ", puoi usarla."), concat!(login!(), " isn't responding. If you have a ", files!(), " password, you can use it."))),
+            Denied::Refused(Refusal::NoPassword) => (StatusCode::CONFLICT, w.t(concat!("Serve prima una password di ", files!(), ". Un amministratore può crearla con un invito allo stesso nome."), concat!("A ", files!(), " password is required first. An administrator can create one with an invitation for the same name."))),
+            Denied::Refused(Refusal::Linked) => (StatusCode::CONFLICT, w.t("L'account è già connesso a un altro utente.", "This account is already connected to another user.")),
+            Denied::NotForOneself => (StatusCode::FORBIDDEN, w.t("Per il tuo account serve un altro proprietario. Se non ce n'è un altro, si fa dal server: guida, capitolo 5.8.", "For your own account another owner is required. If there isn't one, do it on the server: guide, section 5.8.")),
             Denied::NotAllowed => (StatusCode::FORBIDDEN, w.t("Solo un proprietario può farlo.", "Only an owner can do this.")),
-            Denied::NoInvitation => (StatusCode::FORBIDDEN, w.t("Questo invito non vale: è già stato usato, è scaduto o il codice è sbagliato. Se il codice è giusto, chiedine un altro.", "This invitation does not work: it was used, it is too old, or the code is wrong. If the code is right, ask for another one.")),
-            Denied::NoKeys(NoKeys::Unreachable) => (StatusCode::BAD_GATEWAY, w.t("NeroID non si raggiunge. Controlla che sia acceso, che l'indirizzo nella configurazione sia giusto e che il firewall del server lasci passare la console. Non è cambiato niente.", "NeroID cannot be reached. Check that it is on, that the address in the configuration is right and that the server's firewall lets the console through. Nothing has changed.")),
-            Denied::NoKeys(NoKeys::Certificate) => (StatusCode::BAD_GATEWAY, w.t("A quell'indirizzo risponde qualcuno, ma il suo certificato non prova che sia NeroID. Controlla l'indirizzo e la scadenza del certificato. Non è cambiato niente.", "Somebody answers at that address, but the certificate does not prove that it is NeroID. Check the address and whether the certificate is too old. Nothing has changed.")),
-            Denied::NoKeys(NoKeys::Answer) => (StatusCode::BAD_GATEWAY, w.t("NeroID risponde, ma non come la console si aspetta. Il motivo è nel registro del server. Non è cambiato niente.", "NeroID answers, but not as the console expects. The log of the server says why. Nothing has changed.")),
-            Denied::NoKeys(NoKeys::Files) => (StatusCode::BAD_GATEWAY, w.t("Il file con il segreto di NeroID o quello dei certificati non si può usare. Il motivo è nel registro del server. Sistemalo e riavvia la console.", "The file with the secret of NeroID or the one with the certificates cannot be used. The log of the server says why. Repair it and restart the console.")),
-            Denied::NotProved => (StatusCode::FORBIDDEN, w.t("La password o le sei cifre non vanno bene. Ogni codice vale una volta: se l'hai appena usato, aspetta il prossimo.", "The password or the six digits are wrong. Each code works once: if you just used it, wait for the next one.")),
-            Denied::Easy => (StatusCode::BAD_REQUEST, w.t("Questa password è tra le prime che si provano. Scegline una senza il tuo nome, anni o parole come password: quattro o cinque parole a caso vanno bene.", "This password is among the first that people try. Choose one without your name, years or words like password: four or five random words are fine.")),
-            Denied::Differ => (StatusCode::BAD_REQUEST, w.t("Le due password nuove non sono uguali. Scrivile di nuovo.", "The two new passwords are not the same. Type them again.")),
-            Denied::Password => (StatusCode::BAD_REQUEST, w.t("La password deve avere almeno 12 caratteri.", "The password needs at least 12 characters.")),
-            Denied::Name => (StatusCode::BAD_REQUEST, w.t("Serve un nome. Per «Solo il suo spazio» scegli anche quale.", "A name is needed. For “Own space only” choose which one too.")),
-            Denied::Refused(Refusal::Taken) => (StatusCode::CONFLICT, w.t("C'è già una persona o un invito con questo nome.", "There is a person or an invitation with this name already.")),
-            Denied::Refused(Refusal::Unknown) => (StatusCode::NOT_FOUND, w.t("Questa persona non c'è.", "There is no such person.")),
-            Denied::Refused(Refusal::LastOwner) => (StatusCode::CONFLICT, w.t("È l'unico proprietario. Prima fai proprietario qualcun altro.", "This is the only owner. Make somebody else an owner first.")),
-            Denied::Refused(Refusal::Full) => (StatusCode::CONFLICT, w.t("Ci sono troppe persone.", "There are too many people.")),
-            Denied::NotNoted => (StatusCode::INTERNAL_SERVER_ERROR, w.t("È fatto, ma nel registro della console non c'è: non si è potuto scrivere. Il motivo è nel registro del server.", "It is done, but it is not in the log of the console, which could not be written. The log of the server says why.")),
-            Denied::Refused(Refusal::Disk(_)) | Denied::Failed => (StatusCode::INTERNAL_SERVER_ERROR, w.t("Non è stato salvato. Riprova; se succede ancora, il motivo è nel registro del server.", "It was not saved. Try again; if it happens again, the log of the server says why.")),
+            Denied::NoInvitation => (StatusCode::FORBIDDEN, w.t("Invito non valido: già usato, scaduto o codice errato. Controlla il codice o richiedi un nuovo invito.", "Invalid invitation: already used, expired, or incorrect code. Check the code or request a new invitation.")),
+            Denied::NoKeys(NoKeys::Unreachable) => (StatusCode::BAD_GATEWAY, w.t(concat!("Impossibile raggiungere ", login!(), ". Controlla che sia attivo, che l'indirizzo nella configurazione sia corretto e che il firewall del server consenta la connessione. Nessuna modifica apportata."), concat!("Couldn't reach ", login!(), ". Check that it is on, that the address in the configuration is correct and that the server's firewall allows the connection. No changes were made."))),
+            Denied::NoKeys(NoKeys::Certificate) => (StatusCode::BAD_GATEWAY, w.t(concat!("Il certificato presentato a quell'indirizzo non appartiene a ", login!(), ". Controlla l'indirizzo e la scadenza del certificato. Nessuna modifica apportata."), concat!("The certificate presented at that address doesn't belong to ", login!(), ". Check the address and the certificate's expiration. No changes were made."))),
+            Denied::NoKeys(NoKeys::Answer) => (StatusCode::BAD_GATEWAY, w.t(concat!("Risposta di ", login!(), " non valida. Il motivo è nel log del server. Nessuna modifica apportata."), concat!("Invalid response from ", login!(), ". The reason is in the server log. No changes were made."))),
+            Denied::NoKeys(NoKeys::Files) => (StatusCode::BAD_GATEWAY, w.t(concat!("Il file del client secret di ", login!(), " o quello dei certificati non è utilizzabile. Il motivo è nel log del server. Correggilo e riavvia la console."), concat!("The ", login!(), " client secret file or the certificates file can't be used. The reason is in the server log. Fix it and restart the console."))),
+            Denied::NotProved => (StatusCode::FORBIDDEN, w.t("Password o codice di verifica errati. Ogni codice vale una sola volta: se l'hai appena usato, aspetta il prossimo.", "Incorrect password or verification code. Each code works once: if you just used it, wait for the next one.")),
+            Denied::Easy => (StatusCode::BAD_REQUEST, w.t("Password troppo comune. Scegline una senza il tuo nome, anni o parole comuni: consigliate quattro o cinque parole casuali.", "This password is too common. Choose one without your name, years or common words: use four or five random words.")),
+            Denied::Differ => (StatusCode::BAD_REQUEST, w.t("Le due password non corrispondono.", "The two passwords don't match.")),
+            Denied::Password => (StatusCode::BAD_REQUEST, w.t("La password deve contenere almeno 12 caratteri.", "The password must have at least 12 characters.")),
+            Denied::Name => (StatusCode::BAD_REQUEST, w.t("Inserisci un nome. Per «Solo spazio personale» seleziona anche lo spazio.", "Enter a name. For “Personal space only” select the space too.")),
+            Denied::Refused(Refusal::Taken) => (StatusCode::CONFLICT, w.t("Esiste già un utente o un invito con questo nome.", "A user or an invitation with this name already exists.")),
+            Denied::Refused(Refusal::Unknown) => (StatusCode::NOT_FOUND, w.t("Utente non trovato.", "User not found.")),
+            Denied::Refused(Refusal::LastOwner) => (StatusCode::CONFLICT, w.t("È l'unico proprietario. Assegna prima il ruolo a un altro utente.", "This is the only owner. Assign the role to another user first.")),
+            Denied::Refused(Refusal::Full) => (StatusCode::CONFLICT, w.t("Numero massimo di utenti raggiunto.", "Maximum number of users reached.")),
+            Denied::NotNoted => (StatusCode::INTERNAL_SERVER_ERROR, w.t("Operazione completata, ma non registrata nel registro attività. Il motivo è nel log del server.", "Done, but not recorded in the audit log. The reason is in the server log.")),
+            Denied::Refused(Refusal::Disk(_)) | Denied::Failed => (StatusCode::INTERNAL_SERVER_ERROR, w.t("Impossibile salvare. Riprova; se il problema persiste, il motivo è nel log del server.", "Couldn't save. Try again; if the problem continues, the reason is in the server log.")),
         };
         (status, called(w, text))
     }
@@ -396,11 +407,11 @@ impl Visit {
     fn trouble(&self, t: Trouble) -> String {
         let w = &self.words;
         let text = match t {
-            Trouble::NewKey => w.t("NeroID si presenta con una chiave che nessuno ha accettato, quindi da lì non entra nessuno. Rileggi le chiavi e confrontale.", "NeroID comes with a key that nobody accepted, so nobody comes in from there. Read the keys again and compare them."),
-            Trouble::Secret => w.t("NeroID rifiuta questa console, quindi da lì non entra nessuno. Di solito il segreto non è quello giusto: controlla il suo file sul server.", "NeroID refuses this console, so nobody comes in from there. Usually the secret is not the right one: check its file on the server."),
-            Trouble::Files => w.t("NeroID non si può usare: il file con il suo segreto o quello dei certificati manca o non si legge. Il motivo è nel registro del server. Sistemalo e riavvia la console.", "NeroID cannot be used: the file with its secret or the one with the certificates is missing or cannot be read. The log of the server says why. Repair it and restart the console."),
-            Trouble::Damaged => w.t("NeroID è spento: il file login.json, con le chiavi accettate, non si legge. Chi entra solo da lì resta fuori. Il file è rimasto com'è: rimetti una copia buona e riavvia la console, oppure leggi e accetta di nuovo le chiavi.", "NeroID is off: the file login.json, with the accepted keys, cannot be read. Whoever comes in only from there stays out. The file is as it was: put a good copy back and restart the console, or read and accept the keys again."),
-            Trouble::Silent => w.t("L'ultima volta NeroID non ha risposto. Se dura, chi è entrato da lì esce dopo 15 minuti.", "NeroID did not answer the last time. If this lasts, whoever came in from there is signed out after 15 minutes."),
+            Trouble::NewKey => w.t(concat!(login!(), " usa una chiave di firma non accettata: l'accesso da lì è bloccato. Rileggi le chiavi e confrontale."), concat!(login!(), " is using a signing key that hasn't been accepted: sign-in from there is blocked. Read the keys again and compare them.")),
+            Trouble::Secret => w.t(concat!(login!(), " rifiuta questa console: l'accesso da lì è bloccato. Di solito il client secret è errato: controlla il suo file sul server."), concat!(login!(), " rejects this console: sign-in from there is blocked. Usually the client secret is incorrect: check its file on the server.")),
+            Trouble::Files => w.t(concat!(login!(), " non disponibile: il file del client secret o quello dei certificati manca o non è leggibile. Il motivo è nel log del server. Correggilo e riavvia la console."), concat!(login!(), " is unavailable: the client secret file or the certificates file is missing or unreadable. The reason is in the server log. Fix it and restart the console.")),
+            Trouble::Damaged => w.t(concat!(login!(), " non attivo: il file login.json, con le chiavi accettate, non è leggibile. Chi accede solo da lì non può entrare. Il file non è stato modificato: ripristina una copia valida e riavvia la console, oppure leggi e accetta di nuovo le chiavi."), concat!(login!(), " is off: the file login.json, with the accepted keys, can't be read. Users who sign in only that way can't get in. The file was not changed: restore a valid copy and restart the console, or read and accept the keys again.")),
+            Trouble::Silent => w.t(concat!(login!(), " non ha risposto all'ultimo controllo. Se il problema persiste, le sessioni aperte da lì si chiudono dopo 15 minuti."), concat!(login!(), " didn't respond to the last check. If the problem continues, sessions opened that way end after 15 minutes.")),
         };
         called(w, text)
     }
@@ -410,8 +421,8 @@ impl Visit {
         let w = &self.words;
         match (iam.connection(), iam.trouble()) {
             (_, Some(t @ (Trouble::Files | Trouble::Damaged))) => self.trouble(t),
-            (None, _) => w.t("Spento", "Off").to_owned(),
-            (Some(_), None) => w.t("Acceso", "On").to_owned(),
+            (None, _) => w.t("Non attivo", "Off").to_owned(),
+            (Some(_), None) => w.t("Attivo", "On").to_owned(),
             (Some(_), Some(t)) => self.trouble(t),
         }
     }
@@ -423,9 +434,9 @@ impl Visit {
             status,
             forms::message(
                 w,
-                w.t("Non si può", "Not possible"),
+                w.t("Operazione non consentita", "Not allowed"),
                 &text,
-                Some(("/", w.t("Torna all'inizio", "Back to the start"))),
+                Some(("/", w.t("Torna alla pagina iniziale", "Back to home page"))),
             ),
         )
     }
@@ -437,8 +448,8 @@ impl Visit {
             StatusCode::OK,
             forms::message(
                 w,
-                w.t("Qualcuno conosce la tua password?", "Does somebody know your password?"),
-                w.t("Da internet è stata scritta la tua password giusta con molti codici sbagliati. Se eri tu, non serve fare niente. Altrimenti cambiala appena sei a casa: tocca il tuo nome, poi «Cambia».", "Your right password was typed from the internet with many wrong codes. If it was you, there is nothing to do. Otherwise change it as soon as you are at home: choose your name, then “Change”."),
+                w.t("Password probabilmente compromessa", "Password may be compromised"),
+                w.t("Da Internet sono stati provati molti codici errati con la tua password corretta. Se sei stato tu, non devi fare nulla. Altrimenti cambia la password appena sei a casa: Il mio account, Cambia.", "Many incorrect codes were tried from the internet with your correct password. If it was you, no action is needed. Otherwise change the password as soon as you're at home: My account, Change."),
                 Some((goal.link(), w.t("Continua", "Continue"))),
             ),
         )
@@ -452,9 +463,20 @@ impl Visit {
             StatusCode::FORBIDDEN,
             forms::message(
                 w,
-                w.t("Solo da casa", "Only at home"),
-                w.t("Chi può entrare si decide da casa o con NeroNet, non da internet. Da qui puoi chiudere gli accessi aperti di una persona.", "Who may come in is decided at home or through NeroNet, not from the internet. From here you can end the sessions of a person."),
-                Some(("/", w.t("Torna all'inizio", "Back to the start"))),
+                w.t("Accessibile solo da casa", "Available only at home"),
+                w.t(
+                    concat!(
+                        "Gli utenti si gestiscono solo da casa o tramite ",
+                        network!(),
+                        ", non da Internet. Da qui puoi chiudere le sessioni di un utente."
+                    ),
+                    concat!(
+                        "Users are managed only at home or through ",
+                        network!(),
+                        ", not from the internet. From here you can end a user's sessions."
+                    ),
+                ),
+                Some(("/", w.t("Torna alla pagina iniziale", "Back to home page"))),
             ),
         )
     }
@@ -465,9 +487,11 @@ impl Visit {
             StatusCode::FORBIDDEN,
             forms::message(
                 w,
-                w.t("Solo da casa", "Only at home"),
-                w.t("Le versioni di prima dei tuoi file si aprono da casa o con NeroNet, non da internet.", "Earlier versions of your files open at home or through NeroNet, not from the internet."),
-                Some(("/", w.t("Torna all'inizio", "Back to the start"))),
+                w.t("Accessibile solo da casa", "Available only at home"),
+                w.t(
+                    concat!("Le versioni precedenti dei tuoi file sono accessibili solo da casa o tramite ", network!(), ", non da Internet."), concat!("Previous versions of your files are available only at home or through ", network!(), ", not from the internet."),
+                ),
+                Some(("/", w.t("Torna alla pagina iniziale", "Back to home page"))),
             ),
         )
     }
@@ -478,12 +502,20 @@ impl Visit {
             StatusCode::FORBIDDEN,
             forms::message(
                 w,
-                w.t("Solo da casa", "Only at home"),
+                w.t("Accessibile solo da casa", "Available only at home"),
                 w.t(
-                    "Questa pagina si apre da casa o con NeroNet, non da internet.",
-                    "This page opens at home or through NeroNet, not from the internet.",
+                    concat!(
+                        "Pagina accessibile solo da casa o tramite ",
+                        network!(),
+                        ", non da Internet."
+                    ),
+                    concat!(
+                        "This page is available only at home or through ",
+                        network!(),
+                        ", not from the internet."
+                    ),
                 ),
-                Some(("/", w.t("Torna all'inizio", "Back to the start"))),
+                Some(("/", w.t("Torna alla pagina iniziale", "Back to home page"))),
             ),
         )
     }
@@ -495,7 +527,7 @@ impl Visit {
             forms::message(
                 w,
                 w.t("Non trovato", "Not found"),
-                w.t("Non c'è, non c'è più, o non è tuo. I momenti più vecchi se ne vanno con il tempo.", "It is not there, not there any more, or not yours. The oldest moments go away with time."),
+                w.t("Elemento inesistente o non di tua proprietà. Gli snapshot più vecchi vengono eliminati nel tempo.", "This item doesn't exist or you don't own it. The oldest snapshots are deleted over time."),
                 Some(("/past", w.t("Torna a tutti i giorni", "Back to all days"))),
             ),
         )
@@ -509,7 +541,7 @@ impl Visit {
                 w,
                 w.t("Pagina non trovata", "Page not found"),
                 "",
-                Some(("/", w.t("Torna all'inizio", "Back to the start"))),
+                Some(("/", w.t("Torna alla pagina iniziale", "Back to home page"))),
             ),
         )
     }
@@ -598,7 +630,7 @@ async fn past_page(
     let share = versions.share(uid, field(asked, "share")).await?;
     if path == "/past/job" {
         let job = versions.job(&share, field(asked, "job")).await?;
-        return ok(past.job(&share.name, &job));
+        return ok(past.job(&share.name, &job, asked.contains_key("again")));
     }
     if path == "/past/find" {
         // Somebody may paste a whole path; the server looks for one name.
@@ -812,7 +844,7 @@ impl Site {
                 login: self
                     .iam
                     .as_ref()
-                    .map_or_else(|| "NeroID".to_owned(), |i| i.login.name.clone()),
+                    .map_or_else(|| names::LOGIN.to_owned(), |i| i.login.name.clone()),
             },
             host: host.to_owned(),
             moment: Moment {
@@ -1015,7 +1047,7 @@ impl Site {
             Purpose::SignIn(goal) => {
                 let arrived = apart(move || door.arrive(&theirs, &issuer, &accepted, &m)).await?;
                 if let Arrived::In(name) = arrived {
-                    let html = forms::onward(w, goal.link(), w.t("Entrato", "Signed in"));
+                    let html = forms::onward(w, goal.link(), w.t("Accesso eseguito", "Signed in"));
                     return self.begin(v, name, stay, false, html).await;
                 }
                 let html = forms::owner_code(w, self.server(), &iam.login.name, &goal, None);
@@ -1089,7 +1121,7 @@ impl Site {
             Ok(name) => {
                 let stay = Iam::stay(link, mark, nonce, refresh.clone(), good);
                 let w = &v.words;
-                let html = forms::onward(w, goal.link(), w.t("Entrato", "Signed in"));
+                let html = forms::onward(w, goal.link(), w.t("Accesso eseguito", "Signed in"));
                 match self.begin(v, name, stay, true, html).await {
                     Ok(r) => return r,
                     Err(d) => {
@@ -1113,8 +1145,8 @@ impl Site {
             if let Ok(token) = iam.remember(again, m.from) {
                 let w = &v.words;
                 let text = w.t(
-                    "Le sei cifre non vanno bene. Usa quelle che l'app mostra adesso.",
-                    "The six digits are wrong. Use those that the app shows now.",
+                    "Codice di verifica errato. Usa quello mostrato ora nell'app.",
+                    "Incorrect verification code. Use the one the app shows now.",
                 );
                 let html = forms::owner_code(w, self.server(), &iam.login.name, &goal, Some(text));
                 return with_attempt(page(StatusCode::FORBIDDEN, html), Some(&token));
@@ -1166,7 +1198,7 @@ impl Site {
             let text = format!(
                 "{} {}/me",
                 w.t(
-                    "Per collegarti apri questa pagina al suo indirizzo:",
+                    "Per connetterti apri questa pagina al suo indirizzo:",
                     "To connect, open this page at its own address:"
                 ),
                 iam.login.page
@@ -1238,12 +1270,12 @@ impl Site {
                     StatusCode::OK,
                     forms::message(
                         w,
-                        w.t("Password cambiata", "Password changed"),
+                        w.t("Password modificata", "Password changed"),
                         w.t(
-                            "Da adesso vale quella nuova. Dagli altri browser sei uscito.",
-                            "From now on the new one counts. You are signed out of your other browsers.",
+                            "Le altre sessioni sono state disconnesse.",
+                            "Your other sessions were signed out.",
                         ),
-                        Some(("/", w.t("Torna all'inizio", "Back to the start"))),
+                        Some(("/", w.t("Torna alla pagina iniziale", "Back to home page"))),
                     ),
                 )
             }
@@ -1403,7 +1435,14 @@ impl Site {
             }
             "/oidc/start" => return self.start(v, &to()),
             "/oidc/callback" => return self.returned(v, query).await,
-            "/sign-in" => return page(StatusCode::OK, self.sign_in(v, &to(), None)),
+            "/sign-in" => {
+                let lost = w.t(
+                    "Operazione non eseguita: la sessione è scaduta. Accedi e riprova.",
+                    "Not done: your session expired. Sign in and try again.",
+                );
+                let trouble = (query == NOT_DONE).then_some(lost);
+                return page(StatusCode::OK, self.sign_in(v, &to(), trouble));
+            }
             "/welcome" => {
                 return page(
                     StatusCode::OK,
@@ -1522,7 +1561,7 @@ impl Site {
                 }
                 let view = self.with_names(&who, &view);
                 let html = match path {
-                    "/" => pages::today(w, &me, &view),
+                    "/" => pages::today(w, &me, &view, &self.door.aside(), !v.moment.public),
                     "/space" => pages::space(w, &me, &view),
                     "/shares" => pages::shares(w, &me, &view),
                     _ => pages::copies(w, &me, &view),
@@ -1690,6 +1729,18 @@ impl Site {
         }
     }
 
+    /// The shares below the top of these datasets, by name.
+    async fn starts(&self, datasets: &[String]) -> Vec<(String, Place)> {
+        // Without an answer one can still type a path.
+        let view = self.source.view().await.ok();
+        let shares = view.iter().flat_map(|v| &v.shares);
+        shares
+            .filter(|s| datasets.contains(&s.dataset))
+            .map(|s| (s.name.clone(), Place::typed(&s.dataset, &s.path)))
+            .filter(|(_, place)| !place.at.is_top())
+            .collect()
+    }
+
     /// Who may open a folder, for owners at home, behind the same door as the record.
     async fn permissions(
         &self,
@@ -1712,6 +1763,7 @@ impl Site {
             server: self.server(),
             known: &known,
             datasets: &[],
+            starts: &[],
         };
         let Some(record) = &self.record else {
             return page(StatusCode::OK, view.off());
@@ -1726,6 +1778,8 @@ impl Site {
         let datasets = recorded.as_ref().map(Vec::as_slice).unwrap_or_default();
         let datasets: Vec<String> = datasets.iter().map(|d| d.name.clone()).collect();
         view.datasets = &datasets;
+        let starts = self.starts(&datasets).await;
+        view.starts = &starts;
         let answer = async {
             recorded?;
             let Some(first) = datasets.first() else {
@@ -1777,6 +1831,7 @@ impl Site {
             server: self.server(),
             now: v.moment.now,
             datasets: &[],
+            starts: &[],
         };
         let Some(record) = &self.record else {
             return page(StatusCode::OK, view.off());
@@ -1792,6 +1847,8 @@ impl Site {
         let datasets = recorded.as_ref().map(Vec::as_slice).unwrap_or_default();
         let datasets: Vec<String> = datasets.iter().map(|d| d.name.clone()).collect();
         view.datasets = &datasets;
+        let starts = self.starts(&datasets).await;
+        view.starts = &starts;
         let answer = async {
             recorded?;
             let Some(first) = datasets.first() else {
@@ -1899,6 +1956,27 @@ impl Site {
         }
     }
 
+    /// Puts an alert aside, or takes it back. Only one that the server has now: it says how bad it is.
+    async fn set_aside(&self, path: &str, who: &Who, form: &Form, m: Moment) -> Result<(), Denied> {
+        let (door, by) = (Arc::clone(&self.door), who.clone());
+        let (dataset, code) = (
+            field(form, "dataset").to_owned(),
+            field(form, "code").to_owned(),
+        );
+        if path == "/alert/back" {
+            return apart(move || door.take_back(&by, (&dataset, &code), &m)).await;
+        }
+        let gone = || Denied::Refused(Refusal::Unknown);
+        let view = self.source.view().await.map_err(|_| gone())?;
+        let found = pages::to_do(&view);
+        let found = found
+            .iter()
+            .find(|(d, a)| d.name == dataset && a.code == code);
+        let new = found.and_then(|(d, a)| Aside::new(d, a, &by.name, m.now));
+        let new = new.ok_or_else(gone)?;
+        apart(move || door.put_aside(&by, new, &m)).await
+    }
+
     async fn act(&self, v: &Visit, path: &str, form: Form) -> Reply {
         let (w, m, door) = (&v.words, v.moment, Arc::clone(&self.door));
         if v.moment.public
@@ -1917,6 +1995,8 @@ impl Site {
                     | "/people/shared/look"
                     | "/people/shared/on"
                     | "/people/shared/off"
+                    | "/alert/aside"
+                    | "/alert/back"
             )
         {
             return v.only_home();
@@ -1968,7 +2048,12 @@ impl Site {
             _ => {}
         }
         let Some(who) = self.who(v, true).await else {
-            return go("/sign-in");
+            // Whoever wanted to go out is out. Anything else was not done, and the page says so.
+            return if matches!(path, "/sign-out" | "/me/sessions") {
+                go("/sign-in")
+            } else {
+                go(&format!("/sign-in?{NOT_DONE}"))
+            };
         };
         let me = Me {
             name: who.name.clone(),
@@ -2004,6 +2089,12 @@ impl Site {
             "/permissions/open" => {
                 let to = Place::read(&form);
                 return self.permissions(v, &who, &me, to, Some(&form)).await;
+            }
+            "/alert/aside" | "/alert/back" => {
+                return match self.set_aside(path, &who, &form, m).await {
+                    Ok(()) => go("/"),
+                    Err(d) => v.refused(&d),
+                };
             }
             "/me/connect" => return self.connect(v, &who, &form).await,
             "/me/disconnect" => return self.disconnect(v, &who, &form).await,
@@ -2172,8 +2263,8 @@ impl Site {
         let (status, mut text) = v.why(&d);
         if matches!(d, Denied::Wrong) {
             w.t(
-                "Le sei cifre non vanno bene. Usa quelle che l'app mostra adesso.",
-                "The six digits are wrong. Use those that the app shows now.",
+                "Codice di verifica errato. Usa quello mostrato ora nell'app.",
+                "Incorrect verification code. Use the one the app shows now.",
             )
             .clone_into(&mut text);
         }
@@ -2479,5 +2570,11 @@ mod tests {
             cookie(&h("nerofs=1; __Host-nerofs2=2; x__Host-nerofs=3"), COOKIE),
             None
         );
+        let raw = |v: &[u8]| {
+            HeaderMap::from_iter([(header::COOKIE, HeaderValue::from_bytes(v).unwrap())])
+        };
+        let beside = raw(b"x=\xc3\xa8; __Host-nerofs=abc; y=\xff");
+        assert_eq!(cookie(&beside, COOKIE).as_deref(), Some("abc"));
+        assert_eq!(cookie(&raw(b"__Host-nerofs=\xc3\xa8"), COOKIE), None);
     }
 }

@@ -17,7 +17,7 @@ use nerofs_api::{ApiError, FileKind};
 
 use crate::audit::{Question, What};
 use crate::model::Time;
-use crate::pages::{Me, Page, beside, document, encoded, info, menu, top};
+use crate::pages::{Me, Page, again, beside, document, encoded, info, menu, top};
 use crate::past::shown;
 use crate::permissions::Place;
 use crate::text::Words;
@@ -218,7 +218,7 @@ impl Telling<'_> {
 
     const fn name(&self, change: Change) -> &'static str {
         match change {
-            Change::Gone | Change::Unknown => self.w.t("Cancellati", "Deleted"),
+            Change::Gone | Change::Unknown => self.w.t("Eliminati", "Deleted"),
             Change::Changed => self.w.t("Modificati", "Changed"),
             Change::Moved => self.w.t("Spostati", "Moved"),
             Change::New => self.w.t("Nuovi", "New"),
@@ -237,7 +237,7 @@ impl Telling<'_> {
                 let count = many(all, k);
                 let name = if count == 1 {
                     match k {
-                        Change::Gone | Change::Unknown => self.w.t("cancellato", "deleted"),
+                        Change::Gone | Change::Unknown => self.w.t("eliminato", "deleted"),
                         Change::Changed => self.w.t("modificato", "changed"),
                         Change::Moved => self.w.t("spostato", "moved"),
                         Change::New => self.w.t("nuovo", "new"),
@@ -250,7 +250,7 @@ impl Telling<'_> {
             })
             .collect();
         if some.is_empty() {
-            self.w.t("nessun cambiamento", "no changes").to_owned()
+            self.w.t("nessuna modifica", "no changes").to_owned()
         } else {
             some.join(", ")
         }
@@ -301,7 +301,7 @@ impl Telling<'_> {
             }
             @if let Some(day) = found.values().find(|d| has(d)).filter(|d| d.moments.len() > 1) { (self.hours(day, &all, picked)) }
             @if !older.is_empty() { details open[older.iter().any(|m| Some(m.id.as_str()) == picked)] {
-                summary { (w.t("Più vecchi", "Older")) }
+                summary { (w.t("Meno recenti", "Older")) }
                 ul.hours { @for m in older.iter().rev() { (self.moment(m, &w.moment(m.taken_at, self.now), &all, picked)) } }
             } }
         }
@@ -364,8 +364,7 @@ impl Telling<'_> {
     #[must_use]
     pub const fn about(&self) -> &'static str {
         self.w.t(
-            "Più alto: più cambiamenti. Punto arancione: almeno dieci file cancellati. Tratteggio: giorno non contato. Un giorno conta fino al prossimo momento conservato.",
-            "Taller: more changes. Orange dot: at least ten files deleted. Dashed: day not counted. A day counts up to the next moment that is kept.",
+            "Altezza: numero di modifiche. Punto arancione: almeno dieci file eliminati. Tratteggio: giorno senza dati. Ogni giorno arriva fino allo snapshot successivo.", "Height: number of changes. Orange dot: at least ten files deleted. Dashed: day with no data. Each day runs up to the next snapshot.",
         )
     }
 
@@ -376,10 +375,10 @@ impl Telling<'_> {
         match found {
             Found::Nothing => html! {},
             Found::Lost => {
-                html! { section { p.lead role="status" { (w.t("Questo momento non è più conservato.", "This moment is no longer kept.")) } } }
+                html! { section { p.lead role="status" { (w.t("Questo snapshot non è più disponibile.", "This snapshot is no longer available.")) } } }
             }
             Found::Untold(day, why) => html! { section.since {
-                div.top { h2 { (w.t("Cambiamenti", "Changes")) } p { (w.from(day.taken_at, self.now)) } }
+                div.top { h2 { (w.t("Modifiche", "Changes")) } p { (w.from(day.taken_at, self.now)) } }
                 (why)
                 (self.back(day))
             } },
@@ -393,15 +392,14 @@ impl Telling<'_> {
         let first = KINDS.into_iter().find(|k| many(&found.total, *k) > 0);
         let kind = pick.change.or(first);
         let since = w.from(day.taken_at, self.now);
-        let title = w.t("Cambiamenti", "Changes");
+        let title = w.t("Modifiche", "Changes");
         let about = w.t(
-            "Un file spostato o con un altro nome resta lo stesso file: qui è spostato, non cancellato. Quello che riporti indietro è una copia di allora, accanto a quello che c'è oggi. Niente viene sostituito.",
-            "A file that was moved or renamed is still the same file: here it is moved, not deleted. What you bring back is a copy from then, beside what is there today. Nothing is replaced.",
+            "Un file spostato o rinominato resta lo stesso file: compare come spostato, non come eliminato. Il ripristino crea una copia della versione precedente accanto a quella attuale, senza sostituire nulla.", "A moved or renamed file is still the same file: it is shown as moved, not deleted. Restoring creates a copy of the previous version beside the current one, without replacing anything.",
         );
         html! { section.since {
             div.top { (beside(html! { h2 { (title) } }, info(w, "since", title, about))) p { (since) } }
             @if let Some(kind) = kind {
-                nav.kinds aria-label=(w.t("Tipo", "Kind")) {
+                nav.kinds aria-label=(w.t("Tipo", "Type")) {
                     @for k in KINDS {
                         @let count = many(&found.total, k);
                         @let name = html! { (self.name(k)) " " span.count { (w.count(count)) } };
@@ -412,9 +410,9 @@ impl Telling<'_> {
                 @let lines: Vec<&Line> = found.lines.iter().filter(|l| l.change == kind).collect();
                 @if lines.is_empty() { p.lead { (w.t("Nessun file", "No files")) } }
                 @else { ol.kept { @for l in &lines { (self.line(day, l)) } } }
-                @if let Some(next) = Self::next(pick, found, kind) { p.lead { a.button.quiet href=(self.link(&Pick { change: Some(kind), after: Some(next), ..Pick::at(&day.id) })) { (w.t("Mostra gli altri", "Show the others")) } } }
-            } @else if !found.partial { p.lead { (w.t("Nessun cambiamento", "No changes")) } }
-            @if found.partial { p.note { (w.t("Troppi file per guardarli tutti: i numeri veri possono essere più alti.", "Too many files to look at all of them: the true numbers may be higher.")) } }
+                @if let Some(next) = Self::next(pick, found, kind) { p.lead { a.button.quiet href=(self.link(&Pick { change: Some(kind), after: Some(next), ..Pick::at(&day.id) })) { (w.t("Mostra altri", "Show more")) } } }
+            } @else if !found.partial { p.lead { (w.t("Nessuna modifica", "No changes")) } }
+            @if found.partial { p.note { (w.t("Troppi file da analizzare: i numeri reali possono essere più alti.", "Too many files to analyze: actual numbers may be higher.")) } }
             (self.back(day))
         } }
     }
@@ -472,12 +470,12 @@ impl Telling<'_> {
                         input type="hidden" name="share" value=(share);
                         input type="hidden" name="day" value=(day.id);
                         input type="hidden" name="path" value=(then.at.text());
-                        button.go[l.change == Change::Gone] type="submit" aria-label={ (w.t("Riporta indietro", "Bring back")) " " (name) } { (w.t("Riporta indietro", "Bring back")) }
+                        button.go[l.change == Change::Gone] type="submit" aria-label={ (w.t("Ripristina", "Restore")) " " (name) } { (w.t("Ripristina", "Restore")) }
                     }
                 },
                 Of::Share(_) => {},
                 // By the name it had then or has now, whichever the record would know last.
-                Of::Dataset(dataset) => a href=(self.record(dataset, l, here)) aria-label={ (w.t("Registro", "Log")) ": " (name) } { (w.t("Registro", "Log")) },
+                Of::Dataset(dataset) => a href=(self.record(dataset, l, here)) aria-label={ (w.t("Registro attività", "Audit log")) ": " (name) } { (w.t("Registro attività", "Audit log")) },
             }
         } }
     }
@@ -507,9 +505,7 @@ impl Telling<'_> {
                 )
             }
             (FileKind::Link, ..) => w.t("collegamento", "link").to_owned(),
-            (FileKind::Other, ..) => w
-                .t("non si può riportare indietro", "cannot be brought back")
-                .to_owned(),
+            (FileKind::Other, ..) => w.t("non ripristinabile", "can't be restored").to_owned(),
             (FileKind::File, Some(then), Some(now)) if l.change == Change::Changed => {
                 let when = w.moment(now.changed_at, self.now);
                 if then.size == now.size {
@@ -558,11 +554,13 @@ pub struct View<'a> {
     pub now: Time,
     /// Every dataset.
     pub datasets: &'a [String],
+    /// The shares, from which one can start.
+    pub starts: &'a [(String, Place)],
 }
 
 impl View<'_> {
     const fn title(&self) -> &'static str {
-        self.w.t("Storia", "History")
+        self.w.t("Cronologia", "History")
     }
 
     fn page(&self, head: Html, body: Html) -> Html {
@@ -583,8 +581,8 @@ impl View<'_> {
     pub fn off(&self) -> Html {
         let w = self.w;
         self.plain(html! { section {
-            (trail::off_state(w, w.t("Si accende insieme al registro, che scrive chi cancella, crea, cambia o rinomina i file.", "It is turned on together with the log, which writes who deletes, makes, changes or renames files.")))
-            p.lead { strong { (w.t("Prima dillo a chi usa i file.", "Tell the people who use the files first.")) } }
+            (trail::off_state(w, w.t("Si attiva insieme al registro attività, che registra chi elimina, crea, modifica o rinomina i file.", "It is turned on together with the audit log, which records who deletes, creates, changes or renames files.")))
+            p.lead { strong { (w.t("Prima di attivarlo, informa gli utenti che le operazioni sui file vengono registrate.", "Before turning it on, tell users that file activity will be recorded.")) } }
             (trail::begin(w))
         } })
     }
@@ -593,8 +591,7 @@ impl View<'_> {
     #[must_use]
     pub fn locked(&self, to: &Place, pick: &Pick, trouble: Option<&str>) -> Html {
         let about = self.w.t(
-            "Mostra i nomi dei file di tutti, anche cancellati. Resta aperto 15 minuti, e il server scrive che hai guardato.",
-            "It shows the names of everybody's files, deleted ones too. It stays open for 15 minutes, and the server notes that you looked.",
+            "Mostra i nomi dei file di tutti gli utenti, inclusi quelli eliminati. Resta aperto 15 minuti e la consultazione viene registrata.", "Shows the names of all users' files, including deleted ones. It stays open for 15 minutes and the access is logged.",
         );
         let mut fields = to.fields();
         fields.extend(pick.fields());
@@ -621,10 +618,10 @@ impl View<'_> {
             info(self.w, "story", self.title(), telling.about()),
         );
         let body = html! {
-            section { (self.asks(to, None)) (self.way(to)) }
+            section { (self.asks(to, None)) (self.way(to)) p.also { a href=(to.link()) { (self.w.t("Autorizzazioni", "Permissions")) } } }
             section {
-                @if !story.there_today { p.lead { (self.w.t("Oggi non c'è più", "Not there today")) } }
-                @if story.moments.is_empty() { p.lead { (self.w.t("Nessuna versione di prima", "No earlier versions")) } }
+                @if !story.there_today { p.lead { (self.w.t("Non più presente", "No longer present")) } }
+                @if story.moments.is_empty() { p.lead { (self.w.t("Nessuna versione precedente", "No previous versions")) } }
                 @else { (telling.calendar(story, pick.day.as_deref())) }
             }
             (telling.below(pick, found))
@@ -637,15 +634,23 @@ impl View<'_> {
     pub fn refused(&self, to: &Place, e: &ApiError) -> Html {
         let w = self.w;
         let ours = match e.code.as_str() {
-            "no_such_path" => Some(w.t("Qui non c'è niente.", "There is nothing here.")),
+            "no_such_path" => Some(w.t("Cartella vuota.", "Empty folder.")),
             nerofs_api::my::NO_VERSIONS => {
-                Some(w.t("Nessuna versione di prima", "No earlier versions"))
+                Some(w.t("Nessuna versione precedente", "No previous versions"))
             }
+            "too_many" => Some(w.t("Limite orario raggiunto.", "Hourly limit reached.")),
+            "busy" | "starting" => Some(w.t(
+                "Il server è occupato. Riprova tra poco.",
+                "The server is busy. Try again shortly.",
+            )),
             _ => None,
         };
-        let other = w.t("Il server dice di no.", "The server says no.");
+        let other = w.t(
+            "Il server ha rifiutato l'operazione.",
+            "The server rejected the operation.",
+        );
         self.plain(html! {
-            section { (self.asks(to, Some(ours.unwrap_or(other)))) @if ours.is_none() { (said(e)) } }
+            section { (self.asks(to, Some(ours.unwrap_or(other)))) @if ours.is_none() { (said(e)) } @else if let Some(when) = again(w, e) { p { (when) } } }
         })
     }
 
@@ -653,13 +658,18 @@ impl View<'_> {
     #[must_use]
     pub fn untold(&self, e: Option<&ApiError>) -> Html {
         html! {
-            p.lead { (self.w.t("Il server non li ha contati.", "The server did not count them.")) }
+            p.lead { (self.w.t("Conteggio non disponibile.", "Count not available.")) }
             @if let Some(e) = e { (said(e)) }
         }
     }
 
     fn asks(&self, to: &Place, trouble: Option<&str>) -> Html {
-        crate::permissions::asks(self.w, "/story", self.datasets, to, trouble)
+        let starts = if trouble.is_some() || to.at.is_top() {
+            self.starts
+        } else {
+            &[]
+        };
+        crate::permissions::asks(self.w, "/story", self.datasets, starts, to, trouble)
     }
 
     fn way(&self, to: &Place) -> Html {
@@ -686,7 +696,7 @@ mod tests {
             lang: Lang::En,
             zone: TimeZone::UTC,
             theme: Theme::Device,
-            login: "NeroID".into(),
+            login: crate::names::LOGIN.into(),
         }
     }
 
@@ -917,6 +927,6 @@ mod tests {
             new: 2,
             ..Differences::default()
         };
-        assert_eq!(telling.counts(Some(&all)), "1 cancellato, 2 nuovi");
+        assert_eq!(telling.counts(Some(&all)), "1 eliminato, 2 nuovi");
     }
 }

@@ -99,7 +99,8 @@ pub struct Problem {
 }
 
 /// How bad an alert is, the worst first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Severity {
     /// Files cannot be written or may be lost.
     Urgent,
@@ -329,6 +330,10 @@ pub enum Event {
     Joined(Role),
     /// An invitation was taken back.
     InvitationCancelled(String),
+    /// They put an alert aside: its code, and the dataset.
+    AlertAside(String, String),
+    /// They took it back: its code, and the dataset.
+    AlertBack(String, String),
     /// Somebody can no longer sign in.
     Removed(String),
     /// Somebody signed out.
