@@ -29,6 +29,7 @@ pub mod recorded;
 pub mod rpc;
 pub mod rpcbind;
 pub mod secure_file;
+pub mod starttls;
 pub mod waiting;
 pub mod xdr;
 

@@ -3,7 +3,7 @@
 > Status: **Proposed** (Phase 0, 2026-11-29). Threats and their tests are in `THREAT_MODEL.md`.
 > This document describes the target. **Built today:** trusted zones and exports, `AUTH_SYS` with squashing
 > and reserved ports, signed file handles, permission checks (mode bits and ACLs), bounded parsers with fuzz targets, a
-> crash-safe journal. **Not built, or not reachable from the server:** Kerberos, TLS, users and login, the
+> crash-safe journal. **Not built, or not reachable from the server:** Kerberos, users and login, the
 > policy engine, encryption at rest, the audit trail, signed releases. `THREAT_MODEL.md` §4.0 has the
 > state of every threat.
 
@@ -54,7 +54,7 @@ attributes or RID ranges; unmapped identities map to a per-dataset "nobody" and 
 | Protocol | Requirement |
 |---|---|
 | SMB | SMB 3.1.1 with pre-auth integrity; signing required; encryption AES-128/256-GCM preferred; SMB1 never; guest disabled by default |
-| NFS | Kerberos (krb5i/krb5p) or NFS-over-TLS (RFC 9289) for untrusted zones; AUTH_SYS only in zones the admin marks as trusted, and never for the `public` zone. Until krb5 (Phase 3, after the GSS ADR) or NFS-over-TLS (Phase 5) exists, NFS listeners are enabled only in zones the admin marks trusted. The network gate (zone classification and listener binding, ADR-0008) is in place before the first listener (Phase 3) |
+| NFS | Kerberos (krb5i/krb5p) or NFS-over-TLS (RFC 9289) for untrusted zones; AUTH_SYS only in zones the admin marks as trusted, and never for the `public` zone. NFS-over-TLS is there, off by default (`[listener.tls]`); it names computers, not users, so until krb5 exists NFS listeners are enabled only in zones the admin marks trusted. The network gate (zone classification and listener binding, ADR-0008) is in place before the first listener (Phase 3) |
 | HTTP (API, S3, WebDAV) | TLS 1.3 (1.2 allowed by config), HSTS for the UI; SigV4 for S3 |
 | SFTP | SSH with modern KEX/ciphers only; keys or certificates; no password auth by default |
 

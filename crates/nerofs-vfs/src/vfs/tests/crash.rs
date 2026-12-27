@@ -71,6 +71,18 @@ pub(crate) struct Countdown {
     state: Mutex<CdState>,
     /// Name of the thread of every data-plane sync (Minor-6: the applier thread).
     pub(crate) sync_threads: Mutex<Vec<String>>,
+    /// Makes every read of the data plane take two steps, with a call in between.
+    pub(crate) amid_reads: Mutex<Option<AmidRead>>,
+}
+
+/// See [`Countdown::amid_reads`].
+#[derive(Clone)]
+pub(crate) struct AmidRead(pub(crate) Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for AmidRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AmidRead")
+    }
 }
 
 fn crashed() -> Error {
@@ -380,7 +392,21 @@ impl DataStore for CrashData {
     }
 
     fn read_at(&self, id: InodeId, off: u64, len: usize) -> Result<Vec<u8>> {
-        self.inner.read_at(id, off, len)
+        let amid = self.cd.amid_reads.lock().unwrap().clone();
+        let Some(AmidRead(call)) = amid else {
+            return self.inner.read_at(id, off, len);
+        };
+        let first = self.inner.read_at(id, off, len / 2);
+        call();
+        let mut bytes = first?;
+        // The host gives what is there: a file that was cut meanwhile ends sooner.
+        if bytes.len() == len / 2 {
+            bytes.extend(
+                self.inner
+                    .read_at(id, off + len as u64 / 2, len - len / 2)?,
+            );
+        }
+        Ok(bytes)
     }
 
     fn size(&self, id: InodeId) -> Result<Option<u64>> {

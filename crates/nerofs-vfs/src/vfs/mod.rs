@@ -16,8 +16,9 @@
 //! One dedicated applier thread per dataset is the only caller of `MetadataEngine::write()` and
 //! of data-plane mutations; it is never a storage-pool worker. Lock order: mutation lock, then
 //! overlay; the applier takes its own state, then the engine writer, the data store and the
-//! overlay write lock; readers take the overlay read lock, then an engine snapshot, then host
-//! bytes. No thread waits for another while holding a lock that the other needs.
+//! overlay write lock; readers take the overlay read lock, then an engine snapshot. Reads of file bytes
+//! give both back before they ask the data store, so that nobody waits for its disk (`read_visible`).
+//! No thread waits for another while holding a lock that the other needs.
 //!
 //! With the applier thread, [`Vfs::checkpoint`] and [`Vfs::close`] hand the work to that thread
 //! and wait for it, so data-plane mutations and syncs never run on a caller's thread. No public
@@ -48,6 +49,7 @@ mod erase;
 mod erase_keys;
 mod event_names;
 mod ext;
+mod file_ops;
 mod find;
 mod gc;
 mod my_versions;
