@@ -40,8 +40,8 @@ use nerofs_api::{
     JobAction, JobResult, JobState, LimitsPatch, MAX_PAGE, NeroNetSetting, NeroNetSubject,
     NoOptions, Overview, Places, Problem, Quota, QuotaAccounting, QuotaChange, QuotaPage, Scrub,
     ScrubActivity as Activity, ScrubCheck, ScrubResult, ScrubStart, Share, ShareZone,
-    SnapshotCreate, SnapshotDelete, SnapshotList, SnapshotPlan, SnapshotRecover, Space,
-    SpaceChange, SpaceCreate, SpaceLimit, SpaceWhich, Status, Subject, Usage,
+    SnapshotCreate, SnapshotDelete, SnapshotKeep, SnapshotList, SnapshotPlan, SnapshotRecover,
+    Space, SpaceChange, SpaceCreate, SpaceLimit, SpaceWhich, Status, Subject, Usage,
 };
 use nerofs_core::audit::EventKind;
 use nerofs_core::config::{Config, ExportConfig, Protocol};
@@ -69,7 +69,7 @@ use crate::metrics::cause_label;
 use crate::scrub::{ScrubActivity, ScrubView, check_name};
 use crate::server::wait_for_shutdown;
 use crate::snapshots::SnapshotSample;
-use crate::spaces::{SpaceError, Spaces};
+use crate::spaces::{SpaceError, Spaces, export_name};
 
 /// Connections at one time.
 const MAX_CONNECTIONS: usize = 16;
@@ -950,7 +950,12 @@ impl State {
                             spaces.close(&name, id, slowly)
                         }
                     });
-                    Ok(json(StatusCode::OK, &done.await?))
+                    let done = done.await?;
+                    if let (false, Some(my)) = (open, self.my.get()) {
+                        let dataset = self.spaces(caller)?;
+                        my.closed(dataset.dataset_name(), &export_name(done.space.id));
+                    }
+                    Ok(json(StatusCode::OK, &done))
                 }
                 _ => Err(not_found(caller)),
             },
@@ -1076,6 +1081,13 @@ impl State {
                         let id = snapshot_id(caller, id)?;
                         let wanted: SnapshotDelete = read_body(caller, body).await?;
                         let job = self.delete_snapshot(caller, &slot, id, &wanted).await?;
+                        Ok(job_answer(&job))
+                    }
+                    ["snapshots", id, "keep"] => {
+                        only(Method::POST)?;
+                        let id = snapshot_id(caller, id)?;
+                        let wanted: SnapshotKeep = read_body(caller, body).await?;
+                        let job = self.keep_snapshot(caller, &slot, id, wanted).await?;
                         Ok(job_answer(&job))
                     }
                     // Names of files are not for the page, which has no login of its own.
@@ -1273,7 +1285,13 @@ impl State {
     ) -> Answer<SpaceChange> {
         let spaces = self.spaces(caller)?;
         let slot = self.slot(caller, spaces.dataset_name())?;
-        let busy = Self::busy_permit(caller, &slot)?;
+        // A person who brings back files, for hours perhaps, does not hold up a change to a space, above all no closing.
+        // Clients change the dataset meanwhile as well.
+        let beside = || self.my.get()?.turn_beside(spaces.dataset_name());
+        let busy = match Self::busy_permit(caller, &slot) {
+            Ok(free) => Arc::new(free),
+            Err(taken) => beside().ok_or(taken)?,
+        };
         let permit = self.work_permit(caller)?;
         let (who, theirs) = (caller.clone(), Arc::clone(&slot));
         let done = tokio::task::spawn_blocking(move || {
@@ -1798,6 +1816,34 @@ impl State {
         )
     }
 
+    async fn keep_snapshot(
+        &self,
+        caller: &Caller,
+        slot: &Arc<Slot>,
+        id: u64,
+        SnapshotKeep { keep }: SnapshotKeep,
+    ) -> Answer<Job> {
+        let busy = Self::busy_permit(caller, slot)?;
+        let now = self.snapshots(caller, slot).await?;
+        let Some(found) = now.records.into_iter().find(|s| s.snapshot_id == id) else {
+            return Err(caller.no_such_snapshot(slot.dataset.name()));
+        };
+        let change = Change {
+            action: JobAction::SnapshotKeep.as_str(),
+            subject: found.name,
+            values: format!("id={id} keep={keep}"),
+        };
+        let job = new_job(caller, JobAction::SnapshotKeep);
+        let run = move |dataset: &dyn AdminDataset| {
+            let (now, changed) = dataset.keep_snapshot(id, keep)?;
+            Ok(JobResult {
+                changed,
+                ..snapshot_result(&now)
+            })
+        };
+        self.work(caller, slot, busy, job, change, run, Caller::snapshot_error)
+    }
+
     async fn delete_snapshot(
         &self,
         caller: &Caller,
@@ -1934,6 +1980,7 @@ fn to_api(s: &SnapshotRecord) -> nerofs_api::Snapshot {
         },
         held_until: s.hold_until.map(|t| t.secs()),
         goes: false,
+        kept: s.is_kept(),
     }
 }
 
@@ -1998,6 +2045,7 @@ fn run_quota_job(dataset: &dyn AdminDataset, action: JobAction) -> Result<JobRes
         }
         JobAction::SnapshotCreate
         | JobAction::SnapshotDelete
+        | JobAction::SnapshotKeep
         | JobAction::SnapshotRecover
         | JobAction::AuditVerify
         | JobAction::Unknown => Err(panicked()),

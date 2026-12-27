@@ -233,6 +233,21 @@ fn typed<'w>(w: &'w Words, a: &Alert) -> Vec<(&'w str, &'static str)> {
             "df -h",
         )],
         "backup-late" | "backup-incomplete" => vec![why("journalctl -u nerofs-backup")],
+        "damage-found" | "repair-stopped" => vec![
+            (
+                w.t("Che cosa è rovinato:", "What is damaged:"),
+                "sudo nerofs scrub status",
+            ),
+            (
+                w.t("Gli errori del disco:", "The errors of the disk:"),
+                "sudo dmesg",
+            ),
+        ],
+        "check-late" => vec![(
+            w.t("A che punto è:", "How far it is:"),
+            "sudo nerofs scrub status",
+        )],
+        "store-unreachable" => vec![why("journalctl -u nerofs")],
         "audit-damaged" => vec![(
             w.t("Che cosa manca:", "What is missing:"),
             "sudo nerofs audit verify",
@@ -441,6 +456,70 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
             (
                 "Controlla di avere una copia provata e prepara un disco nuovo. Quale disco: sudo nerofs-disks",
                 "Check that you have a proven backup and plan a new disk. Which disk it is: sudo nerofs-disks",
+            ),
+        ),
+        "damage-found" => texts(
+            (
+                "Una parte dei dati si è rovinata",
+                "A part of the data is damaged",
+            ),
+            (
+                "Il controllo ha trovato dati che sul disco non sono più come erano stati scritti.",
+                "The check found data that is no longer on the disk as it was written.",
+            ),
+            (
+                "Non cancellare copie di sicurezza vecchie: possono avere l'ultima versione buona. Poi controlla il disco: guida, capitolo 5.10.",
+                "Do not delete older backups: they may hold the last good version. Then look at the disk: guide, section 5.10.",
+            ),
+        ),
+        "repair-stopped" => texts(
+            (
+                "Troppi dati rovinati insieme",
+                "Too much is damaged at once",
+            ),
+            (
+                "NeroFS ha smesso di riparare da solo. Di solito è il disco, il cavo o la memoria, non i singoli file.",
+                "NeroFS has stopped repairing by itself. This is usually the disk, its cable or the memory, not single files.",
+            ),
+            (
+                "Controlla di avere una copia provata, tieni anche le più vecchie, e cerca prima la causa.",
+                "Check that you have a proven backup, keep the older ones too, and find the cause first.",
+            ),
+        ),
+        "check-late" => texts(
+            (
+                "I dati non vengono controllati da troppo",
+                "The data has not been checked for too long",
+            ),
+            (
+                "Un dato che si rovina sul disco passerebbe inosservato.",
+                "Data that goes bad on the disk would not be noticed.",
+            ),
+            (
+                "Il controllo va avanti da solo mentre il server è acceso. Se lo spegni spesso, lascialo acceso qualche giorno.",
+                "The check goes on by itself while the server runs. If you often switch it off, let it run for some days.",
+            ),
+        ),
+        "damage-repaired" => texts(
+            (
+                "Un dato rovinato è stato riparato",
+                "Damaged data was repaired",
+            ),
+            ("Non si è perso niente.", "Nothing is lost."),
+            (
+                "Se succede ancora, controlla il disco. Questo avviso sparisce dopo 30 giorni.",
+                "If it happens again, look at the disk. This notice goes away after 30 days.",
+            ),
+        ),
+        "store-unreachable" => texts(
+            ("La copia su S3 è ferma", "The copy on S3 stands still"),
+            (
+                "Da un'ora il servizio S3 non risponde, o rifiuta. Quello che è nuovo resta solo su questo server.",
+                "The S3 store has not answered for an hour, or refuses. What is new is only on this server.",
+            ),
+            (
+                "Controlla la connessione a internet e le chiavi di accesso. NeroFS riprova da solo.",
+                "Check the internet connection and the access keys. NeroFS tries again by itself.",
             ),
         ),
         "audit-broken" => texts(

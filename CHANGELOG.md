@@ -726,8 +726,27 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   restart waits 5 seconds at most and not 8 minutes, and `KillMode=process` in the unit leaves that process behind. If you followed section 6.2 of
   `docs/OPERATIONS.md` before, change `ReadWritePaths=` in your drop-in to the place where the disk is **mounted** (`-/mnt/keys`, not
   `-/mnt/keys/nerofs`): with the old line systemd itself waits for a disk that hangs, and NeroFS does not start.
+- 2026-12-26 — The backup (`nerofs-backup`) also holds the record of the orders from NeroNet, so after a restore NeroNet still manages the spaces that it made.
+  It comes back only where there is none. `docs/OPERATIONS.md`, section 6.3.
+- 2026-12-26 — `nerofs-backup create` reads each dataset with the rights of the user it belongs to, no longer as root. A file in there that this user cannot read, for example one that root
+  copied in by hand, now stops the backup of that dataset with its name, before the service is stopped.
+- 2026-12-26 — Five new alerts: `damage-found` and `repair-stopped` (urgent), `check-late` and `store-unreachable` (warnings), `damage-repaired` (a notice). They tell of damage that the check
+  of the stored data finds, of a check that is overdue, and of an S3 store that does not answer or refuses for an hour. A disk that answers no read of that check now raises `disk-errors`. `docs/CONFIGURATION.md`.
+- 2026-12-26 — `nerofs snapshot keep` keeps a snapshot of the schedule until you delete it yourself, `snapshot release` gives it back (`POST /v1/datasets/{name}/snapshots/{id}/keep`).
+  The journal has a new record for it, `0x0155`; the rows on disk have no new form. `docs/OPERATIONS.md`, section 5.7.
+  **The way back:** a power cut in the middle of one of these commands can leave the record in the journal. An older server then does not open the dataset ("unknown VFS record kind") and changes nothing.
+  Start this version once and stop it in order. After a command that ended, or an orderly stop, nothing is in the way.
+- 2026-12-26 — Fix (record of who changed what): a power cut just after a start could be written down as an orderly end. Reads and refusals take at most half of the room that events have in
+  memory, so they cannot crowd out a change; until now a flood of them could, without `strict`, and the change was then only counted.
+- 2026-12-27 — A key copy that may be newer than the one in use and does not open is no longer passed over in silence: `key-copy restore` and `nerofs-backup restore` name the file, and `key-copy check` fails
+  and notes nothing, because an older root key would open an older copy too.
 - 2026-12-26 — NFS on a small machine: the two memory bounds, for large requests and for replies that wait, are an eighth of the memory each where the server may use less than 2 GiB
   (at least 16 MiB). A limit of the control group, such as `MemoryMax=` of systemd, counts. With 2 GiB or more nothing changes: 256 MiB each.
 - 2026-12-27 — The story of a folder (`nerofs-server`, `nerofs-vfs`, `nerofs-api`; `plan/phase-3/WP-3-STORY.md`), Experimental: how many files below it are new, changed, moved
   and gone from one snapshot to the next, and which ones between a snapshot and today. For a person through `versions_socket`, with their rights then and today;
   for owners through the `[audit]` socket, where each question is recorded. A renamed file is one move, a file saved by replacing it is one change, and a whole folder that is gone is one line. The page is the one of the web console above.
+- 2026-12-26 — **Fixed** (`nerofs-spaces`): after an older copy of the server came back, a new space could get a number that NeroNet knows as another space. NeroNet then showed it as not
+  made while it stayed open here. It is now closed again and the reason is told. A certificate that this machine does not trust is said in plain words. The guide has the steps for spaces after
+  a restore of NeroFS or of NeroNet, and the port of the bridge for spaces.
+- 2026-12-26 — **Fixed** (`nerofs-spaces`, `nerofs-server`): an order for a new space takes only a space that it made itself, also when it is tried again. An order that finds the server busy
+  stays and comes again. A change to a space does not wait for a person who brings back old files, and closing a space ends the recovery that runs in it.

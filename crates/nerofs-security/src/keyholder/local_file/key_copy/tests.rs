@@ -3,6 +3,7 @@
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 
 use super::{
     Fit, KeyCopies, KeyCopy, KeyCopyNote, KeyCopyPlace, KeyCopyPlan, KeyStoreFingerprint, NoCopies,
-    Step, fault,
+    Step, create_private, fault,
 };
 use crate::keyholder::local_file::fault::fail_dir_sync_after;
 use crate::keyholder::{KeyHolder, LocalSealedKeyHolder};
@@ -186,6 +187,39 @@ fn a_copy_opens_with_its_root_key_only_and_unchanged() {
     let renamed = name.replacen(&DS.to_string(), &OTHER.to_string(), 1);
     fs::copy(&path, lab.dir().join(renamed)).unwrap();
     assert_eq!(lab.newest(OTHER).unwrap_err().kind(), ErrorKind::Corrupt);
+}
+
+/// An older copy that opens does not hide that there is a newer one.
+#[test]
+fn a_newer_copy_that_does_not_open_is_named() {
+    let lab = Lab::new();
+    let mut keys = lab.dataset(DS);
+    keys.save_copy().unwrap();
+    let older = lab.place().files_of(DS).unwrap().remove(0);
+    let good = fs::read(&older).unwrap();
+    assert!(lab.newest(DS).unwrap().passed_over().is_empty());
+    erase(&mut keys, CASE);
+    keys.roll().unwrap().answer.unwrap();
+    let newer = lab.place().files_of(DS).unwrap().remove(0);
+    assert_ne!(older, newer);
+    let put = |path: &Path, bytes: &[u8]| {
+        let _ = fs::remove_file(path);
+        create_private(path).unwrap().write_all(bytes).unwrap();
+    };
+    // The older one is damaged: nobody needs it.
+    put(&older, &good[..20]);
+    assert!(lab.newest(DS).unwrap().passed_over().is_empty());
+    // The newer one is.
+    let bytes = fs::read(&newer).unwrap();
+    put(&older, &good);
+    put(&newer, &bytes[..bytes.len() - 1]);
+    let copy = lab.newest(DS).unwrap();
+    opens(&copy, &[ROOT, CASE], &[]);
+    let [passed] = copy.passed_over() else {
+        unreachable!("{:?}", copy.passed_over())
+    };
+    assert_eq!(passed.path, newer);
+    assert!(!passed.why.is_empty());
 }
 
 #[test]

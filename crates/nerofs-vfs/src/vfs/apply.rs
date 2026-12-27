@@ -645,6 +645,16 @@ pub(crate) fn check_operation<R: ReadTxn>(
                 "SNAPSHOT_SEAL of a sealed snapshot or with other changes",
             )
         }
+        Record::SnapshotKeep(s) => {
+            let stored = require_live_snapshot(r, s.snapshot_id, crypto)?;
+            require(
+                *s == SnapshotRecord {
+                    keep_until: s.keep_until,
+                    ..stored
+                },
+                "SNAPSHOT_KEEP with other changes",
+            )
+        }
         Record::SnapshotRestore {
             snapshot_id,
             new_restore_epoch,

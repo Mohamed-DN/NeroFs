@@ -8,13 +8,13 @@ A dataset is its journal, metadata and data directories together; none of them i
 This tool copies the three while the server is stopped, so they belong to the same moment.
 
   nerofs-backup create  --to DIR [--config FILE] [--service UNIT] [--other-disk]
-                        [--drill] [--workdir DIR] [--server PATH] [--owner USER]
+                        [--drill] [--workdir DIR] [--server PATH] [--owner USER] [--orders FILE]
   nerofs-backup status  --in DIR [--max-age HOURS] [--metrics FILE] [--note FILE]
   nerofs-backup verify  --from BACKUP [--manifest-sha256 SUM]
   nerofs-backup drill   --from BACKUP [--workdir DIR] [--server PATH] [--owner USER] [--manifest-sha256 SUM]
                         [--keys DIR]
   nerofs-backup restore --from BACKUP [--config FILE] [--dataset NAME] [--owner USER] [--manifest-sha256 SUM]
-                        [--original-is-gone] [--server PATH] [--keys DIR]
+                        [--original-is-gone] [--server PATH] [--keys DIR] [--orders FILE]
 
 create   writes a new directory below DIR. With --service it stops that systemd unit first and
          starts it again afterwards, also when the backup fails. With --drill it then runs the drill
@@ -34,6 +34,9 @@ drill    restores into a scratch directory and runs `nerofs-server verify-copy` 
          backup, for status. It fails when a dataset of the saved configuration is not in the backup.
 restore  fills the dataset directories named in the configuration. They must be missing or empty:
          this tool never deletes or overwrites a dataset. An encrypted one gets its keys back too.
+
+A backup also holds the record of the orders from NeroNet (--orders), if there is one: which spaces of the
+dataset NeroNet made. restore puts it back where there is none.
 
 No backup holds a key. An encrypted dataset opens with three things: the backup, the copy of its keys
 in copy_dir (or in --keys, if that disk is somewhere else now), and the root key, which no NeroFS program
@@ -73,6 +76,10 @@ MANIFEST = "manifest.json"
 PROOF = "drill-passed.json"
 NAME = "nerofs-%Y%m%dT%H%M%SZ"
 CONFIG_COPY = "nerofs.toml"
+# What packaging/spaces/nerofs-spaces knows of its spaces, and its name in a backup.
+ORDERS = Path("/var/lib/nerofs-orders/orders.json")
+ORDERS_COPY = "neronet-orders.json"
+MOST_ORDERS = 16 << 20
 # In the metadata directory: which keys a restored dataset still has to get. nerofs-server knows it.
 RESTORING = "restore-unfinished"
 # Also what an interrupted first start left, keystore.unused-<id>.
@@ -263,10 +270,47 @@ def not_in_a_dataset(mode):
     return None
 
 
+def only_way_of(uid, path):
+    """Whether nobody but root and that user can change where a path leads, or what is in the directory there."""
+    for place, step in way_to(path):
+        status = os.stat(place)
+        if status.st_uid not in (0, uid):
+            return False
+        if status.st_mode & 0o022:
+            # In a directory such as /tmp nobody can replace what belongs to these two.
+            sticky = status.st_mode & stat.S_ISVTX and step is not None
+            if not sticky or os.lstat(os.path.join(place, step)).st_uid not in (0, uid):
+                return False
+    return True
+
+
+@contextlib.contextmanager
+def dataset_directory(path, server_user):
+    """Opens a directory of a dataset. Yields a path to exactly that directory, for this process and what it
+    starts, and the user to read it as.
+
+    Whoever may change the way to it could lead root elsewhere, for example with a symbolic link. So it is read with
+    the rights of its owner, or of the user of the server if somebody else has a hand in the way.
+    """
+    # The way that way_to() looks at: behind a link, ".." could lead elsewhere.
+    path = os.path.abspath(path)
+    place = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        reader = None
+        if os.geteuid() == 0:
+            status = os.fstat(place)
+            reader = (status.st_uid, status.st_gid)
+            if not only_way_of(status.st_uid, path):
+                reader = owner_ids(server_user)
+        yield f"/proc/self/fd/{place}", reader
+    finally:
+        os.close(place)
+
+
 def archive_size(directory):
     """About how large the archive of a directory gets; the server may be changing it meanwhile.
 
-    Refuses what a restore would refuse, so that it is noticed now.
+    Refuses what a restore would refuse, and what this user cannot read, so that it is noticed now.
     """
     size = 0
     lost_and_found = os.path.join(directory, "lost+found")
@@ -285,6 +329,8 @@ def archive_size(directory):
                         # tar leaves sockets out.
                         if reason is not None and not stat.S_ISSOCK(status.st_mode):
                             raise Failure(f"{entry.path} does not belong in a dataset: {reason}")
+                        if reason is None and not os.access(entry.path, os.R_OK) and os.path.lexists(entry.path):
+                            raise Failure(f"{entry.path} cannot be read by the user of the server")
                         if entry.is_dir(follow_symlinks=False):
                             pending.append(entry.path)
         except FileNotFoundError:
@@ -328,13 +374,14 @@ def sha256_copy(source, sink=None):
     return digest.hexdigest(), size
 
 
-def archive(directory, target, leave_out=()):
+def archive(directory, server_user, target, leave_out=()):
     """Archives a directory, keeping holes in sparse files, and returns its checksum and size."""
-    command = [
-        "tar", "--create", "--sparse", "--numeric-owner", "--exclude=./lost+found", *leave_out,
-        "--directory", str(directory), "--file=-", ".",
-    ]
-    with open(target, "xb") as sink, subprocess.Popen(command, stdout=subprocess.PIPE) as tar:
+    command = ["tar", "--create", "--sparse", "--numeric-owner", "--exclude=./lost+found", *leave_out, "--file=-", "."]
+    with (
+        open(target, "xb") as sink,
+        dataset_directory(directory, server_user) as (place, reader),
+        subprocess.Popen(command, stdout=subprocess.PIPE, **run_as(reader) | {"cwd": place}) as tar,
+    ):
         checksum, size = sha256_copy(tar.stdout, sink)
         # tar exits with 1 when a file changed while it was read: nothing may change here.
         if tar.wait() != 0:
@@ -432,12 +479,20 @@ def stopped_service(unit):
                 say(problems[-1])
 
 
-def readable_size(dataset):
+def readable_size(dataset, server_user):
     """About how large the archives of a dataset get; a Failure if it cannot be backed up."""
     metadata = Path(dataset["metadata_dir"]) / METADATA_FILE
     try:
-        os.close(os.open(metadata, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC))
-        return sum(archive_size(dataset[f"{part}_dir"]) for part in PARTS)
+        os.close(os.open(metadata, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC))
+        size = 0
+        for part in PARTS:
+            directory = dataset[f"{part}_dir"]
+            with dataset_directory(directory, server_user) as (place, reader):
+                try:
+                    size += as_owner(reader, lambda place=place: archive_size(place))
+                except Failure as e:
+                    raise Failure(str(e).replace(place, directory)) from e
+        return size
     except OSError as e:
         raise Failure(f"dataset \"{dataset['name']}\" was not backed up: {e.filename}: {e.strerror}") from e
     except Failure as e:
@@ -479,7 +534,11 @@ def key_copy(server, config, owner, *arguments):
         raise Failure(lines[-1].removeprefix("nerofs-server: "))
     try:
         report = json.loads(answer)
-        if valid_keys(report["keys"]) and type(report["root_key_checked"]) in (int, type(None)):
+        passed_over = report.get("passed_over", [])
+        if (
+            valid_keys(report["keys"]) and type(report["root_key_checked"]) in (int, type(None))
+            and isinstance(passed_over, list) and all(isinstance(file, str) for file in passed_over)
+        ):
             return report
     except (ValueError, KeyError, TypeError, RecursionError):
         pass
@@ -523,9 +582,85 @@ def copy_dataset(args, dataset, partial, owner):
     keys = (f"--exclude=./{KEYSTORE}", f"--exclude=./{KEYSTORE}.*")
     for part in PARTS:
         entry[part] = archive(
-            dataset[f"{part}_dir"], partial / f"{dataset['name']}.{part}.tar", keys if part == "metadata" else ()
+            dataset[f"{part}_dir"], args.owner, partial / f"{dataset['name']}.{part}.tar", keys if part == "metadata" else ()
         )
     return entry
+
+
+def check_orders(content):
+    """Refuses what is no record of orders."""
+    if len(content) > MOST_ORDERS:
+        raise Failure("it is too large")
+    try:
+        record = json.loads(content)
+    except (ValueError, RecursionError) as e:
+        raise Failure(f"it is damaged: {e}") from e
+    if not isinstance(record, dict) or not all(isinstance(record.get(key), dict) for key in ("orders", "spaces")):
+        raise Failure("it is no record of orders")
+
+
+def save_orders(path, partial):
+    """Copies the record of the orders. Returns its entry in the manifest, or None if there is no record."""
+    try:
+        # The program that takes the orders is not trusted by root: a link in its directory could lead to a secret, and
+        # the copy goes back to that program one day.
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+            file = os.fstat(f.fileno())
+            if not stat.S_ISREG(file.st_mode) or file.st_nlink != 1:
+                raise Failure("it is not a plain file")
+            content = f.read(MOST_ORDERS + 1)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise Failure(e.strerror) from e
+    check_orders(content)
+    with open(partial / ORDERS_COPY, "xb") as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    return {"file": ORDERS_COPY, "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)}
+
+
+def restore_orders(source, entry, target, missing):
+    """Puts the record of the orders back, unless there is one. `missing`: the datasets of the backup that stay out."""
+    with open_regular(source / ORDERS_COPY) as f:
+        content = f.read(MOST_ORDERS + 1)
+    if hashlib.sha256(content).hexdigest() != entry["sha256"]:
+        raise Failure("the copy in the backup was changed just now")
+    check_orders(content)
+    directory = target.parent
+    # systemd gives a new one to the user of the service at its next start.
+    with contextlib.suppress(FileExistsError):
+        directory.mkdir(mode=0o700)
+    owner = directory.stat()
+    # Only through what is open: the directory may belong to the program, which can exchange names in it.
+    place = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        temporary = f".{target.name}.{os.urandom(8).hex()}"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=place)
+        try:
+            with open(fd, "wb") as f:
+                f.write(content)
+                f.flush()
+                os.fchown(f.fileno(), owner.st_uid, owner.st_gid)
+                os.fsync(f.fileno())
+            # Never over a file that is there.
+            os.link(temporary, target.name, src_dir_fd=place, dst_dir_fd=place, follow_symlinks=False)
+        except FileExistsError:
+            say(f"{target} is there already and stays as it is; the backup has its own in {source / ORDERS_COPY}")
+        else:
+            say(f"restored {target}")
+            if missing:
+                say(
+                    f"warning: it can name spaces in {', '.join(missing)}, which this run does not restore: restore that "
+                    "too, before NeroNet is connected again"
+                )
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=place)
+        os.fsync(place)
+    finally:
+        os.close(place)
 
 
 def create(args):
@@ -539,7 +674,7 @@ def create(args):
             check_supported(args.config, d)
             if is_encrypted(d):
                 check_key_place(args, d, parent)
-            size += readable_size(d)
+            size += readable_size(d, args.owner)
             datasets.append(d)
         except Failure as e:
             say(f"warning: {e}")
@@ -603,6 +738,12 @@ def create(args):
             if not manifest["datasets"]:
                 raise Failure("; ".join(left_out.values()))
             manifest["left_out"] = sorted(left_out)
+            # While the server is stopped no order can be done, so it fits the datasets.
+            try:
+                if (orders := save_orders(args.orders, partial)) is not None:
+                    manifest["orders"] = orders
+            except Failure as e:
+                problems.append(f"{args.orders}, the record of the orders from NeroNet, was not backed up: {e}")
         with open(partial / CONFIG_COPY, "rb") as f:
             manifest["config_sha256"] = sha256_copy(f)[0]
             os.fsync(f.fileno())
@@ -695,6 +836,15 @@ def read_manifest(source, noted=None):
     need(is_checksum(manifest.get("config_sha256")), "\"config_sha256\"")
     left_out = manifest.get("left_out", [])
     need(isinstance(left_out, list) and all(isinstance(name, str) for name in left_out), "\"left_out\"")
+    if "orders" in manifest:
+        entry = manifest["orders"]
+        need(
+            isinstance(entry, dict)
+            and entry.get("file") == ORDERS_COPY
+            and is_checksum(entry.get("sha256"))
+            and type(entry.get("bytes")) is int and 0 <= entry["bytes"] <= MOST_ORDERS,
+            "entry for the orders",
+        )
     datasets = manifest.get("datasets")
     need(isinstance(datasets, dict) and datasets, "\"datasets\"")
     for name, parts in datasets.items():
@@ -985,6 +1135,8 @@ def verify(source, noted=None):
     expected = [(CONFIG_COPY, None, {"sha256": manifest["config_sha256"]})]
     for parts in manifest["datasets"].values():
         expected += [(parts[part]["file"], part, parts[part]) for part in PARTS]
+    if "orders" in manifest:
+        expected.append((ORDERS_COPY, None, manifest["orders"]))
     for name, part, entry in expected:
         try:
             with open_regular(source / name) as f:
@@ -1018,10 +1170,12 @@ def run_as(owner):
 
 
 def as_owner(owner, action):
-    """Calls `action` as the user the files will belong to, never as root in that user's directory."""
+    """Calls `action` as the user the files belong to, never as root in that user's directory.
+
+    Returns what it returns, which must fit in JSON.
+    """
     if owner is None:
-        action()
-        return
+        return action()
     receive, send = os.pipe()
     child = os.fork()
     if child == 0:
@@ -1032,7 +1186,8 @@ def as_owner(owner, action):
             os.setgid(owner[1])
             os.setuid(owner[0])
             os.chdir("/")
-            action()
+            result = json.dumps(action())
+            os.write(send, result.encode())
             status = 0
         except BaseException as e:
             os.write(send, str(e).encode("utf-8", "backslashreplace")[:4096])
@@ -1042,14 +1197,15 @@ def as_owner(owner, action):
     try:
         os.close(send)
         with open(receive, encoding="utf-8", errors="replace") as f:
-            reason = f.read()
+            answer = f.read()
         _, status = os.waitpid(child, 0)
     except BaseException:
         os.kill(child, signal.SIGKILL)
         os.waitpid(child, 0)
         raise
     if status != 0:
-        raise Failure(reason or "the process that unpacks it was killed")
+        raise Failure(answer or "the process that works for its owner was killed")
+    return json.loads(answer)
 
 
 def way_to(path):
@@ -1260,9 +1416,10 @@ def by_hand(args, action):
 def restore_keys(server, config, owner, dataset, place):
     """Gives an unpacked dataset its keys and opens it once. Returns when the root key was last tried."""
     say(f"looking for the keys of dataset \"{dataset['name']}\" in {place}")
-    return key_copy(server, config, owner, "restore", "--dataset", dataset["name"], "--from", str(place))[
-        "root_key_checked"
-    ]
+    report = key_copy(server, config, owner, "restore", "--dataset", dataset["name"], "--from", str(place))
+    for file in report.get("passed_over", []):
+        say(f"warning: a key copy that may be newer does not open and was not used: {file}")
+    return report["root_key_checked"]
 
 
 def restore(args):
@@ -1311,6 +1468,16 @@ def restore(args):
         need_space(place, room, "this restore")
     restore_into(args.source, manifest, datasets, owner)
     problems = []
+    if "orders" in manifest:
+        try:
+            restored = {d["name"] for d in datasets}
+            missing = [name for name in manifest["datasets"] if name not in restored]
+            restore_orders(args.source, manifest["orders"], args.orders, missing)
+        except (Failure, OSError) as e:
+            problems.append(
+                f"the files are in place, but {args.orders}, the record of the orders from NeroNet, could not be restored: "
+                f"{e}. The backup has it in {args.source / ORDERS_COPY}"
+            )
     for d in datasets:
         if d["name"] in places:
             place = places[d["name"]]
@@ -1629,6 +1796,7 @@ def main():
     p.add_argument("--service")
     p.add_argument("--other-disk", action="store_true")
     p.add_argument("--drill", action="store_true")
+    p.add_argument("--orders", type=filled_path, default=ORDERS, metavar="FILE")
     p.set_defaults(keys=None)
     drill_options(p)
     p = commands.add_parser("status")
@@ -1651,6 +1819,7 @@ def main():
     p.add_argument("--config", **config)
     p.add_argument("--original-is-gone", action="store_true")
     p.add_argument("--dataset")
+    p.add_argument("--orders", type=filled_path, default=ORDERS, metavar="FILE")
     p.add_argument("--keys", type=filled_path, metavar="DIR")
     p.add_argument("--server", default="nerofs-server")
     p.add_argument("--owner", default="nerofs")

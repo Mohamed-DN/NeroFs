@@ -353,6 +353,73 @@ pub fn bounds_valid(start: Bound<&[u8]>, end: Bound<&[u8]>) -> bool {
     }
 }
 
+/// Most rows that one step of [`range_with_changes`] reads more than are missing.
+const MERGE_STEP: usize = 1024;
+
+/// The first `limit` entries of the range once `changes` lie over the rows that `base` reads.
+/// `changes` are the ones in the range, in key order: `Some(value)` puts, `None` deletes.
+///
+/// It reads `base` in steps and stops as soon as it has `limit` entries, so it reads about as many rows as
+/// it returns, plus at most twice the deleted ones it passes. The number of changes in the range does not
+/// count: a directory into which thousands of files were just copied is listed in many calls, and each
+/// would pay for all of them.
+///
+/// `base` must return fewer rows than asked only at the end of its range.
+///
+/// # Errors
+///
+/// Those of `base`.
+pub fn range_with_changes<'c>(
+    changes: impl Iterator<Item = (&'c [u8], Option<&'c [u8]>)>,
+    start: Bound<&[u8]>,
+    end: Bound<&[u8]>,
+    limit: usize,
+    base: impl Fn(Bound<&[u8]>, Bound<&[u8]>, usize) -> Result<Vec<Entry>>,
+) -> Result<Vec<Entry>> {
+    let mut changes = changes.peekable();
+    let mut out = Vec::new();
+    let mut read_to: Option<Vec<u8>> = None;
+    let mut step = limit;
+    let mut deleted = 0usize;
+    while out.len() < limit {
+        let from = read_to.as_deref().map_or(start, Bound::Excluded);
+        let rows = if bounds_valid(from, end) {
+            base(from, end, step)?
+        } else {
+            Vec::new()
+        };
+        let is_last = rows.len() < step;
+        read_to = rows.last().map(|(key, _)| key.clone());
+        for (key, value) in rows {
+            while out.len() < limit
+                && let Some((k, put)) = changes.next_if(|(k, _)| *k < key.as_slice())
+            {
+                out.extend(put.map(|v| (k.to_vec(), v.to_vec())));
+            }
+            if out.len() >= limit {
+                return Ok(out);
+            }
+            match changes.next_if(|(k, _)| *k == key.as_slice()) {
+                Some((_, Some(v))) => out.push((key, v.to_vec())),
+                Some((_, None)) => deleted = deleted.saturating_add(1),
+                None => out.push((key, value)),
+            }
+        }
+        if is_last {
+            let left = limit.saturating_sub(out.len());
+            out.extend(
+                changes
+                    .filter_map(|(k, put)| Some((k.to_vec(), put?.to_vec())))
+                    .take(left),
+            );
+            return Ok(out);
+        }
+        // What is missing. After many deleted rows more, so that a long run of them takes few steps.
+        step = limit.saturating_sub(out.len()).max(deleted.min(MERGE_STEP));
+    }
+    Ok(out)
+}
+
 /// Whether `key` lies within the bounds.
 #[must_use]
 pub fn in_bounds(key: &[u8], start: Bound<&[u8]>, end: Bound<&[u8]>) -> bool {
@@ -367,4 +434,126 @@ pub fn in_bounds(key: &[u8], start: Bound<&[u8]>, end: Bound<&[u8]>) -> bool {
         Bound::Unbounded => true,
     };
     after_start && before_end
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+
+    use nerofs_core::rand::{Rng, SeededRng};
+
+    use super::*;
+
+    type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
+    type Changes = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
+    /// What the function answers, and how many rows it read below the changes.
+    fn merged(
+        rows: &Rows,
+        changes: &Changes,
+        (start, end): (Bound<&[u8]>, Bound<&[u8]>),
+        limit: usize,
+    ) -> (Vec<Entry>, usize) {
+        let read = Cell::new(0);
+        let out = range_with_changes(
+            changes
+                .range::<[u8], _>((start, end))
+                .map(|(k, v)| (k.as_slice(), v.as_deref())),
+            start,
+            end,
+            limit,
+            |s, e, n| {
+                let page: Vec<Entry> = rows
+                    .range::<[u8], _>((s, e))
+                    .take(n)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                read.set(read.get() + page.len());
+                Ok(page)
+            },
+        );
+        (out.unwrap(), read.get())
+    }
+
+    fn key(n: u64) -> Vec<u8> {
+        n.to_be_bytes().to_vec()
+    }
+
+    #[test]
+    fn a_range_with_changes_is_the_range_of_the_changed_rows() {
+        let mut rng = SeededRng::new(0x5EED);
+        let mut draw = |below: u64| rng.next_u64().unwrap() % below;
+        for _ in 0..4000 {
+            let keys = 1 + draw(60);
+            let rows: Rows = (0..draw(60))
+                .map(|_| (key(draw(keys)), vec![draw(250) as u8]))
+                .collect();
+            let changes: Changes = (0..draw(60))
+                .map(|_| {
+                    let value = (draw(3) > 0).then(|| vec![draw(250) as u8]);
+                    (key(draw(keys)), value)
+                })
+                .collect();
+            let mut after = rows.clone();
+            for (k, v) in &changes {
+                match v {
+                    Some(v) => after.insert(k.clone(), v.clone()),
+                    None => after.remove(k),
+                };
+            }
+            let (a, b) = (key(draw(keys)), key(draw(keys + 1)));
+            let start = match draw(3) {
+                0 => Bound::Unbounded,
+                1 => Bound::Included(a.as_slice()),
+                _ => Bound::Excluded(a.as_slice()),
+            };
+            let end = match draw(3) {
+                0 => Bound::Unbounded,
+                1 => Bound::Included(b.as_slice()),
+                _ => Bound::Excluded(b.as_slice()),
+            };
+            if !bounds_valid(start, end) {
+                continue;
+            }
+            let limit = match draw(8) {
+                0 => usize::MAX,
+                n => n as usize,
+            };
+            let want: Vec<Entry> = after
+                .range::<[u8], _>((start, end))
+                .take(limit)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let (got, _) = merged(&rows, &changes, (start, end), limit);
+            assert_eq!(got, want, "{rows:?} {changes:?} {start:?} {end:?} {limit}");
+        }
+    }
+
+    #[test]
+    fn a_page_does_not_pay_for_every_change_in_the_range() {
+        let rows: Rows = (0..50_000).map(|n| (key(n), vec![0])).collect();
+        let all = (Bound::Unbounded, Bound::Unbounded);
+
+        // As many new entries behind the first page: only the page is read.
+        let new: Changes = (50_000..100_000).map(|n| (key(n), Some(vec![1]))).collect();
+        let (page, read) = merged(&rows, &new, all, 100);
+        assert_eq!((page.len(), read), (100, 100));
+
+        // Every row but the last is deleted: all are passed once.
+        let gone: Changes = (0..49_999).map(|n| (key(n), None)).collect();
+        let (page, read) = merged(&rows, &gone, all, 1);
+        assert_eq!((page, read), (vec![(key(49_999), vec![0])], 50_000));
+
+        // One deleted row in the page costs one row more, five hundred at most as many again.
+        let gone: Changes = [(key(7), None)].into();
+        assert_eq!(merged(&rows, &gone, all, 100).1, 101);
+        let gone: Changes = (0..500).map(|n| (key(n), None)).collect();
+        let (page, read) = merged(&rows, &gone, all, 100);
+        assert_eq!(
+            (page.len(), page.first()),
+            (100, Some(&(key(500), vec![0])))
+        );
+        assert!(read <= 100 + 2 * 500, "{read}");
+    }
 }
