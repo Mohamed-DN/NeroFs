@@ -1,6 +1,6 @@
 # Alerts to the owner (roadmap review, item 6)
 
-> Status: steps 1, 1b, 2, 3, 4 and 7 **Implemented**, the rest **Proposed** (2026-12-23). Decision record: `docs/adr/0021-alerts-to-the-owner.md`. Code facts are from `main` at `653fd9e`.
+> Status: steps 1, 1b, 2, 3, 4, 5 and 7 **Implemented**, the rest **Proposed** (2026-12-23). Decision record: `docs/adr/0021-alerts-to-the-owner.md`. Code facts are from `main` at `653fd9e`.
 > The socket to NeroNet is agreed with the people who build its alerts.
 
 ## 1. What an owner should experience
@@ -25,8 +25,10 @@ in the command; it goes to NeroNet with the others, which agreed never to ring f
 | `disk-errors` | urgent | A disk answers reads of file data, or the question about free space, with errors in two looks within 5 minutes or without a good answer between them, or 10 errors in one look | A good answer, or an hour in which nobody reads (`/readyz` may keep the readers away), and no error for 5 minutes. A restart is no good answer | `Vfs::read_errors()`, free space; also in `/readyz` |
 | `disk-full` | urgent | Below 2 % or 1 GiB free, whichever is less, but never later than shortly before the server refuses writes; or the same for the places for files, with 1 % | Above 3 % or 1.5 GiB, whichever is less, and well above the refusal; and the same for the places for files, with 2 % | Free space of the three directories |
 | `disk-low` | warning | Below 10 % or 20 GiB, whichever is less | Above 12 % or 24 GiB, the same rule | Same |
-| `damage-found` | urgent | Scrub found damage that it could not repair | Repaired, or the file is gone | Scrub findings (WP-2.5b) |
-| `damage-repaired` | notice | Scrub repaired something | After 30 days | Same |
+| `damage-found` | urgent | A confirmed finding of the scrub that repair gave up on, that is open for 24 h, or at once while repair is left to the owner; or more findings than fit into the list | None of these is left | `ScrubHealth` (WP-3-SCRUB, section 5) |
+| `repair-stopped` | urgent | Repair stopped because too much was damaged at once | The owner lets it go on | Same |
+| `check-late` | warning | The last complete pass is older than two intervals. In the first 24 h after the start or a sleep only if it is 30 days later than that. Not while the scrub is off | A complete pass | Same |
+| `damage-repaired` | notice | Something was repaired | After 30 days | Same |
 | `backup-late` | warning | Not while `new-files-refused` is open, whose advice forbids a restart. The dataset has no proven backup within the set age and 6 hours more (the check runs that long after the backup), the check itself has not run for 48 h, a time is in the future, or the note cannot be read. In the first 6 hours after the server started or the machine woke up only if the backup is older than a week: a machine that was off makes the missed one first, with its drill. A new dataset counts from its creation | A newer proven backup | Section 4 |
 | `backup-incomplete` | warning | The newest backup had to leave the dataset out | One that holds it | Section 4 |
 | `backup-unknown` | notice | There is no note: nobody has set up the check of the backups | The first check, or muted for good | Section 4 |
@@ -37,7 +39,7 @@ in the command; it goes to NeroNet with the others, which agreed never to ring f
 | `audit-damaged` | warning | A part of the record was damaged at the start | Restart | `AuditSample` |
 | `audit-crowded` | warning | More was deleted or replaced today than the record lists one by one | A new day (UTC) | `AuditSample` |
 | `audit-short` | notice | The record was cut by its size before `keep_days` | It reaches far enough | `AuditSample` |
-| `store-unreachable` | warning | The S3 store or the key holder has not answered for 1 h | It answers | Encryption branch |
+| `store-unreachable` | warning | Uploads, or reads, of the S3 store have failed for 1 h from the first to the last try. The server asks nothing extra, because a request can cost money | A request of that kind that works, or a day in which none was needed | `StoreSample` |
 | `disk-worn` | warning | A disk reports that it is failing, or counts new errors | Disk replaced, or 30 days without a new error if that was all. Silence ends nothing | Section 4b |
 
 - A code is about one dataset or about the whole server. Two directories on one disk give one alert for each dataset, not for each directory.
@@ -156,7 +158,7 @@ Message to NeroNet, agreed with that side (`docs/STORAGE_ALERTS.md` there): one 
 | 2b | Muting | The owner's page, which is where somebody would do it |
 | 3 | Backup codes | 1 |
 | 4 | Way to the NeroNet node: `nerofs alerts neronet on` | 3A.2 step A; NeroNet's alerts on its main branch to be of use |
-| 5 | Codes of scrub, snapshots, S3 store and key holder | Their branches on main |
+| 5 | Codes of scrub, snapshots and S3 store: implemented. **Open:** a key holder on another machine that does not answer. Nothing asks it while the server runs, so nobody learns that the next start would leave the dataset closed. It needs a question of its own | |
 | 6 | Button and Web Push | The owner's page (item 8) with a trusted certificate |
 | 7 | `disk-worn` | 1 |
 

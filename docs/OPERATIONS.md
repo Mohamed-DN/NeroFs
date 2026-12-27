@@ -392,6 +392,9 @@ sudo nerofs audit list main --kind deleted    # who deleted what (section 5.17)
   - In the dataset of the spaces (section 5.11), what is in a space comes back, not a whole space at once: only the server makes folders there.
   - One that you take stays until you delete it. It keeps the space of everything that is deleted or changed after it. A name has up to 64
     letters without accents, digits, `-`, `_` and `.`, and does not begin with `auto-`, as those of the schedule do.
+  - `keep` keeps one of the schedule in the same way, for example the one from before a mistake: `sudo nerofs snapshot keep main auto-2026-12-24-0800Z`.
+    It takes no place of those that the schedule keeps, but one of the 256. `release` gives it back, and then it may go at once.
+    If the power fails in the middle of one of the two and you then start an **older** NeroFS, it can refuse the dataset ("unknown VFS record kind"). Nothing is lost: start the newer one once and stop it in order.
   - `delete` removes any of them for good, also one of the schedule, and asks you to type its name; in a script, add `--confirm NAME`. `--yes` does not
     help here. Today's files stay as they are. If the newest one of the schedule goes, it soon takes another, two in an hour at most.
   - **The disk is nearly full:** `delete` works when even deleting a file is refused. Begin with the oldest, **then wait before you delete more**: with the
@@ -579,6 +582,7 @@ sudo nerofs scrub stop main         # stop for a day, for example while a disk i
 
 **If something is damaged**, `scrub status` says so and its exit status is 4. The log names each part:
 `journalctl -u nerofs --grep 'scrub finding'`.
+The alert `damage-found` comes up as well, on the page and on your phone if they are set up, and `check-late` when a complete check is overdue (`CONFIGURATION.md` has all alerts).
 
 Start with two things, whatever it is. Look at the disk: `sudo smartctl -a /dev/...`, `journalctl -k`, its cable; one damaged part is often the
 first of several. And check that you have a backup that passed its drill: `sudo nerofs-backup status`. Do not delete older ones now.
@@ -1079,7 +1083,8 @@ What this cannot do:
 
 ### 6.3 What the backup does not hold
 
-`nerofs-backup` saves the datasets and `nerofs.toml`. Save the rest yourself if you want it back, as root and to a place that only root can read: some of it are secrets.
+`nerofs-backup` saves the datasets, `nerofs.toml` and, if there is one, the record of the orders from NeroNet: which spaces NeroNet made (`/var/lib/nerofs-orders/orders.json`). A restore puts
+that record back where there is none, and never over a newer one. It holds the names of the spaces in clear text, also when the dataset is encrypted. Save the rest yourself if you want it back, as root and to a place that only root can read: some of it are secrets.
 
 | What | Where | Without it |
 |---|---|---|
@@ -1087,9 +1092,8 @@ What this cannot do:
 | The record of who changed what, silenced alerts | `/var/lib/nerofs/state` | the record begins anew |
 | The other settings | `/etc/nerofs/console.toml`, `/etc/nerofs/backup.env`, what you added with `systemctl edit` | set them again |
 | The people of the web console, its certificate | `/var/lib/nerofs-console` | invite them again |
-| Names, passwords and settings of the SMB bridge | `/etc/nerosmb` | add the users again, with new passwords |
+| Names, passwords and settings of the SMB bridge | `/etc/nerosmb`, whole: with its `private/spaces.json` alone, nobody whose account is gone could get a first password again | add the users again, with new passwords |
 | **The number of the user `nerosmb`** | `id nerosmb`; also `anon_uid` in `nerofs.toml` if you added the bridge as it printed | **all files from phones belong to this number** |
-| Which orders of NeroNet were done, which spaces are its own | `/var/lib/nerofs-orders/orders.json` | NeroNet does not manage the spaces that it had made |
 | The token for NeroNet | `/etc/nerofs-spaces` | make a new one: that is better than a copy |
 
 The files that people deleted on the bridge and the old versions of snapshots are in the dataset, so the backup has them.

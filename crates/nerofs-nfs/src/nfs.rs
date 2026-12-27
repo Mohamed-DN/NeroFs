@@ -1940,6 +1940,10 @@ pub(crate) mod tests {
         while record.count() == 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        // Cut off only when the reply is held for the disk: the server never cuts off a change that runs.
+        while record.disk.receiver_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         // The client asks again, then its connection ends.
         assert!(matches!(
             server.call(1, procs::REMOVE).await,

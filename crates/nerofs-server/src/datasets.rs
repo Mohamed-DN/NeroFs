@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nerofs_core::config::{ChunkingConfig, Config, DataMode, DatasetConfig, ProfileConfig};
 use nerofs_core::durability::Durability;
@@ -71,6 +71,7 @@ use crate::metrics::{DatasetSample, HealthSource};
 use crate::scrub::{self, Scrub, ScrubThread, ScrubView};
 use crate::snapshots::{Shown, SnapshotSample, Snapshots};
 use crate::storage::{self, StoppableRemote, StorageServices, check_services};
+use crate::store_answers::StoreAnswers;
 
 /// The metadata engine of the real stack.
 pub type RealEngine = BatchEngine<RedbBackend>;
@@ -108,6 +109,8 @@ pub struct OpenDataset {
     maintenance: Option<Maintenance>,
     /// `None` if it has no keys that could be copied.
     key_copy: Option<KeyCopyShown>,
+    /// `None` without an S3 store.
+    store: Option<Arc<StoreAnswers>>,
     /// `None` for offline commands.
     scrub: Option<ScrubThread>,
     /// The record of who changed what, if one is kept.
@@ -115,6 +118,15 @@ pub struct OpenDataset {
     encrypted: bool,
     /// Keeps other processes out of the directories while anything uses the dataset.
     locks: Arc<DirLocks>,
+}
+
+/// What `open_object` opens.
+struct OpenedObject {
+    vfs: Arc<ObjectVfs>,
+    /// See [`StoppableRemote`].
+    stopping: Arc<AtomicBool>,
+    key_copy: Option<KeyCopyShown>,
+    store: Option<Arc<StoreAnswers>>,
 }
 
 /// What a dataset is opened for.
@@ -923,11 +935,12 @@ impl OpenDataset {
         };
         let mut maintenance = None;
         let mut key_copy = None;
+        let mut store = None;
         // What the open finds is logged with the name.
         let opening = tracing::error_span!("open", dataset = %cfg.name).entered();
         let plane = if object {
             let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
-            let (vfs, stopping, shown) = Self::open_object(
+            let opened = Self::open_object(
                 cfg,
                 id,
                 engine,
@@ -936,7 +949,8 @@ impl OpenDataset {
                 options,
                 fresh,
             )?;
-            key_copy = shown;
+            (key_copy, store) = (opened.key_copy, opened.store);
+            let vfs = opened.vfs;
             if background {
                 let secs = |n: u32| Duration::from_secs(u64::from(n));
                 maintenance = Some(Maintenance::start(
@@ -953,7 +967,7 @@ impl OpenDataset {
                             .as_ref()
                             .map(|s| Snapshots::new(s, cfg.gc_interval() > 0, clock)),
                     },
-                    stopping,
+                    opened.stopping,
                 )?);
             }
             Plane::Object(vfs)
@@ -1022,6 +1036,7 @@ impl OpenDataset {
             plane,
             maintenance,
             key_copy,
+            store,
             scrub,
             audit: None,
             encrypted: cfg.encrypted(),
@@ -1060,7 +1075,7 @@ impl OpenDataset {
         clock: Arc<dyn Clock>,
         options: VfsOptions,
         fresh: bool,
-    ) -> Result<(Arc<ObjectVfs>, Arc<AtomicBool>, Option<KeyCopyShown>)> {
+    ) -> Result<OpenedObject> {
         let (crypto, key_store, shown) = if cfg.encrypted() {
             let holder = services.holder(cfg)?;
             let (crypto, store, shown) =
@@ -1088,15 +1103,18 @@ impl OpenDataset {
             DEFAULT_OBJECT_MAX_FILE_SIZE,
         );
         let stopping = Arc::new(AtomicBool::new(false));
+        let mut answers = None;
         let remote = services.remote(cfg)?;
         storage::pin_remote_target(
             &cfg.metadata_dir,
             remote.as_ref().map(|r| r.target.as_str()),
         )?;
         if let Some(remote) = remote {
+            let shared = answers.insert(Arc::new(StoreAnswers::new(Instant::now())));
             let store = Arc::new(StoppableRemote {
                 inner: remote.store,
                 stopping: Arc::clone(&stopping),
+                answers: Arc::clone(shared),
             });
             data = data.with_remote(Arc::new(
                 RemoteBridge::new(
@@ -1124,7 +1142,12 @@ impl OpenDataset {
             clock,
             options,
         )?;
-        Ok((Arc::new(vfs), stopping, shown))
+        Ok(OpenedObject {
+            vfs: Arc::new(vfs),
+            stopping,
+            key_copy: shown,
+            store: answers,
+        })
     }
 
     /// The configured name.
@@ -1221,6 +1244,7 @@ impl OpenDataset {
                 scrub,
                 snapshots: None,
                 key_copy: None,
+                store: None,
                 audit: self.audit.clone(),
                 collects: None,
             }),
@@ -1231,6 +1255,7 @@ impl OpenDataset {
                 snapshots: self.maintenance.as_ref().and_then(Maintenance::snapshots),
                 collects: self.maintenance.as_ref().map(Maintenance::collects),
                 key_copy: self.key_copy.clone(),
+                store: self.store.clone(),
                 audit: self.audit.clone(),
             }),
         }
@@ -1342,6 +1367,7 @@ struct RealHealth<S: DataStore + 'static> {
     snapshots: Option<Shown>,
     collects: Option<bool>,
     key_copy: Option<KeyCopyShown>,
+    store: Option<Arc<StoreAnswers>>,
     audit: Option<Arc<Recorder>>,
 }
 
@@ -1369,6 +1395,7 @@ impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
             scrub: self.scrub.as_ref().and_then(|s| s.sample()),
             snapshots: self.snapshots.as_ref().map(Shown::get),
             key_copy: self.key_copy.as_ref().map(KeyCopyShown::get),
+            store: self.store.as_ref().map(|s| s.sample()),
             audit: self.audit.as_ref().map(|a| a.sample()),
         })
     }
@@ -1473,6 +1500,12 @@ pub trait AdminDataset: Send + Sync + 'static {
     ///
     /// As there.
     fn delete_snapshot(&self, id: u64) -> Result<()>;
+    /// See [`Vfs::keep_snapshot`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn keep_snapshot(&self, id: u64, keep: bool) -> Result<(SnapshotRecord, bool)>;
     /// Up to `limit` entries of the folder at `path` in snapshot `id`, after the one that `after` came with,
     /// and what to give as `after` for more.
     ///
@@ -1705,6 +1738,10 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
 
     fn delete_snapshot(&self, id: u64) -> Result<()> {
         self.with(|vfs| vfs.delete_snapshot(id))
+    }
+
+    fn keep_snapshot(&self, id: u64, keep: bool) -> Result<(SnapshotRecord, bool)> {
+        self.with(|vfs| vfs.keep_snapshot(id, keep))
     }
 
     fn snapshot_folder(

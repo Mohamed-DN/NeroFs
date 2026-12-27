@@ -131,6 +131,7 @@ pub(crate) fn data_ops(r: &Record) -> Vec<DataOp<'_>> {
         | Record::SnapshotDelete(_)
         | Record::SnapshotRestore { .. }
         | Record::SnapshotSeal(_)
+        | Record::SnapshotKeep(_)
         | Record::SetQuotaAccounting { .. }
         | Record::SetQuota { .. }
         // Never the inner record of anything.

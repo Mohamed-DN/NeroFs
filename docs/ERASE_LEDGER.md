@@ -90,6 +90,7 @@ inside it are sealed again under `K_d`. "Attributes" below means inode images (r
 | `0x0151` | Snapshot delete | Residual (row 13) | As Snapshot create |
 | `0x0152` | Snapshot restore | None | Snapshot id and restore count |
 | `0x0153` | Snapshot seal | Residual (rows 3, 13) | As Snapshot create, plus domain ids, inode counts and hashes over sealed bytes |
+| `0x0155` | Snapshot keep | Residual (row 13) | As Snapshot create |
 | `0x0160` | Set domain | Residual (rows 1, 3) | Attributes of the directory and the domain ids; no name |
 | `0x0161` | Erase request | Residual (row 3) | As `L` |
 | `0x0162` | Erase cancel | Residual (row 3) | As `L` |

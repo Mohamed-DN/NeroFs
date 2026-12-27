@@ -26,9 +26,9 @@ use nerofs_metadata::schema::{
     snapshot_key,
 };
 use nerofs_metadata::snapshot::{
-    HoldMode, PROTECTED_PREFIXES, SnapshotDomainRoot, SnapshotGlobal, SnapshotKey, SnapshotOrigin,
-    SnapshotRecord, SnapshotRoot, SnapshotState, parse_any_snapshot_key, protected_inode,
-    snapshot_domain_range, snapshot_global_key, validate_snapshot_name,
+    HoldMode, KEPT_FOR_GOOD, PROTECTED_PREFIXES, SnapshotDomainRoot, SnapshotGlobal, SnapshotKey,
+    SnapshotOrigin, SnapshotRecord, SnapshotRoot, SnapshotState, parse_any_snapshot_key,
+    protected_inode, snapshot_domain_range, snapshot_global_key, validate_snapshot_name,
 };
 use nerofs_metadata::snapshot_root::{
     ComputedRoot, SnapshotRootInput, compute_snapshot_root, root_of_domains,
@@ -599,6 +599,31 @@ where
         )?;
         self.settle_logged()?;
         Ok(true)
+    }
+
+    /// Keeps snapshot `id` from the schedule that took it, or with `keep` false gives it back: then it goes when
+    /// the schedule does not need it. Returns the record and whether it changed. One that no schedule took stays
+    /// anyway and is returned as it is.
+    ///
+    /// This is no hold: it can still be deleted, and it does not stand in the way of an erase.
+    ///
+    /// # Errors
+    ///
+    /// `ReadOnly`; `NotFound`, `Stale` (deleted); `NoSpace` if a file system is full to the last bytes, reserve
+    /// included. After an error of another kind it may be done.
+    pub fn keep_snapshot(&self, id: u64, keep: bool) -> Result<(SnapshotRecord, bool)> {
+        self.require_snapshots()?;
+        let lock = self.begin_long()?;
+        let crypto = self.inner.crypto.as_deref();
+        let mut rec = live_snapshot(&self.inner.engine.read()?, id, crypto)?;
+        if rec.origin != SnapshotOrigin::Schedule || rec.is_kept() == keep {
+            return Ok((rec, false));
+        }
+        self.require_checkpoint_room()?;
+        rec.keep_until = keep.then_some(KEPT_FOR_GOOD);
+        self.log(&lock, Record::SnapshotKeep(rec.clone()))?;
+        self.settle_logged()?;
+        Ok((rec, true))
     }
 
     /// Computes the Merkle root of snapshot `id` and stores it in the snapshot record (I-01).

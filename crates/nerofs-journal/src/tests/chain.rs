@@ -281,6 +281,59 @@ fn a_removed_or_exchanged_part_is_found() {
 }
 
 #[test]
+fn what_was_begun_behind_the_last_frame_is_noticed() {
+    let whole = |dir: &SimDir| {
+        let (mut log, _) = open(dir);
+        log.append(&events(&log, 3)).unwrap();
+        log.end_segment();
+        log.append(&events(&log, 2)).unwrap();
+    };
+    let dir = SimDir::new();
+    whole(&dir);
+    assert!(!open(&dir).1.cut);
+    let second = usize::try_from(dir.open(&chain_name(2)).unwrap().len().unwrap()).unwrap();
+    // A power cut in the second segment: nothing, a part of its header, the header, and a part of the frame.
+    for keep in [0, HEADER_LEN - 1, HEADER_LEN, HEADER_LEN + 1, second - 1] {
+        let dir = SimDir::new();
+        whole(&dir);
+        let mut f = dir.open(&chain_name(2)).unwrap();
+        f.truncate(u64::try_from(keep).unwrap()).unwrap();
+        f.sync_data().unwrap();
+        let (mut log, found) = open(&dir);
+        assert!(found.cut, "{keep}");
+        assert!(!found.damaged, "{keep}");
+        assert_eq!(found.last_events, [event(1), event(2), event(3)], "{keep}");
+        log.append(&events(&log, 1)).unwrap();
+        assert!(!open(&dir).1.cut, "{keep}: said once");
+    }
+}
+
+#[test]
+fn an_older_segment_that_cannot_be_read_does_not_keep_the_log_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let open = || {
+        let dir = crate::dir::FsDir::new(tmp.path()).unwrap();
+        ChainLog::open(dir, DATASET, 1, Box::new(SeededRng::new(7))).unwrap()
+    };
+    let (mut log, _) = open();
+    for n in 1..=3 {
+        log.append(&[event(n)]).unwrap();
+        log.end_segment();
+    }
+    drop(log);
+    // A power cut left the newest one without a frame, and reading the one before it gives an error, as a directory does.
+    let path = |n| tmp.path().join(chain_name(n));
+    let newest = std::fs::File::options().write(true).open(path(3)).unwrap();
+    newest.set_len(u64::try_from(HEADER_LEN).unwrap()).unwrap();
+    std::fs::remove_file(path(2)).unwrap();
+    std::fs::create_dir(path(2)).unwrap();
+    let (mut log, found) = open();
+    assert!(found.cut);
+    assert_eq!(found.last_events, [event(1)]);
+    log.append(&[event(4)]).unwrap();
+}
+
+#[test]
 fn a_damaged_last_frame_is_kept_and_named() {
     let dir = SimDir::new();
     let (mut log, _) = open(&dir);

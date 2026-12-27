@@ -706,6 +706,18 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   users and addresses have shares of the room. In an encrypted dataset names are sealed and go with a secure erase. Five new alerts (`audit-...`). `docs/OPERATIONS.md`, section 5.17.
 - 2026-12-26 — Fix (`nerofs`): a line break in the name of a file could begin a line of its own in `snapshot files` and `snapshot versions`. It is now shown as `\u{a}`.
 - 2026-12-26 — Fix (`nerofs-server`): bringing a file back from a snapshot of an encrypted dataset wrote its path into the system log, where a secure erase does not reach it. The path is now left out there.
+- 2026-12-26 — The backup (`nerofs-backup`) also holds the record of the orders from NeroNet, so after a restore NeroNet still manages the spaces that it made.
+  It comes back only where there is none. `docs/OPERATIONS.md`, section 6.3.
+- 2026-12-26 — `nerofs-backup create` reads each dataset with the rights of the user it belongs to, no longer as root. A file in there that this user cannot read, for example one that root
+  copied in by hand, now stops the backup of that dataset with its name, before the service is stopped.
+- 2026-12-26 — Five new alerts: `damage-found` and `repair-stopped` (urgent), `check-late` and `store-unreachable` (warnings), `damage-repaired` (a notice). They tell of damage that the check
+  of the stored data finds, of a check that is overdue, and of an S3 store that does not answer or refuses for an hour. A disk that answers no read of that check now raises `disk-errors`. `docs/CONFIGURATION.md`.
+- 2026-12-26 — `nerofs snapshot keep` keeps a snapshot of the schedule until you delete it yourself, `snapshot release` gives it back (`POST /v1/datasets/{name}/snapshots/{id}/keep`).
+  The journal has a new record for it, `0x0155`; the rows on disk have no new form. `docs/OPERATIONS.md`, section 5.7.
+  **The way back:** a power cut in the middle of one of these commands can leave the record in the journal. An older server then does not open the dataset ("unknown VFS record kind") and changes nothing.
+  Start this version once and stop it in order. After a command that ended, or an orderly stop, nothing is in the way.
+- 2026-12-26 — Fix (record of who changed what): a power cut just after a start could be written down as an orderly end. Reads and refusals take at most half of the room that events have in
+  memory, so they cannot crowd out a change; until now a flood of them could, without `strict`, and the change was then only counted.
 - 2026-12-26 — **Fixed** (keys): a disk for the key copies that hangs no longer holds up NeroFS. A process of its own writes the copies, so a
   restart waits 5 seconds at most and not 8 minutes, and `KillMode=process` in the unit leaves that process behind. If you followed section 6.2 of
   `docs/OPERATIONS.md` before, change `ReadWritePaths=` in your drop-in to the place where the disk is **mounted** (`-/mnt/keys`, not
