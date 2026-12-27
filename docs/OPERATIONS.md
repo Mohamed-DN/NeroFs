@@ -760,9 +760,11 @@ one owner with a password here: that is the way in when the shared sign-in is do
 
 - **Block somebody**: at the shared sign-in. They are out here after 15 minutes at the latest, or at once with *Sign out everywhere* on their page under *People*. An owner has a password here as well, so
   remove an owner here too.
-- **"NeroID comes with a key that nobody accepted"**: if somebody renewed the key there, compare and accept the new one under *People*, *NeroID*. If nobody did, do not.
+- **"NeroID comes with a key that nobody accepted"**: if somebody renewed the key there, compare and accept the new one under *People*, *NeroID*: whoever came in from there signs in again. If nobody did, do not.
 - **"NeroID refuses this console"**: the secret is wrong or was changed. Repeat step 2 and restart the page.
 - **"The file with its secret ... is missing or cannot be read"**: the page works, but only with passwords here, and connected people who are not owners wait. Repeat step 2 and restart the page.
+- **"The file login.json ... cannot be read"**: owners come in with their password; connected people who are not owners wait. Put back the copy of `/var/lib/nerofs-console/login.json` and restart
+  the page, or compare and accept the keys again under *People*, *NeroID*. Turning it off there lets connected people use their password here again.
 - **"Too many wrong codes"**: an owner typed 10 wrong codes of the app after the shared sign-in, or somebody who uses theirs did. Their password here still works and opens this way again.
 - **Turn it off** in the page, or remove `[login]`. Whoever came in from there is signed out, and connected people can use their password here again, also those who are blocked there.
 - **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of

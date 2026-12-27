@@ -123,6 +123,8 @@ pub struct Shared<'a> {
     pub found: Option<&'a Connection>,
     /// What is wrong.
     pub trouble: Option<&'a str>,
+    /// Whether what an owner accepted cannot be read.
+    pub damaged: bool,
 }
 
 /// The settings of the shared sign-in, for an owner.
@@ -148,7 +150,7 @@ pub fn shared(w: &Words, me: &Me, server: &str, now: Time, s: &Shared<'_>, t: Tr
             }) }
             h2 { (w.t("Chiavi accettate", "Accepted keys")) }
             (keys(c))
-        } @else {
+        } @else if !s.damaged {
             p { (w.t("Spento. Nella console si entra solo con la password di NeroFS e il codice.", "Off. The console opens only with the NeroFS password and the code.")) }
         }
         }
@@ -157,6 +159,7 @@ pub fn shared(w: &Words, me: &Me, server: &str, now: Time, s: &Shared<'_>, t: Tr
                 h2 { (w.t("Controllo delle chiavi", "Key check")) }
                 p { (w.t("Queste chiavi dicono con chi sta parlando la console. Nel terminale del server di", "These keys tell with whom the console is talking. In the terminal of the server of")) " " (name) (w.t(" scrivi ", " type ")) (command(&format!("sudo neroid-product show {}", c.client))) (w.t(": deve mostrare le stesse. Se sono diverse, fermati: qualcuno si è messo in mezzo.", ": it must show the same ones. If they differ, stop: somebody is in between.")) }
                 (keys(c))
+                @if s.on.is_some_and(|on| !on.has_keys(&c.keys)) { p { (w.t("Sono cambiate: quando le accetti, chi è entrato da lì deve entrare di nuovo.", "They have changed: once you accept them, whoever came in from there has to sign in again.")) } }
                 input type="hidden" name="mark" value=(c.mark());
                 label.choice { input type="checkbox" name="passwords" value="yes" checked[s.on.is_some_and(|c| c.passwords)]; span { (called(w, w.t("Chi è collegato può entrare anche con la password di NeroFS. Allora per fermare qualcuno non basta bloccarlo in NeroID.", "Whoever is connected can also use their NeroFS password. Then blocking somebody in NeroID is not enough to stop them."))) } }
                 label.choice { input type="checkbox" name="same" value="yes" required; span { (w.t("Sono le stesse", "They are the same")) } }
@@ -169,7 +172,7 @@ pub fn shared(w: &Words, me: &Me, server: &str, now: Time, s: &Shared<'_>, t: Tr
                 (beside(html! { button type="submit" { (read) } }, info(w, "read", read, w.t("Non accende ancora niente. Accendi dopo, quando hai confrontato la chiave.", "It turns nothing on yet. You do that afterwards, once you compared the key."))))
             }
         }
-        @if s.on.is_some() {
+        @if s.on.is_some() || s.damaged {
             form method="post" action="/people/shared/off" {
                 @let off = w.t("Spegni", "Turn off");
                 h2 { (off) }

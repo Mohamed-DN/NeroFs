@@ -711,3 +711,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   users and addresses have shares of the room. In an encrypted dataset names are sealed and go with a secure erase. Five new alerts (`audit-...`). `docs/OPERATIONS.md`, section 5.17.
 - 2026-12-26 — Fix (`nerofs`): a line break in the name of a file could begin a line of its own in `snapshot files` and `snapshot versions`. It is now shown as `\u{a}`.
 - 2026-12-26 — Fix (`nerofs-server`): bringing a file back from a snapshot of an encrypted dataset wrote its path into the system log, where a secure erase does not reach it. The path is now left out there.
+- 2026-12-27 — Fix (`nerofs-console`): accepting other keys of the shared sign-in now ends the sessions that came in from there before; password sessions stay. A `login.json` that cannot be read no
+  longer keeps the console from starting: the shared sign-in is off, owners come in with their password and read why. The log says "turned on" or "turned off" only after it was done.

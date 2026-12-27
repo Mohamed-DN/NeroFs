@@ -79,12 +79,16 @@ The owner wants one place for the people of all products of the house, NeroID, a
 nothing changes. It is OpenID Connect with a code and PKCE, and needs a client with a secret, `ES256`, and renewal tokens.
 
 - **An owner turns it on, in the page.** The configuration only names the server. An owner who signed in with a password *here* sees the hash of its keys (RFC 7638), compares it with
-  what the server itself prints, and confirms with password and code. The keys are kept and never fetched again by themselves: a new one lets nobody in until an owner accepted it. An answer that was on its way when an owner turned it off or accepted other keys does not count. The
+  what the server itself prints, and confirms with password and code. The keys are kept and never fetched again by themselves: a new one lets nobody in until an owner accepted it. An answer that was on its way when an owner turned it off or accepted other keys does not count.
+  Other keys also end every session that came in from there before; password sessions stay, among them that of the owner who does it. A change of the keys never happens by itself, and the page cannot
+  tell a planned one from one after a theft, so it treats both alike. Another choice about passwords with the same keys ends none of them. The log says that it was turned on or off after that was done. The
   server's label for a key (`kid`) proves nothing and is not enough.
 - **No group, no access.** Only `nero_nerofs_viewer` and `nero_nerofs_person` count, with the domain of the server. There is no default. The role is applied at each sign-in and each renewal.
 - **Nobody becomes an owner from there.** Who owns the page is decided here, and an owner who comes in that way types the code of the app too. Owners can always use their password here, and
   the settings of the shared sign-in can only be changed by an owner who did. So a shared sign-in that is broken, or taken over, neither locks the owner out nor decides about itself.
   Nor does a missing file with the secret: the page starts, says so, and who had to come in there still has to.
+  The same holds if `login.json`, which says what an owner accepted, cannot be read: the shared sign-in is off, connected people who are not owners stay out, also with a password here, and the file
+  stays as it is until an owner accepts the keys again or turns it off.
   For the same reason only an owner with a password session makes or removes owners, and who becomes one signs in again. After 10 wrong codes this way is closed for that account until they sign in with the password.
 - **Accounts meet only while signed in to both.** Somebody new gets an account of their own. If the name exists here, they are refused and told to sign in as before and connect the two on
   their own page, with password and code. There they prove again who they are (`prompt=login`, and an `auth_time` that is not older than the question), so that

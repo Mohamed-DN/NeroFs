@@ -356,6 +356,7 @@ impl Visit {
             Denied::Busy => (StatusCode::SERVICE_UNAVAILABLE, w.t("Troppi accessi insieme. Riprova tra poco.", "Too many sign-ins at once. Try again soon.")),
             Denied::OnlyHome => (StatusCode::FORBIDDEN, w.t("Da internet questo accesso è chiuso: troppi codici sbagliati con la password giusta. Entra una volta da casa e si riapre. Se non eri tu, qualcuno conosce la tua password.", "From the internet this account is closed: too many wrong codes with the right password. Sign in once at home to open it again. If it was not you, somebody knows your password.")),
             Denied::OnlyShared => (StatusCode::FORBIDDEN, w.t("Il tuo accesso è collegato: da casa entra con il pulsante «Entra con NeroID».", "Your account is connected: at home, use the button “Sign in with NeroID”.")),
+            Denied::SharedLost => (StatusCode::FORBIDDEN, w.t("Il tuo accesso passa da NeroID, che qui adesso è spento per un guasto. Chiedi a un proprietario.", "You come in through NeroID, which is off here now because of a fault. Ask an owner.")),
             Denied::OnlyPassword => (StatusCode::FORBIDDEN, w.t("Troppi codici sbagliati. Entra una volta con la password di NeroFS e questa strada si riapre. Se non eri tu, qualcuno usa il tuo accesso di NeroID.", "Too many wrong codes. Sign in once with your NeroFS password to open this way again. If it was not you, somebody uses your NeroID.")),
             Denied::NotFresh => (StatusCode::FORBIDDEN, w.t("NeroID non ti ha chiesto di nuovo chi sei. Esci anche lì e riprova.", "NeroID did not ask you again who you are. Sign out there too and try again.")),
             Denied::OnlyLocal => (StatusCode::FORBIDDEN, w.t("Sei entrato con NeroID. Per questo esci ed entra con la password di NeroFS.", "You signed in with NeroID. For this, sign out and sign in with your NeroFS password.")),
@@ -383,6 +384,7 @@ impl Visit {
             Denied::Refused(Refusal::Unknown) => (StatusCode::NOT_FOUND, w.t("Questa persona non c'è.", "There is no such person.")),
             Denied::Refused(Refusal::LastOwner) => (StatusCode::CONFLICT, w.t("È l'unico proprietario. Prima fai proprietario qualcun altro.", "This is the only owner. Make somebody else an owner first.")),
             Denied::Refused(Refusal::Full) => (StatusCode::CONFLICT, w.t("Ci sono troppe persone.", "There are too many people.")),
+            Denied::NotNoted => (StatusCode::INTERNAL_SERVER_ERROR, w.t("È fatto, ma nel registro della console non c'è: non si è potuto scrivere. Il motivo è nel registro del server.", "It is done, but it is not in the log of the console, which could not be written. The log of the server says why.")),
             Denied::Refused(Refusal::Disk(_)) | Denied::Failed => (StatusCode::INTERNAL_SERVER_ERROR, w.t("Non è stato salvato. Riprova; se succede ancora, il motivo è nel registro del server.", "It was not saved. Try again; if it happens again, the log of the server says why.")),
         };
         (status, called(w, text))
@@ -395,6 +397,7 @@ impl Visit {
             Trouble::NewKey => w.t("NeroID si presenta con una chiave che nessuno ha accettato, quindi da lì non entra nessuno. Rileggi le chiavi e confrontale.", "NeroID comes with a key that nobody accepted, so nobody comes in from there. Read the keys again and compare them."),
             Trouble::Secret => w.t("NeroID rifiuta questa console, quindi da lì non entra nessuno. Di solito il segreto non è quello giusto: controlla il suo file sul server.", "NeroID refuses this console, so nobody comes in from there. Usually the secret is not the right one: check its file on the server."),
             Trouble::Files => w.t("NeroID non si può usare: il file con il suo segreto o quello dei certificati manca o non si legge. Il motivo è nel registro del server. Sistemalo e riavvia la console.", "NeroID cannot be used: the file with its secret or the one with the certificates is missing or cannot be read. The log of the server says why. Repair it and restart the console."),
+            Trouble::Damaged => w.t("NeroID è spento: il file login.json, con le chiavi accettate, non si legge. Chi entra solo da lì resta fuori. Il file è rimasto com'è: rimetti una copia buona e riavvia la console, oppure leggi e accetta di nuovo le chiavi.", "NeroID is off: the file login.json, with the accepted keys, cannot be read. Whoever comes in only from there stays out. The file is as it was: put a good copy back and restart the console, or read and accept the keys again."),
             Trouble::Silent => w.t("L'ultima volta NeroID non ha risposto. Se dura, chi è entrato da lì esce dopo 15 minuti.", "NeroID did not answer the last time. If this lasts, whoever came in from there is signed out after 15 minutes."),
         };
         called(w, text)
@@ -404,7 +407,7 @@ impl Visit {
     fn state(&self, iam: &Iam) -> String {
         let w = &self.words;
         match (iam.connection(), iam.trouble()) {
-            (_, Some(t @ Trouble::Files)) => self.trouble(t),
+            (_, Some(t @ (Trouble::Files | Trouble::Damaged))) => self.trouble(t),
             (None, _) => w.t("Spento", "Off").to_owned(),
             (Some(_), None) => w.t("Acceso", "On").to_owned(),
             (Some(_), Some(t)) => self.trouble(t),
@@ -662,9 +665,12 @@ impl Site {
     /// Adds the shared sign-in. It counts only if an owner turned it on.
     #[must_use]
     pub fn with_login(mut self, iam: Iam) -> Self {
-        let on = iam.connection();
         // Nobody has a session yet.
-        drop(self.door.sharing(on.as_deref()));
+        if iam.trouble() == Some(Trouble::Damaged) {
+            self.door.sharing_lost(&iam.login.issuer);
+        } else {
+            drop(self.door.sharing(iam.connection().as_deref()));
+        }
         self.iam = Some(Arc::new(iam));
         self
     }
@@ -1224,13 +1230,15 @@ impl Site {
         });
         let wrong = iam
             .trouble()
-            .filter(|t| on.is_some() || *t == Trouble::Files);
+            .filter(|t| on.is_some() || matches!(t, Trouble::Files | Trouble::Damaged));
+        let damaged = wrong == Some(Trouble::Damaged);
         let wrong = wrong.map(|t| v.trouble(t));
         let shown = forms::Shared {
             name: &iam.login.name,
             on: on.as_deref(),
             found: found.as_ref(),
             trouble: wrong.as_deref(),
+            damaged,
         };
         page(
             status,
@@ -1271,7 +1279,7 @@ impl Site {
                     who.clone(),
                 );
                 apart(move || {
-                    door.turned(&by, on, &m)?;
+                    door.may_turn(&by)?;
                     let changed = if on {
                         iam.accept(&mark, passwords, &by.name, &m)
                     } else {
@@ -1280,16 +1288,27 @@ impl Site {
                     if !changed.map_err(Refusal::Disk)? {
                         return Err(Denied::NotValid);
                     }
-                    Ok(door.sharing(iam.connection().as_deref()))
+                    let ended = door.sharing(iam.connection().as_deref());
+                    let noted = door.turned(&by, on, &m).inspect_err(|e| {
+                        let (name, how) = (&by.name, if on { "on" } else { "off" });
+                        tracing::error!(
+                            "not in the log: {name} turned the shared sign-in {how}: {e:?}"
+                        );
+                    });
+                    Ok((ended, noted.is_ok()))
                 })
                 .await
             }
             Err(d) => Err(d),
         };
         match done {
-            Ok(ended) => {
+            Ok((ended, noted)) => {
                 self.give_back_to(before, ended);
-                go("/people/shared")
+                if noted {
+                    go("/people/shared")
+                } else {
+                    self.settings(v, iam, who, false, Some(&Denied::NotNoted))
+                }
             }
             Err(d) => self.settings(v, iam, who, on, Some(&d)),
         }
