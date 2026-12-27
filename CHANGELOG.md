@@ -716,3 +716,9 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-27 — Web console (`nerofs-console`): after signing in the page that was asked for opens, also through the shared sign-in and with an invitation; only pages of the console count. The
   language can be chosen, on one's own page and on the sign-in page. A theme is saved when it is pressed. The sign-in page says when a session is over. Words as in NeroNet and NeroID: an open
   invitation is withdrawn, an account is blocked, "My access", "Page not found".
+- 2026-12-26 — **Fixed** (keys): a disk for the key copies that hangs no longer holds up NeroFS. A process of its own writes the copies, so a
+  restart waits 5 seconds at most and not 8 minutes, and `KillMode=process` in the unit leaves that process behind. If you followed section 6.2 of
+  `docs/OPERATIONS.md` before, change `ReadWritePaths=` in your drop-in to the place where the disk is **mounted** (`-/mnt/keys`, not
+  `-/mnt/keys/nerofs`): with the old line systemd itself waits for a disk that hangs, and NeroFS does not start.
+- 2026-12-26 — NFS on a small machine: the two memory bounds, for large requests and for replies that wait, are an eighth of the memory each where the server may use less than 2 GiB
+  (at least 16 MiB). A limit of the control group, such as `MemoryMax=` of systemd, counts. With 2 GiB or more nothing changes: 256 MiB each.
