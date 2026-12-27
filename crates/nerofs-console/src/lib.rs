@@ -12,6 +12,7 @@ pub mod auth;
 pub mod cloth;
 pub mod config;
 pub mod forms;
+pub mod goal;
 pub mod iam;
 pub mod model;
 pub mod oidc;

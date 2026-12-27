@@ -26,6 +26,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::auth::{Door, Held, Moment, Stay, place};
 use crate::config::Login;
+use crate::goal::Goal;
 use crate::model::Reason;
 use crate::oidc::{self, Bad, Claims, Connection, Secrets, Tokens};
 use crate::secret::{self, fingerprint};
@@ -121,8 +122,8 @@ impl std::fmt::Display for Silence {
 /// Why an attempt begins.
 #[derive(Clone)]
 pub enum Purpose {
-    /// Somebody wants to come in.
-    SignIn,
+    /// Somebody wants to come in, and to open this page. It stays here: they are not told of it there.
+    SignIn(Goal),
     /// Somebody who is signed in connects their account.
     Connect {
         /// The token of their session.
@@ -150,6 +151,8 @@ pub enum Attempt {
         good: Instant,
         /// How many codes they may still try.
         left: u8,
+        /// The page that they asked for.
+        goal: Goal,
     },
 }
 

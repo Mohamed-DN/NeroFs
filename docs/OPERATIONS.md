@@ -481,10 +481,10 @@ Invite others from the page, under *People*. An **owner** sees everything and de
 
   Deciding about people needs your password and a new code of the app each time, so an open browser is not enough.
 
-- **You want another password:** choose your name, then *Change your password*, at home or through NeroNet. Your other browsers are signed out.
+- **You want another password:** choose your name, top right, then under *Password* choose *Change*, at home or through NeroNet. Your other browsers are signed out.
 - **Somebody lost their password or phone:** *People*, their name, *New access* From that moment the old password, app and connection
   with NeroID no longer open this page, so whoever has the lost phone is out at once. You get a code for them, for 24 hours, or one hour if they are an owner. Role and space stay. If the code
-  ends unused or you cancel it, they stay out until you make another. An older version of `nerofs-console` does not start while somebody is out like this.
+  ends unused or you withdraw it, they stay out until you make another. An older version of `nerofs-console` does not start while somebody is out like this.
   If the page says that it was not saved, make the new access again before you trust that the old one is closed.
   The password for opening files is another one: if the lost phone had it, change it on the server with `sudo nerofs-smb-bridge add-user NAME`, or `space-password NAME` for a space of
   their own. The log of the page keeps when the old access was closed and when the new one was used.
@@ -498,6 +498,7 @@ Invite others from the page, under *People*. An **owner** sees everything and de
   With `files` and `deleted_days` the same page says where the SMB bridge keeps what they deleted.
   Owners and viewers do not see that page; use `nerofs snapshot recover` (section 5.7).
 - **You want to know who deleted or changed something:** *Shares*, then *Log* (section 5.17).
+- **Light, dark, Italiano, English:** choose your name, top right. The language can be chosen on the sign-in page too. Both are kept in that browser only.
 - *"another nerofs-console uses ... already"* in its log: two of them were started with the same `state_dir`. Stop one. The command `invite` works beside a running page.
 - *"The server does not answer"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
 - *Nights* are known while the console runs and the backups are checked. Of other nights the page shows nothing rather than a guess.
@@ -550,10 +551,10 @@ router is opened: `cloudflared` connects from the server to Cloudflare.
 
    Each line must be a redirect to `YOUR-TEAM.cloudflareaccess.com`, or a refusal.
 
-From outside you can look, sign out, end sessions and take back an invitation. Who may come in is decided at home or through NeroNet: invitations,
+From outside you can look, sign out, end sessions and withdraw an invitation. Who may come in is decided at home or through NeroNet: invitations,
 roles, removing somebody. You sign in apart at each of the two.
 
-*"From the internet this account is closed"*: somebody typed 10 wrong codes with the right password. Sign in once at home and it opens again. If it
+*"From the internet this account is blocked"*: somebody typed 10 wrong codes with the right password. Sign in once at home to unblock it. If it
 was not you, your password is known: change it at home, under your name.
 
 To close the door, remove `[public]` and restart the console.
@@ -765,7 +766,7 @@ one owner with a password here: that is the way in when the shared sign-in is do
 - **"The file with its secret ... is missing or cannot be read"**: the page works, but only with passwords here, and connected people who are not owners wait. Repeat step 2 and restart the page.
 - **"The file login.json ... cannot be read"**: owners come in with their password; connected people who are not owners wait. Put back the copy of `/var/lib/nerofs-console/login.json` and restart
   the page, or compare and accept the keys again under *People*, *NeroID*. Turning it off there lets connected people use their password here again.
-- **"Too many wrong codes"**: an owner typed 10 wrong codes of the app after the shared sign-in, or somebody who uses theirs did. Their password here still works and opens this way again.
+- **"With NeroID this account is blocked"**: an owner typed 10 wrong codes of the app after the shared sign-in, or somebody who uses theirs did. Their password here still works, and signing in with it unblocks this way.
 - **Turn it off** in the page, or remove `[login]`. Whoever came in from there is signed out, and connected people can use their password here again, also those who are blocked there.
 - **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of
   `/var/lib/nerofs-console` that you made before.

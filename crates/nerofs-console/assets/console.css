@@ -148,6 +148,10 @@ input.hidden.hidden { width: 1px; min-height: 0; padding: 0; border: 0; }
 select { width: 100%; font: 400 1.0625rem Familjen, system-ui, sans-serif; color: inherit; background: var(--field); border: 1.5px solid var(--soft); border-radius: 3px; min-height: 48px; padding: 0 10px; }
 fieldset { border: 0; padding: 0; display: grid; gap: 12px; width: 100%; } legend { font-weight: 700; padding: 0 0 10px; }
 .choice { grid-template-columns: 22px 1fr; gap: 10px; font-weight: 400; align-items: start; } .choice input { width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--ink); }
+/* Words in a row, of which one is chosen by pressing it: a line under it, and bold. */
+.look { display: flex; flex-wrap: wrap; gap: 32px 72px; scroll-margin-top: 24px; } .look form { max-width: none; } .row { display: flex; flex-wrap: wrap; gap: 0 22px; }
+.row button { position: relative; min-width: 44px; padding: 0; border: 0; color: var(--soft); font-weight: 400; } .row button:hover { color: var(--ink); opacity: 1; } .row [aria-pressed="true"] { color: var(--ink); font-weight: 700; }
+.row [aria-pressed="true"]::after { content: ""; position: absolute; inset: auto 0 8px; height: 2px; background: currentColor; }
 .trouble { font-weight: 700; padding-left: 26px; position: relative; } .trouble::before { content: ""; position: absolute; left: 0; top: .36em; width: 12px; height: 12px; border-radius: 50%; background: var(--dot); }
 .big { font-size: 1.5rem; } .hint { color: var(--soft); max-width: 60ch; }
 details { width: 100%; } section > details:first-child > summary { font-size: 1.375rem; font-weight: 700; color: var(--ink); } summary { cursor: pointer; padding: 6px 0; color: var(--soft); text-decoration: underline; text-decoration-color: var(--rule); text-underline-offset: 4px; } summary:hover { color: var(--ink); } summary ~ p, summary + form { margin-top: 10px; } details code, .how code { user-select: all; } summary + label { margin-top: 10px; } .how { display: grid; gap: 14px; margin: 18px 0; } .how strong { display: block; }

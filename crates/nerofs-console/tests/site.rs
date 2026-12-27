@@ -1331,7 +1331,7 @@ async fn nobody_reaches_the_old_versions_of_somebody_else() {
             404
         );
     }
-    assert_eq!(h.get("/past", "").await.location, "/sign-in");
+    assert_eq!(h.get("/past", "").await.location, "/sign-in?to=%2Fpast");
     assert!(asked.lock().unwrap().is_empty(), "the server was asked");
 
     let days = h.get("/past", &marco).await;
@@ -1735,4 +1735,310 @@ async fn without_its_door_the_page_of_permissions_says_how_to_open_it() {
     let ada = h.owner().await;
     let got = h.get("/permissions", &ada).await;
     assert!(got.body.contains("[audit]") && got.body.contains("Tell the people"));
+}
+
+/// What follows the name of an attribute on a page, up to the quote.
+fn after<'a>(page: &'a str, what: &str) -> &'a str {
+    assert!(page.contains(what), "{what} is not in {page}");
+    let rest = page.split(what).nth(1).unwrap();
+    rest.split('"').next().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_signing_in_the_page_that_was_asked_for_opens() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    // An address of ours, and how it stands on the way.
+    for (asked, on_the_way, then) in [
+        ("/space", "/sign-in?to=%2Fspace", "/space"),
+        // The script loads an open page again; that is the page itself.
+        ("/copies?look", "/sign-in?to=%2Fcopies", "/copies"),
+        (
+            "/person?name=Vera+%26+%C3%A8&evil=1",
+            "/sign-in?to=%2Fperson%3Fname%3DVera%2520%2526%2520%25C3%25A8",
+            "/person?name=Vera%20%26%20%C3%A8",
+        ),
+        ("/", "/sign-in", "/"),
+        ("/nothing", "/sign-in", "/"),
+        ("/oidc/start", "/sign-in", "/"),
+        ("/sign-in?to=%2F%2Fevil.example", "", "/"),
+    ] {
+        let mut door = on_the_way.to_owned();
+        if door.is_empty() {
+            asked.clone_into(&mut door);
+        } else {
+            let got = h.get(asked, "").await;
+            assert_eq!((got.status, got.location.as_str()), (303, on_the_way));
+        }
+        let page = h.get(&door, "").await;
+        assert_eq!(page.status, 200, "{}", page.body);
+        // A page that somebody asked for is not lost by a mistake.
+        let to = after(&page.body, "name=\"to\" value=\"").replace("&amp;", "&");
+        assert_eq!(to, then);
+    }
+    let to = "%2Fperson%3Fname%3DAda";
+    let wrong = format!("name=Ada&password=wrong&code=000000&to={to}");
+    let got = h.post("/sign-in", "", &wrong).await;
+    assert_eq!(got.status, 403);
+    assert_eq!(after(&got.body, "name=\"to\" value=\""), "/person?name=Ada");
+    let form = format!("name=Ada&{}&to={to}", h.proof(0));
+    let got = h.post("/sign-in", "", &form).await;
+    assert_eq!(
+        (got.status, got.location.as_str()),
+        (303, "/person?name=Ada")
+    );
+    assert_eq!(h.get(&got.location, &token(&got)).await.status, 200);
+    // Whoever may not see it is not shown it: this decides nothing about rights.
+    let vera = h.invited("Vera", Role::Viewer, None).await;
+    assert_eq!(h.get(&got.location, &vera).await.status, 403);
+    let kept = std::fs::read_to_string(h.dir.path().join("log.jsonl")).unwrap();
+    assert!(!kept.contains("/person") && !kept.contains("%2F"));
+    assert_eq!(h.get("/", &ada).await.status, 200);
+}
+
+/// Somebody sends a link to our own sign-in page that should lead elsewhere afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_never_leads_away_from_the_console() {
+    let h = Home::new(true);
+    let long = format!("/person?name={}", "a".repeat(2000));
+    h.owner().await;
+    let mut n = 0;
+    for bad in [
+        "//evil.example",
+        "///evil.example",
+        "/\\evil.example",
+        "\\\\evil.example",
+        "https://evil.example/",
+        "https:evil.example",
+        "javascript:alert(1)",
+        "evil.example",
+        "",
+        "/space/../../evil",
+        "/space#x",
+        "/space\r\nSet-Cookie: a=b",
+        "/person?name=a\r\nSet-Cookie: a=b",
+        "/person?name=%0d%0aSet-Cookie:a",
+        "/person?name=%00",
+        "/person?name=a&name=b",
+        "/person?name=%ff",
+        "/person?name",
+        "/\t/evil.example",
+        " //evil.example",
+        "/%2Fevil.example",
+        "/@evil.example",
+        "/sign-out",
+        "/me/sessions",
+        "/pulse",
+        "/oidc/callback?state=a&code=b",
+        "/assets/console.js",
+        &long,
+    ] {
+        let sent: String = bad.bytes().map(|b| format!("%{b:02X}")).collect();
+        let page = h.get(&format!("/sign-in?to={sent}"), "").await;
+        assert_eq!(page.status, 200, "{bad:?}");
+        assert_eq!(after(&page.body, "name=\"to\" value=\""), "/", "{bad:?}");
+        assert!(!page.body.contains("evil"), "{bad:?}");
+        let page = h.get(&format!("/welcome?to={sent}"), "").await;
+        assert_eq!(after(&page.body, "name=\"to\" value=\""), "/", "{bad:?}");
+        // The form says so too, and it is a form that somebody else could have filled in.
+        let form = format!("language=en&to={sent}");
+        let got = h.post("/sign-in/language", "", &form).await;
+        assert_eq!(got.location, "/sign-in", "{bad:?}");
+        assert_eq!(got.headers.get_all("set-cookie").iter().count(), 1);
+        if n < 2 {
+            let got = h
+                .post(
+                    "/sign-in",
+                    "",
+                    &format!("name=Ada&{}&to={sent}", h.proof(n)),
+                )
+                .await;
+            assert_eq!((got.status, got.location.as_str()), (303, "/"), "{bad:?}");
+            n += 1;
+        }
+    }
+    // What stays of a query is written again, so nothing in it can be more than a value.
+    let sent = "%2Fperson%3Fname%3D%2F%2Fevil.example%2F%5C%23%3Cb%3E%22";
+    let page = h.get(&format!("/sign-in?to={sent}"), "").await;
+    assert_eq!(
+        after(&page.body, "name=\"to\" value=\""),
+        "/person?name=%2F%2Fevil%2Eexample%2F%5C%23%3Cb%3E%22"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invitation_leads_to_the_page_that_was_asked_for_too() {
+    let h = Home::new(true);
+    let page = h.get("/sign-in?to=%2Fcopies", "").await.body;
+    assert!(page.contains("href=\"/welcome?to=%2Fcopies\""), "{page}");
+    let page = h.get("/welcome?to=%2Fcopies", "").await.body;
+    assert_eq!(after(&page, "name=\"to\" value=\""), "/copies");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (code, i) = invitation("Vera", Role::Viewer, None, i64::try_from(now).unwrap()).unwrap();
+    leave_invitation(h.dir.path(), &i).unwrap();
+    let got = h.post("/welcome", "", "invitation=x&to=%2Fcopies").await;
+    assert_eq!(after(&got.body, "name=\"to\" value=\""), "/copies");
+    let form = format!("invitation={code}&to=%2Fcopies");
+    let page = h.post("/welcome", "", &form).await.body;
+    assert_eq!(after(&page, "name=\"to\" value=\""), "/copies");
+    let key = page
+        .split("Type this key into the app:")
+        .nth(1)
+        .and_then(|p| p.split("<code>").nth(1)?.split('<').next());
+    let wrong = format!("invitation={code}&password={PASSWORD}&code=000000&to=%2Fcopies");
+    let got = h.post("/join", "", &wrong).await;
+    assert_eq!(after(&got.body, "name=\"to\" value=\""), "/copies");
+    let six = app(key.unwrap(), 0);
+    let form = format!("invitation={code}&password={PASSWORD}&code={six}&to=%2Fcopies");
+    let got = h.post("/join", "", &form).await;
+    assert_eq!((got.status, got.location.as_str()), (303, "/copies"));
+}
+
+/// The names of files in an address reach neither the log nor the door behind which they stand.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_keeps_its_own_door_after_the_sign_in() {
+    let h = Home::with(true, true);
+    let asked = answers(&h, "audit.sock", audit_answer);
+    h.owner().await;
+    let got = h
+        .get("/record?name=Foto%2Fcitt%C3%A0&days=30&what=x", "")
+        .await;
+    let page = h.get(&got.location, "").await.body;
+    let to = after(&page, "name=\"to\" value=\"").replace("&amp;", "&");
+    assert_eq!(to, "/record?what=deleted&days=30&name=Foto%2Fcitt%C3%A0");
+    let sent: String = to.bytes().map(|b| format!("%{b:02X}")).collect();
+    let form = format!("name=Ada&{}&to={sent}", h.proof(0));
+    let got = h.post("/sign-in", "", &form).await;
+    assert_eq!(got.location, to);
+    let page = h.get(&to, &token(&got)).await.body;
+    assert!(page.contains("action=\"/record/open\""), "{page}");
+    assert!(asked.lock().unwrap().is_empty(), "nobody was let in yet");
+    let kept = std::fs::read_to_string(h.dir.path().join("log.jsonl")).unwrap();
+    assert!(!kept.contains("Foto"));
+    let got = h.get("/permissions?path=/Foto//../a%20b", "").await;
+    let page = h.get(&got.location, "").await.body;
+    assert_eq!(
+        after(&page, "name=\"to\" value=\""),
+        "/permissions?at=%2FFoto%2Fa%2520b"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_language_of_the_browser_counts_until_one_is_chosen() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let ask = async |path: &str, browser: &str, cookies: String| {
+        let r = Request::get(path)
+            .header("host", HOST)
+            .header("accept-language", browser)
+            .header("cookie", cookies);
+        h.send(r.body(Full::default()).unwrap()).await.body
+    };
+    let chosen = |c: &str| format!("__Host-nerofs={ada}; __Host-nerofs-language={c}");
+    let pressed = |page: &str, code: &str| {
+        page.contains(&format!(
+            "value=\"{code}\" lang=\"{code}\" aria-pressed=\"true\""
+        ))
+    };
+    for path in ["/me", "/sign-in"] {
+        for (browser, cookie, want, other) in [
+            ("it", "", "it", "en"),
+            ("en-GB,it;q=0.5", "", "en", "it"),
+            ("it", "en", "en", "it"),
+            ("en", "it", "it", "en"),
+            ("it", "\"><b>", "it", "en"),
+            ("it", "EN", "it", "en"),
+        ] {
+            let page = ask(path, browser, chosen(cookie)).await;
+            assert!(page.contains(&format!("<html lang=\"{want}\"")), "{page}");
+            assert!(pressed(&page, want) && !pressed(&page, other), "{page}");
+        }
+    }
+    // On one's own page, and before anybody is known.
+    for (path, token, back) in [
+        ("/me/language", ada.as_str(), "/me#look"),
+        ("/sign-in/language", "", "/sign-in?to=%2Fspace"),
+    ] {
+        for (sent, kept) in [("it", Some("it")), ("en", Some("en")), ("%22x%0D%0A", None)] {
+            let form = format!("language={sent}&to=%2Fspace");
+            let got = h.post(path, token, &form).await;
+            assert_eq!((got.status, got.location.as_str()), (303, back));
+            let want = kept.map(|k| {
+                format!("__Host-nerofs-language={k}; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Strict")
+            });
+            assert_eq!(got.cookie, want);
+        }
+    }
+    let got = h.post("/me/language", "nobody", "language=it").await;
+    assert_eq!(got.location, "/sign-in");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_theme_is_saved_by_its_own_button() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let page = h.get("/me", &ada).await.body;
+    let form = page.split("action=\"/me/colours\"").nth(1).unwrap();
+    let form = form.split("</form>").next().unwrap();
+    assert!(!form.contains("<input") && !form.contains("Save"), "{form}");
+    assert_eq!(
+        form.matches("<button type=\"submit\" name=\"theme\"")
+            .count(),
+        3
+    );
+    assert_eq!(form.matches("aria-pressed=\"true\"").count(), 1);
+    assert!(form.contains("value=\"device\" aria-pressed=\"true\""));
+    let dark = format!("{ada}; __Host-nerofs-theme=dark");
+    let page = h.get("/me", &dark).await.body;
+    assert!(page.contains("value=\"dark\" aria-pressed=\"true\""));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_is_over_is_said_once_and_only_to_whoever_had_one() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let over = "Session over. Sign in again.";
+    // A first visit, and a session that goes on.
+    for token in ["", &ada] {
+        assert!(!h.get("/sign-in", token).await.body.contains(over));
+    }
+    let r = Request::get("/sign-in").header("host", HOST);
+    let got = h.send(r.body(Full::default()).unwrap()).await;
+    assert!(!got.body.contains(over));
+    // Whoever signs out has no cookie any more; their other browser has one that is worth nothing.
+    let got = h.post("/me/sessions", &ada, "").await;
+    assert!(got.cookie.unwrap().starts_with("__Host-nerofs=; Max-Age=0"));
+    let got = h.get("/space", &ada).await;
+    let page = h.get(&got.location, &ada).await.body;
+    assert_eq!(page.matches(over).count(), 1, "{page}");
+    // What went wrong now matters more.
+    let got = h
+        .post("/sign-in", &ada, "name=Ada&password=wrong&code=1")
+        .await;
+    assert!(!got.body.contains(over) && got.body.contains("role=\"alert\""));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invitation_is_withdrawn_and_pages_say_what_they_are() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let form = format!("name=Bob&role=viewer&uid=&{}", h.proof(0));
+    assert_eq!(h.post("/people/invite", &ada, &form).await.status, 200);
+    let page = h.get("/people", &ada).await.body;
+    assert!(page.contains("aria-label=\"Withdraw: Bob\">Withdraw<"));
+    h.post("/people/cancel", &ada, "name=Bob").await;
+    let page = h.get("/people", &ada).await.body;
+    assert!(page.contains("withdrew the invitation of Bob"), "{page}");
+    assert!(!page.to_lowercase().contains("cancel"));
+
+    let page = h.get("/me", &ada).await.body;
+    assert!(page.contains("<title>My access · NeroFS</title>"));
+    assert!(page.contains("<h1>My access</h1>"));
+    assert!(page.contains("aria-current=\"page\">Ada</a>") && page.contains("<dd>Ada</dd>"));
+    let got = h.get("/nothing", &ada).await;
+    assert_eq!(got.status, 404);
+    assert!(got.body.contains("<h1>Page not found</h1>"));
 }

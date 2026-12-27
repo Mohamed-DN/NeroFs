@@ -234,7 +234,7 @@ impl View<'_> {
         let w = self.w;
         let about = w.t(
             "Per chi arriva con NFS. Con NFS il dispositivo dice da solo chi è, tranne quelli riconosciuti da NeroNet. iPhone e Windows passano dal ponte SMB: lì decide la password, e poi contano tutti come la persona della condivisione.\nI file dentro una cartella hanno permessi propri, e il proprietario può cambiare i suoi.",
-            "For whoever comes over NFS. Over NFS the device says by itself who it is, except those that NeroNet recognises. iPhone and Windows go through the SMB bridge: there the password decides, and then everybody counts as the person of the share.\nThe files in a folder have permissions of their own, and an owner can change theirs.",
+            "For whoever comes over NFS. Over NFS the device says by itself who it is, except those that NeroNet recognizes. iPhone and Windows go through the SMB bridge: there the password decides, and then everybody counts as the person of the share.\nThe files in a folder have permissions of their own, and an owner can change theirs.",
         );
         let head = beside(
             html! { h1 { (self.title()) } },

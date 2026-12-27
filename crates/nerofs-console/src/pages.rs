@@ -1095,7 +1095,7 @@ pub fn shares(w: &Words, me: &Me, v: &View) -> Html {
     let title = html! {
         h1 { (w.t("Cartelle", "Shares")) }
     };
-    let head = beside(title, info(w, "shares", w.t("Cartelle", "Shares"), w.t("Solo Linux e Mac (NFS). Con NFS ogni dispositivo dice da solo chi è, tranne quelli riconosciuti da NeroNet. iPhone e Windows passano dal ponte SMB: qui non si vedono.", "Linux and Mac (NFS) only. Over NFS each device says by itself who it is, except those that NeroNet recognises. iPhone and Windows go through the SMB bridge: they do not show here.")));
+    let head = beside(title, info(w, "shares", w.t("Cartelle", "Shares"), w.t("Solo Linux e Mac (NFS). Con NFS ogni dispositivo dice da solo chi è, tranne quelli riconosciuti da NeroNet. iPhone e Windows passano dal ponte SMB: qui non si vedono.", "Linux and Mac (NFS) only. Over NFS each device says by itself who it is, except those that NeroNet recognizes. iPhone and Windows go through the SMB bridge: they do not show here.")));
     let body = html! {
     @if me.role == Role::Owner { p.doors { a.button.quiet href="/permissions" { (w.t("Permessi", "Permissions")) } " " a.button.quiet href="/record" { (w.t("Registro", "Log")) } } }
     @for s in &v.shares { (share(w, v, s)) }
@@ -1138,7 +1138,7 @@ fn share(w: &Words, v: &View, s: &Share) -> Html {
 
                             } @else if let Some(people) = &z.people {
                                 strong { @if people.is_empty() { (w.t("Nessuno", "Nobody")) } @else { (people.join(", ")) } }
-                                span { (w.t("riconosciuti da NeroNet", "recognised by NeroNet")) }
+                                span { (w.t("riconosciuti da NeroNet", "recognized by NeroNet")) }
                             } @else {
                                 strong { (w.t("Chiunque sia su questa rete", "Anybody on this network")) }
                                 span { (w.t("senza password", "without a password")) }
@@ -1359,7 +1359,7 @@ pub fn people(
                     li.waiting {
                         div { strong { (i.name) } span { (role(w, i.role)) } }
                         div.ways { span { (if i.again { w.t("nuovo accesso non usato", "new access not used") } else { w.t("invito non usato", "invitation not used") }) } span { (w.t("fino a", "until")) " " (w.moment(i.until, now)) } }
-                        div.act { form method="post" action="/people/cancel" { input type="hidden" name="name" value=(i.name); button type="submit" { (w.t("Annulla", "Cancel")) } } }
+                        div.act { form method="post" action="/people/cancel" { input type="hidden" name="name" value=(i.name); button type="submit" aria-label={ (w.t("Ritira", "Withdraw")) ": " (i.name) } { (w.t("Ritira", "Withdraw")) } } }
                     }
                 }
             }
@@ -1547,7 +1547,7 @@ fn event(w: &Words, e: &Event) -> String {
         ),
         Event::InvitationCancelled(who) => format!(
             "{} {who}",
-            w.t("ha annullato l'invito di", "cancelled the invitation of")
+            w.t("ha ritirato l'invito di", "withdrew the invitation of")
         ),
         Event::Removed(who) => format!("{} {who}", w.t("ha tolto", "removed")),
         Event::SignedOut => w.t("è uscito", "signed out").to_owned(),

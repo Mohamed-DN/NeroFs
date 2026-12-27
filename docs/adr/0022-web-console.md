@@ -37,13 +37,16 @@ Option 3, with HTML made on the server.
 5. **What the browser may do.** A list of names (against DNS rebinding), forms only from our own page, a `__Host-` cookie with `SameSite=Strict`, a content policy without any inline
    script or style, no resource of anybody else. Sessions live in memory: 256 random bits, one hour idle, one day at most. An open page asks every 30 seconds whether
    something changed, and loads again if so; neither keeps the session alive.
+   Whoever has to sign in first comes afterwards to the page that they asked for: with the password, the shared sign-in or an invitation. What the browser brings back may be from anybody, so only pages of
+   a fixed list count, none of which changes anything, and the query is read and written again; anything else leads to the first page. Such an address may name files, so it goes into no log, and the
+   shared sign-in never hears of it: it waits here, in the attempt. The log and the permissions still ask for password and code. That a session is over is said only to a browser that still has its cookie.
 6. **Roles.** Owner, viewer, and own space only. The role is read again at each request, so a change counts at once. An operator role exists in the model and is offered when there is
    something it may do. The last owner cannot be removed. No role reads files.
    Inviting, changing a role, removing somebody and giving a new access need the password and a new code each time, because a session can be stolen or left open. So does a
    new password; it ends the other sessions of that person. A password that people try first (common words, years, the own name, rows of keys) is refused when it is chosen.
    A **new access** is an invitation for an account that exists: it replaces password and app, ends a connection with
    the shared sign-in, and leaves role and space. Making it closes the account at once: in the same write as the invitation the stored password and the secret of the app are erased,
-   the sessions end, and the shared sign-in no longer lets that person in. A lost phone is worth nothing from then on, and a code that is cancelled or never used opens nothing again; there
+   the sessions end, and the shared sign-in no longer lets that person in. A lost phone is worth nothing from then on, and a code that is withdrawn or never used opens nothing again; there
    is no softer choice, because whoever needs a new access cannot use the old one. The connection stays on record until the code is used, or the phone could arrive from there as somebody new.
    One check, where every session begins and at every request, refuses a closed account, whatever the door. The code is shown only once the change is on the disk.
    A closed owner does not count as an owner, so there is always one who can come in. While somebody is closed the file has version 3, which older versions refuse. Nobody makes one for themselves; for another owner it takes an owner with a password session
@@ -153,7 +156,8 @@ Owners can ask who may open a folder or file, through which share, and what stop
 ### Look
 The first page shows each dataset as a cloth. Its height is the disk, a coloured thread is a piece of somebody's space, time runs to the right, and the nightly backup weaves the threads
 together. A night without one leaves them loose. Orange dots mean "look here", with numbers that stand both in the text and on the cloth, and are used for nothing else. The colours are calm
-on purpose; those of the threads, with the orange, were checked in pairs for colour-blind readers, and a name always stands beside them. Dark and light theme.
+on purpose; those of the threads, with the orange, were checked in pairs for colour-blind readers, and a name always stands beside them. Dark and light theme, Italian and English:
+each is a word that is pressed and counts at once, kept in a cookie that holds one of our own values and nothing else. Until a language is chosen, that of the browser counts.
 
 A page says little by itself. What explains something stands in a bubble behind a small "i", one for a group: a tap, the mouse or the keyboard opens it, Escape or a tap elsewhere closes it, and it
 works without the script (the popover of HTML). A state is its value alone, such as a date, with an "i" that says what it is; whoever cannot see it hears

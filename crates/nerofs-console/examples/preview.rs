@@ -310,6 +310,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             home: true,
             changing: false,
         };
+        let goal = nerofs_console::goal::Goal::default();
+        let entry = forms::Entry {
+            server: &v.server,
+            new: false,
+            shared: Some("NeroID"),
+            over: true,
+            goal: &goal,
+        };
         let own = &family.people.as_ref().ok_or("no people")?[0];
         let files = pages::Files {
             address: Some("smb://nerofs.example.org/family"),
@@ -577,11 +585,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None,
                 ),
             ),
-            ("me", forms::account(&w, &me, &v.server, &mine, None)),
             (
-                "sign-in",
-                forms::sign_in(&w, &v.server, false, Some("NeroID"), None),
+                "not-found",
+                forms::message(
+                    &w,
+                    w.t("Pagina non trovata", "Page not found"),
+                    "",
+                    Some(("/", w.t("Torna all'inizio", "Back to the start"))),
+                ),
             ),
+            ("me", forms::account(&w, &me, &v.server, &mine, None)),
+            ("sign-in", forms::sign_in(&w, &entry, None)),
         ] {
             std::fs::write(dir.join(format!("{name}-{code}.html")), page.into_string())?;
         }

@@ -33,7 +33,8 @@ use nerofs_api::my::{FIND_LEAST, FIND_MOST};
 use crate::audit::{Question, Record};
 use crate::auth::{Arrived, Came, Denied, Door, Moment, Stay, Who, place};
 use crate::config::Config;
-use crate::forms::{self, Typed};
+use crate::forms::{self, Entry, Typed};
+use crate::goal::Goal;
 use crate::iam::{self, Attempt, CODES, Iam, NoKeys, Purpose, Refused, Trouble};
 use crate::model::{Reason, Role, View};
 use crate::oidc::{self, Connection, Secrets};
@@ -60,7 +61,7 @@ const LONGEST: Duration = Duration::from_secs(300);
 /// Largest request head.
 const MAX_HEAD: usize = 16 * 1024;
 /// Largest form.
-const MAX_FORM: usize = 8 * 1024;
+pub(crate) const MAX_FORM: usize = 8 * 1024;
 /// Deleted files on the first page of the earlier versions.
 const LATELY: usize = 10;
 /// Rows of a search on one page.
@@ -88,6 +89,8 @@ const COOKIE: &str = "__Host-nerofs";
 const ATTEMPT: &str = "__Host-nerofs-login";
 /// The cookie of the colours.
 const THEME: &str = "__Host-nerofs-theme";
+/// The cookie of the language.
+const LANGUAGE: &str = "__Host-nerofs-language";
 /// The browser runs our own files and nothing else.
 const POLICY: &str = "default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
 
@@ -176,15 +179,15 @@ fn plain(status: StatusCode, text: &'static str) -> Reply {
     reply(status, "text/plain; charset=utf-8", PRIVATE, text)
 }
 
-fn go(to: &'static str) -> Reply {
+fn go(to: &str) -> Reply {
     let mut r = reply(
         StatusCode::SEE_OTHER,
         "text/plain; charset=utf-8",
         PRIVATE,
         "",
     );
-    r.headers_mut()
-        .insert(header::LOCATION, HeaderValue::from_static(to));
+    let to = HeaderValue::from_str(to).unwrap_or(HeaderValue::from_static("/"));
+    r.headers_mut().insert(header::LOCATION, to);
     r
 }
 
@@ -197,15 +200,6 @@ fn with_cookie(mut r: Reply, token: Option<&str>) -> Reply {
     );
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         r.headers_mut().append(header::SET_COOKIE, value);
-    }
-    r
-}
-
-/// Sends the browser on to an address that is not ours or not fixed.
-fn lead(to: &str) -> Reply {
-    let mut r = go("/sign-in");
-    if let Ok(to) = HeaderValue::from_str(to) {
-        r.headers_mut().insert(header::LOCATION, to);
     }
     r
 }
@@ -223,19 +217,13 @@ fn with_attempt(mut r: Reply, token: Option<&str>) -> Reply {
 /// The colours somebody chose in this browser. The cookie holds nothing else, and any other text in it means
 /// the colours of the device.
 fn theme(headers: &HeaderMap) -> Theme {
-    let all = headers.get_all(header::COOKIE).iter();
-    let chosen = all
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix(THEME)?.strip_prefix('='));
-    Theme::named(chosen.unwrap_or_default())
+    Theme::named(&cookie(headers, THEME).unwrap_or_default())
 }
 
-fn with_theme(mut r: Reply, t: Theme) -> Reply {
-    let cookie = format!(
-        "{THEME}={}; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Strict",
-        t.name()
-    );
+/// Keeps in this browser how pages look or speak, for a year. `value` is one of ours.
+fn with_choice(mut r: Reply, name: &str, value: &'static str) -> Reply {
+    let cookie =
+        format!("{name}={value}; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Strict");
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         r.headers_mut().insert(header::SET_COOKIE, value);
     }
@@ -261,7 +249,7 @@ fn asset(path: &str) -> Option<Reply> {
 }
 
 /// `a=b&c=d` as a browser sends it. `None` if it is not that.
-fn fields(text: &str) -> Option<Form> {
+pub(crate) fn fields(text: &str) -> Option<Form> {
     let mut form = Form::new();
     for pair in text.split('&').filter(|p| !p.is_empty()) {
         let (name, value) = pair.split_once('=')?;
@@ -315,7 +303,19 @@ fn from_our_page(headers: &HeaderMap, host: &str) -> bool {
     site != Some(false) && origin != Some(false) && (site.is_some() || origin.is_some())
 }
 
+/// Keeps the language that a form chose, if it is one of ours.
+fn spoken(r: Reply, form: &Form) -> Reply {
+    match Lang::named(field(form, "language")) {
+        Some(l) => with_choice(r, LANGUAGE, l.code()),
+        None => r,
+    }
+}
+
+/// The language somebody chose in this browser; without a choice the one that the browser asks for.
 fn language(headers: &HeaderMap, otherwise: Lang) -> Lang {
+    if let Some(chosen) = cookie(headers, LANGUAGE).and_then(|c| Lang::named(&c)) {
+        return chosen;
+    }
     let asked = headers
         .get(header::ACCEPT_LANGUAGE)
         .and_then(|v| v.to_str().ok())
@@ -354,10 +354,10 @@ impl Visit {
                 return (StatusCode::TOO_MANY_REQUESTS, text);
             }
             Denied::Busy => (StatusCode::SERVICE_UNAVAILABLE, w.t("Troppi accessi insieme. Riprova tra poco.", "Too many sign-ins at once. Try again soon.")),
-            Denied::OnlyHome => (StatusCode::FORBIDDEN, w.t("Da internet questo accesso è chiuso: troppi codici sbagliati con la password giusta. Entra una volta da casa e si riapre. Se non eri tu, qualcuno conosce la tua password.", "From the internet this account is closed: too many wrong codes with the right password. Sign in once at home to open it again. If it was not you, somebody knows your password.")),
+            Denied::OnlyHome => (StatusCode::FORBIDDEN, w.t("Da internet questo accesso è bloccato: troppi codici sbagliati con la password giusta. Entra una volta da casa e si sblocca. Se non eri tu, qualcuno conosce la tua password.", "From the internet this account is blocked: too many wrong codes with the right password. Sign in once at home to unblock it. If it was not you, somebody knows your password.")),
             Denied::OnlyShared => (StatusCode::FORBIDDEN, w.t("Il tuo accesso è collegato: da casa entra con il pulsante «Entra con NeroID».", "Your account is connected: at home, use the button “Sign in with NeroID”.")),
             Denied::SharedLost => (StatusCode::FORBIDDEN, w.t("Il tuo accesso passa da NeroID, che qui adesso è spento per un guasto. Chiedi a un proprietario.", "You come in through NeroID, which is off here now because of a fault. Ask an owner.")),
-            Denied::OnlyPassword => (StatusCode::FORBIDDEN, w.t("Troppi codici sbagliati. Entra una volta con la password di NeroFS e questa strada si riapre. Se non eri tu, qualcuno usa il tuo accesso di NeroID.", "Too many wrong codes. Sign in once with your NeroFS password to open this way again. If it was not you, somebody uses your NeroID.")),
+            Denied::OnlyPassword => (StatusCode::FORBIDDEN, w.t("Con NeroID questo accesso è bloccato: troppi codici sbagliati. Entra una volta con la password di NeroFS e si sblocca. Se non eri tu, qualcuno usa il tuo accesso di NeroID.", "With NeroID this account is blocked: too many wrong codes. Sign in once with your NeroFS password to unblock it. If it was not you, somebody uses your NeroID.")),
             Denied::NotFresh => (StatusCode::FORBIDDEN, w.t("NeroID non ti ha chiesto di nuovo chi sei. Esci anche lì e riprova.", "NeroID did not ask you again who you are. Sign out there too and try again.")),
             Denied::OnlyLocal => (StatusCode::FORBIDDEN, w.t("Sei entrato con NeroID. Per questo esci ed entra con la password di NeroFS.", "You signed in with NeroID. For this, sign out and sign in with your NeroFS password.")),
             Denied::NoRole => (StatusCode::FORBIDDEN, w.t("NeroID ti conosce, ma lì nessuno ti ha dato un ruolo per questa console. Chiedilo a chi gestisce NeroID.", "NeroID knows you, but nobody gave you a role for this console there. Ask whoever manages NeroID.")),
@@ -429,7 +429,7 @@ impl Visit {
     }
 
     /// Before anything else, for somebody whose password is probably known.
-    fn known(&self) -> Reply {
+    fn known(&self, goal: &Goal) -> Reply {
         let w = &self.words;
         page(
             StatusCode::OK,
@@ -437,7 +437,7 @@ impl Visit {
                 w,
                 w.t("Qualcuno conosce la tua password?", "Does somebody know your password?"),
                 w.t("Da internet è stata scritta la tua password giusta con molti codici sbagliati. Se eri tu, non serve fare niente. Altrimenti cambiala appena sei a casa: tocca il tuo nome, poi «Cambia la password».", "Your right password was typed from the internet with many wrong codes. If it was you, there is nothing to do. Otherwise change it as soon as you are at home: choose your name, then “Change your password”."),
-                Some(("/", w.t("Continua", "Continue"))),
+                Some((goal.link(), w.t("Continua", "Continue"))),
             ),
         )
     }
@@ -501,13 +501,12 @@ impl Visit {
 
     fn missing(&self) -> Reply {
         let w = &self.words;
-        let text = w.t("Questa pagina non esiste.", "This page does not exist.");
         page(
             StatusCode::NOT_FOUND,
             forms::message(
                 w,
-                w.t("Non trovata", "Not found"),
-                text,
+                w.t("Pagina non trovata", "Page not found"),
+                "",
                 Some(("/", w.t("Torna all'inizio", "Back to the start"))),
             ),
         )
@@ -601,7 +600,7 @@ async fn past_page(
     }
     if path == "/past/find/recover" {
         let job = versions.bring_back(&share, field(asked, "id")).await?;
-        return Ok(lead(&past::job_link(&share.name, &job.id)));
+        return Ok(go(&past::job_link(&share.name, &job.id)));
     }
     let at = Way::read(field(asked, "path")).ok_or(versions::Trouble::NotThere)?;
     let day = field(asked, "day");
@@ -619,7 +618,7 @@ async fn past_page(
         }
         "/past/recover" => {
             let job = versions.recover(&share, day, &at).await?;
-            Ok(lead(&past::job_link(&share.name, &job.id)))
+            Ok(go(&past::job_link(&share.name, &job.id)))
         }
         _ => Err(versions::Trouble::NotThere),
     }
@@ -835,9 +834,9 @@ impl Site {
     }
 
     /// The sign-in page, saying why somebody did not come in.
-    fn back(&self, v: &Visit, d: &Denied) -> Reply {
+    fn back(&self, v: &Visit, d: &Denied, goal: &Goal) -> Reply {
         let (status, text) = v.why(d);
-        with_attempt(page(status, self.sign_in(v, Some(&text))), None)
+        with_attempt(page(status, self.sign_in(v, goal, Some(&text))), None)
     }
 
     /// Whether the browser asked for the page at the address to which it will come back: cookies do not go from
@@ -860,16 +859,20 @@ impl Site {
         Ok((to, token))
     }
 
-    fn start(&self, v: &Visit) -> Reply {
+    fn start(&self, v: &Visit, goal: &Goal) -> Reply {
         let Some(iam) = self.shared(v) else {
-            return go("/sign-in");
+            return go(&goal.through("/sign-in"));
         };
         if !Self::at_page(v, iam) {
-            return lead(&format!("{}/oidc/start", iam.login.page));
+            return go(&format!(
+                "{}{}",
+                iam.login.page,
+                goal.through("/oidc/start")
+            ));
         }
-        match Self::set_out(iam, Purpose::SignIn, &v.moment) {
-            Ok((to, token)) => with_attempt(lead(&to), Some(&token)),
-            Err(d) => self.back(v, &d),
+        match Self::set_out(iam, Purpose::SignIn(goal.clone()), &v.moment) {
+            Ok((to, token)) => with_attempt(go(&to), Some(&token)),
+            Err(d) => self.back(v, &d, goal),
         }
     }
 
@@ -880,21 +883,28 @@ impl Site {
         };
         // Whatever comes now, this attempt is over.
         let attempt = v.attempt.as_deref().and_then(|t| iam.recall(t));
-        let (Some(Attempt::Away(purpose, secrets)), Some(q)) = (attempt, fields(query)) else {
-            return self.back(v, &Denied::NotValid);
+        let Some(Attempt::Away(purpose, secrets)) = attempt else {
+            return self.back(v, &Denied::NotValid, &Goal::default());
+        };
+        let goal = match &purpose {
+            Purpose::SignIn(goal) => goal.clone(),
+            Purpose::Connect { .. } => Goal::default(),
+        };
+        let Some(q) = fields(query) else {
+            return self.back(v, &Denied::NotValid, &goal);
         };
         let state = field(&q, "state").as_bytes();
         let same =
             aws_lc_rs::constant_time::verify_slices_are_equal(state, secrets.state.as_bytes());
         let theirs = q.get("iss").is_none_or(|i| *i == iam.login.issuer);
         if same.is_err() || !theirs || q.contains_key("error") || field(&q, "code").is_empty() {
-            return self.back(v, &Denied::NotValid);
+            return self.back(v, &Denied::NotValid, &goal);
         }
         let asked = Instant::now();
         let came = match iam.exchange(field(&q, "code"), &secrets).await {
             Ok(came) => came,
-            Err(Refused::Over) => return self.back(v, &Denied::NotValid),
-            Err(Refused::Away) => return self.back(v, &Denied::Away),
+            Err(Refused::Over) => return self.back(v, &Denied::NotValid, &goal),
+            Err(Refused::Away) => return self.back(v, &Denied::Away, &goal),
             Err(Refused::Bad(reason)) => {
                 let (door, m) = (Arc::clone(&self.door), v.moment);
                 let noted = move || {
@@ -909,6 +919,7 @@ impl Site {
                     } else {
                         Denied::NotValid
                     },
+                    &goal,
                 );
             }
         };
@@ -920,7 +931,7 @@ impl Site {
             Ok(r) => r,
             Err(d) => {
                 iam.forget(refresh);
-                self.back(v, &d)
+                self.back(v, &d, &goal)
             }
         }
     }
@@ -953,12 +964,13 @@ impl Site {
             good,
         );
         match purpose {
-            Purpose::SignIn => {
+            Purpose::SignIn(goal) => {
                 let arrived = apart(move || door.arrive(&theirs, &issuer, &accepted, &m)).await?;
                 if let Arrived::In(name) = arrived {
-                    let html = forms::onward(w, "/", w.t("Entrato", "Signed in"));
+                    let html = forms::onward(w, goal.link(), w.t("Entrato", "Signed in"));
                     return self.begin(v, name, stay, false, html).await;
                 }
+                let html = forms::owner_code(w, self.server(), &iam.login.name, &goal, None);
                 let attempt = Attempt::Code {
                     link,
                     mark,
@@ -966,9 +978,9 @@ impl Site {
                     refresh,
                     good,
                     left: CODES,
+                    goal,
                 };
                 let token = iam.remember(attempt, m.from)?;
-                let html = forms::owner_code(w, self.server(), &iam.login.name, None);
                 Ok(with_attempt(page(StatusCode::OK, html), Some(&token)))
             }
             Purpose::Connect { token, asked } => {
@@ -1018,9 +1030,10 @@ impl Site {
             refresh,
             good,
             left,
+            goal,
         }) = attempt
         else {
-            return self.back(v, &Denied::NotValid);
+            return self.back(v, &Denied::NotValid, &Goal::default());
         };
         let (door, m, of) = (Arc::clone(&self.door), v.moment, link.clone());
         let code = field(form, "code").to_owned();
@@ -1028,12 +1041,12 @@ impl Site {
             Ok(name) => {
                 let stay = Iam::stay(link, mark, nonce, refresh.clone(), good);
                 let w = &v.words;
-                let html = forms::onward(w, "/", w.t("Entrato", "Signed in"));
+                let html = forms::onward(w, goal.link(), w.t("Entrato", "Signed in"));
                 match self.begin(v, name, stay, true, html).await {
                     Ok(r) => return r,
                     Err(d) => {
                         iam.forget(refresh);
-                        return self.back(v, &d);
+                        return self.back(v, &d, &goal);
                     }
                 }
             }
@@ -1047,6 +1060,7 @@ impl Site {
                 refresh: refresh.clone(),
                 good,
                 left: left - 1,
+                goal: goal.clone(),
             };
             if let Ok(token) = iam.remember(again, m.from) {
                 let w = &v.words;
@@ -1054,12 +1068,12 @@ impl Site {
                     "Le sei cifre non vanno bene. Usa quelle che l'app mostra adesso.",
                     "The six digits are wrong. Use those that the app shows now.",
                 );
-                let html = forms::owner_code(w, self.server(), &iam.login.name, Some(text));
+                let html = forms::owner_code(w, self.server(), &iam.login.name, &goal, Some(text));
                 return with_attempt(page(StatusCode::FORBIDDEN, html), Some(&token));
             }
         }
         iam.forget(refresh);
-        self.back(v, &d)
+        self.back(v, &d, &goal)
     }
 
     /// One's own page.
@@ -1315,26 +1329,39 @@ impl Site {
     }
 
     /// From the internet it says nothing about how to begin.
-    fn sign_in(&self, v: &Visit, trouble: Option<&str>) -> Html {
-        let new = !v.moment.public && self.door.is_new();
-        // Nor the name of the machine.
-        let server = if v.moment.public { "" } else { self.server() };
-        let shared = self.shared(v).map(|iam| iam.login.name.as_str());
-        forms::sign_in(&v.words, server, new, shared, trouble)
+    fn sign_in(&self, v: &Visit, goal: &Goal, trouble: Option<&str>) -> Html {
+        // A cookie that is worth nothing any more. Whoever signs out has none.
+        let had = v.token.as_deref().filter(|t| !t.is_empty());
+        let entry = Entry {
+            // Nor the name of the machine.
+            server: if v.moment.public { "" } else { self.server() },
+            new: !v.moment.public && self.door.is_new(),
+            shared: self.shared(v).map(|iam| iam.login.name.as_str()),
+            over: had.is_some_and(|t| self.door.who(t, false, &v.moment).is_none()),
+            goal,
+        };
+        forms::sign_in(&v.words, &entry, trouble)
     }
 
     async fn show(&self, v: &Visit, path: &str, query: &str) -> Reply {
         let w = &v.words;
+        // What a page before the sign-in was told to lead to.
+        let to = || Goal::read(field(&fields(query).unwrap_or_default(), "to"));
         match path {
             "/welcome" | "/people/invite" | "/people/shared" | "/oidc/start" | "/oidc/callback"
                 if v.moment.public =>
             {
                 return v.only_home();
             }
-            "/oidc/start" => return self.start(v),
+            "/oidc/start" => return self.start(v, &to()),
             "/oidc/callback" => return self.returned(v, query).await,
-            "/sign-in" => return page(StatusCode::OK, self.sign_in(v, None)),
-            "/welcome" => return page(StatusCode::OK, forms::welcome(w, self.server(), None)),
+            "/sign-in" => return page(StatusCode::OK, self.sign_in(v, &to(), None)),
+            "/welcome" => {
+                return page(
+                    StatusCode::OK,
+                    forms::welcome(w, self.server(), &to(), None),
+                );
+            }
             _ => {}
         }
         // `look`: the script loads the page again (console.js). The page of a recovery does that by itself.
@@ -1343,7 +1370,9 @@ impl Site {
             return if path == "/pulse" {
                 plain(StatusCode::FORBIDDEN, "")
             } else {
-                go("/sign-in")
+                go(&Goal::of(path, query)
+                    .unwrap_or_default()
+                    .through("/sign-in"))
             };
         };
         let me = Me {
@@ -1636,7 +1665,7 @@ impl Site {
         };
         match self.behind(v, who, form).await {
             Gate::Open => {}
-            Gate::JustOpened => return lead(&to.link()),
+            Gate::JustOpened => return go(&to.link()),
             Gate::Shut(status, why) => return page(status, view.locked(&to, why.as_deref())),
         }
         // The server answers only where it writes down that somebody looked.
@@ -1704,7 +1733,7 @@ impl Site {
         };
         match self.behind(v, who, form).await {
             Gate::Open => {}
-            Gate::JustOpened => return lead(&q.link()),
+            Gate::JustOpened => return go(&q.link()),
             Gate::Shut(status, why) => return page(status, trail.locked(&q, why.as_deref())),
         }
         let answer = async {
@@ -1759,7 +1788,9 @@ impl Site {
         {
             return v.only_home();
         }
+        let goal = Goal::read(field(&form, "to"));
         match path {
+            "/sign-in/language" => return spoken(go(&goal.through("/sign-in")), &form),
             "/sign-in" => {
                 let came = apart(move || {
                     door.sign_in(
@@ -1772,12 +1803,16 @@ impl Site {
                 .await;
                 return match came {
                     Ok(Came { token, known }) => {
-                        let next = if known { v.known() } else { go("/") };
+                        let next = if known {
+                            v.known(&goal)
+                        } else {
+                            go(goal.link())
+                        };
                         with_cookie(next, Some(&token))
                     }
                     Err(d) => {
                         let (status, text) = v.why(&d);
-                        page(status, self.sign_in(v, Some(&text)))
+                        page(status, self.sign_in(v, &goal, Some(&text)))
                     }
                 };
             }
@@ -1787,11 +1822,11 @@ impl Site {
                 return match apart(move || door.welcome(&typed, &m)).await {
                     Ok((i, app)) => page(
                         StatusCode::OK,
-                        forms::join(w, self.server(), &code, &i, &app, None),
+                        forms::join(w, self.server(), &code, &i, &app, &goal, None),
                     ),
                     Err(d) => {
                         let (status, text) = v.why(&d);
-                        page(status, forms::welcome(w, self.server(), Some(&text)))
+                        page(status, forms::welcome(w, self.server(), &goal, Some(&text)))
                     }
                 };
             }
@@ -1852,7 +1887,11 @@ impl Site {
                 }
                 return with_cookie(go("/sign-in"), None);
             }
-            "/me/colours" => return with_theme(go("/me"), Theme::named(field(&form, "theme"))),
+            "/me/colours" => {
+                let chosen = Theme::named(field(&form, "theme")).name();
+                return with_choice(go("/me#look"), THEME, chosen);
+            }
+            "/me/language" => return spoken(go("/me#look"), &form),
             "/me/sessions" => {
                 let own = who.name.clone();
                 return match apart(move || door.end_sessions(&by, &own, &m)).await {
@@ -1984,12 +2023,13 @@ impl Site {
     async fn join(&self, v: &Visit, form: Form) -> Reply {
         let (w, m, door) = (&v.words, v.moment, Arc::clone(&self.door));
         let code = secret::tidy_code(field(&form, "invitation"));
+        let goal = Goal::read(field(&form, "to"));
         let typed = code.clone();
         let came =
             apart(move || door.join(&typed, field(&form, "password"), field(&form, "code"), &m))
                 .await;
         let d = match came {
-            Ok(token) => return with_cookie(go("/"), Some(&token)),
+            Ok(token) => return with_cookie(go(goal.link()), Some(&token)),
             Err(d) => d,
         };
         let (status, mut text) = v.why(&d);
@@ -2005,11 +2045,11 @@ impl Site {
             if let Ok((i, app)) = apart(move || door.welcome(&again, &m)).await {
                 return page(
                     status,
-                    forms::join(w, self.server(), &code, &i, &app, Some(&text)),
+                    forms::join(w, self.server(), &code, &i, &app, &goal, Some(&text)),
                 );
             }
         }
-        page(status, forms::welcome(w, self.server(), Some(&text)))
+        page(status, forms::welcome(w, self.server(), &goal, Some(&text)))
     }
 }
 

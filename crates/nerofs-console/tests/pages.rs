@@ -13,6 +13,7 @@ use nerofs_api::audit::Audited;
 use nerofs_console::audit::Question;
 use nerofs_console::auth::People;
 use nerofs_console::forms::{self, Typed};
+use nerofs_console::goal::Goal;
 use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
 use nerofs_console::past::Past;
@@ -422,7 +423,16 @@ fn a_copy_is_offered_for_commands_and_invitations_and_not_for_secrets() {
         by: None,
     };
     let app = AppSecret::new().unwrap();
-    let page = forms::join(&words(), "nero", code, &invitation, &app, None).into_string();
+    let page = forms::join(
+        &words(),
+        "nero",
+        code,
+        &invitation,
+        &app,
+        &Goal::default(),
+        None,
+    )
+    .into_string();
     assert!(page.contains(&app.text()) && !page.contains("data-copy>"));
     assert!(!page.contains("<p data-copy"));
 }
@@ -530,7 +540,16 @@ fn the_rule_of_a_password_and_what_off_means_are_tied_to_what_they_are_about() {
         by: None,
     };
     let app = AppSecret::new().unwrap();
-    let page = forms::join(&words(), "nero", "x", &invitation, &app, None).into_string();
+    let page = forms::join(
+        &words(),
+        "nero",
+        "x",
+        &invitation,
+        &app,
+        &Goal::default(),
+        None,
+    )
+    .into_string();
     assert!(page.contains("aria-describedby=\"rule\""));
     assert!(page.contains("id=\"rule\">At least 12 characters<"));
     let trail = Trail {

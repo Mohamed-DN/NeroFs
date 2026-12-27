@@ -19,6 +19,35 @@ pub enum Lang {
     En,
 }
 
+impl Lang {
+    /// All of them, in the order in which they are offered.
+    pub const ALL: [Self; 2] = [Self::It, Self::En];
+
+    /// How HTML, a form and the cookie name it.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::It => "it",
+            Self::En => "en",
+        }
+    }
+
+    /// What it calls itself.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::It => "Italiano",
+            Self::En => "English",
+        }
+    }
+
+    /// The language with this code; `None` for any other text.
+    #[must_use]
+    pub fn named(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|l| l.code() == code)
+    }
+}
+
 const MONTHS_IT: [&str; 12] = [
     "gennaio",
     "febbraio",
@@ -129,10 +158,7 @@ impl Words {
     /// The language as HTML names it.
     #[must_use]
     pub const fn code(&self) -> &'static str {
-        match self.lang {
-            Lang::It => "it",
-            Lang::En => "en",
-        }
+        self.lang.code()
     }
 
     /// A size as people say it, in powers of ten like the label of a disk. The number and its unit stay on one line.
