@@ -174,7 +174,10 @@ impl Words {
             unit += 1;
         }
         tenths = rounded(tenths, scale);
-        let name = UNITS.get(unit).copied().unwrap_or_default();
+        let name = match UNITS.get(unit).copied().unwrap_or_default() {
+            "byte" if bytes != 1 => self.t("byte", "bytes"),
+            name => name,
+        };
         if tenths >= 1000 || tenths.is_multiple_of(10) {
             return format!("{}\u{a0}{name}", rounded(tenths, 10));
         }
@@ -385,6 +388,13 @@ impl Words {
         format!("{begin}{first} {end}{last}")
     }
 
+    /// `valido fino al 24 dic, 16:02`, `valido fino a oggi 16:02`; `valid until 24 Dec, 16:02`.
+    #[must_use]
+    pub fn valid(&self, at: Time, now: Time) -> String {
+        let it = ["valido fino a ", "valido fino al ", "valido fino all'"];
+        self.leaning(at, now, it, "valid until ")
+    }
+
     /// `da 3 giorni`: how long something has lasted, in its largest unit.
     #[must_use]
     pub fn since(&self, at: Time, now: Time) -> String {
@@ -453,5 +463,14 @@ mod tests {
             "del 3 dicembre, 12:00–14:00"
         );
         assert_eq!(it.until(NOW + 12 * DAY, NOW), "fino all'8 gennaio 2027");
+        assert_eq!(it.valid(NOW, NOW), "valido fino a oggi 12:00");
+        assert_eq!(it.valid(ago(24), NOW), "valido fino al 3 dic, 12:00");
+        assert_eq!(it.valid(ago(19), NOW), "valido fino all'8 dic, 12:00");
+        assert_eq!(en.valid(ago(24), NOW), "valid until 3 Dec, 12:00");
+        assert_eq!(
+            (it.size(900), en.size(900)),
+            ("900\u{a0}byte".into(), "900\u{a0}bytes".into())
+        );
+        assert_eq!(en.size(1), "1\u{a0}byte");
     }
 }

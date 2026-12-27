@@ -17,6 +17,7 @@ use crate::forms;
 use crate::model::Time;
 use crate::pages::{Me, Page, again, beside, command, document, info, menu, top};
 use crate::past::shown;
+use crate::permissions::quoted;
 use crate::text::Words;
 use crate::versions::Way;
 
@@ -42,7 +43,7 @@ pub struct Trail<'a> {
 
 /// A door that is not open: the state alone, what turning it on does behind the "i".
 pub(crate) fn off_state(w: &Words, what: &str) -> Html {
-    let off = w.t("Non attivo", "Off");
+    let off = w.t("Registro attività non attivo", "Audit log is off");
     beside(html! { p { (off) } }, info(w, "off", off, what))
 }
 
@@ -65,7 +66,7 @@ pub(crate) fn locked(
     about: &str,
     trouble: Option<&str>,
 ) -> Html {
-    let title = w.t("Conferma", "Confirm");
+    let title = w.t("Verifica la tua identità", "Verify your identity");
     html! { form method="post" action=(to) {
         @if let Some(t) = trouble { p.trouble role="alert" { (t) } }
         @for (name, value) in fields { input type="hidden" name=(name) value=(value); }
@@ -124,7 +125,7 @@ impl Trail<'_> {
         let w = self.w;
         let body = html! { section {
             (off_state(w, w.t("Quando è attivo, registra chi elimina, crea, modifica o rinomina i file.", "When on, it records who deletes, creates, changes or renames files.")))
-            p.lead { strong { (w.t("Informa prima gli utenti.", "Inform the users first.")) } }
+            p.lead { strong { (w.t("Prima di attivarlo, informa gli utenti che le operazioni sui file vengono registrate.", "Before turning it on, tell users that file activity will be recorded.")) } }
             (begin(w))
         } };
         self.page(html! { h1 { (self.title()) } }, body)
@@ -174,7 +175,7 @@ impl Trail<'_> {
                 @if let Some(uid) = q.uid { p.lead { (w.t("Solo", "Only")) " " strong { bdi { (self.person(uid)) } } ". " a href=(Question { uid: None, before: None, ..q.clone() }.link()) { (w.t("Mostra tutti gli utenti", "Show all users")) } } }
                 @if damaged { p.lead role="alert" { strong { (w.t("Registro attività danneggiato in parte: alcuni eventi potrebbero mancare.", "Audit log partly damaged: some events may be missing.")) } } }
                 @if found_none {
-                    p.lead role="status" { @if found.next.is_some() { (w.t("Nessun risultato finora", "No results so far")) } @else { (w.t("Nessun risultato", "No results")) } }
+                    p.lead role="status" { @if found.next.is_some() { (w.t("Nessun risultato finora", "No results so far")) } @else if q.name.is_empty() || found.events.is_empty() { (w.t("Nessun risultato", "No results")) } @else { (w.t("Nessun risultato per", "No results for")) " " (quoted(w, &q.name)) ". " (w.t("Eventi che potrebbero contenerne:", "Events that may contain one:")) } }
                 }
                 @if !found.events.is_empty() { (self.list(q, found)) }
                 @if let Some(next) = &found.next { p.lead { a.button.quiet href=(Question { before: Some(next.clone()), ..q.clone() }.link()) { @if found_none { (w.t("Continua", "Continue")) } @else { (w.t("Meno recenti", "Older")) } } } }
@@ -370,7 +371,7 @@ impl Trail<'_> {
             None => html! { span.quiet { (match name {
                 AuditName::None => w.t("un elemento", "an item"),
                 AuditName::Erased => w.t(
-                    "un file con nome eliminato definitivamente", "a file whose name was permanently erased",
+                    "un file (nome non più disponibile)", "a file (name no longer stored)",
                 ),
                 _ => w.t("un file con nome illeggibile", "a file with an unreadable name"),
             }) } },

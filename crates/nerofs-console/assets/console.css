@@ -98,7 +98,7 @@ thead th { border: 0; color: var(--soft); font-size: .875rem; padding-bottom: 8p
 .connect { margin-top: 10px; }
 
 .nights { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 3px; margin-top: 8px; }
-.nights li { height: 28px; background: color-mix(in srgb, var(--soft) 40%, var(--ground)); }
+.nights li { height: 28px; background: color-mix(in srgb, var(--soft) 75%, var(--ground)); }
 .nights .missed { background: none; position: relative; } .nights .missed::after { content: ""; position: absolute; left: calc(50% - 4px); top: 10px; width: 8px; height: 8px; border-radius: 50%; background: var(--dot); }
 .nights ~ p { margin-top: 10px; }
 .lead { margin-top: 8px; max-width: 70ch; }
@@ -125,7 +125,7 @@ nav.way :is(a, span) { display: inline-block; padding: 6px 0; } nav.way [aria-cu
 .weeks { max-width: 760px; margin-top: 18px; } .weekdays, .month { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; } .weekdays { margin-bottom: 6px; color: var(--soft); font-size: .875rem; }
 .month li > * { position: relative; display: block; height: 72px; padding: 6px 8px; border-top: 1px solid var(--rule); text-decoration: none; font-variant-numeric: tabular-nums; } .month .none { color: var(--soft); border-color: transparent; white-space: nowrap; }
 .month a:hover { background: color-mix(in srgb, var(--rule) 50%, transparent); } .month a[aria-current] { outline: 2px solid var(--ink); outline-offset: 1px; font-weight: 700; }
-.patch { --k: var(--k1); position: absolute; inset: auto 0 0; height: 0; background: repeating-linear-gradient(to top, color-mix(in srgb, var(--k) 58%, var(--ground)) 0 5px, color-mix(in srgb, var(--k) 26%, var(--ground)) 5px 6px); }
+.patch { --k: var(--k1); position: absolute; inset: auto 0 0; height: 0; background: repeating-linear-gradient(to top, color-mix(in srgb, var(--k) 80%, var(--ground)) 0 5px, color-mix(in srgb, var(--k) 36%, var(--ground)) 5px 6px); }
 .num { display: block; line-height: 1.2; white-space: nowrap; }
 .patch:not(.t0, .unknown) { border-top: 1px solid var(--k); } .patch.t1 { height: 6px; } .patch.t2 { height: 11px; } .patch.t3 { height: 17px; } .patch.t4 { height: 23px; } .patch.t5 { height: 29px; } .patch.t6 { height: 35px; } .patch.unknown { height: 0; background: none; border-bottom: 2px dashed var(--soft); }
 .month .look { position: absolute; top: 12px; right: 8px; width: 9px; height: 9px; border-radius: 50%; background: var(--dot); }
@@ -187,6 +187,8 @@ details { width: 100%; } section > details:first-child > summary { font-size: 1.
   .today main { display: block; } .today .head { max-width: 640px; } .today .body { margin-top: 48px; } .today .head .looked { padding-top: 26px; }
 }
 @media (max-width: 699px) {
+  /* The menu at the bottom does not hide what the keyboard has reached. */
+  html { scroll-padding-bottom: 96px; }
   header, main { padding-left: 20px; padding-right: 20px; }
   #stale { padding-left: 20px; padding-right: 20px; }
   h1, .door > .name { font-size: 2.75rem; } h2 { font-size: 1.1875rem; } body { font-size: 1rem; }

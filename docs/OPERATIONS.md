@@ -479,7 +479,7 @@ private networks, and runs as a user that cannot reach your files or keys.
 
 Changed `hosts` later? Restart the console: it makes a certificate for the new names, and browsers ask once more.
 
-Invite others from the page, under *Users*. An **owner** has full access, including user management. Somebody with **read-only** sees everything and changes nothing. Somebody with
+Invite others from the page, under *Users*. An **owner** manages users and sees the state of the server, but cannot open other people's files here. Somebody with **read-only** sees the state of the server and changes nothing. Somebody with
 **personal space only** sees how much they use, the time of the last backup and, if `files` is set in `console.toml`, how to open their files. Choose their space by its name. These roles are about the page; who opens which file is decided by the shares and their permissions.
 
   Deciding about people needs your password and a new code of the app each time, so an open browser is not enough.
@@ -503,6 +503,7 @@ Invite others from the page, under *Users*. An **owner** has full access, includ
 - **You want to know who deleted or changed something:** *Shared folders*, then *Audit log* (section 5.17).
 - **Light, dark, Italiano, English:** choose your name, top right. The language can be chosen on the sign-in page too. Both are kept in that browser only.
 - *"another nerofs-console uses ... already"* in its log: two of them were started with the same `state_dir`. Stop one. The command `invite` works beside a running page.
+- *"Not done: your session expired"*: the form came after the session had ended, for example after a restart of the console. Nothing was changed; sign in and send it again.
 - *"The server isn't responding"*: `systemctl status nerofs`; and check that `view_socket` is set and the server was restarted since.
 - *Nights* are known while the console runs and the backups are checked. Of other nights the page shows nothing rather than a guess.
 - Its own log: `journalctl -u nerofs-console`. Who signed in and what they changed is on the page, under *Users*.
@@ -887,7 +888,7 @@ works only at home or through NeroNet. Your viewers never see it. All owners tog
 *Permissions* stands beside it and opens the same way. Type a folder or a file, or go down from the top: for each share that leads there you see who can read and change it, and for those without access which folder on the way is
 closed. "Depends on group 50" means that the device says in which groups its user is, and this server cannot know that before. It is about NFS. Whoever comes through the SMB bridge
 counts as the one user of that share. The page changes nothing.
-"Can delete the file" stands beside somebody who may not change a file but may write in its folder: they can delete it, or put another one in its place.
+"Can still delete the file" stands beside somebody who may not change a file but may write in its folder: they can delete it, or put another one in its place.
 
 *History*, under *Shared folders*, opens the same way and shows a folder over the last six weeks: a taller patch means more files changed on that day, an orange dot means that ten or more were deleted. Choose a day to
 see what is different today. It compares the snapshots that are kept, so it knows nothing of a file that came and went between two of them. People with a space of their own find the same page for

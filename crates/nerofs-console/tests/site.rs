@@ -398,8 +398,15 @@ async fn each_role_sees_its_pages_and_no_more() {
             h.post(path, "nobody", "name=Ada&role=owner&uid=&sure=yes")
                 .await
                 .location,
-            "/sign-in"
+            "/sign-in?not-done"
         );
+    }
+    // Whoever sent it hears that it was not done; whoever wanted to go out has nothing to do again.
+    let said = h.get("/sign-in?not-done", "").await.body;
+    assert!(said.contains("Not done: your session expired."), "{said}");
+    assert!(!h.get("/sign-in", "").await.body.contains("Not done"));
+    for path in ["/sign-out", "/me/sessions"] {
+        assert_eq!(h.post(path, "nobody", "").await.location, "/sign-in");
     }
     // The only owner stays one, and says why.
     let got = h.post("/people/remove", &ada, "name=Ada&sure=yes").await;
@@ -703,7 +710,7 @@ async fn colours_are_chosen_from_a_list() {
     }
     assert_eq!(
         h.post("/me/colours", "nobody", "theme=dark").await.location,
-        "/sign-in"
+        "/sign-in?not-done"
     );
 }
 
@@ -1365,10 +1372,10 @@ async fn a_person_finds_a_deleted_file_and_brings_it_back() {
     assert!(first.contains("deleted 22 Jul 2023"), "{first}");
     // A day shows only that it was still there, not when it went.
     assert!(
-        first.contains("folder, still present 14 Nov 2023"),
+        first.contains("folder, last present 14 Nov 2023"),
         "{first}"
     );
-    assert!(first.contains("2 just deleted"), "{first}");
+    assert!(first.contains("2 recently deleted files"), "{first}");
     let more = "/past/find?share=space%2D1&amp;name=&amp;after=10";
     assert!(first.contains(more), "{first}");
     let rest = h.get(&more.replace("&amp;", "&"), &anna).await;
@@ -1663,7 +1670,7 @@ async fn an_owner_sees_who_did_what_only_after_password_and_code() {
         )
     );
     assert!(text.contains("identity reported by the device: <bdi>user 0</bdi>"));
-    assert!(text.contains("user 4242") && text.contains("permanently erased"));
+    assert!(text.contains("user 4242") && text.contains("name no longer stored"));
     assert!(text.contains("before=7"), "older ones");
 
     // A name that looks like another question stays a name, and the page goes on by itself where nothing was found.
@@ -1733,7 +1740,7 @@ async fn without_a_record_the_page_says_how_to_begin() {
     let h = Home::new(true);
     let ada = h.owner().await;
     let got = h.get("/record", &ada).await;
-    assert!(got.body.contains("[audit]") && got.body.contains("Inform the users"));
+    assert!(got.body.contains("[audit]") && got.body.contains("Before turning it on, tell users"));
 }
 
 /// A folder of Anna's (1000), with names that would like to be more than names.
@@ -1813,7 +1820,10 @@ async fn an_owner_sees_who_may_open_a_folder_only_after_password_and_code() {
     assert!(text.contains("<bdi>&lt;b&gt;\u{fffd}x</bdi>"), "{text}");
     assert!(!text.contains('\u{202e}') && !text.contains("<b>") && !text.contains("\"onclick"));
     let row = |who: &str| {
-        let from = text.find(&format!("<bdi>{who}")).unwrap();
+        let from = text.find(&format!("<bdi>{who}"));
+        let from = from
+            .or_else(|| text.find(&format!("<strong>{who}")))
+            .unwrap();
         let rest = text.get(from..).unwrap();
         rest.split("</li>").next().unwrap().to_owned()
     };
@@ -1825,11 +1835,14 @@ async fn an_owner_sees_who_may_open_a_folder_only_after_password_and_code() {
     assert!(
         row("Marco</bdi></strong>").contains("In the group: read and write. Outside: no access.")
     );
-    assert!(row("Anna</bdi></strong>").contains("Can delete the folder, in group 50"));
+    assert!(
+        row("Anna</bdi></strong>")
+            .contains("Can still rename the folder, or delete it if it is empty, in group 50")
+    );
     // The numbers wait behind a line that opens.
     assert!(
         text.contains("<summary>Details</summary>")
-            && text.contains("<dt><bdi>Anna</bdi></dt><dd>1000</dd>"),
+            && text.contains("<dt>UID of <bdi>Anna</bdi></dt><dd>1000</dd>"),
         "{text}"
     );
     assert!(text.contains("Nobody") && text.contains("NeroNet users not shown: 7"));
@@ -1837,10 +1850,13 @@ async fn an_owner_sees_who_may_open_a_folder_only_after_password_and_code() {
     assert!(row("user 1002").contains("Unknown") && !row("user 1002").contains("change"));
     // A folder that a group may open is not what stops somebody whom the last one stops anyhow.
     let last = row("user 1003");
-    assert!(last.contains("No access") && !last.contains("Closed folder"));
+    assert!(last.contains("No access") && !last.contains("Blocked by"));
     let others = row("Everyone else");
-    assert!(others.contains("No access") && others.contains("Closed folder: <bdi>Foto</bdi>"));
-    assert!(text.contains("The administrator of each device") && text.contains("Not reachable"));
+    assert!(
+        others.contains("No access")
+            && others.contains("Blocked by the folder “<bdi>Foto</bdi>” of")
+    );
+    assert!(text.contains("Local administrator of any device") && text.contains("Not reachable"));
 
     let got = h
         .get("/permissions?path=nowhere%2F..&dataset=family", &ada)
@@ -1869,7 +1885,7 @@ async fn without_its_door_the_page_of_permissions_says_how_to_open_it() {
     let h = Home::new(true);
     let ada = h.owner().await;
     let got = h.get("/permissions", &ada).await;
-    assert!(got.body.contains("[audit]") && got.body.contains("Inform the users"));
+    assert!(got.body.contains("[audit]") && got.body.contains("Before turning it on, tell users"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2146,7 +2162,7 @@ async fn the_language_of_the_browser_counts_until_one_is_chosen() {
         }
     }
     let got = h.post("/me/language", "nobody", "language=it").await;
-    assert_eq!(got.location, "/sign-in");
+    assert_eq!(got.location, "/sign-in?not-done");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2201,7 +2217,7 @@ async fn an_invitation_is_withdrawn_and_pages_say_what_they_are() {
     let form = format!("name=Bob&role=viewer&uid=&{}", h.proof(0));
     assert_eq!(h.post("/people/invite", &ada, &form).await.status, 200);
     let page = h.get("/people", &ada).await.body;
-    assert!(page.contains("aria-label=\"Revoke: Bob\">Revoke<"));
+    assert!(page.contains("aria-label=\"Revoke invitation: Bob\">Revoke invitation<"));
     h.post("/people/cancel", &ada, "name=Bob").await;
     let page = h.get("/people", &ada).await.body;
     assert!(page.contains("revoked the invitation for Bob"), "{page}");

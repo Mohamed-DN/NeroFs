@@ -169,7 +169,7 @@ fn how_long_the_disk_lasts_is_said_only_if_it_is_known() {
             && !few.contains("class=\"ahead\""),
         "{few}"
     );
-    assert!(space(days(20, GB)).contains("Out of space around"));
+    assert!(space(days(20, GB)).contains("Expected to be full:"));
     assert!(space(days(20, 0)).contains("over two years"));
 }
 
@@ -295,7 +295,7 @@ fn the_bin_is_promised_only_if_somebody_said_that_it_is_there() {
         pages::own(&words(), &me(Role::Person), &v, Some(7), &files).into_string()
     };
     let (with, without) = (own(Some(7)), own(None));
-    let tell = "Contact an administrator right away";
+    let tell = "Contact an owner right away";
     assert!(with.contains("href=\"/past\"") && !with.contains(tell));
     assert!(!without.contains("/past") && without.contains(tell));
     let find = |deleted_days| {
@@ -315,7 +315,7 @@ fn the_bin_is_promised_only_if_somebody_said_that_it_is_there() {
     };
     let with = find(Some(7));
     assert!(
-        with.contains("7 days, with your name")
+        with.contains("stay in the recycle bin for 7 days. Replace NAME")
             && typed(&with).contains("smb://nero.local/NAME-deleted")
     );
     assert!(!find(None).contains("-deleted"));
@@ -392,8 +392,8 @@ fn what_a_choice_gives_or_takes_is_in_sight() {
     let page = page.into_string();
     let seen = in_sight(&page);
     for text in [
-        "Full access, including user management",
-        "Views everything, without changing it",
+        "Manages users and views the server's status",
+        "Views the server's status, can't change anything",
         "Views only their own space and previous versions of their files",
         "will also see the names of previous versions and deleted files",
     ] {
@@ -566,7 +566,7 @@ fn the_rule_of_a_password_and_what_off_means_are_tied_to_what_they_are_about() {
     };
     let off = trail.off().into_string();
     let seen = in_sight(&off);
-    assert!(seen.contains("<p>Off</p>") && !seen.contains("When on"));
+    assert!(seen.contains("<p>Audit log is off</p>") && !seen.contains("When on"));
     assert!(off.contains("When on, it records"));
 }
 

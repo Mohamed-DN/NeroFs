@@ -209,6 +209,16 @@ pub(crate) fn asks(
     }
 }
 
+/// A name between the quotes of the language, apart from the words around it.
+pub(crate) fn quoted(w: &Words, name: &str) -> Html {
+    html! { (w.t("«", "“")) bdi { (name) } (w.t("»", "”")) }
+}
+
+/// What belongs to somebody: `UID di Anna`, `UID of Anna`.
+fn whose(w: &Words, what: &str, name: &str) -> Html {
+    html! { (what) " " (w.t("di", "of")) " " bdi { (name) } }
+}
+
 /// Every folder on the way to `to`, each with the address that `link` gives it.
 pub(crate) fn way(w: &Words, to: &Place, link: &dyn Fn(&Place) -> String) -> Html {
     let steps = to.at.steps();
@@ -267,7 +277,7 @@ impl View<'_> {
         let w = self.w;
         self.plain(html! { section {
             (trail::off_state(w, w.t("Si attiva insieme al registro attività, che registra chi elimina, crea, modifica o rinomina i file.", "It is turned on together with the audit log, which records who deletes, creates, changes or renames files.")))
-            p.lead { strong { (w.t("Informa prima gli utenti.", "Inform the users first.")) } }
+            p.lead { strong { (w.t("Prima di attivarlo, informa gli utenti che le operazioni sui file vengono registrate.", "Before turning it on, tell users that file activity will be recorded.")) } }
             (trail::begin(w))
         } })
     }
@@ -355,7 +365,7 @@ impl View<'_> {
             details { summary { (w.t("Dettagli", "Details")) } dl.facts {
                 div { dt { (w.t("Gruppo", "Group")) } dd { (end.gid) } }
                 div { dt { (w.t("Autorizzazioni", "Permissions")) } dd { (format!("{:04o}", end.mode)) } }
-                @for uid in all { @if let Some(name) = self.known.get(&uid) { div { dt { bdi { (shown(name.as_bytes())) } } dd { (uid) } } } }
+                @for uid in all { @if let Some(name) = self.known.get(&uid) { div { dt { (whose(w, "UID", &shown(name.as_bytes()))) } dd { (uid) } } } }
             } }
         }
     }
@@ -370,7 +380,7 @@ impl View<'_> {
         });
         html! { section {
             div.top {
-                h2 { (w.t("Condivisione", "Share")) " " bdi { (shown(s.name.as_bytes())) } }
+                h2 { (w.t("Cartella condivisa", "Shared folder")) " " (quoted(w, &shown(s.name.as_bytes()))) }
                 @if !s.zones.is_empty() { p { (w.t("Reti:", "Networks:")) " " bdi { (shown(s.zones.join(", ").as_bytes())) } } }
             }
             @if s.zones.is_empty() {
@@ -378,7 +388,7 @@ impl View<'_> {
             } @else {
                 ul.may {
                     @if s.root { li.bad {
-                        div { strong { (w.t("L'amministratore di ogni dispositivo", "The administrator of each device")) } }
+                        div { strong { (w.t("Amministratore locale di ogni dispositivo", "Local administrator of any device")) } }
                         div { strong { (self.word(found.thing, Level::Both)) } }
                     } }
                     @if users.is_empty() { li.no { div { strong { (w.t("Nessuno", "Nobody")) } } } }
@@ -399,11 +409,12 @@ impl View<'_> {
         let small = |level: Level| self.word(found.thing, level).to_lowercase();
         html! { li.no[verdict == Verdict::Sure(Level::Nothing)] {
             div {
-                strong { bdi { @match u.known {
+                strong { @match u.known {
                     Known::Others => (w.t("Tutti gli altri", "Everyone else")),
-                    Known::Everybody => { (w.t("Tutti, come", "Everyone, as")) " " (self.person(u.uid)) },
-                    _ => (self.person(u.uid)),
-                } } }
+                    Known::Everybody => (w.t("Tutti", "Everyone")),
+                    _ => { bdi { (self.person(u.uid)) } },
+                } }
+                @if u.known == Known::Everybody { span { (whose(w, w.t("con le autorizzazioni", "with the permissions"), &self.person(u.uid))) } }
                 @if u.known == Known::NeroNet { span { (w.t(concat!("da ", network!()), concat!("from ", network!()))) } }
                 @if elsewhere { span { (w.t("da altre reti", "from other networks")) } }
             }
@@ -441,10 +452,17 @@ impl View<'_> {
             }
             _ => return html! {},
         };
+        // What is in a folder that they may not change keeps it from being deleted.
         let what = if found.thing == Thing::Folder {
-            w.t("Può eliminare la cartella", "Can delete the folder")
+            w.t(
+                "Può comunque rinominare la cartella, o eliminarla se è vuota",
+                "Can still rename the folder, or delete it if it is empty",
+            )
         } else {
-            w.t("Può eliminare il file", "Can delete the file")
+            w.t(
+                "Può comunque eliminare il file",
+                "Can still delete the file",
+            )
         };
         html! { span { (what) (who) } }
     }
@@ -454,9 +472,9 @@ impl View<'_> {
         let w = self.w;
         let name = path::decode_name(&step.name).unwrap_or_default();
         html! {
-            (w.t("Cartella chiusa:", "Closed folder:")) " "
-            bdi { @if name.is_empty() { "/" } @else { (shown(&name)) } } ", "
-            (w.t("di", "owned by")) " " bdi { (self.person(step.uid)) }
+            (w.t("Bloccato dalla cartella", "Blocked by the folder")) " "
+            (quoted(w, &if name.is_empty() { "/".to_owned() } else { shown(&name) })) " "
+            (w.t("di", "of")) " " bdi { (self.person(step.uid)) }
         }
     }
 
@@ -494,8 +512,8 @@ impl View<'_> {
         let w = self.w;
         let ours = match e.code.as_str() {
             "no_such_path" => Some(w.t(
-                "Percorso non trovato. Distingue tra maiuscole e minuscole.",
-                "Path not found. It is case-sensitive.",
+                "Percorso non trovato. Controlla maiuscole e minuscole.",
+                "Path not found. Check capital and small letters.",
             )),
             "too_many" => Some(w.t("Limite orario raggiunto.", "Hourly limit reached.")),
             "busy" | "starting" => Some(w.t(

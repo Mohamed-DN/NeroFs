@@ -822,7 +822,7 @@ async fn an_account_is_connected_only_by_whoever_is_signed_in_to_it() {
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(r.body.contains("v.rossi") && !r.body.contains("http-equiv"));
     let page = h.get(&mut vera, "/me").await;
-    assert!(page.body.contains("Connected to"), "{}", page.body);
+    assert!(page.body.contains("<p>Connected</p>"), "{}", page.body);
     // From now on a block there counts here, so the password alone is no way around it.
     let form = format!("name=Vera&{}", proof(&vera, 1));
     let r = h.post(&mut Browser::default(), "/sign-in", &form).await;
@@ -858,7 +858,7 @@ async fn an_account_is_connected_only_by_whoever_is_signed_in_to_it() {
     let back = h.iam.signs_in(&to);
     assert_eq!(h.get(&mut carl, &back).await.status, 409);
     let page = h.get(&mut carl, "/me").await;
-    assert!(!page.body.contains("Connected to"));
+    assert!(!page.body.contains("<p>Connected</p>"));
 }
 
 /// A lost phone is often signed in at the shared sign-in too.
@@ -992,7 +992,7 @@ async fn nobody_connects_a_session_that_somebody_else_left_open() {
         let r = h.get(&mut vera, &back).await;
         assert_eq!(r.status, 403, "{}", r.body);
         let page = h.get(&mut vera, "/me").await;
-        assert!(!page.body.contains("Connected to"));
+        assert!(!page.body.contains("<p>Connected</p>"));
     }
 }
 

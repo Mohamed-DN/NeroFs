@@ -77,7 +77,7 @@ impl Files<'_> {
             "I file eliminati dall'app File, da Mac o da Windows restano qui per questi giorni, o meno se lo spazio si esaurisce. Per recuperarli connettiti a questo indirizzo con la password dei file e copiali dove ti servono.", "Files deleted in the Files app, on a Mac or on Windows stay here for these days, or less if space runs out. To recover them, connect to this address with your file password and copy them where you need them.",
         );
         let more = info(w, "bin", title, how);
-        let kept = html! { p.lead { (days) " " @if days == 1 { (w.t("giorno", "day")) } @else { (w.t("giorni", "days")) } (w.t(", con il tuo nome al posto di NOME:", ", with your name in place of NAME:")) } };
+        let kept = html! { p.lead { (w.t("I file restano nel Cestino per", "Files stay in the recycle bin for")) " " (days) " " @if days == 1 { (w.t("giorno", "day")) } @else { (w.t("giorni", "days")) } ". " (w.t("Sostituisci NOME con il tuo nome utente:", "Replace NAME with your username:")) } };
         let address = html! { p { code { (words(&format!("smb://{host}/{}-deleted", w.t("NOME", "NAME")))) } } };
         Some(if folded {
             html! { details { summary { (title) } section { (beside(kept, more)) (address) } } }
@@ -1152,9 +1152,9 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset, id: usize, colours: &[u32]) -
                 }
             }
             @let what = w.t("Spazio di sistema", "System space");
-            (beside(html! { p.rooms {
+            details { summary { (w.t("Dettagli", "Details")) } (beside(html! { p.rooms {
                 (w.t("Journal:", "Journal:")) " " (room(w, d.journal)) ", " (w.t("metadati:", "metadata:")) " " (room(w, d.metadata))
-            } }, info(w, &format!("inner-{id}"), what, w.t(concat!("Journal e metadati servono al funzionamento di ", files!(), " e non devono riempirsi. La previsione si basa sull'ultimo mese."), concat!(files!(), " needs the journal and metadata, which must not fill up. The forecast is based on the last month.")))))
+            } }, info(w, &format!("inner-{id}"), what, w.t(concat!("Journal e metadati servono al funzionamento di ", files!(), " e non devono riempirsi. La previsione si basa sull'ultimo mese."), concat!(files!(), " needs the journal and metadata, which must not fill up. The forecast is based on the last month."))))) }
         }
     }
 }
@@ -1200,7 +1200,7 @@ fn growth(w: &Words, now: Time, d: &Dataset, r: Room) -> Html {
     let sentence = match full {
         Some(at) => format!(
             "{} {}",
-            w.t("Spazio esaurito intorno al", "Out of space around"),
+            w.t("Esaurimento previsto:", "Expected to be full:"),
             w.day(at, now)
         ),
         None if known.is_none() => w
@@ -1520,8 +1520,8 @@ pub fn people(
                 @for i in open {
                     li.waiting {
                         div { strong { (i.name) } span { (role(w, i.role)) } }
-                        div.ways { span { (if i.again { w.t("codice di reimpostazione non usato", "reset code not used") } else { w.t("invito non usato", "invitation not used") }) } span { (w.t("fino a", "until")) " " (w.moment(i.until, now)) } }
-                        div.act { form method="post" action="/people/cancel" { input type="hidden" name="name" value=(i.name); button type="submit" aria-label={ (w.t("Revoca", "Revoke")) ": " (i.name) } { (w.t("Revoca", "Revoke")) } } }
+                        div.ways { span { (if i.again { w.t("codice di reimpostazione non utilizzato", "reset code not used") } else { w.t("invito non utilizzato", "invitation not used") }) } span { (w.valid(i.until, now)) } }
+                        div.act { form method="post" action="/people/cancel" { input type="hidden" name="name" value=(i.name); @let revoke = if i.again { w.t("Revoca codice", "Revoke code") } else { w.t("Revoca invito", "Revoke invitation") }; button type="submit" aria-label={ (revoke) ": " (i.name) } { (revoke) } } }
                     }
                 }
             }
@@ -1537,7 +1537,7 @@ pub fn people(
                 tbody { @for (what, who) in rights { tr data-none=(w.t("nessuno", "nobody")) {
                     th scope="row" { (what) }
                     @for (r, yes) in OFFERED.into_iter().zip(who) { td {
-                        @if yes { span.yes { (w.t("sì", "yes")) } span.as aria-hidden="true" { (role(w, r)) } }
+                        @if yes { span.yes { (w.t("sì", "yes")) } span.as { (role(w, r)) } }
                         @else { span.no { (w.t("no", "no")) } }
                     } }
                 } } }
@@ -1754,7 +1754,7 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: &Files<'_>) ->
                 h2 { (w.t("File eliminato o danneggiato", "Deleted or damaged file")) }
                 @if finds && files.home { p.connect { a.button href="/past" { (w.t("Ripristina file", "Restore files")) } } }
                 @else if finds { p.lead { (w.t(concat!("Il ripristino è disponibile solo da casa o tramite ", network!(), ", non da Internet."), concat!("Restore is available only at home or through ", network!(), ", not from the internet."))) } }
-                @else { p.lead { (w.t("Contatta subito un amministratore.", "Contact an administrator right away.")) } }
+                @else { p.lead { (w.t("Contatta subito un proprietario.", "Contact an owner right away.")) } }
             } }
         } }
     };
@@ -1776,7 +1776,7 @@ fn open_files(w: &Words, address: &str) -> Html {
             li { strong { "Mac" } " " (w.t("Finder, menu Vai, «Connessione al server». Inserisci lo stesso indirizzo.", "Finder, Go menu, “Connect to Server”. Enter the same address.")) }
             li { strong { "Windows" } " " (w.t("Esplora file: nella barra dell'indirizzo inserisci", "File Explorer: in the address bar enter")) " " (command(&windows)) }
         }
-        p { (w.t(concat!("Usa il nome utente e la password dei file, diversi da quelli della console: li fornisce un amministratore. Fuori casa attiva prima ", network!(), "."), concat!("Use your file username and password, which are different from the console's: an administrator provides them. Away from home, turn on ", network!(), " first."))) }
+        p { (w.t(concat!("Usa il nome utente e la password dei file, diversi da quelli della console: li fornisce un proprietario. Fuori casa attiva prima ", network!(), "."), concat!("Use your file username and password, which are different from the console's: an owner provides them. Away from home, turn on ", network!(), " first."))) }
     } } }
 }
 

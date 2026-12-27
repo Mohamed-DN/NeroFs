@@ -11,7 +11,7 @@ use nerofs_api::story::Story;
 use nerofs_api::{ApiError, FileKind, JobState};
 
 use crate::model::Time;
-use crate::pages::{Files, Me, again, beside, document, encoded, info, leading, sign, top};
+use crate::pages::{Files, Me, again, beside, document, encoded, info, leading, sign, top, words};
 use crate::story::{Found, Of, Pick, Telling};
 use crate::text::Words;
 use crate::versions::{Folder, Hit, Hits, Trouble, Way};
@@ -155,14 +155,14 @@ impl Past<'_> {
                 }
             }
             @if let Some(bin) = &bin { (bin) }
-            @if all.is_empty() && bin.is_none() { p { (w.t("Le versioni precedenti non sono attive per i tuoi file. Può attivarle un amministratore.", "Previous versions are off for your files. An administrator can turn them on.")) } }
+            @if all.is_empty() && bin.is_none() { p { (w.t("Le versioni precedenti non sono attive per i tuoi file. Può attivarle un proprietario.", "Previous versions are off for your files. An owner can turn them on.")) } }
             @for (id, kept) in all.iter().enumerate() {
                 section {
                     @let heading = html! { h2 { (earlier) @if all.len() > 1 { ": " bdi { (shown(kept.share.as_bytes())) } } } };
                     @match &kept.story {
                         None => {
                             (heading)
-                            p.lead { (w.t("Per questi file non vengono conservate versioni precedenti.", "Previous versions of these files are not kept.")) @if bin.is_none() { " " (w.t("Se hai eliminato un file per errore, contatta subito un amministratore.", "If you deleted a file by mistake, contact an administrator right away.")) } }
+                            p.lead { (w.t("Per questi file non vengono conservate versioni precedenti.", "Previous versions of these files are not kept.")) @if bin.is_none() { " " (w.t("Se hai eliminato un file per errore, contatta subito un proprietario.", "If you deleted a file by mistake, contact an owner right away.")) } }
                         },
                         Some(story) if story.moments.is_empty() => { (heading) p.lead { (w.t("Nessuna versione precedente", "No previous versions")) } },
                         Some(story) => {
@@ -200,7 +200,7 @@ impl Past<'_> {
                 p.lead { @if s.name.is_empty() { (w.t("Nessun file", "No files")) } @else if hits.partial { (w.t("Nessun risultato finora", "No results so far")) } @else { (w.t("Nessun risultato", "No results")) } }
             } @else { ol.kept { @for h in &hits.all { (self.hit(s, h)) } } }
             @if hits.partial { p.note { (w.t("Ricerca incompleta. Inserisci un nome più preciso.", "Search incomplete. Enter a more specific name.")) } }
-            @if hits.nameless > 0 { p.note { (w.count(hits.nameless)) " " (w.t("appena eliminati: compaiono qui entro un'ora.", "just deleted: they appear here within an hour.")) } }
+            @if hits.nameless > 0 { p.note { (w.count(hits.nameless)) " " (if hits.nameless == 1 { w.t("file eliminato da poco: visibile qui entro un'ora", "recently deleted file: shown here within an hour") } else { w.t("file eliminati da poco: visibili qui entro un'ora", "recently deleted files: shown here within an hour") }) } }
             @if let Some(next) = &hits.next { p.lead { a href=(more_link(s.share, s.name, next)) { (w.t("Mostra altri", "Show more")) } } }
         }
     }
@@ -229,7 +229,7 @@ impl Past<'_> {
             } else if h.deleted {
                 w.t("eliminato", "deleted")
             } else {
-                w.t("ancora presente", "still present")
+                w.t("ultima presenza", "last present")
             };
             format!("{how} {}", w.moment(at, self.now))
         });
@@ -335,7 +335,7 @@ impl Past<'_> {
         let head = html! {
             (self.steps(share, day, at, false))
             h1 { bdi { (title) } }
-            p { (w.t("Versione", "Version")) " " (w.moment(day.taken_at, self.now)) ". " a href=(self.telling(share, at).link(&Pick::default())) { (w.t("Cronologia", "History")) } }
+            p { (w.t("Versione", "Version")) " " (w.between(day.taken_at, day.taken_at, self.now)) ". " a href=(self.telling(share, at).link(&Pick::default())) { (w.t("Cronologia", "History")) } }
         };
         let kind = |k| match k {
             FileKind::Folder => w.t("cartella", "folder"),
@@ -439,7 +439,7 @@ impl Past<'_> {
                 (
                     w.t("File ripristinato", "File restored"),
                     html! { section {
-                        p.state { (sign("good")) span { (w.t("Nome:", "Name:")) " " strong { bdi { (shown(at.name().unwrap_or_default())) } } } }
+                        p.state { (sign("good")) span { (w.t("Nome:", "Name:")) " " strong { bdi { (words(&shown(at.name().unwrap_or_default()))) } } } }
                         p.lead { @if names.is_empty() { (w.t("Si trova nella cartella principale dei tuoi file.", "It's in the main folder of your files.")) } @else { (w.t("Si trova nella cartella", "It's in the folder")) " " strong { bdi { (names.join(" / ")) } } "." } }
                         @if r.files + r.folders > 1 { p.lead { (w.count(r.files)) " " (w.t("file,", "files,")) " " (w.size(u64::try_from(r.bytes.0).unwrap_or(u64::MAX))) } }
                         @if r.left_out > 0 { p.note { (w.count(r.left_out)) " " (w.t("elementi non ripristinati: non sono di tua proprietà o non sono file.", "items not restored: you don't own them, or they aren't files.")) } }
@@ -448,7 +448,7 @@ impl Past<'_> {
             }
             (JobState::Failed, _) => {
                 let html = job.error.as_ref().map_or_else(
-                    || html! { p { (w.t("Riprova. Se il problema persiste, contatta un amministratore.", "Try again. If the problem continues, contact an administrator.")) } },
+                    || html! { p { (w.t("Riprova. Se il problema persiste, contatta un proprietario.", "Try again. If the problem continues, contact an owner.")) } },
                     |e| self.said(e),
                 );
                 (w.t("File non ripristinato", "File not restored"), html)
@@ -494,7 +494,7 @@ impl Past<'_> {
             ),
             _ => {
                 let ours = w.t(
-                "Il server ha rifiutato l'operazione. Se il motivo non è chiaro, comunica questo messaggio a un amministratore:", "The server rejected the operation. If the reason isn't clear, give this message to an administrator:",
+                "Il server ha rifiutato l'operazione. Se il motivo non è chiaro, comunica questo messaggio a un proprietario:", "The server rejected the operation. If the reason isn't clear, give this message to an owner:",
                 );
                 return html! { p { (ours) } p.note lang="en" { (e.message) " " (e.next_step) } };
             }

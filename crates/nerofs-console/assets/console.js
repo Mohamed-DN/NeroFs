@@ -4,7 +4,30 @@
 
 // Marks a load that no person asked for: it does not keep somebody signed in.
 const mark = "?look";
-if (location.search === mark) history.replaceState(null, "", location.pathname);
+const again = location.search === mark;
+if (again) history.replaceState(null, "", location.pathname);
+
+// What was open, where the keyboard was and how far down, so that such a load takes nobody out of their place.
+const places = "a[href], button:not(.copy), summary, input";
+const keep = () => {
+  const all = (what) => [...document.querySelectorAll(what)];
+  const open = all("details").map((d) => d.open);
+  const at = all(places).indexOf(document.activeElement);
+  try {
+    sessionStorage.setItem("place", JSON.stringify({ open, at, of: all(places).length, y: scrollY }));
+  } catch { /* A browser without room for it only starts at the top. */ }
+};
+if (again) {
+  try {
+    const { open, at, of, y } = JSON.parse(sessionStorage.getItem("place"));
+    const lines = [...document.querySelectorAll("details")];
+    const links = [...document.querySelectorAll(places)];
+    if (open.length === lines.length) lines.forEach((d, i) => { d.open = open[i]; });
+    // Another number of links means another page: the same place would be something else.
+    if (of === links.length) links[at]?.focus({ preventScroll: true });
+    scrollTo(0, y);
+  } catch { /* Nothing was kept. */ }
+}
 
 // Keeps an open page true. Every page works without this file; pages with a form are left alone.
 if ("live" in document.body.dataset) {
@@ -23,6 +46,7 @@ if ("live" in document.body.dataset) {
     }
     stale.hidden = true;
     if (before !== undefined && now !== before) {
+      keep();
       history.replaceState(null, "", mark);
       location.reload();
     }
@@ -107,6 +131,20 @@ if (kept.length) {
     look();
   });
 }
+
+// A second press on a button would send a code again that counts only once. The first one gets ten seconds.
+const sent = new WeakSet();
+document.addEventListener("submit", (e) => {
+  if (e.defaultPrevented) return;
+  if (sent.has(e.target)) {
+    e.preventDefault();
+    return;
+  }
+  sent.add(e.target);
+  const free = () => sent.delete(e.target);
+  setTimeout(free, 10_000);
+  window.addEventListener("pageshow", free, { once: true });
+});
 
 // A button that copies what stands before it, only where the browser can. Its words come from the page.
 if (navigator.clipboard) {

@@ -582,7 +582,7 @@ impl View<'_> {
         let w = self.w;
         self.plain(html! { section {
             (trail::off_state(w, w.t("Si attiva insieme al registro attività, che registra chi elimina, crea, modifica o rinomina i file.", "It is turned on together with the audit log, which records who deletes, creates, changes or renames files.")))
-            p.lead { strong { (w.t("Informa prima gli utenti.", "Inform the users first.")) } }
+            p.lead { strong { (w.t("Prima di attivarlo, informa gli utenti che le operazioni sui file vengono registrate.", "Before turning it on, tell users that file activity will be recorded.")) } }
             (trail::begin(w))
         } })
     }

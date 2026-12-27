@@ -88,6 +88,8 @@ const GATE: HeaderName = HeaderName::from_static("cf-access-jwt-assertion");
 const MAX_FIELDS: usize = 16;
 /// The browser sends a cookie with this prefix only over TLS, and only to the name that set it.
 const COOKIE: &str = "__Host-nerofs";
+/// What the sign-in page is asked with after a form that came without a session.
+const NOT_DONE: &str = "not-done";
 /// The cookie of an attempt at the shared sign-in. The browser comes back from another site, so it is not as strict
 /// as the one of the session; it is worth nothing after ten minutes or one use.
 const ATTEMPT: &str = "__Host-nerofs-login";
@@ -434,7 +436,7 @@ impl Visit {
                 w,
                 w.t("Operazione non consentita", "Not allowed"),
                 &text,
-                Some(("/", w.t("Torna alla pagina iniziale", "Back to home"))),
+                Some(("/", w.t("Torna alla pagina iniziale", "Back to home page"))),
             ),
         )
     }
@@ -474,7 +476,7 @@ impl Visit {
                         ", not from the internet. From here you can end a user's sessions."
                     ),
                 ),
-                Some(("/", w.t("Torna alla pagina iniziale", "Back to home"))),
+                Some(("/", w.t("Torna alla pagina iniziale", "Back to home page"))),
             ),
         )
     }
@@ -489,7 +491,7 @@ impl Visit {
                 w.t(
                     concat!("Le versioni precedenti dei tuoi file sono accessibili solo da casa o tramite ", network!(), ", non da Internet."), concat!("Previous versions of your files are available only at home or through ", network!(), ", not from the internet."),
                 ),
-                Some(("/", w.t("Torna alla pagina iniziale", "Back to home"))),
+                Some(("/", w.t("Torna alla pagina iniziale", "Back to home page"))),
             ),
         )
     }
@@ -513,7 +515,7 @@ impl Visit {
                         ", not from the internet."
                     ),
                 ),
-                Some(("/", w.t("Torna alla pagina iniziale", "Back to home"))),
+                Some(("/", w.t("Torna alla pagina iniziale", "Back to home page"))),
             ),
         )
     }
@@ -539,7 +541,7 @@ impl Visit {
                 w,
                 w.t("Pagina non trovata", "Page not found"),
                 "",
-                Some(("/", w.t("Torna alla pagina iniziale", "Back to home"))),
+                Some(("/", w.t("Torna alla pagina iniziale", "Back to home page"))),
             ),
         )
     }
@@ -1273,7 +1275,7 @@ impl Site {
                             "Le altre sessioni sono state disconnesse.",
                             "Your other sessions were signed out.",
                         ),
-                        Some(("/", w.t("Torna alla pagina iniziale", "Back to home"))),
+                        Some(("/", w.t("Torna alla pagina iniziale", "Back to home page"))),
                     ),
                 )
             }
@@ -1433,7 +1435,14 @@ impl Site {
             }
             "/oidc/start" => return self.start(v, &to()),
             "/oidc/callback" => return self.returned(v, query).await,
-            "/sign-in" => return page(StatusCode::OK, self.sign_in(v, &to(), None)),
+            "/sign-in" => {
+                let lost = w.t(
+                    "Operazione non eseguita: la sessione è scaduta. Accedi e riprova.",
+                    "Not done: your session expired. Sign in and try again.",
+                );
+                let trouble = (query == NOT_DONE).then_some(lost);
+                return page(StatusCode::OK, self.sign_in(v, &to(), trouble));
+            }
             "/welcome" => {
                 return page(
                     StatusCode::OK,
@@ -2039,7 +2048,12 @@ impl Site {
             _ => {}
         }
         let Some(who) = self.who(v, true).await else {
-            return go("/sign-in");
+            // Whoever wanted to go out is out. Anything else was not done, and the page says so.
+            return if matches!(path, "/sign-out" | "/me/sessions") {
+                go("/sign-in")
+            } else {
+                go(&format!("/sign-in?{NOT_DONE}"))
+            };
         };
         let me = Me {
             name: who.name.clone(),

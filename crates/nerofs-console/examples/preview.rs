@@ -622,10 +622,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             at: Place::read("/Foto/Vacanze%202026").unwrap_or_default(),
         };
         let [rights, at_top, closed] = rights();
-        let shut = Spot::read(&std::collections::HashMap::from([(
-            "path".to_owned(),
-            "/Privato/Lettere".to_owned(),
-        )]));
+        let shut = Spot {
+            dataset: "casa".into(),
+            at: Place::read("/Privato/Lettere").unwrap_or_default(),
+        };
         let nothing = ApiError {
             code: "no_such_path".into(),
             message: "there is nothing at that path".into(),
