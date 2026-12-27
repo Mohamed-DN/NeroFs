@@ -45,7 +45,7 @@ use crate::permissions::{self, Place};
 use crate::secret;
 use crate::source::Source;
 use crate::store::{Link, Refusal};
-use crate::story::{self, Pick};
+use crate::story::{self, Found, Pick};
 use crate::text::{self, Lang, Theme, Words};
 use crate::trail::Trail;
 use crate::versions::{self, Versions, Way};
@@ -345,7 +345,7 @@ impl Visit {
     fn why(&self, d: &Denied) -> (StatusCode, String) {
         let w = &self.words;
         let (status, text) = match d {
-            Denied::Wrong => (StatusCode::FORBIDDEN, w.t("Nome utente, password o codice sbagliati. Riprova.", "Wrong username, password or code. Try again.")),
+            Denied::Wrong => (StatusCode::FORBIDDEN, w.t("Nome utente, password o codice sbagliati. Riprova.", "Username, password or code is wrong. Try again.")),
             Denied::Wait(d) => {
                 let minutes = d.as_secs().div_ceil(60);
                 let text = if minutes <= 1 {
@@ -438,7 +438,7 @@ impl Visit {
             forms::message(
                 w,
                 w.t("Qualcuno conosce la tua password?", "Does somebody know your password?"),
-                w.t("Da internet è stata scritta la tua password giusta con molti codici sbagliati. Se eri tu, non serve fare niente. Altrimenti cambiala appena sei a casa: tocca il tuo nome, poi «Cambia la password».", "Your right password was typed from the internet with many wrong codes. If it was you, there is nothing to do. Otherwise change it as soon as you are at home: choose your name, then “Change your password”."),
+                w.t("Da internet è stata scritta la tua password giusta con molti codici sbagliati. Se eri tu, non serve fare niente. Altrimenti cambiala appena sei a casa: tocca il tuo nome, poi «Cambia».", "Your right password was typed from the internet with many wrong codes. If it was you, there is nothing to do. Otherwise change it as soon as you are at home: choose your name, then “Change”."),
                 Some((goal.link(), w.t("Continua", "Continue"))),
             ),
         )
@@ -541,8 +541,10 @@ async fn story_of(
     at: &Way,
 ) -> Result<Story, versions::Trouble> {
     let trouble = match versions.story(share, at).await {
-        Err(versions::Trouble::Said(e)) if at.is_top() => format!("{}: {}", e.code, e.message),
+        Err(versions::Trouble::Said(e)) => format!("{}: {}", e.code, e.message),
         Err(versions::Trouble::NotThere) if at.is_top() => "not known there".to_owned(),
+        // Also below the top: if the server is really away, the days are not there either.
+        Err(versions::Trouble::Silent(e)) => e,
         other => return other,
     };
     tracing::debug!("how much changed is not known: {trouble}");
@@ -635,14 +637,18 @@ async fn past_page(
         let story = story_of(versions, &share, &at).await?;
         let pick = Pick::read(asked);
         let picked = pick.day.as_ref();
-        let picked = picked.and_then(|id| story.moments.iter().find(|m| m.id == *id));
-        let found = match picked {
-            Some(m) => Some((m, versions.compared(&share, &m.id, &at, &pick).await?)),
-            // Deleted since, by the rule that keeps only so many.
-            None if pick.day.is_some() => return Err(versions::Trouble::NotThere),
+        let picked = picked.map(|id| story.moments.iter().find(|m| m.id == *id));
+        let compared = match picked.flatten() {
+            Some(m) => Some((m, versions.compared(&share, &m.id, &at, &pick).await)),
             None => None,
         };
-        let found = found.as_ref().map(|(m, found)| (*m, found));
+        let found = match &compared {
+            None if picked.is_some() => Found::Lost,
+            None => Found::Nothing,
+            Some((m, Ok(found))) => Found::There(m, found),
+            // The folder as it was can still be opened.
+            Some((m, Err(t))) => Found::Untold(m, past.untold(t)),
+        };
         return ok(past.story(&share.name, &at, &story, &pick, found));
     }
     match path {
@@ -1795,15 +1801,20 @@ impl Site {
             }
             let story = record.story(&to.dataset, &to.at, &who.name).await?;
             let picked = pick.day.as_ref();
-            let picked = picked.and_then(|id| story.moments.iter().find(|m| m.id == *id));
-            let found = match picked {
+            let picked = picked.map(|id| story.moments.iter().find(|m| m.id == *id));
+            let compared = match picked.flatten() {
                 Some(m) => {
                     let found = record.compared(&to.dataset, m, &to.at, &pick, &who.name);
-                    Some((m, found.await?))
+                    Some((m, found.await))
                 }
                 None => None,
             };
-            let found = found.as_ref().map(|(m, found)| (*m, found));
+            let found = match &compared {
+                None if picked.is_some() => Found::Lost,
+                None => Found::Nothing,
+                Some((m, Ok(found))) => Found::There(m, found),
+                Some((m, Err(t))) => Found::Untold(m, view.untold(t.said())),
+            };
             Ok(view.story(&to, &story, &pick, found))
         };
         match answer.await {

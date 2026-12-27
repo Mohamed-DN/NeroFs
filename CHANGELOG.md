@@ -713,6 +713,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-26 — Fix (`nerofs-server`): bringing a file back from a snapshot of an encrypted dataset wrote its path into the system log, where a secure erase does not reach it. The path is now left out there.
 - 2026-12-27 — Fix (`nerofs-console`): accepting other keys of the shared sign-in now ends the sessions that came in from there before; password sessions stay. A `login.json` that cannot be read no
   longer keeps the console from starting: the shared sign-in is off, owners come in with their password and read why. The log says "turned on" or "turned off" only after it was done.
+- 2026-12-27 — Web console (`nerofs-console`): the story of a folder. A calendar of six weeks shows how much was deleted, changed, moved and added on each day; a day shows what is different today, and a
+  person brings back their own files from there. Owners see it for every folder after password and code. It needs a server that counts; with an older one the days stay as they were.
 - 2026-12-27 — Web console (`nerofs-console`): after signing in the page that was asked for opens, also through the shared sign-in and with an invitation; only pages of the console count. The
   language can be chosen, on one's own page and on the sign-in page. A theme is saved when it is pressed. The sign-in page says when a session is over. Words as in NeroNet and NeroID: an open
   invitation is withdrawn, an account is blocked, "My access", "Page not found".

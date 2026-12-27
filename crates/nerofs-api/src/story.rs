@@ -104,7 +104,7 @@ pub struct Compared {
     pub total: Differences,
     /// Gone first, then changed, moved and new; by path within each.
     pub differences: Vec<Difference>,
-    /// For `after`, if there is more. Each page is a comparison of its own, which can find something else by then.
+    /// For `after`, if there is more: how many come before, of the kind that was asked for, or of all. Each page is a comparison of its own, which can find something else by then.
     pub next: Option<String>,
     /// Whether the server stopped before it had looked everywhere. Then the totals are too low.
     pub partial: bool,

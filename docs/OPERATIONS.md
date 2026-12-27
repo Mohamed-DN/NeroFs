@@ -876,6 +876,10 @@ closed. "Depends on group 50" means that the device says in which groups its use
 counts as the one user of that share. The page changes nothing.
 "Deletion of the file: yes" stands beside somebody who may not change a file but may write in its folder: they can delete it, or put another one in its place.
 
+*Story*, under *Shares*, opens the same way and shows a folder over the last six weeks: a taller patch means more files changed on that day, an orange dot means that ten or more were deleted. Choose a day to
+see what is different today. It compares the snapshots that are kept, so it knows nothing of a file that came and went between two of them. People with a space of their own find the same page for
+their own files under *Find a file again*, and can bring back what they see there.
+
 - **Who** is a user number and the address of the machine. A client can claim any number that the rules of the share let it have, so the address stands beside it. People who
   share a folder of the SMB bridge are one user here; each space has its own.
   In the console a name stands before the number, "Anna (1000)". It is the name of today: the number may have been somebody else's before.

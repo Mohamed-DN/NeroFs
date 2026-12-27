@@ -133,7 +133,7 @@ pub fn owner_code(w: &Words, server: &str, shared: &str, goal: &Goal, t: Trouble
         form method="post" action="/oidc/code" {
             h1 { (title) }
             (trouble(t))
-            p { (shared) " " (w.t("ti ha riconosciuto. Per entrare come proprietario servono anche le sei cifre della tua app per i codici.", "knows you. To come in as an owner you also need the six digits from your app for codes.")) }
+            p { (shared) " " (w.t("ti ha riconosciuto. Per entrare come proprietario servono anche le sei cifre della tua app dei codici.", "knows you. To come in as an owner you also need the six digits from your authenticator app.")) }
             label { (w.t("Codice dell'app", "App code")) input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required autofocus; }
             button.go type="submit" { (w.t("Entra", "Sign in")) }
         }
@@ -293,7 +293,7 @@ pub fn join(
             input type="hidden" name="invitation" value=(code);
             // A password manager keeps the name with the password.
             input.hidden name="name" autocomplete="username" value=(invitation.name) readonly tabindex="-1" aria-hidden="true";
-            p { (w.t("Apri sul telefono un'app per i codici, per esempio Password su iPhone o Google Authenticator su Android, e inquadra questo disegno.", "On your phone open an app for codes, for example Passwords on an iPhone or Google Authenticator on Android, and scan this picture.")) }
+            p { (w.t("Apri sul telefono un'app dei codici, per esempio Password su iPhone o Google Authenticator su Android, e inquadra questo disegno.", "On your phone open an authenticator app, for example Passwords on an iPhone or Google Authenticator on Android, and scan this picture.")) }
             (qr(&app.uri(server, &invitation.name), w.t("Codice QR per l'app", "QR code for the app")))
             p { a href=(app.uri(server, &invitation.name)) { (w.t("Apri l'app su questo telefono", "Open the app on this phone")) } }
             details { summary { (w.t("Senza fotocamera", "Without a camera")) } p { (w.t("Scrivi nell'app questa chiave:", "Type this key into the app:")) " " code { (app.text()) } } }
@@ -490,7 +490,7 @@ pub fn invited(
         ol.steps {
             li { (w.t("Dai questo codice a", "Give this code to")) " " (name) ", " (w.t("a voce o con un messaggio privato:", "in person or in a private message:")) p data-copy { code.big { (code) } } }
             li { (w.t("Da casa o con NeroNet, apre", "At home or through NeroNet, they open")) " " (command(&link)) " " (w.t("e scrive il codice.", "and type the code.")) }
-            li { (w.t("Sceglie una password e collega un'app per i codici sul telefono. La pagina spiega come.", "They choose a password and connect an app for codes on their phone. The page explains how.")) }
+            li { (w.t("Sceglie una password e collega un'app dei codici sul telefono. La pagina spiega come.", "They choose a password and connect an authenticator app on their phone. The page explains how.")) }
         }
         (beside(html! { dl.facts {
             div { dt { (w.t("Durata", "Lasts")) } dd { (lasts) } }
@@ -543,7 +543,7 @@ pub fn person(
         form method="post" action="/people/again" {
             (name())
             @let how = w.t("Un nuovo accesso", "A new access");
-            (beside(html! { p { (w.t("Da subito password, app e NeroID di prima non aprono più questa pagina, e non tornano a valere. Dai il codice solo a chi riconosci di persona o al telefono.", "From now on the old password, app and NeroID no longer open this page, and they do not work again. Give the code only to somebody whom you recognize in person or on the phone.")) } }, info(w, "again", how, w.t("Con il codice questa persona sceglie una password nuova e collega di nuovo l'app per i codici. Ruolo e spazio restano.", "With the code this person chooses a new password and connects the app for codes again. Role and space stay."))))
+            (beside(html! { p { (w.t("Da subito password, app e NeroID di prima non aprono più questa pagina, e non tornano a valere. Dai il codice solo a chi riconosci di persona o al telefono.", "From now on the old password, app and NeroID no longer open this page, and they do not work again. Give the code only to somebody whom you recognize in person or on the phone.")) } }, info(w, "again", how, w.t("Con il codice questa persona sceglie una password nuova e collega di nuovo l'app dei codici. Ruolo e spazio restano.", "With the code this person chooses a new password and connects the authenticator app again. Role and space stay."))))
             p { (w.t("La password per aprire i file è un'altra, e sul telefono perso vale ancora. Cambiala sul server con", "The password for opening files is another one, and on the lost phone it still works. Change it on the server with")) " " (command(&format!("sudo nerofs-smb-bridge add-user {}", w.t("NOME", "NAME")))) }
             @if a.ways.contains(&Way::Shared) { p { (called(w, w.t("Se il telefono era entrato anche in NeroID, chiudi il suo accesso anche lì.", "If the phone was signed in to NeroID too, close its access there as well."))) } }
             (confirm(w, "sure-again"))

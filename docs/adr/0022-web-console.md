@@ -153,6 +153,18 @@ Owners can ask who may open a folder or file, through which share, and what stop
   list names.
 - **One machine, ready for several.** Nothing is kept: every answer comes from the dataset and the shares of the server that is asked. With several servers, the one that has the dataset answers.
 
+### Story: a folder over time
+A folder shows its last six weeks as a calendar: how much was deleted, changed, moved and added on each day, and for a chosen day what is different today. It answers "when did this disappear?", which a
+list of versions leaves to trial and error.
+
+- **Only what is known is drawn.** The server compares the moments that are kept. What came and went between two of them is not seen, and a day runs from its first kept moment to the first one of the next
+  day that has one. A day that was not counted is dashed, never empty.
+- **A day leads to its first moment,** which still holds what went on that day.
+- **For a person, the rules of the earlier versions:** their own share, home only, open in the snapshot and today. Everything else counts as absent, also in the numbers.
+- **For an owner, the door of the log:** password and a new code, a quarter of an hour, home only, on the socket of `[audit]`. The server records who looked, without the path. It is a view: an owner brings nothing back there.
+- **A slow or an older server takes nothing away.** The page waits 6 seconds for the counts and then shows the days without them. If the differences do not come, the way to the folder as it was stays.
+- **Cloth, not alarm.** The patches grow with the number of files, in seven steps. The orange dot stands only on a day with ten or more deleted.
+
 ### Look
 The first page shows each dataset as a cloth. Its height is the disk, a coloured thread is a piece of somebody's space, time runs to the right, and the nightly backup weaves the threads
 together. A night without one leaves them loose. Orange dots mean "look here", with numbers that stand both in the text and on the cloth, and are used for nothing else. The colours are calm

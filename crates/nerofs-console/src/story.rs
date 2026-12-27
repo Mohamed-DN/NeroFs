@@ -141,6 +141,19 @@ pub fn link(to: &Place, pick: &Pick) -> String {
     link
 }
 
+/// What came of a pick.
+#[derive(Debug)]
+pub enum Found<'a> {
+    /// Nothing was picked.
+    Nothing,
+    /// The moment is not kept any more.
+    Lost,
+    /// The server did not compare it; why, in words.
+    Untold(&'a Moment, Html),
+    /// The differences.
+    There(&'a Moment, &'a Compared),
+}
+
 /// What the drawing needs.
 #[derive(Debug, Clone, Copy)]
 pub struct Telling<'a> {
@@ -278,7 +291,7 @@ impl Telling<'_> {
             @if let Some(day) = found.values().find(|d| has(d)).filter(|d| d.moments.len() > 1) { (self.hours(day, &all, picked)) }
             @if !older.is_empty() { details open[older.iter().any(|m| Some(m.id.as_str()) == picked)] {
                 summary { (w.t("Più vecchi", "Older")) }
-                ul.hours { @for m in older.iter().rev() { li { a href=(self.link(&Pick::at(&m.id))) aria-current=[(Some(m.id.as_str()) == picked).then_some("true")] { (w.moment(m.taken_at, self.now)) } } } }
+                ul.hours { @for m in older.iter().rev() { (self.moment(m, &w.moment(m.taken_at, self.now), &all, picked)) } }
             } }
         }
     }
@@ -288,7 +301,14 @@ impl Telling<'_> {
         let changes = day.after.as_ref();
         let many = changes.is_some_and(|a| a.gone >= MANY);
         let first = day.moments.first().map_or("", |m| m.id.as_str());
-        let says = format!("{}, {}", w.date(begin, self.now), self.counts(changes));
+        // With the number that one sees, for whoever says what to press.
+        let (date, named) = (w.day(begin, self.now), w.date(begin, self.now));
+        let date = if date == named {
+            date
+        } else {
+            format!("{date}, {named}")
+        };
+        let says = format!("{date}, {}", self.counts(changes));
         let cloth = changes.map_or_else(
             || "patch unknown".to_owned(),
             |a| format!("patch t{}", threads(whole(a))),
@@ -302,6 +322,23 @@ impl Telling<'_> {
         }
     }
 
+    /// A link to one moment, called `name`, with a thread if something changed after it.
+    fn moment(
+        &self,
+        m: &Moment,
+        name: &str,
+        all: &[(&Moment, Option<Differences>)],
+        picked: Option<&str>,
+    ) -> Html {
+        let changes = all.iter().find(|(other, _)| other.id == m.id);
+        let changes = changes.and_then(|(_, d)| d.as_ref());
+        let look = changes.is_some_and(|a| a.gone >= MANY);
+        html! { li { a href=(self.link(&Pick::at(&m.id))) aria-label={ (name) ", " (self.counts(changes)) } aria-current=[(Some(m.id.as_str()) == picked).then_some("true")] {
+            (name)
+            @if changes.is_some_and(|a| whole(a) > 0) { span.stitch.look[look] {} }
+        } } }
+    }
+
     fn hours(
         &self,
         day: &Day<'_>,
@@ -309,28 +346,38 @@ impl Telling<'_> {
         picked: Option<&str>,
     ) -> Html {
         let w = self.w;
-        html! { ul.hours aria-label=(w.t("Ore", "Hours")) { @for m in &day.moments {
-            @let changes = all.iter().find(|(other, _)| other.id == m.id).and_then(|(_, d)| d.as_ref());
-            @let clock = w.clock(m.taken_at);
-            li { a href=(self.link(&Pick::at(&m.id))) aria-label={ (clock) ", " (self.counts(changes)) } aria-current=[(Some(m.id.as_str()) == picked).then_some("true")] {
-                (clock)
-                @if changes.is_some_and(|a| whole(a) > 0) { span.stitch.look[changes.is_some_and(|a| a.gone >= MANY)] {} }
-            } }
-        } } }
+        html! { ul.hours aria-label=(w.t("Ore", "Hours")) { @for m in &day.moments { (self.moment(m, &w.clock(m.taken_at), all, picked)) } } }
     }
 
     /// What the drawing means, for its "i".
     #[must_use]
     pub const fn about(&self) -> &'static str {
         self.w.t(
-            "Più alto: più cambiamenti. Punto arancione: almeno dieci file cancellati. Tratteggio: giorno non contato.",
-            "Taller: more changes. Orange dot: at least ten files deleted. Dashed: day not counted.",
+            "Più alto: più cambiamenti. Punto arancione: almeno dieci file cancellati. Tratteggio: giorno non contato. Un giorno conta fino al prossimo momento conservato.",
+            "Taller: more changes. Orange dot: at least ten files deleted. Dashed: day not counted. A day counts up to the next moment that is kept.",
         )
     }
 
-    /// What differs between the moment that is picked and today.
+    /// What came of the pick, below the calendar.
     #[must_use]
-    pub fn compared(&self, day: &Moment, pick: &Pick, found: &Compared) -> Html {
+    pub fn below(&self, pick: &Pick, found: Found<'_>) -> Html {
+        let w = self.w;
+        match found {
+            Found::Nothing => html! {},
+            Found::Lost => {
+                html! { section { p.lead role="status" { (w.t("Questo momento non è più conservato.", "This moment is no longer kept.")) } } }
+            }
+            Found::Untold(day, why) => html! { section.since {
+                div.top { h2 { (w.t("Cambiamenti", "Changes")) } p { (w.from(day.taken_at, self.now)) } }
+                (why)
+                (self.back(day))
+            } },
+            Found::There(day, found) => self.compared(day, pick, found),
+        }
+    }
+
+    /// What differs between the moment that is picked and today.
+    fn compared(&self, day: &Moment, pick: &Pick, found: &Compared) -> Html {
         let w = self.w;
         let first = KINDS.into_iter().find(|k| many(&found.total, *k) > 0);
         let kind = pick.change.or(first);
@@ -354,20 +401,19 @@ impl Telling<'_> {
                 @let lines: Vec<&Line> = found.lines.iter().filter(|l| l.change == kind).collect();
                 @if lines.is_empty() { p.lead { (w.t("Nessun file", "No files")) } }
                 @else { ol.kept { @for l in &lines { (self.line(day, l)) } } }
-                @if let Some(next) = self.next(pick, found, kind, lines.len()) { p.lead { a.button.quiet href=(self.link(&Pick { change: Some(kind), after: Some(next), ..Pick::at(&day.id) })) { (w.t("Mostra gli altri", "Show the others")) } } }
+                @if let Some(next) = Self::next(pick, found, kind) { p.lead { a.button.quiet href=(self.link(&Pick { change: Some(kind), after: Some(next), ..Pick::at(&day.id) })) { (w.t("Mostra gli altri", "Show the others")) } } }
             } @else if !found.partial { p.lead { (w.t("Nessun cambiamento", "No changes")) } }
             @if found.partial { p.note { (w.t("Troppi file per guardarli tutti: i numeri veri possono essere più alti.", "Too many files to look at all of them: the true numbers may be higher.")) } }
             (self.back(day))
         } }
     }
 
-    /// Where the rest of a kind begins. Without a choice the answer holds the first kind from its beginning.
-    fn next(&self, pick: &Pick, found: &Compared, kind: Change, here: usize) -> Option<String> {
-        if pick.change.is_some() {
-            return found.next.clone();
-        }
-        let here = u64::try_from(here).unwrap_or(u64::MAX);
-        (here > 0 && here < many(&found.total, kind)).then(|| here.to_string())
+    /// Where the rest of a kind begins. Without a choice the first kind stands at the beginning of all, so if it
+    /// fills the part, the next one goes on with it.
+    fn next(pick: &Pick, found: &Compared, kind: Change) -> Option<String> {
+        let more = found.next.clone()?;
+        let goes_on = found.lines.last().is_some_and(|l| l.change == kind);
+        (pick.change.is_some() || goes_on).then_some(more)
     }
 
     fn line(&self, day: &Moment, l: &Line) -> Html {
@@ -482,6 +528,12 @@ impl Telling<'_> {
     }
 }
 
+/// The words of the server, which are in English and may hold anything.
+fn said(e: &ApiError) -> Html {
+    let text = format!("{} {}", e.message, e.next_step);
+    html! { p.note lang="en" { (shown(text.trim().as_bytes())) } }
+}
+
 /// What the page of an owner needs.
 #[derive(Debug, Clone, Copy)]
 pub struct View<'a> {
@@ -546,13 +598,7 @@ impl View<'_> {
 
     /// The story of the folder at `to`.
     #[must_use]
-    pub fn story(
-        &self,
-        to: &Place,
-        story: &Story,
-        pick: &Pick,
-        found: Option<(&Moment, &Compared)>,
-    ) -> Html {
+    pub fn story(&self, to: &Place, story: &Story, pick: &Pick, found: Found<'_>) -> Html {
         let telling = Telling {
             w: self.w,
             now: self.now,
@@ -570,7 +616,7 @@ impl View<'_> {
                 @if story.moments.is_empty() { p.lead { (self.w.t("Nessuna versione di prima", "No earlier versions")) } }
                 @else { (telling.calendar(story, pick.day.as_deref())) }
             }
-            @if let Some((day, found)) = found { (telling.compared(day, pick, found)) }
+            (telling.below(pick, found))
         };
         self.page(head, body)
     }
@@ -586,10 +632,19 @@ impl View<'_> {
             }
             _ => None,
         };
-        let said = format!("{} {}", e.message, e.next_step);
+        let other = w.t("Il server dice di no.", "The server says no.");
         self.plain(html! {
-            section { (self.asks(to, Some(ours.unwrap_or(said.trim())))) }
+            section { (self.asks(to, Some(ours.unwrap_or(other)))) @if ours.is_none() { (said(e)) } }
         })
+    }
+
+    /// Why there are no differences, in words.
+    #[must_use]
+    pub fn untold(&self, e: Option<&ApiError>) -> Html {
+        html! {
+            p.lead { (self.w.t("Il server non li ha contati.", "The server did not count them.")) }
+            @if let Some(e) = e { (said(e)) }
+        }
     }
 
     fn asks(&self, to: &Place, trouble: Option<&str>) -> Html {
@@ -672,12 +727,12 @@ mod tests {
         };
         let html = draw(&story, Some("5"));
         // What the 22nd lost stands at the 22nd, and its link still has it.
-        let lost = day(&html, "yesterday, 12 deleted");
+        let lost = day(&html, "22 December, yesterday, 12 deleted");
         assert!(lost.contains("day=2") && lost.contains("class=\"look\"") && lost.contains("t3"));
         let few = day(&html, "21 December, 3 deleted");
         assert!(few.contains("day=1") && !few.contains("look") && few.contains("t2"));
         // Several moments of a day add up, and each can be picked.
-        let today = day(&html, "today, 2 deleted");
+        let today = day(&html, "23 December, today, 2 deleted");
         assert!(today.contains("day=3") && today.contains("aria-current"));
         assert!(html.contains("aria-label=\"01:00, 1 deleted\""));
         assert!(html.contains("aria-label=\"02:00, 1 deleted\" aria-current=\"true\""));
@@ -698,8 +753,8 @@ mod tests {
             there_today: true,
         };
         let html = draw(&story, None);
-        assert!(day(&html, "yesterday, not counted").contains("patch unknown"));
-        assert!(day(&html, "today, 5 deleted").contains("t2"));
+        assert!(day(&html, "22 December, yesterday, not counted").contains("patch unknown"));
+        assert!(day(&html, "23 December, today, 5 deleted").contains("t2"));
         let unknown = Story {
             today: None,
             ..story
@@ -793,7 +848,7 @@ mod tests {
             partial: true,
         };
         let m = moment("9", NOW - DAY, None);
-        let show = |of, change| {
+        let show = |of, change, found: &Compared| {
             let pick = Pick {
                 change,
                 ..Pick::at("9")
@@ -804,23 +859,29 @@ mod tests {
                 of,
                 at: &at,
             };
-            telling.compared(&m, &pick, &found).into_string()
+            telling.below(&pick, Found::There(&m, found)).into_string()
         };
-        let gone = show(Of::Share("anna"), None);
+        let gone = show(Of::Share("anna"), None, &found);
         assert!(gone.contains("&lt;b&gt;\u{fffd}.txt") && !gone.contains('\u{202e}'));
         assert!(
             gone.contains("name=\"path\" value=\"/a/%3Cb%3E%E2%80%AE%2Etxt\"")
                 || gone.contains("name=\"path\" value=\"/a/%3Cb%3E%E2%80%AE.txt\"")
         );
-        // The first page holds one of three.
-        assert!(gone.contains("change=gone&amp;after=1\"") && gone.contains("may be higher"));
-        let moved = show(Of::Share("anna"), Some(Change::Moved));
+        // A folder is one line and many files, so the total says nothing about more lines: here others follow.
+        assert!(!gone.contains("after=") && gone.contains("may be higher"));
+        let filled = Compared {
+            lines: found.lines.get(..1).unwrap().to_vec(),
+            ..found.clone()
+        };
+        let gone = show(Of::Share("anna"), None, &filled);
+        assert!(gone.contains("change=gone&amp;after=50\""));
+        let moved = show(Of::Share("anna"), Some(Change::Moved), &found);
         assert!(
             moved.contains("Before: <bdi>a</bdi>") && moved.contains("Today: <bdi>b / y</bdi>")
         );
         assert!(!moved.contains("<form") && moved.contains("change=moved&amp;after=50\""));
         // An owner reads who did it, and brings nothing back from here.
-        let owner = show(Of::Dataset("main"), None);
+        let owner = show(Of::Dataset("main"), None, &found);
         assert!(!owner.contains("<form") && !owner.contains("/past/"));
         assert!(owner.contains("href=\"/record?") && owner.contains("dataset=main"));
     }

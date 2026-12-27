@@ -22,7 +22,7 @@ use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
 use nerofs_console::past::{Kept, Past, Search};
 use nerofs_console::permissions::{self, Place as Spot};
-use nerofs_console::story::{self, Pick};
+use nerofs_console::story::{self, Found, Pick};
 use nerofs_console::text::{Lang, Theme, Words};
 use nerofs_console::trail::Trail;
 use nerofs_console::versions::{
@@ -638,7 +638,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let differ = differences();
         let there = story.moments.iter().find(|m| m.id == "27");
-        let there = there.map(|m| (m, &differ));
+        let there = || there.map_or(Found::Nothing, |m| Found::There(m, &differ));
         let today = Pick {
             day: Some("40".into()),
             ..Pick::default()
@@ -652,7 +652,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Compared::default()
         };
         let there_today = story.moments.iter().find(|m| m.id == "40");
-        let there_today = there_today.map(|m| (m, &few));
+        let there_today = || there_today.map_or(Found::Nothing, |m| Found::There(m, &few));
         let seen = story::View {
             w: &w,
             me: &me,
@@ -664,21 +664,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("past", past.days(&[kept])),
             (
                 "story",
-                past.story("space-1", &photos, &story, &Pick::default(), None),
+                past.story("space-1", &photos, &story, &Pick::default(), Found::Nothing),
             ),
             (
                 "story-day",
-                past.story("space-1", &photos, &story, &picked, there),
+                past.story("space-1", &photos, &story, &picked, there()),
             ),
             (
                 "story-today",
-                past.story("space-1", &photos, &story, &today, there_today),
+                past.story("space-1", &photos, &story, &today, there_today()),
             ),
             (
                 "story-changed",
-                past.story("space-1", &photos, &story, &changed, there),
+                past.story("space-1", &photos, &story, &changed, there()),
             ),
-            ("story-owner", seen.story(&spot, &story, &picked, there)),
+            ("story-owner", seen.story(&spot, &story, &picked, there())),
             ("story-locked", seen.locked(&spot, &picked, None)),
             (
                 "past-find",

@@ -25,6 +25,8 @@ use crate::story::Pick;
 
 /// How long the server may take for one page.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// How long it may take to count the changes of a folder.
+const STORY: Duration = Duration::from_secs(6);
 /// Names on one page. The server may send fewer at a time, because it leaves out what is not for the person.
 const NAMES: usize = 1000;
 /// Questions for one page.
@@ -39,6 +41,17 @@ pub enum Trouble {
     NotThere,
     /// What the server said.
     Said(ApiError),
+}
+
+impl Trouble {
+    /// The words of the server, if it said some.
+    #[must_use]
+    pub const fn said(&self) -> Option<&ApiError> {
+        match self {
+            Self::Said(e) => Some(e),
+            Self::Silent(_) | Self::NotThere => None,
+        }
+    }
 }
 
 /// A place in a share: the names on the way, from its top.
@@ -362,7 +375,9 @@ impl Versions {
     pub async fn story(&self, share: &MyShare, at: &Way) -> Result<Story, Trouble> {
         let name = path::encode_name(share.name.as_bytes());
         let ask = format!("/v1/my/{name}/story?path={}", at.text());
-        told(self.get(&ask).await?)
+        // The pages have something to show without it, so they do not wait long.
+        let story = tokio::time::timeout(STORY, self.get(&ask)).await;
+        told(story.unwrap_or_else(|_| Err(Trouble::Silent("no story in time".to_owned())))?)
     }
 
     /// What differs in the folder `at` between the moment `day` and today.

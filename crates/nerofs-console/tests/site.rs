@@ -1173,7 +1173,17 @@ async fn a_person_reads_the_story_of_a_folder() {
     assert!(next.body.contains("No files"), "{}", next.body);
 
     // A moment that is not kept any more, and another person.
-    assert_eq!(h.get(&format!("{page}&day=9"), &anna).await.status, 404);
+    let lost = h.get(&format!("{page}&day=9"), &anna).await.body;
+    assert!(lost.contains("no longer kept") && lost.contains("class=\"month\""));
+    // Without the differences, the calendar and the way to the old folder are still there.
+    let untold = h.get(&format!("{page}&day=4"), &anna).await;
+    assert_eq!(untold.status, 200);
+    let (body, way) = (
+        untold.body,
+        "/past/folder?share=space%2D1&amp;day=4&amp;path=",
+    );
+    assert!(body.contains("did not count") && body.contains("class=\"month\""));
+    assert!(body.contains(way), "{body}");
     let before = asked.lock().unwrap().len();
     assert_eq!(h.get(page, &marco).await.status, 404);
     let ada = h.owner().await;

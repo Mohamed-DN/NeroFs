@@ -7,14 +7,14 @@
 
 use maud::{Html, html};
 use nerofs_api::my::{MyDay, MyJob, MyVersion};
-use nerofs_api::story::{Moment, Story};
+use nerofs_api::story::Story;
 use nerofs_api::{ApiError, FileKind, JobState};
 
 use crate::model::Time;
 use crate::pages::{Files, Me, beside, document, encoded, info, leading, sign, top, value};
-use crate::story::{Of, Pick, Telling};
+use crate::story::{Found, Of, Pick, Telling};
 use crate::text::Words;
-use crate::versions::{Compared, Folder, Hit, Hits, Way};
+use crate::versions::{Folder, Hit, Hits, Trouble, Way};
 
 /// The code of a recovery that found no folder to put the copy into.
 const REFUSED: &str = "refused";
@@ -293,7 +293,7 @@ impl Past<'_> {
         at: &Way,
         story: &Story,
         pick: &Pick,
-        found: Option<(&Moment, &Compared)>,
+        found: Found<'_>,
     ) -> Html {
         let w = self.w;
         let telling = self.telling(share, at);
@@ -315,9 +315,10 @@ impl Past<'_> {
         let body = html! {
             section {
                 @if !story.there_today { p.lead { (w.t("Oggi la cartella non c'è più", "The folder is not there today")) } }
-                (telling.calendar(story, pick.day.as_deref()))
+                @if story.moments.is_empty() { p.lead { (w.t("Nessuna versione di prima", "No earlier versions")) } }
+                @else { (telling.calendar(story, pick.day.as_deref())) }
             }
-            @if let Some((day, found)) = found { (telling.compared(day, pick, found)) }
+            (telling.below(pick, found))
         };
         self.page(title, head, body)
     }
@@ -457,6 +458,14 @@ impl Past<'_> {
         };
         let body = html! { (body) p { a href="/past" { (w.t("Ritrova un altro file", "Find another file")) } } };
         self.waiting(title, to, html! { h1 { (title) } }, body)
+    }
+
+    /// Why there are no differences, in words.
+    pub(crate) fn untold(&self, t: &Trouble) -> Html {
+        t.said().map_or_else(
+            || html! { p.lead { (self.w.t("Il server non li ha contati.", "The server did not count them.")) } },
+            |e| self.said(e),
+        )
     }
 
     /// What the server said, in words for everybody where there are some.
