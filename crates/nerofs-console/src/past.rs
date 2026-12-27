@@ -481,8 +481,8 @@ impl Past<'_> {
                 "No earlier versions of these files are kept.",
             ),
             nerofs_api::my::TOO_MANY => w.t(
-                "Per ora basta: ogni ora si possono riportare indietro poche cose, e nella prima ora dopo un riavvio del server nessuna. Niente è andato perso, riprova più tardi.",
-                "That is enough for now: only a few things can be brought back in an hour, and none in the first hour after a restart of the server. Nothing is lost, try again later.",
+                "Per ora basta: hai riportato indietro molte cose in un'ora. Niente è andato perso, riprova più tardi.",
+                "That is enough for now: you brought back many things within an hour. Nothing is lost, try again later.",
             ),
             nerofs_api::my::TOO_OFTEN => w.t(
                 "Hai cercato tante volte di fila. Riprova tra un minuto.",

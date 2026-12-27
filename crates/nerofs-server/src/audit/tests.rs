@@ -430,7 +430,13 @@ fn what_was_there_has_a_part_of_its_own_and_even_that_has_an_end() {
         let counted: Vec<_> = got.iter().filter(|g| g.3.count.is_some()).collect();
         assert!(counted.iter().all(|g| g.3.uid == Some(6)));
         f.clock.advance(Duration::from_secs(43_200));
-        std::thread::sleep(Duration::from_millis(50));
+        // The writer looks at the day in its next round, whenever that is.
+        for _ in 0..2000 {
+            if !r.sample().crowded {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(!r.sample().crowded);
     }
     r.stop();

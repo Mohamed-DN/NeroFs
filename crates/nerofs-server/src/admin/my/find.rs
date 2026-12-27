@@ -236,7 +236,7 @@ pub(super) mod tests {
     }
 
     /// The spaces of anna and bruno, and the folder of carla in a dataset without old versions.
-    pub(in super::super) fn serve(since: Duration) -> Served {
+    pub(in super::super) fn serve() -> Served {
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
         let dir = tempfile::Builder::new()
             .permissions(mode)
@@ -271,8 +271,7 @@ pub(super) mod tests {
         for name in ["anna", "bruno"] {
             spaces.create(name, 1 << 30, false).unwrap();
         }
-        let mut my = My::new(admin.versions_shares, stack.exports());
-        my.since = Instant::now().checked_sub(since).unwrap();
+        let my = My::new(admin.versions_shares, stack.exports());
         assert!(channel.state.my.set(my).is_ok());
         let socket = admin.versions_socket.unwrap();
         channel
@@ -318,7 +317,7 @@ pub(super) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn one_list_and_everything_comes_back_from_it() {
         // Nothing comes back from a day yet, and everything from the bin.
-        let served = serve(Duration::ZERO);
+        let served = serve();
         let socket = &served.socket;
         let people = served.stack.dataset("people").unwrap();
         let held = people.dataset();
@@ -378,7 +377,7 @@ pub(super) mod tests {
         assert_eq!((status, &job["error"]["code"]), (404, &json!(NOT_THERE)));
         // From a day the rules are those of the days.
         let (status, job) = take(socket, SPACE, &report["id"]).await;
-        assert_eq!((status, &job["error"]["code"]), (429, &json!(TOO_MANY)));
+        assert_eq!((status, &job["state"]), (202, &json!("running")), "{job}");
 
         // An id is no key: not for the bin of others, not in another share, not outside.
         let secret = find(ds, "open/anna/files/.nerosmb-deleted/bruno/secret.txt");
@@ -408,7 +407,7 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_row_of_a_day_comes_back_as_a_copy() {
-        let served = serve(TURN_TIME);
+        let served = serve();
         let socket = &served.socket;
         let people = served.stack.dataset("people").unwrap();
         let ds = people.dataset();
