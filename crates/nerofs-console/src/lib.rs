@@ -22,6 +22,7 @@ pub mod permissions;
 pub mod secret;
 pub mod source;
 pub mod store;
+pub mod story;
 pub mod text;
 pub mod tls;
 pub mod trail;

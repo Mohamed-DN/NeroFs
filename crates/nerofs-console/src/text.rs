@@ -236,6 +236,32 @@ impl Words {
         days_back(now, &self.zone, n)
     }
 
+    /// The days of a week, short, the first one Monday.
+    #[must_use]
+    pub const fn weekdays(&self) -> [&'static str; 7] {
+        match self.lang {
+            Lang::It => ["lun", "mar", "mer", "gio", "ven", "sab", "dom"],
+            Lang::En => ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+        }
+    }
+
+    /// Days since Monday.
+    #[must_use]
+    pub fn weekday(&self, at: Time) -> u8 {
+        u8::try_from(self.zoned(at).weekday().to_monday_zero_offset()).unwrap_or(0)
+    }
+
+    /// `1 dic` on the first day of a month, or if `always`; otherwise `18`.
+    #[must_use]
+    pub fn day_of_month(&self, at: Time, always: bool) -> String {
+        let d = self.zoned(at);
+        if !always && d.day() != 1 {
+            return d.day().to_string();
+        }
+        let month: String = self.month(d.month()).chars().take(3).collect();
+        format!("{} {month}", d.day())
+    }
+
     /// `17:42`.
     #[must_use]
     pub fn clock(&self, at: Time) -> String {

@@ -13,6 +13,7 @@ use nerofs_api::my::{MyDay, MyJob, MyVersion};
 use nerofs_api::permissions::{
     Known, May, Permissions, SharePermissions, Step, Thing, UserPermissions,
 };
+use nerofs_api::story::{Change, Differences, Moment, Story};
 use nerofs_api::{Bytes, DatasetState, FileKind, JobState, RecoveredPath};
 use nerofs_console::audit::Question;
 use nerofs_console::auth::People;
@@ -21,9 +22,12 @@ use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
 use nerofs_console::past::{Kept, Past, Search};
 use nerofs_console::permissions::{self, Place as Spot};
+use nerofs_console::story::{self, Pick};
 use nerofs_console::text::{Lang, Theme, Words};
 use nerofs_console::trail::Trail;
-use nerofs_console::versions::{Folder, Hit, Hits, Item, Way as Place};
+use nerofs_console::versions::{
+    Compared, Folder, Hit, Hits, Item, Line, Spot as Side, Way as Place,
+};
 
 const NOW: Time = 1_798_044_120; // 2026-12-23 17:42 in Rome
 const DAY: i64 = 86_400;
@@ -54,6 +58,129 @@ fn days(people: &[(u32, u64, u64)]) -> Vec<Day> {
         })
         .rev()
         .collect()
+}
+
+/// Thirty daily moments and the hours of today, as the schedule keeps them.
+fn story() -> Story {
+    let some = |new, changed, moved, gone| Differences {
+        new,
+        changed,
+        moved,
+        gone,
+    };
+    let of = |back: i64| match back {
+        2 => None,
+        5 => Some(some(3, 4, 0, 214)),
+        9 => Some(some(412, 0, 0, 0)),
+        12 | 13 => Some(some(0, 0, 0, 0)),
+        _ => Some(some(
+            [0, 2, 14, 1, 38, 0, 5][(back % 7) as usize],
+            [1, 0, 6, 3, 9, 0, 2][(back % 7) as usize],
+            u64::from(back % 6 == 0),
+            u64::from(back % 4 == 0),
+        )),
+    };
+    let midnight = NOW - 63_720;
+    let days = (1..30)
+        .rev()
+        .map(|back| (midnight - back * DAY, of(back + 1)));
+    let hours = (0..17).map(|h| {
+        let all = [0, 0, 0, 0, 0, 0, 0, 1, 3, 0, 0, 0, 5, 0, 1, 0, 0];
+        (midnight + h * 3600, Some(some(all[h as usize], 0, 0, 0)))
+    });
+    let moments = days.chain(hours).enumerate();
+    Story {
+        moments: moments
+            .map(|(i, (taken_at, since))| Moment {
+                id: (i + 3).to_string(),
+                taken_at,
+                since: since.filter(|_| i > 0),
+            })
+            .collect(),
+        today: Some(some(1, 1, 0, 0)),
+        there_today: true,
+    }
+}
+
+/// What the page of a story shows for a day.
+fn differences() -> Compared {
+    let spot = |at: &str, size| {
+        Some(Side {
+            at: Place::read(at).unwrap_or_default(),
+            size,
+            changed_at: NOW - 3 * DAY,
+        })
+    };
+    let line = |change, kind, then, now, files| Line {
+        change,
+        kind,
+        then,
+        now,
+        files,
+    };
+    let (file, folder) = (FileKind::File, FileKind::Folder);
+    Compared {
+        total: Differences {
+            new: 131,
+            changed: 2,
+            moved: 2,
+            gone: 215,
+        },
+        lines: vec![
+            line(
+                Change::Gone,
+                folder,
+                spot("/Foto/Compleanno", 0),
+                None,
+                Some(212),
+            ),
+            line(
+                Change::Gone,
+                file,
+                spot("/Foto/Mare%202026/IMG_2041.HEIC", 3_100_000),
+                None,
+                None,
+            ),
+            line(Change::Gone, file, spot("/Foto/lista.txt", 900), None, None),
+            line(
+                Change::Changed,
+                file,
+                spot("/Foto/Album.pdf", 2_410_000),
+                spot("/Foto/Album.pdf", 1_960_000),
+                None,
+            ),
+            line(
+                Change::Changed,
+                file,
+                spot("/Foto/note.txt", 900),
+                spot("/Foto/Vecchie/note%20casa.txt", 900),
+                None,
+            ),
+            line(
+                Change::Moved,
+                folder,
+                spot("/Foto/Nuova%20cartella", 0),
+                spot("/Foto/Natale", 0),
+                None,
+            ),
+            line(
+                Change::Moved,
+                file,
+                spot("/Foto/IMG_1.jpg", 2_000_000),
+                spot("/Foto/Natale/IMG_1.jpg", 2_000_000),
+                None,
+            ),
+            line(
+                Change::New,
+                folder,
+                None,
+                spot("/Foto/Montagna", 0),
+                Some(130),
+            ),
+        ],
+        next: None,
+        partial: false,
+    }
 }
 
 fn nights(missed: &[i64]) -> Vec<(Time, bool)> {
@@ -345,11 +472,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             deleted,
             gone_at: back.map(|b| NOW - b),
         };
-        let hours = (0..24).map(|h| day(h * 3600 + 2520));
-        let moments = hours.chain((2..30).map(|d| day(d * DAY + 63_720)));
+        let story = story();
         let kept = Kept {
             share: "space-1".into(),
-            days: Some(moments.collect()),
+            story: Some(story.clone()),
             gone: Some(Hits {
                 all: vec![
                     hit(
@@ -501,8 +627,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             next_step: String::new(),
             request_id: "r".into(),
         };
+        let photos = Place::read("/Foto").ok_or("no path")?;
+        let picked = Pick {
+            day: Some("27".into()),
+            ..Pick::default()
+        };
+        let changed = Pick {
+            change: Some(Change::Changed),
+            ..picked.clone()
+        };
+        let differ = differences();
+        let there = story.moments.iter().find(|m| m.id == "27");
+        let there = there.map(|m| (m, &differ));
+        let today = Pick {
+            day: Some("40".into()),
+            ..Pick::default()
+        };
+        let few = Compared {
+            total: Differences {
+                changed: 1,
+                ..Differences::default()
+            },
+            lines: differ.lines.get(3..4).unwrap_or_default().to_vec(),
+            ..Compared::default()
+        };
+        let there_today = story.moments.iter().find(|m| m.id == "40");
+        let there_today = there_today.map(|m| (m, &few));
+        let seen = story::View {
+            w: &w,
+            me: &me,
+            server: "nero",
+            now: NOW,
+            datasets: &datasets,
+        };
         for (name, page) in [
             ("past", past.days(&[kept])),
+            (
+                "story",
+                past.story("space-1", &photos, &story, &Pick::default(), None),
+            ),
+            (
+                "story-day",
+                past.story("space-1", &photos, &story, &picked, there),
+            ),
+            (
+                "story-today",
+                past.story("space-1", &photos, &story, &today, there_today),
+            ),
+            (
+                "story-changed",
+                past.story("space-1", &photos, &story, &changed, there),
+            ),
+            ("story-owner", seen.story(&spot, &story, &picked, there)),
+            ("story-locked", seen.locked(&spot, &picked, None)),
             (
                 "past-find",
                 past.found(&Search {

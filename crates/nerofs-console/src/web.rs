@@ -28,7 +28,8 @@ use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
-use nerofs_api::my::{FIND_LEAST, FIND_MOST};
+use nerofs_api::my::{FIND_LEAST, FIND_MOST, MyShare};
+use nerofs_api::story::Story;
 
 use crate::audit::{Question, Record};
 use crate::auth::{Arrived, Came, Denied, Door, Moment, Stay, Who, place};
@@ -44,6 +45,7 @@ use crate::permissions::{self, Place};
 use crate::secret;
 use crate::source::Source;
 use crate::store::{Link, Refusal};
+use crate::story::{self, Pick};
 use crate::text::{self, Lang, Theme, Words};
 use crate::trail::Trail;
 use crate::versions::{self, Versions, Way};
@@ -532,6 +534,31 @@ fn role_and_uid(form: &Form) -> Result<(Role, Option<u32>), Denied> {
     Ok((role, uid))
 }
 
+/// The story of a folder. Without the counts, which can be too much work, there are still the days.
+async fn story_of(
+    versions: &Versions,
+    share: &MyShare,
+    at: &Way,
+) -> Result<Story, versions::Trouble> {
+    let trouble = match versions.story(share, at).await {
+        Err(versions::Trouble::Said(e)) if at.is_top() => format!("{}: {}", e.code, e.message),
+        Err(versions::Trouble::NotThere) if at.is_top() => "not known there".to_owned(),
+        other => return other,
+    };
+    tracing::debug!("how much changed is not known: {trouble}");
+    let days = versions.days(share).await?;
+    let moments = days.into_iter().rev().map(|d| nerofs_api::story::Moment {
+        id: d.id,
+        taken_at: d.taken_at,
+        since: None,
+    });
+    Ok(Story {
+        moments: moments.collect(),
+        today: None,
+        there_today: true,
+    })
+}
+
 /// One page about old versions. Whose share it is, is asked again each time.
 async fn past_page(
     versions: &Versions,
@@ -544,8 +571,8 @@ async fn past_page(
     if path == "/past" {
         let mut all = Vec::new();
         for share in versions.shares(uid).await? {
-            let days = if share.keeps_versions {
-                Some(versions.days(&share).await?)
+            let story = if share.keeps_versions {
+                Some(story_of(versions, &share, &Way::default()).await?)
             } else {
                 None
             };
@@ -559,7 +586,7 @@ async fn past_page(
             };
             all.push(past::Kept {
                 share: share.name,
-                days,
+                story,
                 gone,
             });
         }
@@ -604,6 +631,20 @@ async fn past_page(
     }
     let at = Way::read(field(asked, "path")).ok_or(versions::Trouble::NotThere)?;
     let day = field(asked, "day");
+    if path == "/past/story" {
+        let story = story_of(versions, &share, &at).await?;
+        let pick = Pick::read(asked);
+        let picked = pick.day.as_ref();
+        let picked = picked.and_then(|id| story.moments.iter().find(|m| m.id == *id));
+        let found = match picked {
+            Some(m) => Some((m, versions.compared(&share, &m.id, &at, &pick).await?)),
+            // Deleted since, by the rule that keeps only so many.
+            None if pick.day.is_some() => return Err(versions::Trouble::NotThere),
+            None => None,
+        };
+        let found = found.as_ref().map(|(m, found)| (*m, found));
+        return ok(past.story(&share.name, &at, &story, &pick, found));
+    }
     match path {
         "/past/folder" => {
             let after = asked.get("after").map(String::as_str);
@@ -1383,7 +1424,7 @@ impl Site {
         // Nothing begins with a link.
         if matches!(
             path,
-            "/past" | "/past/find" | "/past/folder" | "/past/file" | "/past/job"
+            "/past" | "/past/find" | "/past/folder" | "/past/file" | "/past/job" | "/past/story"
         ) {
             return self.past(v, &who, &me, path, fields(query)).await;
         }
@@ -1395,6 +1436,11 @@ impl Site {
             "/permissions" => {
                 let to = Place::read(&fields(query).unwrap_or_default());
                 self.permissions(v, &who, &me, to, None).await
+            }
+            "/story" => {
+                let asked = fields(query).unwrap_or_default();
+                let to = (Place::read(&asked), Pick::read(&asked));
+                self.story(v, &who, &me, to, None).await
             }
             "/me" => self.mine(v, &who, path, StatusCode::OK, None),
             "/people/shared" if who.role == Role::Owner => match &self.iam {
@@ -1703,6 +1749,81 @@ impl Site {
         }
     }
 
+    /// The story of a folder, for owners at home, behind the same door as the record.
+    async fn story(
+        &self,
+        v: &Visit,
+        who: &Who,
+        me: &Me,
+        (mut to, pick): (Place, Pick),
+        form: Option<&Form>,
+    ) -> Reply {
+        if who.role != Role::Owner {
+            return v.refused(&Denied::NotAllowed);
+        }
+        if v.moment.public {
+            return v.record_only_home();
+        }
+        let mut view = story::View {
+            w: &v.words,
+            me,
+            server: self.server(),
+            now: v.moment.now,
+            datasets: &[],
+        };
+        let Some(record) = &self.record else {
+            return page(StatusCode::OK, view.off());
+        };
+        match self.behind(v, who, form).await {
+            Gate::Open => {}
+            Gate::JustOpened => return go(&story::link(&to, &pick)),
+            Gate::Shut(status, why) => {
+                return page(status, view.locked(&to, &pick, why.as_deref()));
+            }
+        }
+        let recorded = record.datasets().await;
+        let datasets = recorded.as_ref().map(Vec::as_slice).unwrap_or_default();
+        let datasets: Vec<String> = datasets.iter().map(|d| d.name.clone()).collect();
+        view.datasets = &datasets;
+        let answer = async {
+            recorded?;
+            let Some(first) = datasets.first() else {
+                return Ok(view.off());
+            };
+            if !datasets.contains(&to.dataset) {
+                to.dataset.clone_from(first);
+            }
+            let story = record.story(&to.dataset, &to.at, &who.name).await?;
+            let picked = pick.day.as_ref();
+            let picked = picked.and_then(|id| story.moments.iter().find(|m| m.id == *id));
+            let found = match picked {
+                Some(m) => {
+                    let found = record.compared(&to.dataset, m, &to.at, &pick, &who.name);
+                    Some((m, found.await?))
+                }
+                None => None,
+            };
+            let found = found.as_ref().map(|(m, found)| (*m, found));
+            Ok(view.story(&to, &story, &pick, found))
+        };
+        match answer.await {
+            Ok(html) => page(StatusCode::OK, html),
+            Err(versions::Trouble::Said(e)) => {
+                let status = if e.code == "no_such_path" {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::CONFLICT
+                };
+                page(status, view.refused(&to, &e))
+            }
+            Err(t) => {
+                tracing::warn!("no answer about the story of a folder: {t:?}");
+                let silent = pages::silent(&v.words, me, self.server());
+                page(StatusCode::BAD_GATEWAY, silent)
+            }
+        }
+    }
+
     /// Who changed what, for owners at home. `form`: password and code, to open it.
     async fn record(
         &self,
@@ -1863,6 +1984,10 @@ impl Site {
             "/record/open" => {
                 let q = Question::read(&form);
                 return self.record(v, &who, &me, q, Some(&form)).await;
+            }
+            "/story/open" => {
+                let to = (Place::read(&form), Pick::read(&form));
+                return self.story(v, &who, &me, to, Some(&form)).await;
             }
             "/permissions/open" => {
                 let to = Place::read(&form);

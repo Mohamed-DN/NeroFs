@@ -67,7 +67,7 @@ main { padding-top: 20px; padding-bottom: 72px; }
 .halo { fill: var(--ground); }
 
 /* The other pages: one column of text, a second one where a table needs it. */
-:is(.space, .shares, .copies, .people, .own, .past, .record, .permissions, .silent) .body { margin-top: 56px; display: grid; gap: 64px; max-width: 1040px; }
+:is(.space, .shares, .copies, .people, .own, .past, .record, .permissions, .story, .silent) .body { margin-top: 56px; display: grid; gap: 64px; max-width: 1040px; }
 .body > section { min-width: 0; }
 .note { color: var(--soft); margin-top: 16px; max-width: 70ch; } .note.bad { color: var(--ink); font-weight: 700; } .rooms { margin-top: 10px; color: var(--soft); max-width: 70ch; } .quiet, .empty { color: var(--soft); }
 
@@ -121,6 +121,18 @@ nav.way :is(a, span) { display: inline-block; padding: 6px 0; } nav.way [aria-cu
 .kept li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px 24px; padding: 16px 0; border-top: 1px solid var(--rule); align-items: center; } .kept strong, .kept div > span { display: block; } .kept span { color: var(--soft); }
 .find label { width: auto; } .find .ask { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; margin-top: 8px; max-width: 640px; } .find .ask input { margin: 0; } .kept bdi { overflow-wrap: anywhere; } .bring { display: block; } .lead + .bring { margin-top: 16px; }
 
+/* The story of a folder: a day is a piece of cloth, as high as much changed on it. */
+.weeks { max-width: 760px; margin-top: 18px; } .weekdays, .month { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; } .weekdays { margin-bottom: 6px; color: var(--soft); font-size: .875rem; }
+.month li > * { position: relative; display: block; height: 72px; padding: 6px 8px; border-top: 1px solid var(--rule); text-decoration: none; font-variant-numeric: tabular-nums; } .month .none { color: var(--soft); border-color: transparent; white-space: nowrap; }
+.month a:hover { background: color-mix(in srgb, var(--rule) 50%, transparent); } .month a[aria-current] { outline: 2px solid var(--ink); outline-offset: 1px; font-weight: 700; }
+.patch { --k: var(--k1); position: absolute; inset: auto 0 0; height: 0; background: repeating-linear-gradient(to top, color-mix(in srgb, var(--k) 58%, var(--ground)) 0 5px, color-mix(in srgb, var(--k) 26%, var(--ground)) 5px 6px); }
+.num { display: block; line-height: 1.2; white-space: nowrap; }
+.patch.t1 { height: 5px; } .patch.t2 { height: 11px; } .patch.t3 { height: 17px; } .patch.t4 { height: 23px; } .patch.t5 { height: 29px; } .patch.t6 { height: 35px; } .patch.unknown { height: 0; background: none; border-bottom: 2px dashed var(--rule); }
+.month .look { position: absolute; top: 12px; right: 8px; width: 9px; height: 9px; border-radius: 50%; background: var(--dot); }
+.hours { display: flex; flex-wrap: wrap; gap: 2px 6px; margin: 16px -10px 0; } .hours a { position: relative; display: inline-block; min-width: 44px; padding: 11px 10px; color: var(--soft); text-decoration: none; font-variant-numeric: tabular-nums; } .hours a:hover { color: var(--ink); } .hours a[aria-current] { color: var(--ink); font-weight: 700; box-shadow: inset 0 -2px var(--ink); }
+.stitch { position: absolute; left: 10px; right: 10px; bottom: 5px; height: 3px; background: color-mix(in srgb, var(--k1) var(--bed), var(--ground)); } .stitch.look { background: var(--dot); }
+.since .kinds > span { padding: 10px 0; } .count { font-variant-numeric: tabular-nums; }
+
 /* Who did what: the day on the left, sentences beside it. */
 nav.kinds { display: flex; flex-wrap: wrap; gap: 0 22px; margin: 0 0 18px; } nav.kinds a { padding: 10px 0; }
 .trail { border-top: 1px solid var(--rule); margin-top: 18px; } .trail > li { padding: 14px 0; border-bottom: 1px solid var(--rule); } .trail > .day { padding: 30px 0 8px; } .trail > .day:first-child { padding-top: 18px; } .day h2::first-letter { text-transform: uppercase; }
@@ -131,7 +143,7 @@ nav.kinds { display: flex; flex-wrap: wrap; gap: 0 22px; margin: 0 0 18px; } nav
 .choices { display: flex; flex-wrap: wrap; gap: 14px 24px; } .choices label { width: auto; } pre { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Who may open a folder. */
-.doors { display: flex; flex-wrap: wrap; gap: 12px; } .permissions nav.way { margin: 26px 0 0; }
+.doors { display: flex; flex-wrap: wrap; gap: 12px; } :is(.permissions, .story) nav.way { margin: 26px 0 0; }
 .facts { display: flex; flex-wrap: wrap; gap: 14px 40px; margin: 18px 0 0; } .facts dt { color: var(--soft); } .facts dd { margin: 0; font-weight: 700; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .may { margin-top: 14px; } .may li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 4px 24px; padding: 14px 0; border-top: 1px solid var(--rule); align-items: baseline; } .may strong, .may div > span { display: block; overflow-wrap: anywhere; } .may div > span, .may .no div + div strong { color: var(--soft); } .may div:first-child strong { font-weight: 400; } .may .no div + div strong { font-weight: 400; }
 .may .bad div + div strong::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--dot); margin-right: 8px; }
@@ -187,7 +199,7 @@ details { width: 100%; } section > details:first-child > summary { font-size: 1.
   code.big { font-size: 1.25rem; }
   .todo { gap: 20px; margin-top: 26px; } .todo p { margin-top: 3px; } .top { margin-bottom: 0; }
   .wide-only { display: none; } .phone-only { display: block; } .loose { stroke-width: 1.3; } .phone-only .number, .phone-only .name { font-size: 14px; } .phone-only text { font-size: 12.5px; }
-  :is(.space, .shares, .copies, .people, .own, .past, .record, .permissions, .silent) .body { margin-top: 36px; gap: 48px; }
+  :is(.space, .shares, .copies, .people, .own, .past, .record, .permissions, .story, .silent) .body { margin-top: 36px; gap: 48px; }
   table:not(.rights) thead { display: none; } table:not(.rights) tr { display: grid; grid-template-columns: 1fr auto; padding: 14px 0; border-top: 1px solid var(--rule); }
   table:not(.rights) :is(th, td) { border: 0; padding: 0; width: auto; } td.meter { grid-column: 1 / -1; margin-top: 8px; } .files { grid-column: 1 / -1; text-align: left; color: var(--soft); } .unit { display: inline; }
   .arrivals li { grid-template-columns: 1fr; gap: 4px; } .rail-line { width: 110px; }
@@ -197,8 +209,9 @@ details { width: 100%; } section > details:first-child > summary { font-size: 1.
   .rights tbody tr :is(th, td):is(th, td) { border: 0; padding: 0; width: auto; } .rights tbody th { flex: 0 0 100%; } .rights :is(td, th):not(:first-child) { width: auto; } .rights td:has(.no), .rights .yes { display: none; } .rights .as { display: inline; color: var(--soft); }
   .rights tr:not(:has(.as))::after { content: attr(data-none); color: var(--soft); }
   nav:is(.way, .kinds) { position: static; padding: 0; background: none; } nav.kinds { justify-content: flex-start; gap: 0 14px; margin-bottom: 12px; } nav.kinds a { min-width: 44px; padding: 11px 0; text-align: center; } .kept li { grid-template-columns: 1fr; } .moments li { grid-template-columns: 104px minmax(0, 1fr); gap: 0 14px; } .names .when { grid-column: 1 / -1; text-align: left; }
+  .weekdays, .month { gap: 4px; } .month li > * { height: 60px; padding: 4px 4px; font-size: .875rem; } .month .look { top: 8px; right: 4px; width: 8px; height: 8px; }
   /* The past page: 44 pixels for a finger. */
-  .past main a:not(.button), .past .way span { display: inline-block; padding-top: 11px; padding-bottom: 11px; }
+  .past main a:not(.button, .month a, .hours a), .past .way span { display: inline-block; padding-top: 11px; padding-bottom: 11px; }
   .past .names a { margin-block: -11px; }
   .log li { grid-template-columns: 1fr auto; gap: 0 12px; } .log li span:nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
 }

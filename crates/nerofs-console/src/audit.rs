@@ -14,9 +14,11 @@ use hyper::body::Bytes;
 use nerofs_api::audit::{AuditEntry, AuditKind, AuditPage, Audited, AuditedList, MAX_BY};
 use nerofs_api::path;
 use nerofs_api::permissions::{MAX_USERS, Permissions};
+use nerofs_api::story::{Moment, Story};
 
 use crate::model::Time;
-use crate::versions::{Trouble, Way, call};
+use crate::story::Pick;
+use crate::versions::{self, Compared, Trouble, Way, call};
 
 /// Events on one page. The server gives this console 200 at most.
 const EVENTS: usize = 100;
@@ -223,6 +225,47 @@ impl Record {
             path::encode_name(asker(by).as_bytes())
         );
         call(&self.socket, Method::GET, &ask, Bytes::new()).await
+    }
+
+    /// How much changed in the folder `at` of `dataset` from one moment to the next. `by`: who asks; the server writes
+    /// that down.
+    ///
+    /// # Errors
+    ///
+    /// What the server says.
+    pub async fn story(&self, dataset: &str, at: &Way, by: &str) -> Result<Story, Trouble> {
+        let ask = format!(
+            "/v1/datasets/{}/story?path={}&by={}",
+            path::encode_name(dataset.as_bytes()),
+            at.text(),
+            path::encode_name(asker(by).as_bytes())
+        );
+        versions::told(call(&self.socket, Method::GET, &ask, Bytes::new()).await?)
+    }
+
+    /// What differs in the folder `at` of `dataset` between `day` and today. `by`: as for [`Self::story`].
+    ///
+    /// # Errors
+    ///
+    /// What the server says.
+    pub async fn compared(
+        &self,
+        dataset: &str,
+        day: &Moment,
+        at: &Way,
+        pick: &Pick,
+        by: &str,
+    ) -> Result<Compared, Trouble> {
+        let ask = format!(
+            "/v1/datasets/{}/snapshots/{}/changes?path={}{}&by={}",
+            path::encode_name(dataset.as_bytes()),
+            // `told` has seen that it is a number.
+            day.id,
+            at.text(),
+            versions::wanted(pick),
+            path::encode_name(asker(by).as_bytes())
+        );
+        versions::compared(call(&self.socket, Method::GET, &ask, Bytes::new()).await?)
     }
 
     /// The events that answer `q` in `dataset`, the newest first, from the time `since` on. `by`: who asks; the server

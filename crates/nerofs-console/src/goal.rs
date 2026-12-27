@@ -9,10 +9,11 @@
 use crate::audit::Question;
 use crate::pages::encoded;
 use crate::permissions::Place;
+use crate::story::{self, Pick};
 use crate::web::fields;
 
 /// The pages that can be asked for, each with the fields of its address. None of them changes anything.
-const PAGES: [(&str, &[&str]); 16] = [
+const PAGES: [(&str, &[&str]); 18] = [
     ("/", &[]),
     ("/space", &[]),
     ("/shares", &[]),
@@ -24,7 +25,9 @@ const PAGES: [(&str, &[&str]); 16] = [
     ("/person", &["name"]),
     ("/record", &[]),
     ("/permissions", &[]),
+    ("/story", &[]),
     ("/past", &[]),
+    ("/past/story", &["share", "path", "day", "change", "after"]),
     ("/past/find", &["share", "name", "after"]),
     ("/past/folder", &["share", "day", "path", "after"]),
     ("/past/file", &["share", "day", "path"]),
@@ -67,6 +70,7 @@ impl Goal {
         let link = match *path {
             "/record" => Question::read(&asked).link(),
             "/permissions" => Place::read(&asked).link(),
+            "/story" => story::link(&Place::read(&asked), &Pick::read(&asked)),
             _ => {
                 let given = names.iter().filter_map(|n| Some((n, asked.get(*n)?)));
                 let given: Vec<_> = given
