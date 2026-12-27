@@ -337,9 +337,12 @@ impl AppSecret {
                 })
                 .collect()
         };
-        let (server, name) = (plain(server), plain(name));
+        let (issuer, name) = (
+            plain(&format!("{} {server}", crate::names::FILES)),
+            plain(name),
+        );
         format!(
-            "otpauth://totp/NeroFS%20{server}:{name}?secret={}&issuer=NeroFS%20{server}",
+            "otpauth://totp/{issuer}:{name}?secret={}&issuer={issuer}",
             self.text()
         )
     }

@@ -701,7 +701,7 @@ mod tests {
             lang: Lang::En,
             zone: TimeZone::UTC,
             theme: Theme::Device,
-            login: "NeroID".into(),
+            login: crate::names::LOGIN.into(),
         }
     }
 

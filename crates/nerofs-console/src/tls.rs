@@ -16,6 +16,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::names;
 use crate::secret::fingerprint;
 use crate::store;
 
@@ -44,7 +45,9 @@ fn make(hosts: &[String], now: SystemTime) -> io::Result<Own> {
     // Clocks at home are sometimes behind.
     params.not_before = (now - Duration::from_secs(86_400)).into();
     params.not_after = until.into();
-    params.distinguished_name.push(DnType::CommonName, "NeroFS");
+    params
+        .distinguished_name
+        .push(DnType::CommonName, names::FILES);
     let key = KeyPair::generate().map_err(other)?;
     let certificate = params.self_signed(&key).map_err(other)?;
     Ok(Own {

@@ -16,6 +16,7 @@ pub mod forms;
 pub mod goal;
 pub mod iam;
 pub mod model;
+pub mod names;
 pub mod oidc;
 pub mod pages;
 pub mod past;

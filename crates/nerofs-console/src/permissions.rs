@@ -16,6 +16,7 @@ use nerofs_api::permissions::{
     Known, MAX_USERS, May, Permissions, SharePermissions, Step, Thing, UserPermissions,
 };
 
+use crate::names::network;
 use crate::pages::{Me, Page, again, beside, document, info, menu, top};
 use crate::past::shown;
 use crate::text::Words;
@@ -292,8 +293,8 @@ impl View<'_> {
     pub fn answer(&self, to: &Place, found: &Permissions) -> Html {
         let w = self.w;
         let about = w.t(
-            "Per chi arriva con NFS. Con NFS il dispositivo dice da solo chi è, tranne quelli riconosciuti da NeroNet. iPhone e Windows passano dal ponte SMB: lì decide la password, e poi contano tutti come la persona della condivisione.\nI file dentro una cartella hanno permessi propri, e il proprietario può cambiare i suoi.",
-            "For whoever comes over NFS. Over NFS the device says by itself who it is, except those that NeroNet recognizes. iPhone and Windows go through the SMB bridge: there the password decides, and then everybody counts as the person of the share.\nThe files in a folder have permissions of their own, and an owner can change theirs.",
+            concat!("Per chi arriva con NFS. Con NFS il dispositivo dice da solo chi è, tranne quelli riconosciuti da ", network!(), ". iPhone e Windows passano dal ponte SMB: lì decide la password, e poi contano tutti come la persona della condivisione.\nI file dentro una cartella hanno permessi propri, e il proprietario può cambiare i suoi."),
+            concat!("For whoever comes over NFS. Over NFS the device says by itself who it is, except those that ", network!(), " recognizes. iPhone and Windows go through the SMB bridge: there the password decides, and then everybody counts as the person of the share.\nThe files in a folder have permissions of their own, and an owner can change theirs."),
         );
         let head = beside(
             html! { h1 { (self.title()) } },
@@ -389,7 +390,7 @@ impl View<'_> {
                         (self.user(found, u, twice))
                     }
                 }
-                @if s.more_users > 0 { p.note { (w.t("Persone di NeroNet non mostrate:", "People of NeroNet not shown:")) " " (s.more_users) } }
+                @if s.more_users > 0 { p.note { (w.t(concat!("Persone di ", network!(), " non mostrate:"), concat!("People of ", network!(), " not shown:"))) " " (s.more_users) } }
             }
         } }
     }
@@ -405,7 +406,7 @@ impl View<'_> {
                     Known::Everybody => { (w.t("Tutti, come", "Everybody, as")) " " (self.person(u.uid)) },
                     _ => (self.person(u.uid)),
                 } } }
-                @if u.known == Known::NeroNet { span { (w.t("da NeroNet", "from NeroNet")) } }
+                @if u.known == Known::NeroNet { span { (w.t(concat!("da ", network!()), concat!("from ", network!()))) } }
                 @if elsewhere { span { (w.t("da altre reti", "from other networks")) } }
             }
             div {

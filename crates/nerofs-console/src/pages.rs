@@ -14,6 +14,7 @@ use crate::cloth::{self, Spot};
 use crate::model::{
     Alert, Dataset, Event, PersonUse, Reason, Role, Room, Severity, Share, Time, View, Way,
 };
+use crate::names::{self, files, login, network};
 use crate::permissions::Place;
 use crate::text::{Lang, Words};
 
@@ -111,7 +112,7 @@ pub(crate) fn leading(
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 meta name="color-scheme" content="light dark";
                 @if let Some((after, to)) = to { meta http-equiv="refresh" content={ (after) ";url=" (to) }; }
-                title { (title) " · NeroFS" }
+                title { (title) " · " (names::FILES) }
                 link rel="icon" href="/assets/icon.svg" type="image/svg+xml";
                 link rel="preload" href="/assets/familjen.woff2" as="font" type="font/woff2" crossorigin;
                 link rel="stylesheet" href="/assets/console.css";
@@ -171,7 +172,7 @@ pub(crate) fn top(
     html! {
         a.skip href="#main" { (w.t("Vai al contenuto", "Skip to content")) }
         header {
-            a.word href="/" { (MARK) "NeroFS" }
+            a.word href="/" { (MARK) (names::FILES) }
             @if !pages.is_empty() { nav aria-label=(w.t("Pagine", "Pages")) {
                 // Who comes in is for owners; the door behind it checks that again.
                 @for (page, href, name) in pages.iter().filter(|p| p.0 != Page::People || me.role == Role::Owner) {
@@ -308,8 +309,8 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 )
             } else {
                 w.t(
-                    "Ingrandisci quel disco, o togli altro che ci sta sopra. Mai a mano dentro le cartelle di NeroFS.",
-                    "Enlarge that disk, or remove other things on it. Never by hand inside the directories of NeroFS.",
+                    concat!("Ingrandisci quel disco, o togli altro che ci sta sopra. Mai a mano dentro le cartelle di ", files!(), "."),
+                    concat!("Enlarge that disk, or remove other things on it. Never by hand inside the directories of ", files!(), "."),
                 )
             };
             (
@@ -327,8 +328,16 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                     "New files are refused, or will be soon.",
                 ),
                 (
-                    "Togli dalle cartelle condivise quello che non serve, oppure ingrandisci il disco. Mai a mano dentro le cartelle di NeroFS.",
-                    "Delete what nobody needs through the shares, or enlarge the disk. Never by hand inside the directories of NeroFS.",
+                    concat!(
+                        "Togli dalle cartelle condivise quello che non serve, oppure ingrandisci il disco. Mai a mano dentro le cartelle di ",
+                        files!(),
+                        "."
+                    ),
+                    concat!(
+                        "Delete what nobody needs through the shares, or enlarge the disk. Never by hand inside the directories of ",
+                        files!(),
+                        "."
+                    ),
                 ),
             );
             (title, message, format!("{next}{}", held(w, d).0))
@@ -398,8 +407,14 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "Earlier versions of files have stopped",
             ),
             (
-                "NeroFS non ne salva più di nuove, o non toglie più le vecchie.",
-                "NeroFS no longer keeps new ones, or no longer removes the old ones.",
+                concat!(
+                    files!(),
+                    " non ne salva più di nuove, o non toglie più le vecchie."
+                ),
+                concat!(
+                    files!(),
+                    " no longer keeps new ones, or no longer removes the old ones."
+                ),
             ),
             (
                 "Fino ad allora un file cambiato o cancellato per sbaglio può non avere una versione di prima.",
@@ -438,8 +453,16 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "Files work as usual. Who changes them now may be missing in the record.",
             ),
             (
-                "Controlla lo spazio sul disco di sistema del server. NeroFS riprova da solo.",
-                "Check the free space on the system disk of the server. NeroFS tries again by itself.",
+                concat!(
+                    "Controlla lo spazio sul disco di sistema del server. ",
+                    files!(),
+                    " riprova da solo."
+                ),
+                concat!(
+                    "Check the free space on the system disk of the server. ",
+                    files!(),
+                    " tries again by itself."
+                ),
             ),
         ),
         "audit-stops-changes" => texts(
@@ -452,8 +475,16 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "You asked that nothing changes without being recorded, and the record cannot be written.",
             ),
             (
-                "Controlla lo spazio sul disco di sistema del server. NeroFS riprova da solo.",
-                "Check the free space on the system disk of the server. NeroFS tries again by itself.",
+                concat!(
+                    "Controlla lo spazio sul disco di sistema del server. ",
+                    files!(),
+                    " riprova da solo."
+                ),
+                concat!(
+                    "Check the free space on the system disk of the server. ",
+                    files!(),
+                    " tries again by itself."
+                ),
             ),
         ),
         "audit-damaged" => texts(
@@ -462,8 +493,16 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "A part of the record is damaged",
             ),
             (
-                "I file non c'entrano, e NeroFS continua a registrare.",
-                "Your files are not affected, and NeroFS goes on recording.",
+                concat!(
+                    "I file non c'entrano, e ",
+                    files!(),
+                    " continua a registrare."
+                ),
+                concat!(
+                    "Your files are not affected, and ",
+                    files!(),
+                    " goes on recording."
+                ),
             ),
             (
                 "Può essere un disco che si guasta, o qualcuno che ha toccato il registro.",
@@ -522,8 +561,8 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
         ),
         "dataset-newer-format" => texts(
             (
-                "L'ha scritto un NeroFS più nuovo",
-                "A newer NeroFS wrote this data",
+                concat!("L'ha scritto un ", files!(), " più nuovo"),
+                concat!("A newer ", files!(), " wrote this data"),
             ),
             (
                 "Questa versione sa solo leggerlo: non si salva niente di nuovo.",
@@ -537,8 +576,16 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
         "new-files-refused" => texts(
             ("I file nuovi vengono rifiutati", "New files are refused"),
             (
-                "Nella cartella dei dati ci sono file che NeroFS non conosce.",
-                "The data directory holds files that NeroFS does not know.",
+                concat!(
+                    "Nella cartella dei dati ci sono file che ",
+                    files!(),
+                    " non conosce."
+                ),
+                concat!(
+                    "The data directory holds files that ",
+                    files!(),
+                    " does not know."
+                ),
             ),
             (
                 "Copia su un altro computer, dalla cartella condivisa, quello che c'è di nuovo. Fino ad allora non riavviare il server e ferma la copia di ogni notte: sudo systemctl disable --now nerofs-backup.timer. Poi segui la guida, capitolo 5.6.",
@@ -551,12 +598,28 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "Reading works, writing does not",
             ),
             (
-                "Un disco o un controllo è fallito, e NeroFS si è fermato prima di fare danni.",
-                "A disk or a check failed, and NeroFS stopped before doing harm.",
+                concat!(
+                    "Un disco o un controllo è fallito, e ",
+                    files!(),
+                    " si è fermato prima di fare danni."
+                ),
+                concat!(
+                    "A disk or a check failed, and ",
+                    files!(),
+                    " stopped before doing harm."
+                ),
             ),
             (
-                "I file si possono ancora aprire e copiare altrove. Riavvia NeroFS solo dopo aver trovato e tolto la causa.",
-                "Files can still be opened and copied elsewhere. Restart NeroFS only once the cause is found and gone.",
+                concat!(
+                    "I file si possono ancora aprire e copiare altrove. Riavvia ",
+                    files!(),
+                    " solo dopo aver trovato e tolto la causa."
+                ),
+                concat!(
+                    "Files can still be opened and copied elsewhere. Restart ",
+                    files!(),
+                    " only once the cause is found and gone."
+                ),
             ),
         ),
         "disk-hangs" => texts(
@@ -700,7 +763,10 @@ fn worst(v: &View) -> Vec<(&Dataset, &Alert)> {
 
 fn looked(w: &Words, v: &View) -> Html {
     let started = v.started_at.map(|at| {
-        let text = w.t("NeroFS è partito l'ultima volta:", "NeroFS last started:");
+        let text = w.t(
+            concat!(files!(), " è partito l'ultima volta:"),
+            concat!(files!(), " last started:"),
+        );
         format!("{text} {}.", w.moment(at, v.now))
     });
     match v.alerts_checked_at {
@@ -831,7 +897,7 @@ pub fn today(w: &Words, me: &Me, v: &View, aside: &[Aside], home: bool) -> Html 
                         span.number { (i + 1) }
                         div {
                             @let heading = html! { h2 { @if a.severity == Severity::Urgent { strong { (w.t("Subito:", "At once:")) } " " } (title) } };
-                            @if a.code == "disk-low" { (beside(heading, info(w, &format!("low-{i}"), &title, w.t("Quando il disco è pieno NeroFS rifiuta i file nuovi e tiene quelli che ci sono. La pagina Dischi dice chi ne usa di più.", "On a full disk NeroFS refuses new files and keeps those it has. The page Disks says who uses most.")))) } @else { (heading) }
+                            @if a.code == "disk-low" { (beside(heading, info(w, &format!("low-{i}"), &title, w.t(concat!("Quando il disco è pieno ", files!(), " rifiuta i file nuovi e tiene quelli che ci sono. La pagina Dischi dice chi ne usa di più."), concat!("On a full disk ", files!(), " refuses new files and keeps those it has. The page Disks says who uses most."))))) } @else { (heading) }
                             @if one.is_empty() && v.datasets.len() > 1 { p.where { (d.name) } }
                             @if a.code != REFUSED && let Some(first) = &first { p { strong { (first) } } }
                             p { (meaning) @if !meaning.is_empty() { " " } (next) }
@@ -1044,7 +1110,7 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset, id: usize, colours: &[u32]) -
             @let what = w.t("Parti interne", "Inner parts");
             (beside(html! { p.rooms {
                 (w.t("Diario:", "Journal:")) " " (room(w, d.journal)) ", " (w.t("catalogo:", "catalogue:")) " " (room(w, d.metadata))
-            } }, info(w, &format!("inner-{id}"), what, w.t("Diario e catalogo servono a NeroFS e non devono riempirsi. La data del disco pieno viene dal ritmo dell'ultimo mese.", "NeroFS needs the journal and the catalogue; they must not fill up. The date of the full disk comes from the pace of the last month."))))
+            } }, info(w, &format!("inner-{id}"), what, w.t(concat!("Diario e catalogo servono a ", files!(), " e non devono riempirsi. La data del disco pieno viene dal ritmo dell'ultimo mese."), concat!(files!(), " needs the journal and the catalogue; they must not fill up. The date of the full disk comes from the pace of the last month.")))))
         }
     }
 }
@@ -1134,7 +1200,7 @@ pub fn shares(w: &Words, me: &Me, v: &View) -> Html {
     let title = html! {
         h1 { (w.t("Cartelle", "Shares")) }
     };
-    let head = beside(title, info(w, "shares", w.t("Cartelle", "Shares"), w.t("Solo Linux e Mac (NFS). Con NFS ogni dispositivo dice da solo chi è, tranne quelli riconosciuti da NeroNet. iPhone e Windows passano dal ponte SMB: qui non si vedono.", "Linux and Mac (NFS) only. Over NFS each device says by itself who it is, except those that NeroNet recognizes. iPhone and Windows go through the SMB bridge: they do not show here.")));
+    let head = beside(title, info(w, "shares", w.t("Cartelle", "Shares"), w.t(concat!("Solo Linux e Mac (NFS). Con NFS ogni dispositivo dice da solo chi è, tranne quelli riconosciuti da ", network!(), ". iPhone e Windows passano dal ponte SMB: qui non si vedono."), concat!("Linux and Mac (NFS) only. Over NFS each device says by itself who it is, except those that ", network!(), " recognizes. iPhone and Windows go through the SMB bridge: they do not show here."))));
     let body = html! {
     @if me.role == Role::Owner { p.doors { a.button.quiet href="/permissions" { (w.t("Permessi", "Permissions")) } " " a.button.quiet href="/story" { (w.t("Storia", "History")) } " " a.button.quiet href="/record" { (w.t("Registro", "Log")) } } }
     @for s in &v.shares { (share(w, me, v, s)) }
@@ -1177,7 +1243,7 @@ fn share(w: &Words, me: &Me, v: &View, s: &Share) -> Html {
 
                             } @else if let Some(people) = &z.people {
                                 strong { @if people.is_empty() { (w.t("Nessuno", "Nobody")) } @else { (people.join(", ")) } }
-                                span { (w.t("riconosciuti da NeroNet", "recognized by NeroNet")) }
+                                span { (w.t(concat!("riconosciuti da ", network!()), concat!("recognized by ", network!()))) }
                             } @else {
                                 strong { (w.t("Chiunque sia su questa rete", "Anybody on this network")) }
                                 span { (w.t("senza password", "without a password")) }
@@ -1316,7 +1382,7 @@ pub(crate) fn role(w: &Words, r: Role) -> &str {
 fn way_in(w: &Words, way: Way) -> &str {
     match way {
         Way::Passkey => "passkey",
-        Way::NeroNet => "NeroNet",
+        Way::NeroNet => names::NETWORK,
         Way::PasswordAndCode => w.t("password e codice", "password and code"),
         Way::Shared => &w.login,
     }
@@ -1451,7 +1517,7 @@ pub fn people(
 
 /// The texts say `NeroID`, which is how the shared sign-in is called unless the configuration names another one.
 pub(crate) fn called(w: &Words, text: &str) -> String {
-    text.replace("NeroID", &w.login)
+    text.replace(names::LOGIN, &w.login)
 }
 
 fn event(w: &Words, e: &Event) -> String {
@@ -1501,24 +1567,24 @@ fn event(w: &Words, e: &Event) -> String {
         Event::Arrived(r) => format!(
             "{}: {}",
             w.t(
-                "è entrato per la prima volta con NeroID",
-                "came in through NeroID for the first time"
+                concat!("è entrato per la prima volta con ", login!()),
+                concat!("came in through ", login!(), " for the first time")
             ),
             role(w, *r)
         ),
         Event::RoleGiven(r) => format!(
             "{}: {}",
             w.t(
-                "ha un altro ruolo da NeroID",
-                "has another role from NeroID"
+                concat!("ha un altro ruolo da ", login!()),
+                concat!("has another role from ", login!())
             ),
             role(w, *r)
         ),
         Event::NotWelcome(why) => format!(
             "{}: {}",
             w.t(
-                "non è entrato con NeroID",
-                "did not come in through NeroID"
+                concat!("non è entrato con ", login!()),
+                concat!("did not come in through ", login!())
             ),
             match why {
                 Reason::NoRole => w.t("lì non ha un ruolo per questa pagina", "no role for this page there"),
@@ -1530,37 +1596,37 @@ fn event(w: &Words, e: &Event) -> String {
         ),
         Event::SharedEnded => w
             .t(
-                "è uscito, perché NeroID non lo conferma più",
-                "was signed out, because NeroID no longer confirms them",
+                concat!("è uscito, perché ", login!(), " non lo conferma più"),
+                concat!("was signed out, because ", login!(), " no longer confirms them"),
             )
             .to_owned(),
         Event::Connected(theirs) => format!(
             "{}: {theirs}",
             w.t(
-                "ha collegato NeroID, dove si chiama",
-                "connected NeroID, where they are called"
+                concat!("ha collegato ", login!(), ", dove si chiama"),
+                concat!("connected ", login!(), ", where they are called")
             )
         ),
         Event::ClosedShared => w
             .t(
-                "non entra più con NeroID, dopo troppi codici sbagliati, finché non usa la password di NeroFS",
-                "cannot use NeroID after too many wrong codes, until they use their NeroFS password",
+                concat!("non entra più con ", login!(), ", dopo troppi codici sbagliati, finché non usa la password di ", files!()),
+                concat!("cannot use ", login!(), " after too many wrong codes, until they use their ", files!(), " password"),
             )
             .to_owned(),
         Event::Disconnected => w
             .t(
-                "ha scollegato NeroID",
-                "disconnected NeroID",
+                concat!("ha scollegato ", login!()),
+                concat!("disconnected ", login!()),
             )
             .to_owned(),
         Event::SharedOn => w
             .t(
-                "ha acceso NeroID e ne ha accettato le chiavi",
-                "turned NeroID on and accepted its keys",
+                concat!("ha acceso ", login!(), " e ne ha accettato le chiavi"),
+                concat!("turned ", login!(), " on and accepted its keys"),
             )
             .to_owned(),
         Event::SharedOff => w
-            .t("ha spento NeroID", "turned NeroID off")
+            .t(concat!("ha spento ", login!()), concat!("turned ", login!(), " off"))
             .to_owned(),
         Event::Invited(who, r) => {
             format!("{} {who}: {}", w.t("ha invitato", "invited"), role(w, *r))
@@ -1648,7 +1714,7 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: &Files<'_>) ->
             @if uid.is_some() { section {
                 h2 { (w.t("File cancellato o rovinato", "Deleted or damaged file")) }
                 @if finds && files.home { p.connect { a.button href="/past" { (w.t("Ritrova un file", "Find a file again")) } } }
-                @else if finds { p.lead { (w.t("Si ritrova da casa o con NeroNet, non da internet.", "You can find it again at home or through NeroNet, not from the internet.")) } }
+                @else if finds { p.lead { (w.t(concat!("Si ritrova da casa o con ", network!(), ", non da internet."), concat!("You can find it again at home or through ", network!(), ", not from the internet."))) } }
                 @else { p.lead { (w.t("Dillo subito a chi gestisce il server.", "Tell whoever runs the server at once.")) } }
             } }
         } }
@@ -1671,7 +1737,7 @@ fn open_files(w: &Words, address: &str) -> Html {
             li { strong { "Mac" } " " (w.t("Finder, menu Vai, «Connessione al server». Metti lo stesso indirizzo.", "Finder, menu Go, “Connect to Server”. Put in the same address.")) }
             li { strong { "Windows" } " " (w.t("Esplora file: nella barra dell'indirizzo metti", "File Explorer: in the address bar put")) " " (command(&windows)) }
         }
-        p { (w.t("Nome e password sono quelli dei file, non quelli di questa pagina: li dà chi gestisce il server. Fuori casa accendi prima NeroNet.", "The name and password are those for the files, not those of this page: whoever runs the server gives them. Away from home turn NeroNet on first.")) }
+        p { (w.t(concat!("Nome e password sono quelli dei file, non quelli di questa pagina: li dà chi gestisce il server. Fuori casa accendi prima ", network!(), "."), concat!("The name and password are those for the files, not those of this page: whoever runs the server gives them. Away from home turn ", network!(), " on first."))) }
     } } }
 }
 
@@ -1680,7 +1746,7 @@ fn open_files(w: &Words, address: &str) -> Html {
 pub fn silent(w: &Words, me: &Me, server: &str) -> Html {
     let title = w.t("Il server non risponde", "The server does not answer");
     let body = html! {
-        p { (w.t("NeroFS è spento, si sta avviando o è bloccato. Questa pagina riprova da sola.", "NeroFS is off, starting or stuck. This page tries again by itself.")) }
+        p { (w.t(concat!(files!(), " è spento, si sta avviando o è bloccato. Questa pagina riprova da sola."), concat!(files!(), " is off, starting or stuck. This page tries again by itself."))) }
         p { (w.t("Se dura più di qualche minuto, guarda sul server:", "If this lasts more than a few minutes, look on the server:")) " " (command("systemctl status nerofs")) }
     };
     if me.role == Role::Person {
