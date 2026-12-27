@@ -710,6 +710,15 @@ pub struct SnapshotKeep {
     pub keep: bool,
 }
 
+/// `POST /v1/datasets/{name}/changes-ok`: the many changes that the alert `many-changes` tells of were meant. The alert ends.
+/// The answer is a [`Job`]; its result has `changed` false if there was no such alert, and its `snapshots` as they are now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangesOk {
+    /// `false` gives its snapshots back to the schedule, except those that somebody else had kept.
+    pub keep: bool,
+}
+
 /// `POST /v1/datasets/{name}/snapshots/{id}/recover`: copies a file or folder back. Nothing that exists is
 /// replaced; the answer says under which name the copy is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -847,6 +856,8 @@ pub enum JobAction {
     SnapshotKeep,
     /// Copies a file or folder of a snapshot back.
     SnapshotRecover,
+    /// Ends the alert about many changed files.
+    ChangesOk,
     /// Looks whether the record of who changed what is whole.
     AuditVerify,
     /// Something a newer server knows. A server never sends it.
@@ -867,6 +878,7 @@ impl JobAction {
             Self::SnapshotDelete => "snapshot_delete",
             Self::SnapshotKeep => "snapshot_keep",
             Self::SnapshotRecover => "snapshot_recover",
+            Self::ChangesOk => "changes_ok",
             Self::AuditVerify => "audit_verify",
             Self::Unknown => "unknown",
         }
@@ -915,6 +927,9 @@ pub struct JobResult {
     /// The snapshot that was taken, deleted or read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Snapshot>,
+    /// The snapshots of the alert that ended, the oldest first ([`JobAction::ChangesOk`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshots: Vec<Snapshot>,
     /// What was brought back ([`JobAction::SnapshotRecover`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovered: Option<RecoveredPath>,

@@ -31,6 +31,7 @@ use crate::audit::AuditSample;
 use crate::datasets::DATASET_ID_FILE;
 use crate::key_copies::{KeyCopySample, KeyCopyState};
 use crate::maintenance::SNAPSHOT_PATIENCE;
+use crate::many_changes::ManyChangesSample;
 use crate::metrics::{DatasetSample, HealthSource};
 use crate::nfs_stack::NfsStack;
 use crate::snapshots::{LOOK_AGAIN, SnapshotSample, SnapshotTrouble};
@@ -100,7 +101,7 @@ const REPAIRED_IS_NEWS: i64 = 30 * 86_400;
 const STORE_GONE: Duration = Duration::from_secs(3600);
 
 /// How many codes there are.
-const CODES: usize = 24;
+const CODES: usize = 25;
 
 const GIB: u64 = 1 << 30;
 
@@ -179,6 +180,8 @@ pub enum AlertCode {
     DamageRepaired,
     /// The S3 store does not answer, or refuses.
     StoreUnreachable,
+    /// One user deleted or rewrote many old files at once, and nobody has said that it was meant.
+    ManyChanges,
 }
 
 impl AlertCode {
@@ -210,6 +213,7 @@ impl AlertCode {
             Self::CheckLate => "check-late",
             Self::DamageRepaired => "damage-repaired",
             Self::StoreUnreachable => "store-unreachable",
+            Self::ManyChanges => "many-changes",
         }
     }
 
@@ -342,6 +346,12 @@ impl AlertCode {
                 "The files here are served as usual, but what is new is not copied to S3, and a file whose data is only there \
                  cannot be read. Check the internet connection, the store and its access keys. The reason: \
                  journalctl -u nerofs. The server tries again by itself.",
+            ),
+            // The numbers and the snapshot are in `ManyChangesSample`.
+            Self::ManyChanges => (
+                "one user deleted or rewrote many of its older files at once",
+                "If nobody means to, stop that device or its share first. sudo nerofs status says more once the dataset is \
+                 open; docs/OPERATIONS.md, section 5.19, says how to bring files back",
             ),
             // The reason is in `AuditSample`.
             Self::AuditBroken => (
@@ -715,6 +725,17 @@ fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); CODES] {
         check_late,
         repaired,
         (AlertCode::StoreUnreachable, judge_store(seen.health)),
+        (
+            AlertCode::ManyChanges,
+            match seen.health {
+                // It waits in the file of the dataset.
+                None => Sign::Between,
+                Some(h) => is(h
+                    .many_changes
+                    .as_ref()
+                    .is_some_and(ManyChangesSample::is_open)),
+            },
+        ),
     ]
 }
 
@@ -1255,6 +1276,8 @@ pub(crate) struct Facts {
     /// The copy of its keys, if it is open and has keys that can be copied.
     pub(crate) key_copy: Option<KeyCopySample>,
     pub(crate) audit: Option<AuditSample>,
+    /// Whether many old files were changed at once.
+    pub(crate) many_changes: Option<ManyChangesSample>,
     /// What its disks say about themselves, if somebody asked them lately.
     pub(crate) disks: Option<DiskHealth>,
 }
@@ -1467,9 +1490,15 @@ impl Watcher {
             let worn = self.disks.judge(&d.name, wall);
             let signs = d.look(now, up, wall, backup, worn);
             self.unsaved |= d.stalled != stalled;
+            let first_change = signs
+                .contains(&(AlertCode::ManyChanges, Sign::On))
+                .then(|| d.health.as_ref()?.sample()?.many_changes?.incident)
+                .flatten()
+                .map(|i| i.since);
             for (code, sign) in signs {
                 let began = match code {
                     AlertCode::SnapshotsStopped => d.stalled.map_or(wall, |s| s.since),
+                    AlertCode::ManyChanges => first_change.unwrap_or(wall),
                     _ => wall,
                 };
                 match self.list.apply(&d.name, code, sign, now, began) {
@@ -1559,6 +1588,7 @@ impl Watcher {
                 collects: sample.as_ref().and_then(|s| s.collects),
                 snapshots: sample.as_ref().and_then(|s| s.snapshots.clone()),
                 audit: sample.as_ref().and_then(|s| s.audit.clone()),
+                many_changes: sample.as_ref().and_then(|s| s.many_changes.clone()),
                 key_copy: sample.and_then(|s| s.key_copy),
                 disks: self
                     .disks
@@ -1874,6 +1904,65 @@ mod tests {
         let mut signs = signs.to_vec();
         signs.retain(|(c, s)| *s != Sign::Off && !of_disks.contains(c));
         signs
+    }
+
+    #[test]
+    fn many_changed_files_are_an_alert_until_somebody_ends_it() {
+        use crate::many_changes::{IncidentShown, NoSnapshot};
+        let with = |many_changes| DatasetSample {
+            many_changes,
+            ..healthy()
+        };
+        let incident = ManyChangesSample {
+            incident: Some(IncidentShown {
+                since: 123,
+                deleted: 200,
+                rewritten: 0,
+                replaced: 0,
+                users: vec![1000],
+                others: false,
+                snapshots: Vec::new(),
+                no_snapshot: Some(NoSnapshot::PlainFiles),
+            }),
+            ..ManyChangesSample::default()
+        };
+        let unreadable = ManyChangesSample {
+            unreadable: true,
+            ..ManyChangesSample::default()
+        };
+        let many = AlertCode::ManyChanges;
+        for (sample, want) in [
+            (None, &[][..]),
+            (Some(ManyChangesSample::default()), &[]),
+            (Some(incident.clone()), &[many]),
+            (Some(unreadable), &[many]),
+        ] {
+            assert_eq!(on(judge(&seen(&with(sample), &[]))), want);
+        }
+        assert_eq!(many.severity(), Severity::Urgent);
+        // A dataset that failed keeps it, and one that is closed ends nothing.
+        let failed = DatasetSample {
+            failures: vec![FailureCause::Journal],
+            ..with(Some(incident.clone()))
+        };
+        assert!(on(judge(&seen(&failed, &[]))).contains(&many));
+        let closed = Seen {
+            opened: false,
+            health: None,
+            ..seen(&failed, &[])
+        };
+        assert!(judge(&closed).contains(&(many, Sign::Between)));
+
+        // It began with the first change, not when somebody looked.
+        let (d, fake) = watched("d");
+        *fake.1.lock().unwrap() = Some(with(Some(incident)));
+        let open = OpenAlerts::default();
+        let mut w = Watcher::new(vec![d], None, open.clone());
+        w.tick(S(0), 900);
+        assert_eq!((codes(&open), open.get()[0].since), (vec![many], 123));
+        *fake.1.lock().unwrap() = Some(with(Some(ManyChangesSample::default())));
+        w.tick(S(15), 915);
+        assert_eq!(codes(&open), []);
     }
 
     #[test]

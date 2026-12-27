@@ -40,6 +40,7 @@ in the command; it goes to NeroNet with the others, which agreed never to ring f
 | `audit-crowded` | warning | More was deleted or replaced today than the record lists one by one | A new day (UTC) | `AuditSample` |
 | `audit-short` | notice | The record was cut by its size before `keep_days` | It reaches far enough | `AuditSample` |
 | `store-unreachable` | warning | Uploads, or reads, of the S3 store have failed for 1 h from the first to the last try. The server asks nothing extra, because a request can cost money | A request of that kind that works, or a day in which none was needed | `StoreSample` |
+| `many-changes` | urgent | One user deleted, overwrote or replaced 200 files older than an hour in 10 min, or 1000 in 24 h (both can be set), and the snapshot for it was seen to; or the note about it cannot be read | `nerofs changes ok`, never by itself | `ManyChangesSample` (WP-3-BRAKE) |
 | `disk-worn` | warning | A disk reports that it is failing, or counts new errors | Disk replaced, or 30 days without a new error if that was all. Silence ends nothing | Section 4b |
 
 - A code is about one dataset or about the whole server. Two directories on one disk give one alert for each dataset, not for each directory.
@@ -133,7 +134,7 @@ Message to NeroNet, agreed with that side (`docs/STORAGE_ALERTS.md` there): one 
 
 - It does not watch a server that is off. The page says so, and that NeroNet can.
 - The server does not ask the disks itself; section 4b does. It does not look at the disk of the backups, and starts no self-tests of a disk (`smartd` can).
-- It does not block anybody (the ransomware brake, item 9, will only add codes).
+- It does not block anybody. `many-changes` (WP-3-BRAKE) only tells, and keeps a snapshot.
 - It has no e-mail. Reasons are in the decision record.
 
 ## 7. Threats

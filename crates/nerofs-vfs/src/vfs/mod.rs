@@ -486,6 +486,8 @@ pub struct Gone {
     pub uid: u32,
     /// Birth time.
     pub btime: Timestamp,
+    /// How many names a file had, this one included; as [`Attr::nlink`] for a directory.
+    pub names: u32,
 }
 
 impl Gone {
@@ -495,6 +497,7 @@ impl Gone {
             file_type: r.file_type,
             uid: r.uid,
             btime: r.btime,
+            names: r.nlink,
         }
     }
 }
