@@ -712,3 +712,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   `-/mnt/keys/nerofs`): with the old line systemd itself waits for a disk that hangs, and NeroFS does not start.
 - 2026-12-26 — NFS on a small machine: the two memory bounds, for large requests and for replies that wait, are an eighth of the memory each where the server may use less than 2 GiB
   (at least 16 MiB). A limit of the control group, such as `MemoryMax=` of systemd, counts. With 2 GiB or more nothing changes: 256 MiB each.
+- 2026-12-27 — **Security** (NFS): NFS over TLS 1.3 (RFC 9289), off until a listener has a `[listener.tls]` table with a certificate. By default such a listener then answers no NFS
+  call in clear text; with `client_ca_file` only computers with a certificate of that CA get at files. A renewed certificate needs no restart. Users are still what the client claims.
+  Not yet tried with the client of Linux. `docs/OPERATIONS.md`, section 5.18.

@@ -612,6 +612,7 @@ fn resolve(dir: &Path) -> Result<PathBuf> {
 pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
     let mut notes = Vec::new();
     check_services(config)?;
+    crate::nfs_stack::certificates(config)?;
     for d in config
         .datasets
         .iter()

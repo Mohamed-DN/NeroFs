@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use crate::audit::LogLimiter;
 use crate::export::ConnContext;
 use crate::rpc::{
-    AcceptError, CallError, Credential, parse_call, reply_accept_error, reply_auth_error,
+    AcceptError, AuthStat, CallError, Credential, parse_call, reply_accept_error, reply_auth_error,
     reply_rpc_mismatch, reply_success,
 };
 use crate::waiting::Held;
@@ -141,6 +141,15 @@ impl RpcService {
         }
     }
 
+    /// Whether `version` of `program` is answered here.
+    pub(crate) fn serves(&self, program: u32, version: u32) -> bool {
+        self.programs
+            .iter()
+            .filter(|p| p.number() == program)
+            .map(|p| p.versions())
+            .any(|(low, high)| (low..=high).contains(&version))
+    }
+
     /// Logs a protocol error at `warn`, rate limited, with no payload bytes (R-MB2-19).
     pub(crate) fn protocol_error(&self, conn: &ConnContext, reason: &str) {
         if let Some(suppressed_before) = self.log.allow() {
@@ -193,6 +202,12 @@ impl RpcService {
                 return Handling::Reply(reply_auth_error(call.xid, stat));
             }
         };
+        // Clients of NFSv3 mount and unmount in clear text also when the files go through TLS.
+        if conn.must_use_tls() && call.procedure != 0 && call.program != crate::mount::MOUNT_PROGRAM
+        {
+            self.protocol_error(conn, "call in clear text on a listener that requires TLS");
+            return Handling::Reply(reply_auth_error(call.xid, AuthStat::TooWeak));
+        }
         let Some(program) = self.programs.iter().find(|p| p.number() == call.program) else {
             return Handling::Reply(reply_accept_error(call.xid, AcceptError::ProgUnavail));
         };

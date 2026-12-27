@@ -9,13 +9,16 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, Weak};
 
 use nerofs_core::config::{Config, Protocol, SpacesConfig};
 use nerofs_core::rand::{OsRng, Rng};
 use nerofs_core::{Error, ErrorKind, Result};
+use nerofs_nfs::audit::LogLimiter;
 use nerofs_nfs::conn::{CloseReason, ConnOptions, serve_connection};
 use nerofs_nfs::handle::HandleRegistry;
+use nerofs_nfs::starttls::{self, HANDSHAKE_TIMEOUT, OpenError, Opened};
 use nerofs_nfs::waiting::Waiting;
 use nerofs_nfs::{
     BlockingGate, ConnContext, Dataset, ExportTable, MountProgram, MountTable, NfsEndpoint,
@@ -23,6 +26,7 @@ use nerofs_nfs::{
 };
 use nerofs_security::Identity;
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::audit::AuditSettings;
 use crate::conn::{AcceptedConnection, HandlerFuture, HandlerRegistry, ProtocolHandler};
@@ -31,11 +35,14 @@ use crate::hardening::dirty_files_per_dataset;
 use crate::metrics::HealthSource;
 use crate::spaces::Spaces;
 use crate::storage::StorageServices;
+use crate::tls::Certificates;
 
 /// Serves RPC on accepted connections (the adapter between the handler seam and the driver).
 pub struct NfsHandler {
     service: Arc<RpcService>,
     options: ConnOptions,
+    /// By listener name; the others speak clear text only.
+    tls: HashMap<String, Arc<Certificates>>,
 }
 
 impl std::fmt::Debug for NfsHandler {
@@ -53,7 +60,13 @@ impl NfsHandler {
         Self {
             service,
             options: ConnOptions::default(),
+            tls: HashMap::new(),
         }
+    }
+
+    fn with_tls(mut self, tls: HashMap<String, Arc<Certificates>>) -> Self {
+        self.tls = tls;
+        self
     }
 
     /// The same handler with other limits (tests use short ones).
@@ -68,8 +81,8 @@ impl ProtocolHandler for NfsHandler {
     fn serve(&self, conn: AcceptedConnection) -> HandlerFuture {
         let service = Arc::clone(&self.service);
         let options = self.options.clone();
+        let tls = self.tls.get(&*conn.listener).cloned();
         Box::pin(async move {
-            let shutdown = conn.shutdown_signal();
             let auth = conn.stream.auth_handle();
             let mut ctx = ConnContext::new(
                 conn.peer,
@@ -83,28 +96,93 @@ impl ProtocolHandler for NfsHandler {
                     .with_identity(caller.uid, caller.gid, &caller.groups)
                     .with_caller(&caller.person, &caller.device);
             }
-            let ctx = Arc::new(ctx);
-            let withdrawn = conn.withdrawn_signal();
             // Small replies should not wait for a full segment.
             let _ = conn.stream.set_nodelay(true);
-            let peer = conn.peer.ip();
-            let serving =
-                serve_connection(conn.stream, Arc::clone(&ctx), service, options, shutdown);
-            tokio::pin!(serving, withdrawn);
-            let reason = tokio::select! {
-                reason = &mut serving => reason,
-                () = &mut withdrawn => {
-                    ctx.withdraw();
-                    serving.await
-                }
+            let ends = Ends {
+                shutdown: Box::pin(conn.shutdown_signal()),
+                withdrawn: Box::pin(conn.withdrawn_signal()),
             };
-            match reason {
-                CloseReason::PeerClosed | CloseReason::Shutdown => {
-                    tracing::debug!(%peer, ?reason, "RPC connection closed");
+            let Some(tls) = tls else {
+                return drive(conn.stream, ctx, service, options, ends).await;
+            };
+            let (stopping, gone) = (conn.shutdown_signal(), conn.withdrawn_signal());
+            let opened = tokio::select! {
+                opened = starttls::open(
+                    conn.stream,
+                    &service,
+                    Arc::clone(&tls).current(),
+                    HANDSHAKE_TIMEOUT,
+                ) => opened,
+                () = stopping => return,
+                () = gone => return,
+            };
+            match opened {
+                Ok(Opened::Clear(stream)) => {
+                    if tls.required() {
+                        ctx = ctx.with_tls_missing();
+                    }
+                    drive(stream, ctx, service, options, ends).await;
                 }
-                _ => tracing::info!(%peer, ?reason, "RPC connection closed"),
+                Ok(Opened::Tls(stream)) => {
+                    tracing::debug!(peer = %ctx.peer_ip(), listener = %ctx.listener, "NFS over TLS");
+                    drive(*stream, ctx, service, options, ends).await;
+                }
+                Err(OpenError::Closed) => {}
+                Err(reason) => refused(&ctx, &reason),
             }
         })
+    }
+}
+
+/// Records a connection that never came to its first call. Peers of a trusted zone only get here, but
+/// one that tries again and again must not fill the log.
+fn refused(ctx: &ConnContext, reason: &OpenError) {
+    static LOG: LazyLock<LogLimiter> = LazyLock::new(LogLimiter::new);
+    if let Some(suppressed_before) = LOG.allow() {
+        tracing::warn!(
+            target: "audit",
+            event = "tls_refused",
+            listener = %ctx.listener,
+            peer = %ctx.peer_ip(),
+            zone = %ctx.zone,
+            ?reason,
+            suppressed_before,
+            "no TLS session"
+        );
+    }
+}
+
+/// What ends a connection from outside.
+struct Ends {
+    shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
+    withdrawn: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+async fn drive<S>(
+    stream: S,
+    ctx: ConnContext,
+    service: Arc<RpcService>,
+    options: ConnOptions,
+    mut ends: Ends,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let ctx = Arc::new(ctx);
+    let serving = serve_connection(stream, Arc::clone(&ctx), service, options, ends.shutdown);
+    tokio::pin!(serving);
+    let reason = tokio::select! {
+        reason = &mut serving => reason,
+        () = &mut ends.withdrawn => {
+            ctx.withdraw();
+            serving.await
+        }
+    };
+    let peer = ctx.peer.ip();
+    match reason {
+        CloseReason::PeerClosed | CloseReason::Shutdown => {
+            tracing::debug!(%peer, ?reason, "RPC connection closed");
+        }
+        _ => tracing::info!(%peer, ?reason, "RPC connection closed"),
     }
 }
 
@@ -166,6 +244,8 @@ impl NfsStack {
                  to a directory of the server's account",
             ));
         }
+        // Before anything is opened: with files that are missing or wrong the server does not start.
+        let tls = certificates(config)?;
         let services = StorageServices::open(config)?;
         let max_dirty_files = dirty_files_per_dataset(config);
         let (datasets, mut failed) = open_each(
@@ -197,7 +277,7 @@ impl NfsStack {
         if datasets.is_empty() && !failed.is_empty() {
             return Err(failed.remove(0).error);
         }
-        match Self::build(config, datasets, failed, services) {
+        match Self::build(config, datasets, failed, services, tls) {
             Ok(stack) => Ok(stack),
             Err((e, datasets)) => {
                 close_all(datasets);
@@ -211,6 +291,7 @@ impl NfsStack {
         datasets: Vec<OpenDataset>,
         failed: Vec<FailedDataset>,
         services: StorageServices,
+        tls: HashMap<String, Arc<Certificates>>,
     ) -> std::result::Result<Self, (Error, Vec<OpenDataset>)> {
         let mut by_name: HashMap<String, Arc<dyn Dataset>> = HashMap::new();
         let mut handles = HandleRegistry::new();
@@ -275,7 +356,11 @@ impl NfsStack {
             failed,
             spaces,
             exports: offered,
-            nfs: Arc::new(NfsHandler::new(nfs_service).with_options(options.clone())),
+            nfs: Arc::new(
+                NfsHandler::new(nfs_service)
+                    .with_options(options.clone())
+                    .with_tls(tls),
+            ),
             rpcbind: Arc::new(NfsHandler::new(rpcbind_service).with_options(options)),
             ports,
             listeners,
@@ -378,6 +463,20 @@ impl NfsStack {
         }
         first.map_or(Ok(()), Err)
     }
+}
+
+/// The certificates of every listener that has a `tls` table, by its name.
+pub(crate) fn certificates(config: &Config) -> Result<HashMap<String, Arc<Certificates>>> {
+    config
+        .listeners
+        .iter()
+        .filter_map(|l| l.tls.as_ref().map(|tls| (l, tls)))
+        .map(|(l, tls)| {
+            let open = Certificates::open(tls)
+                .map_err(|e| Error::new(e.kind(), format!("listener \"{}\": {e}", l.name)))?;
+            Ok((l.name.clone(), Arc::new(open)))
+        })
+        .collect()
 }
 
 fn open_spaces(

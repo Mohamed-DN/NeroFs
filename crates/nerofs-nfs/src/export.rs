@@ -1059,6 +1059,7 @@ pub struct ConnContext {
     identity: Option<Credential>,
     caller: Option<Arc<str>>,
     withdrawn: Notify,
+    must_use_tls: bool,
 }
 
 impl std::fmt::Debug for ConnContext {
@@ -1096,7 +1097,20 @@ impl ConnContext {
             identity: None,
             caller: None,
             withdrawn: Notify::new(),
+            must_use_tls: false,
         }
+    }
+
+    /// The same connection, which is in clear text although its listener requires TLS: only MOUNT and
+    /// the NULL procedures are answered.
+    #[must_use]
+    pub fn with_tls_missing(mut self) -> Self {
+        self.must_use_tls = true;
+        self
+    }
+
+    pub(crate) fn must_use_tls(&self) -> bool {
+        self.must_use_tls
     }
 
     /// The same connection, of a person the network vouches for: every call on it is theirs,

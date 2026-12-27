@@ -885,6 +885,47 @@ works only at home or through NeroNet. Your viewers never see it. All owners tog
 - Alerts tell you when the record cannot be written, is damaged, or does not reach back as far as `keep_days`.
 - A backup does not hold the record. Going back to a snapshot does not change it. After a restore bring it back as in section 7.
 
+### 5.18 NFS over TLS
+
+Without it whoever listens on the network can read files, names and user numbers, and change them on the way. SMB and NeroNet encrypt by themselves; this is for NFS clients
+that come over an ordinary network. It is off until you give a listener a certificate.
+
+You need a certificate for the name that clients mount, from a CA that they trust. In `/etc/nerofs/tls`, a directory of root that only root can write to:
+
+```sh
+sudo install -d -o root -g nerofs -m 750 /etc/nerofs/tls
+sudo install -o root -g nerofs -m 640 nas.pem nas.key /etc/nerofs/tls/
+```
+
+```toml
+# directly under the [[listener]] of NFS
+[listener.tls]
+cert_file = "/etc/nerofs/tls/nas.pem"
+key_file = "/etc/nerofs/tls/nas.key"
+required = false
+```
+
+Run `nerofs-server check`, then restart. `required = false` serves old and new clients side by side. Once all of them use TLS, take that line out: from then on files are reachable through TLS only.
+
+A Linux client needs a kernel with TLS for RPC (6.5 or newer), and the service `tlshd` of the package `ktls-utils`, which must trust your CA (`x509.truststore` in
+`/etc/tlshd.conf`) if the system does not. Then:
+
+```sh
+sudo mount -t nfs -o vers=3,xprtsec=tls nas.example:/proj /mnt
+```
+
+With `client_ca_file` in the table only computers with a certificate of that CA get at files. On the client the certificate and key go under `[authenticate.client]` in `/etc/tlshd.conf`, and
+the option is `xprtsec=mtls`.
+
+- **What it does not do.** TLS protects the way and tells the client that it talks to the right server. `client_ca_file` says which **computers** may come. Who the user is remains what
+  that computer claims, so its zone must still be one you trust.
+- The mount itself goes in clear text on Linux, so others on the network can see the name of the share and its handle. The handle alone is of no use without TLS, and
+  with `client_ca_file` not without a certificate. But without `client_ca_file` every computer of the zone can still mount.
+- Somebody who can change what is on the way can keep the client from TLS. `xprtsec=tls` then fails and does not go on in clear text; a mount without that option would.
+- A renewed certificate needs no restart: replace both files. Certificates of clients cannot be called back one by one; use a CA for this purpose alone, and a new one if a key was lost.
+- The log says `tls_refused` with the reason when a client does not come in.
+- Tried with a client written for the tests. Not yet tried with the client of Linux.
+
 ## 6. Backup
 
 A dataset is its journal, metadata and data **together**. File names, folders and permissions exist
