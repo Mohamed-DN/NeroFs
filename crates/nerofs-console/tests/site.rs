@@ -932,6 +932,7 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
         "/join",
         "/record/open",
         "/permissions/open",
+        "/story/open",
     ] {
         let got = ask("POST", path, &ada, &good, bob).await;
         assert!(
@@ -939,7 +940,13 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
             "{path}"
         );
     }
-    for path in ["/people/invite", "/welcome", "/record", "/permissions"] {
+    for path in [
+        "/people/invite",
+        "/welcome",
+        "/record",
+        "/permissions",
+        "/story",
+    ] {
         assert_eq!(
             ask("GET", path, &ada, &good, "").await.status,
             403,
@@ -1088,6 +1095,11 @@ fn past_answer(address: &str) -> (u16, String) {
             file("..", "folder"),
             file("a%2Fb", "file"),
         ),
+        "GET /v1/my/space-1/story?path=/" => return error(429, "too_many_searches", "Too many."),
+        "GET /v1/my/space-1/story?path=/citt%C3%A0" => r#"{"moments":[{"id":"3","taken_at":1700000000,"since":null},{"id":"4","taken_at":1700003600,"since":{"new":0,"changed":1,"moved":0,"gone":30}}],"today":{"new":0,"changed":0,"moved":0,"gone":0},"there_today":true}"#.to_owned(),
+        "GET /v1/my/space-1/story?path=/odd" => r#"{"moments":[{"id":"3/../4","taken_at":1700000000,"since":null}],"today":null,"there_today":true}"#.to_owned(),
+        "GET /v1/my/space-1/days/3/changes?path=/citt%C3%A0&limit=100" => r#"{"total":{"new":0,"changed":0,"moved":0,"gone":30},"differences":[{"change":"gone","kind":"file","inode":null,"then":{"path":"/citt%C3%A0/%FF.txt","size":"1500","changed_at":1690000000},"now":null,"files":null},{"change":"gone","kind":"file","inode":null,"then":{"path":"/../etc","size":"1","changed_at":1},"now":null,"files":null},{"change":"burnt","kind":"file","inode":null,"then":null,"now":null,"files":null}],"next":null,"partial":false}"#.to_owned(),
+        "GET /v1/my/space-1/days/3/changes?path=/citt%C3%A0&limit=100&change=gone&after=100" => r#"{"total":{"new":0,"changed":0,"moved":0,"gone":30},"differences":[],"next":null,"partial":false}"#.to_owned(),
         "GET /v1/my/space-1/versions?path=/citt%C3%A0/%FF.txt" => r#"{"versions":[{"kind":"file","size":"2000","changed_at":1690000500,"newest":{"id":"4","taken_at":1700003600},"oldest":{"id":"4","taken_at":1700003600},"current":true},{"kind":"file","size":"1500","changed_at":1690000000,"newest":{"id":"3","taken_at":1700000000},"oldest":{"id":"3","taken_at":1700000000},"current":false}]}"#.to_owned(),
         "GET /v1/my/space-1/find?limit=10" => r#"{"found":[{"id":"bin:7:2:/a/x.txt","path":"/a/x.txt","kind":"file","size":"1500","files":null,"from":"bin","gone_at":1690000000,"there_today":true},{"id":"day:3:/b","path":"/b","kind":"folder","size":"0","files":null,"from":"day","gone_at":1700000000,"there_today":false}],"next":"10","partial":false,"nameless":2}"#.to_owned(),
         "GET /v1/my/space-1/find?limit=50&after=10" => r#"{"found":[],"next":null,"partial":false,"nameless":0}"#.to_owned(),
@@ -1138,6 +1150,90 @@ fn answers(h: &Home, socket: &str, answer: fn(&str) -> (u16, String)) -> Asked {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_person_reads_the_story_of_a_folder() {
+    let h = Home::with(true, true);
+    let asked = past_server(&h);
+    let anna = h.invited("Anna", Role::Person, Some(1000)).await;
+    let marco = h.invited("Marco", Role::Person, Some(1001)).await;
+    let page = "/past/story?share=space-1&path=%2Fcitt%25C3%25A0";
+    let whole = h.get(page, &anna).await;
+    assert_eq!(whole.status, 200, "{}", whole.body);
+    assert!(!whole.body.contains("<h2>Changes</h2>"));
+
+    let day = h.get(&format!("{page}&day=3"), &anna).await.body;
+    assert!(day.contains("<h2>Changes</h2>"), "{day}");
+    // Only the row that makes sense, and that others were left out is said.
+    assert_eq!(day.matches("action=\"/past/recover\"").count(), 1);
+    assert!(day.contains("name=\"day\" value=\"3\""));
+    assert!(day.contains("value=\"/citt%C3%A0/%FF.txt\"") && !day.contains("etc"));
+    assert!(day.contains("may be higher"));
+    let next = h
+        .get(&format!("{page}&day=3&change=gone&after=100"), &anna)
+        .await;
+    assert!(next.body.contains("No files"), "{}", next.body);
+
+    // A moment that is not kept any more, and another person.
+    assert_eq!(h.get(&format!("{page}&day=9"), &anna).await.status, 404);
+    let before = asked.lock().unwrap().len();
+    assert_eq!(h.get(page, &marco).await.status, 404);
+    let ada = h.owner().await;
+    assert_eq!(h.get(page, &ada).await.status, 404);
+    let after = asked.lock().unwrap().split_off(before);
+    assert!(!after.iter().any(|l| l.contains("/story")), "{after:?}");
+    // A server that sends a number which is none is not believed.
+    let odd = h.get("/past/story?share=space-1&path=%2Fodd", &anna).await;
+    assert!(odd.status != 200 && !odd.body.contains("3/../4"));
+}
+
+fn story_answer(address: &str) -> (u16, String) {
+    let text = match address {
+        "GET /v1/audit" => r#"{"datasets":[{"name":"main disk","opened":false,"strict":false,"keep_days":90}]}"#,
+        "GET /v1/datasets/main%20disk/story?path=/Foto&by=Ada" => r#"{"moments":[{"id":"3","taken_at":1700000000,"since":null}],"today":{"new":0,"changed":0,"moved":1,"gone":0},"there_today":true}"#,
+        "GET /v1/datasets/main%20disk/snapshots/3/changes?path=/Foto&limit=100&by=Ada" => r#"{"total":{"new":0,"changed":0,"moved":1,"gone":0},"differences":[{"change":"moved","kind":"file","inode":"77","then":{"path":"/Foto/a","size":"1","changed_at":1},"now":{"path":"/Foto/%3Cb%3E%E2%80%AEx","size":"1","changed_at":1},"files":null}],"next":null,"partial":false}"#,
+        _ => return (404, r#"{"error":{"code":"no_such_path","message":"nothing","next_step":"","request_id":"r"}}"#.to_owned()),
+    };
+    (200, text.to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_reads_a_story_only_after_password_and_code() {
+    let h = Home::with(true, true);
+    let asked = answers(&h, "audit.sock", story_answer);
+    let vera = h.invited("Vera", Role::Viewer, None).await;
+    let anna = h.invited("Anna", Role::Person, Some(1000)).await;
+    let ada = h.owner().await;
+    assert!(
+        h.get("/shares", &ada)
+            .await
+            .body
+            .contains("href=\"/story\"")
+    );
+    assert!(!h.get("/shares", &vera).await.body.contains("/story"));
+    for other in [&vera, &anna] {
+        assert_eq!(h.get("/story", other).await.status, 403);
+        let got = h.post("/story/open", other, "password=x&code=0").await;
+        assert_eq!(got.status, 403);
+    }
+    let to = "/story?at=%2FFoto&dataset=main%20disk&day=3";
+    let got = h.get(to, &ada).await;
+    assert!(got.body.contains("action=\"/story/open\""), "{}", got.body);
+    assert!(got.body.contains("name=\"day\" value=\"3\""));
+    let wrong = "password=wrong&code=000000";
+    assert_eq!(h.post("/story/open", &ada, wrong).await.status, 403);
+    assert!(asked.lock().unwrap().is_empty(), "nobody was let in yet");
+
+    let form = format!("at=%2FFoto&dataset=main%20disk&day=3&{}", h.proof(0));
+    let got = h.post("/story/open", &ada, &form).await;
+    assert_eq!((got.status, got.location.as_str()), (303, to));
+    let text = h.get(to, &ada).await.body;
+    assert!(text.contains("&lt;b&gt;\u{fffd}x"), "{text}");
+    assert!(!text.contains('\u{202e}') && !text.contains("<b>"));
+    assert!(text.contains("href=\"/record?") && !text.contains("/past/recover"));
+    let got = h.get("/story?path=nowhere", &ada).await;
+    assert!(got.status == 404 && got.body.contains("There is nothing here."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_person_brings_an_old_version_back() {
     let h = Home::with(true, true);
     let asked = past_server(&h);
@@ -1146,13 +1242,11 @@ async fn a_person_brings_an_old_version_back() {
 
     let days = h.get("/past", &anna).await;
     assert_eq!(days.status, 200);
-    let newest = "/past/folder?share=space%2D1&amp;day=4&amp;path=%2F";
-    let older = "/past/folder?share=space%2D1&amp;day=3&amp;path=%2F";
-    let (a, b) = (
-        days.body.find(newest).unwrap(),
-        days.body.find(older).unwrap(),
-    );
-    assert!(a < b, "the newest comes first");
+    // The server did not count today: the days are there all the same, and say so.
+    for day in [3, 4] {
+        let link = format!("/past/story?share=space%2D1&amp;path=%2F&amp;day={day}");
+        assert!(days.body.contains(&link), "{}", days.body);
+    }
     assert!(!days.body.contains("space-2"), "{}", days.body);
 
     let top = h

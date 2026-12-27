@@ -298,6 +298,36 @@ impl Words {
         }
     }
 
+    /// `dal 18 dic, 09:00`, `dall'8 dic, 09:00`, `da ieri 23:10`; `since 18 Dec, 09:00`.
+    #[must_use]
+    pub fn from(&self, at: Time, now: Time) -> String {
+        self.leaning(at, now, ["da ", "dal ", "dall'"], "since ")
+    }
+
+    /// `al 18 dic, 09:00`, `all'8 dic, 09:00`, `di ieri 23:10`; `on 18 Dec, 09:00`, `yesterday 23:10`.
+    #[must_use]
+    pub fn on(&self, at: Time, now: Time) -> String {
+        let named = self.date(at, now) != self.day(at, now);
+        self.leaning(
+            at,
+            now,
+            ["di ", "al ", "all'"],
+            if named { "" } else { "on " },
+        )
+    }
+
+    /// The moment after a small word, which in Italian changes with the day: before a name, a number, a vowel.
+    fn leaning(&self, at: Time, now: Time, it: [&str; 3], en: &str) -> String {
+        let [name, number, vowel] = it;
+        let word = match self.lang {
+            Lang::En => en,
+            Lang::It if self.date(at, now) != self.day(at, now) => name,
+            Lang::It if matches!(self.zoned(at).day(), 8 | 11) => vowel,
+            Lang::It => number,
+        };
+        format!("{word}{}", self.moment(at, now))
+    }
+
     /// `da 3 giorni`: how long something has lasted, in its largest unit.
     #[must_use]
     pub fn since(&self, at: Time, now: Time) -> String {

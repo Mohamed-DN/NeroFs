@@ -304,7 +304,7 @@ impl Past<'_> {
         let head = html! {
             nav.way aria-label=(w.t("Percorso", "Path")) { ol {
                 li { a href="/past" { (w.t("Ritrova un file", "Find a file again")) } }
-                li { @if last > 0 { a href=(step(&Way::default())) { (w.t("I tuoi file", "Your files")) } } @else { span aria-current="page" { (w.t("I tuoi file", "Your files")) } } }
+                li { @if last > 0 { a href=(step(&Way::default())) { (w.t("File", "Files")) } } @else { span aria-current="page" { (w.t("File", "Files")) } } }
                 @for (i, way) in names.iter().enumerate() {
                     @let name = shown(way.name().unwrap_or_default());
                     li { @if i + 1 < last { a href=(step(way)) { bdi { (name) } } } @else { span aria-current="page" { bdi { (name) } } } }

@@ -226,7 +226,7 @@ impl Telling<'_> {
             })
             .collect();
         if some.is_empty() {
-            self.w.t("nessuna differenza", "no changes").to_owned()
+            self.w.t("nessun cambiamento", "no changes").to_owned()
         } else {
             some.join(", ")
         }
@@ -269,7 +269,7 @@ impl Telling<'_> {
                     @for (i, begin) in days.iter().enumerate().skip(skip * 7) {
                         @let number = w.day_of_month(*begin, i == skip * 7);
                         li { @match found.get(&i) {
-                            None => span.none { (number) },
+                            None => span.none { span.num { (number) } },
                             Some(day) => (self.day(day, &number, *begin, has(day))),
                         } }
                     }
@@ -277,7 +277,7 @@ impl Telling<'_> {
             }
             @if let Some(day) = found.values().find(|d| has(d)).filter(|d| d.moments.len() > 1) { (self.hours(day, &all, picked)) }
             @if !older.is_empty() { details open[older.iter().any(|m| Some(m.id.as_str()) == picked)] {
-                summary { (w.t("Più vecchi", "Older ones")) }
+                summary { (w.t("Più vecchi", "Older")) }
                 ul.hours { @for m in older.iter().rev() { li { a href=(self.link(&Pick::at(&m.id))) aria-current=[(Some(m.id.as_str()) == picked).then_some("true")] { (w.moment(m.taken_at, self.now)) } } } }
             } }
         }
@@ -288,7 +288,7 @@ impl Telling<'_> {
         let changes = day.after.as_ref();
         let many = changes.is_some_and(|a| a.gone >= MANY);
         let first = day.moments.first().map_or("", |m| m.id.as_str());
-        let says = format!("{}: {}", w.date(begin, self.now), self.counts(changes));
+        let says = format!("{}, {}", w.date(begin, self.now), self.counts(changes));
         let cloth = changes.map_or_else(
             || "patch unknown".to_owned(),
             |a| format!("patch t{}", threads(whole(a))),
@@ -323,8 +323,8 @@ impl Telling<'_> {
     #[must_use]
     pub const fn about(&self) -> &'static str {
         self.w.t(
-            "Più la stoffa di un giorno è alta, più cose sono cambiate quel giorno. Il punto arancione: almeno dieci file cancellati. Tratteggiato: non contato. Scegli un giorno per vedere com'era all'inizio e cosa è diverso oggi.",
-            "The higher the cloth of a day, the more changed on it. The orange dot: at least ten files deleted. Dashed: not counted. Pick a day to see how it was at its beginning and what is different today.",
+            "Più alto: più cambiamenti. Punto arancione: almeno dieci file cancellati. Tratteggio: giorno non contato.",
+            "Taller: more changes. Orange dot: at least ten files deleted. Dashed: day not counted.",
         )
     }
 
@@ -334,24 +334,20 @@ impl Telling<'_> {
         let w = self.w;
         let first = KINDS.into_iter().find(|k| many(&found.total, *k) > 0);
         let kind = pick.change.or(first);
-        let since = w.moment(day.taken_at, self.now);
-        let title = format!(
-            "{} {since} {}",
-            w.t("Da", "From"),
-            w.t("a oggi", "to today")
-        );
+        let since = w.from(day.taken_at, self.now);
+        let title = w.t("Cambiamenti", "Changes");
         let about = w.t(
             "Un file spostato o con un altro nome resta lo stesso file: qui è spostato, non cancellato. Quello che riporti indietro è una copia di allora, accanto a quello che c'è oggi. Niente viene sostituito.",
             "A file that was moved or renamed is still the same file: here it is moved, not deleted. What you bring back is a copy from then, beside what is there today. Nothing is replaced.",
         );
         html! { section.since {
-            (beside(html! { h2 { (title) } }, info(w, "since", &title, about)))
+            div.top { (beside(html! { h2 { (title) } }, info(w, "since", title, about))) p { (since) } }
             @if let Some(kind) = kind {
-                nav.kinds aria-label=(w.t("Differenze", "Changes")) {
+                nav.kinds aria-label=(w.t("Tipo", "Kind")) {
                     @for k in KINDS {
                         @let count = many(&found.total, k);
                         @let name = html! { (self.name(k)) " " span.count { (w.count(count)) } };
-                        @if count == 0 && k != kind { span.quiet { (name) } }
+                        @if count == 0 && k != kind { span { (name) } }
                         @else { a href=(self.link(&Pick { change: Some(k), ..Pick::at(&day.id) })) aria-current=[(k == kind).then_some("page")] { (name) } }
                     }
                 }
@@ -359,7 +355,7 @@ impl Telling<'_> {
                 @if lines.is_empty() { p.lead { (w.t("Nessun file", "No files")) } }
                 @else { ol.kept { @for l in &lines { (self.line(day, l)) } } }
                 @if let Some(next) = self.next(pick, found, kind, lines.len()) { p.lead { a.button.quiet href=(self.link(&Pick { change: Some(kind), after: Some(next), ..Pick::at(&day.id) })) { (w.t("Mostra gli altri", "Show the others")) } } }
-            } @else if !found.partial { p.lead { (w.t("Nessuna differenza", "No changes")) } }
+            } @else if !found.partial { p.lead { (w.t("Nessun cambiamento", "No changes")) } }
             @if found.partial { p.note { (w.t("Troppi file per guardarli tutti: i numeri veri possono essere più alti.", "Too many files to look at all of them: the true numbers may be higher.")) } }
             (self.back(day))
         } }
@@ -482,7 +478,7 @@ impl Telling<'_> {
             encoded(&day.id),
             encoded(&self.at.text())
         );
-        html! { p.lead { a href=(as_it_was) { (w.t("Tutta la cartella com'era", "The whole folder as it was")) } } }
+        html! { p.lead { a href=(as_it_was) { (w.t("Cartella", "Folder")) " " (w.on(day.taken_at, self.now)) } } }
     }
 }
 
@@ -602,5 +598,230 @@ impl View<'_> {
 
     fn way(&self, to: &Place) -> Html {
         crate::permissions::way(self.w, to, &|to| link(to, &Pick::default()))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "a failure is a failed test")]
+mod tests {
+    use jiff::tz::TimeZone;
+
+    use super::*;
+    use crate::text::{Lang, Theme};
+
+    const HOUR: i64 = 3600;
+    const DAY: i64 = 24 * HOUR;
+    /// Wednesday 23 December 2026, 17:00 UTC.
+    const NOW: Time = 1_798_045_200;
+    const MIDNIGHT: Time = NOW - 17 * HOUR;
+
+    fn words() -> Words {
+        Words {
+            lang: Lang::En,
+            zone: TimeZone::UTC,
+            theme: Theme::Device,
+            login: "NeroID".into(),
+        }
+    }
+
+    fn gone(gone: u64) -> Option<Differences> {
+        Some(Differences {
+            gone,
+            ..Differences::default()
+        })
+    }
+
+    fn moment(id: &str, taken_at: Time, since: Option<Differences>) -> Moment {
+        Moment {
+            id: id.into(),
+            taken_at,
+            since,
+        }
+    }
+
+    fn draw(story: &Story, picked: Option<&str>) -> String {
+        let (w, top) = (words(), Way::default());
+        let telling = Telling {
+            w: &w,
+            now: NOW,
+            of: Of::Share("anna"),
+            at: &top,
+        };
+        telling.calendar(story, picked).into_string()
+    }
+
+    /// The link of the day whose words begin like this.
+    fn day<'a>(html: &'a str, says: &str) -> &'a str {
+        let at = html.find(&format!("aria-label=\"{says}")).unwrap();
+        let begin = html[..at].rfind("<a ").unwrap();
+        &html[begin..begin + html[begin..].find("</a>").unwrap()]
+    }
+
+    #[test]
+    fn a_day_shows_what_changed_after_its_first_moment_and_leads_there() {
+        let story = Story {
+            moments: vec![
+                moment("1", MIDNIGHT - 2 * DAY, None),
+                moment("2", MIDNIGHT - DAY, gone(3)),
+                moment("3", MIDNIGHT, gone(12)),
+                moment("4", MIDNIGHT + HOUR, gone(0)),
+                moment("5", MIDNIGHT + 2 * HOUR, gone(1)),
+            ],
+            today: gone(1),
+            there_today: true,
+        };
+        let html = draw(&story, Some("5"));
+        // What the 22nd lost stands at the 22nd, and its link still has it.
+        let lost = day(&html, "yesterday, 12 deleted");
+        assert!(lost.contains("day=2") && lost.contains("class=\"look\"") && lost.contains("t3"));
+        let few = day(&html, "21 December, 3 deleted");
+        assert!(few.contains("day=1") && !few.contains("look") && few.contains("t2"));
+        // Several moments of a day add up, and each can be picked.
+        let today = day(&html, "today, 2 deleted");
+        assert!(today.contains("day=3") && today.contains("aria-current"));
+        assert!(html.contains("aria-label=\"01:00, 1 deleted\""));
+        assert!(html.contains("aria-label=\"02:00, 1 deleted\" aria-current=\"true\""));
+        // One week, from Monday to today.
+        assert_eq!(html.matches("class=\"num\"").count(), 3);
+        assert!(!draw(&story, None).contains("class=\"hours\""));
+    }
+
+    #[test]
+    fn what_was_not_counted_does_not_look_like_nothing() {
+        let story = Story {
+            moments: vec![
+                moment("1", MIDNIGHT - DAY, None),
+                moment("2", MIDNIGHT, None),
+                moment("3", MIDNIGHT + HOUR, gone(5)),
+            ],
+            today: gone(0),
+            there_today: true,
+        };
+        let html = draw(&story, None);
+        assert!(day(&html, "yesterday, not counted").contains("patch unknown"));
+        assert!(day(&html, "today, 5 deleted").contains("t2"));
+        let unknown = Story {
+            today: None,
+            ..story
+        };
+        // One part that nobody counted makes the whole day unknown.
+        assert!(draw(&unknown, None).contains("today, not counted"));
+    }
+
+    #[test]
+    fn the_calendar_has_whole_weeks_and_the_rest_below() {
+        let old = moment("1", NOW - 100 * DAY, None);
+        let new = moment("2", NOW - DAY, gone(1));
+        let story = Story {
+            moments: vec![old, new],
+            today: gone(0),
+            there_today: true,
+        };
+        let html = draw(&story, None);
+        assert_eq!(html.matches("class=\"num\"").count(), 38);
+        assert!(html.contains("16 Nov") && html.contains("1 Dec"));
+        assert!(html.contains("<details><summary>Older") && html.contains("day=1\""));
+        assert!(draw(&story, Some("1")).contains("<details open>"));
+        let empty = draw(&Story::default(), None);
+        assert_eq!(empty.matches("class=\"num\"").count(), 3);
+    }
+
+    #[test]
+    fn the_small_word_before_a_moment_fits_the_day() {
+        let mut w = words();
+        let at = |day: i64| MIDNIGHT - (23 - day) * DAY;
+        assert_eq!(w.from(at(18), NOW), "since 18 Dec, 00:00");
+        assert_eq!(w.on(at(18), NOW), "on 18 Dec, 00:00");
+        assert_eq!(w.on(at(22), NOW), "yesterday 00:00");
+        w.lang = Lang::It;
+        assert_eq!(w.from(at(18), NOW), "dal 18 dic, 00:00");
+        assert_eq!(w.from(at(11), NOW), "dall'11 dic, 00:00");
+        assert_eq!(w.on(at(8), NOW), "all'8 dic, 00:00");
+        assert_eq!(w.from(at(22), NOW), "da ieri 00:00");
+        assert_eq!(w.on(at(23), NOW), "di oggi 00:00");
+    }
+
+    #[test]
+    fn a_pick_is_a_number_and_a_known_kind() {
+        let read = |all: &[(&str, &str)]| {
+            let all = all.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned()));
+            Pick::read(&all.collect())
+        };
+        let all = [("day", "7"), ("change", "moved"), ("after", "100")];
+        assert_eq!(
+            read(&all).fields(),
+            all.map(|(n, v)| (n, v.to_owned())).to_vec()
+        );
+        for bad in ["", "-1", "7&x=1", "../7", "123456789012345678901"] {
+            assert_eq!(read(&[("day", bad), ("change", bad)]), Pick::default());
+        }
+        // A place in no list means nothing.
+        assert_eq!(read(&[("after", "5")]).after, None);
+    }
+
+    #[test]
+    fn a_line_shows_both_places_and_no_tricks() {
+        let (w, at) = (words(), Way::read("/a").unwrap());
+        let spot = |path: &str, size| {
+            Some(Spot {
+                at: Way::read(path).unwrap(),
+                size,
+                changed_at: NOW - HOUR,
+            })
+        };
+        let line = |change, then, now| Line {
+            change,
+            kind: FileKind::File,
+            then,
+            now,
+            files: None,
+        };
+        let lines = vec![
+            line(Change::Gone, spot("/a/%3Cb%3E%E2%80%AE.txt", 5), None),
+            line(Change::Moved, spot("/a/x", 5), spot("/b/y", 5)),
+            line(Change::New, None, spot("/a/z", 7)),
+        ];
+        let found = Compared {
+            total: Differences {
+                gone: 3,
+                moved: 1,
+                new: 1,
+                changed: 0,
+            },
+            lines,
+            next: Some("50".into()),
+            partial: true,
+        };
+        let m = moment("9", NOW - DAY, None);
+        let show = |of, change| {
+            let pick = Pick {
+                change,
+                ..Pick::at("9")
+            };
+            let telling = Telling {
+                w: &w,
+                now: NOW,
+                of,
+                at: &at,
+            };
+            telling.compared(&m, &pick, &found).into_string()
+        };
+        let gone = show(Of::Share("anna"), None);
+        assert!(gone.contains("&lt;b&gt;\u{fffd}.txt") && !gone.contains('\u{202e}'));
+        assert!(
+            gone.contains("name=\"path\" value=\"/a/%3Cb%3E%E2%80%AE%2Etxt\"")
+                || gone.contains("name=\"path\" value=\"/a/%3Cb%3E%E2%80%AE.txt\"")
+        );
+        // The first page holds one of three.
+        assert!(gone.contains("change=gone&amp;after=1\"") && gone.contains("may be higher"));
+        let moved = show(Of::Share("anna"), Some(Change::Moved));
+        assert!(
+            moved.contains("Before: <bdi>a</bdi>") && moved.contains("Today: <bdi>b / y</bdi>")
+        );
+        assert!(!moved.contains("<form") && moved.contains("change=moved&amp;after=50\""));
+        // An owner reads who did it, and brings nothing back from here.
+        let owner = show(Of::Dataset("main"), None);
+        assert!(!owner.contains("<form") && !owner.contains("/past/"));
+        assert!(owner.contains("href=\"/record?") && owner.contains("dataset=main"));
     }
 }
