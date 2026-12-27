@@ -61,6 +61,8 @@ struct Store {
     stops: Mutex<Option<bool>>,
     /// The file of the incident, which must not be there during a change.
     file: Option<PathBuf>,
+    /// The end of the journal.
+    end: AtomicU64,
 }
 
 impl Store {
@@ -139,6 +141,10 @@ impl Keeper for Store {
             lock(&self.all).last().unwrap().clone()
         })
     }
+
+    fn journal_end(&self) -> u64 {
+        self.end.load(Ordering::SeqCst)
+    }
 }
 
 struct Rig {
@@ -165,8 +171,29 @@ impl Rig {
         file_in(self.dir.path())
     }
 
-    fn restart(&mut self) {
+    /// Stops in order and starts again.
+    fn restart(&mut self, store: &Store) {
+        self.changes.finish(store);
+        self.crash(store);
+    }
+
+    /// The power goes and comes back.
+    fn crash(&mut self, store: &Store) {
         self.changes = open(self.dir.path(), 10, 100, &self.clock);
+        self.changes.begin(store.end.load(Ordering::SeqCst));
+    }
+
+    /// The kept snapshot, if there is one alone and nothing is missing.
+    fn only(&self) -> (String, bool) {
+        let shown = self.incident().unwrap();
+        assert_eq!((shown.snapshots.len(), shown.no_snapshot), (1, None));
+        shown.snapshots[0].clone()
+    }
+
+    fn missing(&self) -> Option<NoSnapshot> {
+        let shown = self.incident().unwrap();
+        assert!(shown.snapshots.is_empty());
+        shown.no_snapshot
     }
 
     /// A file that is `age` seconds old, never the same one. Numbers are given in order, so a young
@@ -445,7 +472,7 @@ fn a_clock_that_jumps_neither_makes_files_old_nor_forgets_the_window() {
         ..near
     }));
     // The windows do not see any of it.
-    r.restart();
+    r.restart(&Store::default());
     r.delete(ANNA, 5, 1);
     r.clock.set_wall(0);
     r.delete(ANNA, 4, 1);
@@ -524,7 +551,7 @@ fn the_newest_snapshot_from_before_is_kept_and_given_back() {
     assert!(r.incident().is_none() && r.changes.wait());
     r.changes.work(&store);
     let shown = r.incident().unwrap();
-    assert_eq!(shown.snapshot, Ok(("s20".to_owned(), true)));
+    assert_eq!(r.only(), ("s20".to_owned(), true));
     assert_eq!((shown.deleted, shown.since), (10, NOW + 30));
     assert_eq!(shown.users, [ANNA]);
     assert_eq!(store.kept(), ["s20"]);
@@ -539,7 +566,7 @@ fn the_newest_snapshot_from_before_is_kept_and_given_back() {
     assert_eq!(r.incident().unwrap().deleted, 17);
     r.delete(1001, 1, 40);
     r.changes.work(&store);
-    r.restart();
+    r.restart(&store);
     let shown = r.incident().unwrap();
     assert_eq!((shown.deleted, shown.users), (27, vec![ANNA, 1001]));
     assert_eq!(store.kept(), ["s20"], "one snapshot for each incident");
@@ -548,10 +575,10 @@ fn the_newest_snapshot_from_before_is_kept_and_given_back() {
 
     store.file = Some(r.file());
     let ended = r.changes.end(false, &store).unwrap();
-    assert!(ended.changed && !ended.snapshot.unwrap().is_kept());
+    assert!(ended.changed && !ended.snapshots[0].is_kept());
     assert!(store.kept().is_empty() && r.incident().is_none());
     let again = r.changes.end(false, &store).unwrap();
-    assert_eq!((again.changed, again.snapshot), (false, None));
+    assert_eq!((again.changed, again.snapshots), (false, Vec::new()));
     // Counting begins anew, and the next one is another incident.
     r.delete(ANNA, 9, 41);
     r.changes.work(&store);
@@ -560,9 +587,9 @@ fn the_newest_snapshot_from_before_is_kept_and_given_back() {
     r.changes.work(&store);
     assert_eq!(r.incident().unwrap().deleted, 10);
     let ended = r.changes.end(true, &store).unwrap();
-    assert!(ended.snapshot.unwrap().is_kept());
+    assert!(ended.snapshots[0].is_kept());
     assert_eq!(store.kept(), ["s30"]);
-    r.restart();
+    r.restart(&store);
     assert!(r.incident().is_none());
 }
 
@@ -575,16 +602,16 @@ fn what_a_person_keeps_is_never_given_back() {
     r.delete(ANNA, 10, 11);
     r.changes.work(&store);
     let ended = r.changes.end(false, &store).unwrap();
-    assert!(ended.snapshot.unwrap().is_kept());
+    assert!(ended.snapshots[0].is_kept());
     // Kept while it is open, also over a restart.
     let mut r = Rig::new(10, 100);
     let store = Store::with(&[10]);
     r.delete(ANNA, 10, 11);
     r.changes.work(&store);
     r.changes.by_hand(10, true, &store);
-    r.restart();
+    r.restart(&store);
     let ended = r.changes.end(false, &store).unwrap();
-    assert!(ended.snapshot.unwrap().is_kept());
+    assert!(ended.snapshots[0].is_kept());
 }
 
 #[test]
@@ -600,14 +627,14 @@ fn a_snapshot_that_somebody_deletes_or_gives_back_is_named_no_more() {
             store.keep(20, false).unwrap();
         }
         r.changes.by_hand(20, false, &store);
-        assert_eq!(r.incident().unwrap().snapshot, Err(NoSnapshot::ByHand));
+        assert_eq!(r.missing(), Some(NoSnapshot::ByHand));
         // It was their decision, so no other one is kept.
         r.changes.work(&store);
         assert!(store.kept().is_empty());
-        r.restart();
-        assert_eq!(r.incident().unwrap().snapshot, Err(NoSnapshot::ByHand));
+        r.restart(&store);
+        assert_eq!(r.missing(), Some(NoSnapshot::ByHand));
         let ended = r.changes.end(false, &store).unwrap();
-        assert!(ended.changed && ended.snapshot.is_none());
+        assert!(ended.changed && ended.snapshots.is_empty());
     }
 }
 
@@ -619,24 +646,23 @@ fn without_one_from_before_the_oldest_since_is_kept_or_one_is_taken() {
     store.add(5, SnapshotOrigin::Backup);
     r.delete(ANNA, 10, 15);
     r.changes.work(&store);
-    let shown = r.incident().unwrap();
-    assert_eq!(shown.snapshot, Ok(("s20".to_owned(), false)));
+    assert_eq!(r.only(), ("s20".to_owned(), false));
 
     let mut r = Rig::new(10, 100);
     let store = Store::default();
     r.delete(ANNA, 10, 15);
     r.changes.work(&store);
-    let (name, before) = r.incident().unwrap().snapshot.unwrap();
+    let (name, before) = r.only();
     assert_eq!(name, "many-changes-2026-12-27-000000Z");
     assert!(!before);
     r.delete(ANNA, 500, 15);
     r.changes.work(&store);
-    r.restart();
+    r.restart(&store);
     r.changes.work(&store);
     assert_eq!(lock(&store.all).len(), 1);
     // It is no snapshot of the schedule, so it stays.
     let ended = r.changes.end(false, &store).unwrap();
-    assert_eq!(ended.snapshot.unwrap().origin, SnapshotOrigin::Alarm);
+    assert_eq!(ended.snapshots[0].origin, SnapshotOrigin::Alarm);
 }
 
 #[test]
@@ -646,14 +672,14 @@ fn an_incident_without_a_snapshot_says_why_and_tries_again() {
     *lock(&store.fails) = Some(ErrorKind::NoSpace);
     r.delete(ANNA, 10, 15);
     r.changes.work(&store);
-    assert_eq!(r.incident().unwrap().snapshot, Err(NoSnapshot::Failed));
+    assert_eq!(r.missing(), Some(NoSnapshot::Failed));
     *lock(&store.fails) = None;
     r.changes.work(&store);
-    assert_eq!(r.incident().unwrap().snapshot, Ok(("s10".to_owned(), true)));
+    assert_eq!(r.only(), ("s10".to_owned(), true));
     // The dataset has failed: the alert ends, and the snapshot is left as it is.
     *lock(&store.fails) = Some(ErrorKind::ReadOnly);
     let ended = r.changes.end(false, &store).unwrap();
-    assert!(ended.snapshot.unwrap().is_kept() && r.incident().is_none());
+    assert!(ended.snapshots[0].is_kept() && r.incident().is_none());
 
     let r = Rig::new(10, 100);
     let store = Store {
@@ -662,7 +688,7 @@ fn an_incident_without_a_snapshot_says_why_and_tries_again() {
     };
     r.delete(ANNA, 10, 15);
     r.changes.work(&store);
-    assert_eq!(r.incident().unwrap().snapshot, Err(NoSnapshot::PlainFiles));
+    assert_eq!(r.missing(), Some(NoSnapshot::PlainFiles));
     assert!(r.changes.end(false, &store).unwrap().changed);
 }
 
@@ -670,9 +696,8 @@ fn an_incident_without_a_snapshot_says_why_and_tries_again() {
 #[test]
 fn no_stop_leaves_an_alert_that_names_a_snapshot_that_is_not_kept() {
     let check = |r: &mut Rig, store: &Store| {
-        r.restart();
-        let named = r.incident().map(|i| i.snapshot.unwrap().0);
-        if let Some(name) = named {
+        r.crash(store);
+        for (name, _) in r.incident().map(|i| i.snapshots).unwrap_or_default() {
             let all = lock(&store.all).clone();
             let s = all.iter().find(|s| s.name == name).unwrap();
             assert!(s.is_kept() || s.origin != SnapshotOrigin::Schedule);
@@ -697,9 +722,10 @@ fn no_stop_leaves_an_alert_that_names_a_snapshot_that_is_not_kept() {
             assert!(r.incident().is_some());
             assert_eq!(lock(&store.all).len(), 1);
 
-            // The same at the end.
+            // The same at the end. After a power cut nobody knows whose mark it is.
+            r.restart(&store);
             *lock(&store.stops) = Some(before);
-            let marked = scheduled && before;
+            let marked = false;
             let end = catch_unwind(AssertUnwindSafe(|| r.changes.end(false, &store)));
             assert_eq!(end.is_err(), marked, "{scheduled} {before}");
             check(&mut r, &store);
@@ -721,15 +747,17 @@ fn a_damaged_file_is_said_and_ends_by_a_person() {
         good.replace("\"version\":1", "\"version\":2"),
         good.replace("[1000]", "[]"),
         good.replace("[1000]", &format!("{:?}", [1u32; 17])),
+        good.replace("\"wanted\":[]", &format!("\"wanted\":{:?}", [1u32; 33])),
+        good.replace("\"kept\":[{", "\"kept\":[],\"x\":[{"),
         good.replace("s10", "s\\n10"),
-        good.replace("\"no_snapshot\":null", "\"no_snapshot\":\"failed\""),
+        good.replace("\"no_snapshot\":null", "\"no_snapshot\":\"other\""),
         good.replace("\"since\"", "\"more\":1,\"since\""),
         good.clone() + &" ".repeat(20_000),
     ];
     for text in bad {
         assert_ne!(text, good);
         std::fs::write(r.file(), &text).unwrap();
-        r.restart();
+        r.crash(&store);
         let sample = r.changes.sample();
         assert!(sample.unreadable && sample.is_open(), "{text}");
         assert!(sample.incident.is_none());
@@ -739,12 +767,12 @@ fn a_damaged_file_is_said_and_ends_by_a_person() {
         r.changes.work(&store);
         assert_eq!(std::fs::read_to_string(r.file()).unwrap(), text);
         let ended = r.changes.end(false, &store).unwrap();
-        assert!(ended.changed && ended.snapshot.is_none() && !r.file().exists());
+        assert!(ended.changed && ended.snapshots.is_empty() && !r.file().exists());
         assert!(!r.changes.sample().is_open());
     }
     // A new incident takes its place.
     std::fs::write(r.file(), "{").unwrap();
-    r.restart();
+    r.crash(&store);
     r.delete(ANNA, 10, 15);
     r.changes.work(&store);
     let sample = r.changes.sample();
@@ -752,7 +780,7 @@ fn a_damaged_file_is_said_and_ends_by_a_person() {
     // Something that is no file stops neither the start nor an alert.
     std::fs::remove_file(r.file()).unwrap();
     std::fs::create_dir(r.file()).unwrap();
-    r.restart();
+    r.crash(&store);
     assert!(r.changes.sample().unreadable);
     let e = r.changes.end(false, &store).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Io);
@@ -795,7 +823,7 @@ fn ending_and_counting_at_once_lose_nothing_and_mark_nothing_for_good() {
         });
         for _ in 0..200 {
             let ended = changes.end(false, store).unwrap();
-            assert!(ended.snapshot.is_none_or(|s| !s.is_kept()));
+            assert!(ended.snapshots.iter().all(|s| !s.is_kept()));
         }
         for w in writers {
             w.join().unwrap();
@@ -823,15 +851,20 @@ fn many_users_make_one_incident() {
 }
 
 #[test]
-fn the_text_names_the_snapshot_and_the_way_out() {
-    let of = |snapshot| {
+fn the_text_names_the_snapshots_and_the_way_out() {
+    let of = |snapshots: &[(&str, bool)], no_snapshot, others| {
         let incident = IncidentShown {
             since: 0,
             deleted: 214,
             rewritten: 3,
             replaced: 0,
             users: vec![1000, 1001],
-            snapshot,
+            others,
+            snapshots: snapshots
+                .iter()
+                .map(|(n, b)| ((*n).to_owned(), *b))
+                .collect(),
+            no_snapshot,
         };
         let sample = ManyChangesSample {
             incident: Some(incident),
@@ -839,23 +872,260 @@ fn the_text_names_the_snapshot_and_the_way_out() {
         };
         sample.explain("main").unwrap()
     };
-    let (message, step) = of(Ok(("auto-x".to_owned(), true)));
+    let (message, step) = of(&[("auto-x", true)], None, false);
     assert_eq!(
         message,
         "214 older files were deleted, 3 overwritten and 0 replaced by another file, by user number 1000, 1001"
     );
     assert!(step.contains("sudo nerofs changes ok main"), "{step}");
     assert!(step.contains("snapshot recover main auto-x PATH"), "{step}");
+    assert!(!step.contains("Also kept"), "{step}");
     let mut said = vec![step];
-    for snapshot in [
-        Ok(("auto-x".to_owned(), false)),
-        Err(NoSnapshot::PlainFiles),
-        Err(NoSnapshot::Failed),
-        Err(NoSnapshot::ByHand),
+    for (snapshots, why) in [
+        (&[("auto-x", false)][..], None),
+        (&[("auto-x", true), ("auto-y", false)], None),
+        (&[("auto-x", true)], Some(NoSnapshot::Failed)),
+        (&[("auto-x", true)], Some(NoSnapshot::ByHand)),
+        (&[], Some(NoSnapshot::PlainFiles)),
+        (&[], Some(NoSnapshot::Failed)),
+        (&[], Some(NoSnapshot::ByHand)),
     ] {
-        let (_, step) = of(snapshot);
+        let (_, step) = of(snapshots, why, false);
         assert!(!said.contains(&step), "{step}");
+        // The oldest is the one to go back to.
+        assert_eq!(step.contains("recover main auto-x"), !snapshots.is_empty());
         said.push(step);
     }
+    assert!(said[2].contains("Also kept: auto-y"), "{}", said[2]);
+    let (message, step) = of(&[("auto-x", true)], None, true);
+    assert!(message.contains("more users did the same"), "{message}");
+    assert!(step.contains("maybe not before those of the other users"));
     assert!(ManyChangesSample::default().explain("main").is_none());
+}
+
+/// Another thread looks up a folder above while this one climbs, and the clock goes on.
+#[test]
+fn a_folder_that_another_thread_just_looked_up_stops_nobody() {
+    struct Busy<'a>(&'a Rig, Cell<bool>);
+    impl Folders for Busy<'_> {
+        fn above(&self, folder: InodeId) -> Option<InodeId> {
+            if !self.1.replace(true) {
+                self.0.clock.advance(Duration::from_secs(5));
+                self.0
+                    .changes
+                    .in_bin(Tree::default().above(folder)?, &Tree::default());
+            }
+            Tree::default().above(folder)
+        }
+        fn child(&self, folder: InodeId, name: &[u8]) -> Option<InodeId> {
+            Tree::default().child(folder, name)
+        }
+    }
+    let r = Rig::new(10, 100);
+    let busy = Busy(&r, Cell::new(false));
+    assert!(r.changes.in_bin(ino(IN_BIN), &busy));
+
+    // The same with threads.
+    let clock = &r.clock;
+    std::thread::scope(|s| {
+        for t in 0..4u64 {
+            let changes = &r.changes;
+            s.spawn(move || {
+                for n in 0..2000 {
+                    clock.advance(Duration::from_millis(700));
+                    let tree = Tree::default();
+                    assert!(changes.in_bin(ino(IN_BIN), &tree));
+                    changes.in_bin(ino(200 + (n * 7 + t) % 50), &tree);
+                }
+            });
+        }
+    });
+    assert!(!r.changes.failed.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_mistake_in_the_counting_never_fails_the_call() {
+    struct Broken;
+    impl Folders for Broken {
+        fn above(&self, _: InodeId) -> Option<InodeId> {
+            unreachable!("a mistake");
+        }
+        fn child(&self, _: InodeId, _: &[u8]) -> Option<InodeId> {
+            None
+        }
+    }
+    let r = Rig::new(10, 100);
+    let at = (ino(PHOTOS), &b"x"[..]);
+    r.changes.unlinked(ANNA, at, &r.gone(OLD), 1, &Broken);
+    let moved = Moved {
+        moved: r.gone(OLD),
+        replaced: Some(r.gone(OLD)),
+    };
+    r.changes.renamed(ANNA, ino(TOP), at, &moved, 1, &Broken);
+    assert_eq!(r.totals(), [1, 0, 1]);
+    let broken = || -> Option<Attr> { unreachable!("a mistake") };
+    assert!(r.changes.writes(ANNA, ino(9), 0, 5, 1, broken).is_none());
+    // It goes on.
+    r.delete(ANNA, 10, 1);
+    assert!(r.is_over(ANNA));
+}
+
+#[test]
+fn a_user_who_joins_with_an_earlier_change_gets_an_older_snapshot_too() {
+    let r = Rig::new(10, 100);
+    let store = Store::with(&[10, 20, 30]);
+    r.delete(1001, 1, 15);
+    r.clock.advance(Duration::from_secs(60));
+    r.delete(ANNA, 10, 35);
+    r.changes.work(&store);
+    assert_eq!(r.only(), ("s30".to_owned(), true));
+    r.delete(1001, 9, 36);
+    let shown = r.incident().unwrap();
+    // Until it is seen to, nobody is told that s30 has everything.
+    assert_eq!(shown.snapshots, [("s30".to_owned(), false)]);
+    assert_eq!((shown.since, shown.deleted), (NOW, 20));
+    assert!(r.changes.wait());
+    r.changes.work(&store);
+    let shown = r.incident().unwrap();
+    let names = [("s10".to_owned(), true), ("s30".to_owned(), false)];
+    assert_eq!(shown.snapshots, names);
+    // One who began later needs nothing more.
+    r.delete(1002, 10, 25);
+    r.changes.work(&store);
+    assert_eq!(r.incident().unwrap().snapshots, names);
+    // All that were kept for it go back, and no other one.
+    store.keep(20, true).unwrap();
+    let ended = r.changes.end(false, &store).unwrap();
+    assert_eq!(ended.snapshots.len(), 2);
+    assert_eq!(store.kept(), ["s20"]);
+}
+
+#[test]
+fn a_fast_change_after_a_slow_one_keeps_the_work_of_the_day_too() {
+    let r = Rig::new(10, 100);
+    let store = Store::with(&[10, 20, 30]);
+    r.delete(ANNA, 3, 15);
+    r.clock.advance(Duration::from_secs(6 * 3600));
+    r.delete(ANNA, 10, 35);
+    r.changes.work(&store);
+    let shown = r.incident().unwrap();
+    assert_eq!((shown.since, shown.deleted), (NOW, 13));
+    let names = [("s10".to_owned(), true), ("s30".to_owned(), false)];
+    assert_eq!(shown.snapshots, names);
+    // Slow only: there is one beginning.
+    let r = Rig::new(10, 48);
+    let store = Store::with(&[10, 20, 30]);
+    for n in 0..48 {
+        r.delete(ANNA, 1, 15 + n);
+        r.clock.advance(Duration::from_secs(1700));
+    }
+    r.changes.work(&store);
+    assert_eq!(r.only(), ("s10".to_owned(), true));
+}
+
+#[test]
+fn one_older_snapshot_that_fails_is_tried_again_and_the_other_stays() {
+    let mut r = Rig::new(10, 100);
+    let store = Store::with(&[10, 30]);
+    r.delete(1001, 1, 15);
+    r.delete(ANNA, 10, 35);
+    r.changes.work(&store);
+    *lock(&store.fails) = Some(ErrorKind::NoSpace);
+    r.delete(1001, 9, 36);
+    r.changes.work(&store);
+    let shown = r.incident().unwrap();
+    assert_eq!(shown.snapshots, [("s30".to_owned(), false)]);
+    assert_eq!(shown.no_snapshot, Some(NoSnapshot::Failed));
+    *lock(&store.fails) = None;
+    // Also after a restart.
+    r.crash(&store);
+    r.changes.work(&store);
+    let shown = r.incident().unwrap();
+    assert_eq!((shown.snapshots.len(), shown.no_snapshot), (2, None));
+}
+
+/// The table is taken out, somebody keeps the snapshot, and the table comes back. Or the note could not be written.
+#[test]
+fn what_a_person_keeps_while_nobody_watches_is_not_given_back() {
+    let opened = || {
+        let r = Rig::new(10, 100);
+        let store = Store::with(&[10]);
+        r.delete(ANNA, 10, 11);
+        r.changes.work(&store);
+        (r, store)
+    };
+    let gives_back = |r: &Rig, store: &Store| {
+        let ended = r.changes.end(false, store).unwrap();
+        assert!(ended.changed);
+        !ended.snapshots[0].is_kept()
+    };
+    let (mut r, store) = opened();
+    r.restart(&store);
+    r.changes.work(&store);
+    r.restart(&store);
+    assert!(gives_back(&r, &store), "nothing happened meanwhile");
+    // A run without the table, in which nothing else was written.
+    let (mut r, store) = opened();
+    r.changes.finish(&store);
+    not_watched("d", ID, r.dir.path());
+    r.crash(&store);
+    assert!(!gives_back(&r, &store));
+    // An older server does not know the note, but the journal went on.
+    let (mut r, store) = opened();
+    r.changes.finish(&store);
+    store.end.store(99, Ordering::SeqCst);
+    r.crash(&store);
+    assert!(!gives_back(&r, &store));
+    // The note cannot be written after the person kept it.
+    let (mut r, store) = opened();
+    r.changes.sync = |_| Err(IoKind::StorageFull.into());
+    let note = std::fs::read(r.file()).unwrap();
+    r.changes.by_hand(10, true, &store);
+    r.changes.finish(&store);
+    std::fs::write(r.file(), note).unwrap();
+    r.crash(&store);
+    assert!(!gives_back(&r, &store));
+}
+
+#[test]
+fn a_limit_that_is_reached_at_the_stop_is_not_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(NOW * 1_000_000_000));
+    let store = Arc::new(Store::with(&[10]));
+    let start = || Watching::start(open(dir.path(), 10, 100, &clock), Arc::clone(&store)).unwrap();
+    let watching = start();
+    watching.request_stop();
+    while !watching.thread.as_ref().unwrap().is_finished() {
+        std::thread::yield_now();
+    }
+    for n in 0..10 {
+        watching.changes.note(Change {
+            uid: ANNA,
+            ino: ino(1 + n),
+            what: What::Deleted,
+            stays: false,
+            before: 15,
+        });
+    }
+    drop(watching);
+    assert_eq!(store.kept(), ["s10"]);
+    let watching = start();
+    let shown = watching.changes.sample().incident.unwrap();
+    assert_eq!(shown.snapshots, [("s10".to_owned(), true)]);
+}
+
+#[test]
+fn a_note_that_is_gone_without_a_good_end_is_written_again() {
+    let mut r = Rig::new(10, 100);
+    let store = Store::with(&[10]);
+    r.delete(ANNA, 10, 15);
+    r.changes.work(&store);
+    let good = r.changes.sync;
+    r.changes.sync = |_| Err(IoKind::Other.into());
+    assert!(r.changes.end(false, &store).is_err());
+    assert!(!r.file().exists() && r.incident().is_some());
+    assert_eq!(store.kept(), ["s10"]);
+    r.changes.sync = good;
+    r.changes.work(&store);
+    assert!(r.file().exists());
 }

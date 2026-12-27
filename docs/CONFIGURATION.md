@@ -247,7 +247,7 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 | `check-late` | The stored data was not checked completely for twice the set interval ([`[dataset.scrub]`](#datasetscrub-optional-one-in-each-dataset)). On the first day after a start or a sleep of the machine only if it is 30 days later than that. Not while the check is off |
 | `damage-repaired` | A notice, for 30 days: something was damaged, and the server repaired it |
 | `store-unreachable` | The S3 store has not answered for an hour, or refuses uploads or reads (keys, bucket, certificate). Known from the requests that are made anyway: the server asks nothing extra, which could cost money. It ends with the next request that works, or when nothing needed the store for a day. The log line `failed; will retry` has the reason |
-| `many-changes` | One user deleted, overwrote or replaced many older files in a short time ([`[dataset.many_changes]`](#many-changes)): a program that encrypts files, a mistake, or a big clean-up. `sudo nerofs status` says how many, which user number and which snapshot is kept. Nobody is blocked. It ends only with `sudo nerofs changes ok DATASET` ([what to do](OPERATIONS.md), section 5.18) |
+| `many-changes` | One user deleted, overwrote or replaced many older files in a short time ([`[dataset.many_changes]`](#many-changes)): a program that encrypts files, a mistake, or a big clean-up. `sudo nerofs status` says how many, which user number and which snapshots are kept. Nobody is blocked. It ends only with `sudo nerofs changes ok DATASET` ([what to do](OPERATIONS.md), section 5.18) |
 
 The backup codes need the note that the backup units of the package write to `/var/lib/nerofs-backup/status.json`. The unit of the server names that
 file in the environment variable `NEROFS_BACKUP_NOTE`. Without the variable these codes do not exist. `disk-worn` needs the note of `nerofs-disks` in the same way, with `NEROFS_DISK_NOTE`.
@@ -378,7 +378,7 @@ files_a_day = 1000   # of one user in 24 hours; not below `files`, at most 1,000
 - At one of the numbers the alert `many-changes` opens, and a snapshot from before the first of these changes is kept (`OPERATIONS.md` 5.18 says which).
 - Lower numbers notice more, and also ring for a normal clean-up. They are a choice, and were not measured in real homes.
 - What is open is kept in the server's own directory (`/var/lib/nerofs/state/many-changes-ID.json`), so a restart does not end it. Counting begins anew at each start.
-- If you take the table away, the alert goes, but the snapshot stays kept until `sudo nerofs snapshot release`.
+- If you take the table away, the alert goes, but its snapshots stay kept until `sudo nerofs snapshot release`.
 
 **Uploads.** They run in batches of about a minute and make way for a collection that is due. A damaged
 pack is not uploaded as it is, but its readable data is. While some data has no readable copy, every

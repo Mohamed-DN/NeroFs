@@ -1920,7 +1920,9 @@ mod tests {
                 rewritten: 0,
                 replaced: 0,
                 users: vec![1000],
-                snapshot: Err(NoSnapshot::PlainFiles),
+                others: false,
+                snapshots: Vec::new(),
+                no_snapshot: Some(NoSnapshot::PlainFiles),
             }),
             ..ManyChangesSample::default()
         };

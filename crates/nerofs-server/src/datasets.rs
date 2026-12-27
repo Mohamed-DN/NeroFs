@@ -1944,12 +1944,24 @@ impl<S: DataStore + 'static> Keeper for AnyVfs<S> {
     }
 
     fn keep(&self, id: u64, keep: bool) -> Result<(SnapshotRecord, bool)> {
+        settle(self);
         self.keep_snapshot(id, keep)
     }
 
+    fn journal_end(&self) -> u64 {
+        self.last_lsn().get()
+    }
+
     fn take(&self, name: &str) -> Result<SnapshotRecord> {
+        settle(self);
         self.create_snapshot_for(name, SnapshotOrigin::Alarm, None)
     }
+}
+
+/// Stores what waits in the journal, while others go on. A change of a snapshot does it too, but everybody who writes
+/// waits for that, so little should be left by then. If it fails, that change says so.
+fn settle<S: DataStore + 'static>(vfs: &AnyVfs<S>) {
+    let _ = vfs.sync().and_then(|_| vfs.checkpoint());
 }
 
 impl<S: DataStore + 'static> Folders for AnyVfs<S> {

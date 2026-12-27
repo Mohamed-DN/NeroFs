@@ -3,8 +3,9 @@
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
 //! Notices when one user deletes or rewrites many old files at once, and keeps a snapshot from before
-//! (`plan/phase-3/WP-3-BRAKE.md`). Nobody is ever blocked, and no client waits for this module: the calls
-//! count in memory, and a thread for each dataset does the rest.
+//! (`plan/phase-3/WP-3-BRAKE.md`). Nobody is ever blocked: the calls count in memory, and a thread for each dataset
+//! does the rest. Keeping a snapshot makes everybody who writes wait for a moment, as the schedule does. Whatever goes
+//! wrong in the counting, the call of the client has its own result.
 //!
 //! Two locks. `state` is held for moments only and never during work on a disk. `desk` is held by whoever changes the
 //! file or the mark of a snapshot: the thread, `changes ok`, and somebody who keeps or deletes that snapshot by hand.
@@ -12,8 +13,9 @@
 
 use std::collections::HashMap;
 use std::io::ErrorKind as IoKind;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -42,6 +44,8 @@ const ONE_WINDOW: u64 = 86_400;
 const MAX_USERS: usize = 256;
 /// Most users that an incident names. The changes of others are not added to it.
 const MAX_NAMED: usize = 16;
+/// Most snapshots of an incident: two for each user.
+const MAX_KEPT: usize = 2 * MAX_NAMED;
 /// Places for files that were counted, in groups of [`WAYS`].
 const COUNTED: usize = 8192;
 const WAYS: usize = 4;
@@ -97,6 +101,8 @@ pub(crate) trait Keeper {
     fn list(&self) -> Result<Vec<SnapshotRecord>>;
     fn keep(&self, id: u64, keep: bool) -> Result<(SnapshotRecord, bool)>;
     fn take(&self, name: &str) -> Result<SnapshotRecord>;
+    /// The number of the last journal record.
+    fn journal_end(&self) -> u64;
 }
 
 /// Files of the last hour, known by their numbers: those are given in order and never again.
@@ -145,7 +151,7 @@ impl Counted {
             x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             x ^ (x >> 31)
         }
-        mix(ino.get().wrapping_add(mix(u64::from(uid) + 1))).max(1)
+        mix(ino.get().wrapping_add(mix(u64::from(uid).wrapping_add(1)))).max(1)
     }
 
     fn group(&self, key: u64) -> &[(AtomicU64, AtomicU64)] {
@@ -159,7 +165,7 @@ impl Counted {
             k.load(Ordering::Acquire) == key && {
                 // One second more, so that 0 is an empty place.
                 let at = at.load(Ordering::Acquire);
-                at != 0 && (now + 1).saturating_sub(at) < ONE_WINDOW
+                at != 0 && now.saturating_add(1).saturating_sub(at) < ONE_WINDOW
             }
         })
     }
@@ -172,7 +178,7 @@ impl Counted {
         if let Some((k, at)) = oldest {
             at.store(0, Ordering::Release);
             k.store(key, Ordering::Release);
-            at.store(now + 1, Ordering::Release);
+            at.store(now.saturating_add(1), Ordering::Release);
         }
     }
 
@@ -197,7 +203,9 @@ struct Tally {
 
 impl Tally {
     const fn all(&self) -> u64 {
-        self.deleted + self.rewritten + self.replaced
+        self.deleted
+            .saturating_add(self.rewritten)
+            .saturating_add(self.replaced)
     }
 
     fn add(&mut self, what: What) {
@@ -231,7 +239,8 @@ impl Window {
         let Some((number, tally)) = self.parts.get_mut(place) else {
             return;
         };
-        if *number != part || tally.all() == 0 {
+        // One that looked at the clock before the others may come after them.
+        if *number < part || tally.all() == 0 {
             *number = part;
             *tally = Tally {
                 before: c.before,
@@ -260,9 +269,9 @@ impl Window {
                 all = *t;
                 continue;
             }
-            all.deleted += t.deleted;
-            all.rewritten += t.rewritten;
-            all.replaced += t.replaced;
+            all.deleted = all.deleted.saturating_add(t.deleted);
+            all.rewritten = all.rewritten.saturating_add(t.rewritten);
+            all.replaced = all.replaced.saturating_add(t.replaced);
             all.before = all.before.min(t.before);
         }
         all
@@ -286,19 +295,17 @@ impl User {
     }
 }
 
-/// The snapshot of an incident.
+/// A snapshot of an incident.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Held {
     id: u64,
     name: String,
-    /// Taken before the first change.
-    before: bool,
     /// It has its mark from here, so it is given back here. One that somebody else keeps is not.
     marked: bool,
 }
 
-/// Why an incident has no snapshot.
+/// Why an incident has no snapshot, or not all that it should have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NoSnapshot {
@@ -306,7 +313,7 @@ pub enum NoSnapshot {
     PlainFiles,
     /// It did not work; it is tried again.
     Failed,
-    /// Somebody deleted it or gave it back to the schedule.
+    /// Somebody deleted one or gave it back to the schedule. Then no other one is kept.
     ByHand,
 }
 
@@ -315,32 +322,59 @@ pub enum NoSnapshot {
 #[serde(deny_unknown_fields)]
 struct Incident {
     version: u32,
-    /// The first change of the window, by the wall clock.
+    /// The first change of the day, by the wall clock.
     since: i64,
-    /// See [`Change::before`].
+    /// See [`Change::before`]. The first change of all users that are named.
     before: u64,
     deleted: u64,
     rewritten: u64,
     replaced: u64,
     /// Who did it, in the order in which each went over a limit.
     users: Vec<u32>,
-    snapshot: Option<Held>,
+    /// There are more users over a limit. Their changes are not in the numbers.
+    others: bool,
+    /// The oldest first.
+    kept: Vec<Held>,
+    /// From before each of these records a snapshot is still to be kept.
+    wanted: Vec<u64>,
     no_snapshot: Option<NoSnapshot>,
+    /// The end of the journal when the server was stopped in order; only in the file. If it is another one at the start,
+    /// somebody may have kept a snapshot meanwhile, and nobody would know here.
+    stopped: Option<u64>,
 }
 
 impl Incident {
-    fn new(uid: u32, t: &Tally) -> Self {
+    fn new() -> Self {
         Self {
             version: VERSION,
-            since: t.since,
-            before: t.before,
-            deleted: t.deleted,
-            rewritten: t.rewritten,
-            replaced: t.replaced,
-            users: vec![uid],
-            snapshot: None,
+            since: i64::MAX,
+            before: u64::MAX,
+            deleted: 0,
+            rewritten: 0,
+            replaced: 0,
+            users: Vec::new(),
+            others: false,
+            kept: Vec::new(),
+            wanted: Vec::new(),
             no_snapshot: None,
+            stopped: None,
         }
+    }
+
+    /// `uid` went over a limit: `day` is what it changed in 24 hours, and `burst` where the journal was before a fast
+    /// beginning. Whether another snapshot is to be kept: one for each, unless the ones there are old enough.
+    fn join(&mut self, uid: u32, day: &Tally, burst: Option<u64>) -> bool {
+        self.users.push(uid);
+        self.add(day);
+        self.since = self.since.min(day.since);
+        let first = self.before;
+        self.before = first.min(day.before);
+        let older = |at: &u64| *at < first;
+        let count = self.wanted.len();
+        self.wanted.extend(Some(day.before).filter(older));
+        self.wanted
+            .extend(burst.filter(|at| *at != day.before).filter(older));
+        self.wanted.len() > count
     }
 
     fn add(&mut self, t: &Tally) {
@@ -351,13 +385,15 @@ impl Incident {
 
     fn parse(bytes: &[u8]) -> std::result::Result<Self, String> {
         let i: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        let name = i.snapshot.as_ref().map_or("x", |s| s.name.as_str());
         if i.version != VERSION {
             return Err(format!("it has version {}", i.version));
         }
+        let named = |s: &Held| nerofs_metadata::snapshot::validate_snapshot_name(&s.name).is_ok();
         if !(1..=MAX_NAMED).contains(&i.users.len())
-            || nerofs_metadata::snapshot::validate_snapshot_name(name).is_err()
-            || i.snapshot.is_some() == i.no_snapshot.is_some()
+            || i.kept.len() > MAX_KEPT
+            || i.wanted.len() > MAX_KEPT
+            || !i.kept.iter().all(named)
+            || (i.kept.is_empty() && i.no_snapshot.is_none())
         {
             return Err("its values do not fit together".to_owned());
         }
@@ -378,8 +414,12 @@ pub struct IncidentShown {
     pub replaced: u64,
     /// Who did it, by number.
     pub users: Vec<u32>,
-    /// The name of the snapshot that is kept, and whether it is from before the first change.
-    pub snapshot: std::result::Result<(String, bool), NoSnapshot>,
+    /// More users did the same, and their changes are not in the numbers.
+    pub others: bool,
+    /// The snapshots that are kept, the oldest first: name, and whether it is from before the first change.
+    pub snapshots: Vec<(String, bool)>,
+    /// Why there is none, or one is missing.
+    pub no_snapshot: Option<NoSnapshot>,
 }
 
 /// What is known now.
@@ -415,34 +455,67 @@ impl ManyChangesSample {
         };
         let who: Vec<_> = i.users.iter().map(ToString::to_string).collect();
         let message = format!(
-            "{} older files were deleted, {} overwritten and {} replaced by another file, by user number {}",
+            "{} older files were deleted, {} overwritten and {} replaced by another file, by user number {}{}",
             i.deleted,
             i.rewritten,
             i.replaced,
-            who.join(", ")
-        );
-        let kept = match &i.snapshot {
-            Ok((name, before)) => format!(
-                "Snapshot {name} is kept. {} What is in it: sudo nerofs snapshot files {dataset} {name}. To bring a file or \
-                 folder back: sudo nerofs snapshot recover {dataset} {name} PATH.",
-                if *before {
-                    "It was taken before the first of these changes."
-                } else {
-                    "It was taken after they had begun: what was gone by then is not in it."
-                }
-            ),
-            Err(NoSnapshot::PlainFiles) => {
-                "This dataset has no snapshots, so what is gone comes back only from a backup: delete none now.".to_owned()
+            who.join(", "),
+            if i.others {
+                "; more users did the same, and their changes are not in these numbers"
+            } else {
+                ""
             }
-            Err(NoSnapshot::Failed) => {
+        );
+        let mut kept = Vec::new();
+        if let Some((name, before)) = i.snapshots.first() {
+            kept.push(format!("Snapshot {name} is kept."));
+            kept.push(
+                match (before, i.others) {
+                    (true, false) => "It was taken before the first of these changes.",
+                    (true, true) => {
+                        "It was taken before the first of these changes, but maybe not before those of the other users."
+                    }
+                    (false, _) => "It was taken after they had begun: what was gone by then is not in it.",
+                }
+                .to_owned(),
+            );
+            let newer: Vec<_> = i
+                .snapshots
+                .iter()
+                .skip(1)
+                .map(|(n, _)| n.as_str())
+                .collect();
+            if !newer.is_empty() {
+                kept.push(format!(
+                    "Also kept: {}, for newer work; what was changed or gone by then is not in it as it was.",
+                    newer.join(", ")
+                ));
+            }
+            kept.push(format!(
+                "What is in it: sudo nerofs snapshot files {dataset} {name}. To bring a file or folder back: sudo nerofs \
+                 snapshot recover {dataset} {name} PATH."
+            ));
+        }
+        let some = !kept.is_empty();
+        let missing = match i.no_snapshot {
+            None => "",
+            Some(NoSnapshot::PlainFiles) => {
+                "This dataset has no snapshots, so what is gone comes back only from a backup: delete none now."
+            }
+            Some(NoSnapshot::Failed) if some => {
+                "One more could not be kept yet; the server tries again every minute."
+            }
+            Some(NoSnapshot::Failed) => {
                 "No snapshot could be kept or taken for it yet. The server tries again every minute; the reason is in its \
                  log: journalctl -u nerofs. Delete no backup now."
-                    .to_owned()
             }
-            Err(NoSnapshot::ByHand) => {
-                "The snapshot that was kept for it was deleted or given back by hand.".to_owned()
+            Some(NoSnapshot::ByHand) if some => "Another one was deleted or given back by hand.",
+            Some(NoSnapshot::ByHand) => {
+                "The snapshot that was kept for it was deleted or given back by hand."
             }
         };
+        kept.extend(Some(missing.to_owned()).filter(|m| !m.is_empty()));
+        let kept = kept.join(" ");
         Some((
             message,
             format!(
@@ -458,8 +531,8 @@ impl ManyChangesSample {
 pub struct Ended {
     /// `false`: there was nothing to end.
     pub changed: bool,
-    /// The snapshot of the incident as it is now, if it is there.
-    pub snapshot: Option<SnapshotRecord>,
+    /// The snapshots of the incident as they are now, the oldest first.
+    pub snapshots: Vec<SnapshotRecord>,
 }
 
 #[derive(Debug, Default)]
@@ -504,6 +577,9 @@ pub(crate) struct ManyChanges {
     desk: Mutex<Desk>,
     signal: Mutex<Signal>,
     wake: Condvar,
+    /// The log has the first panic.
+    failed: AtomicBool,
+    sync: fn(&Path) -> std::io::Result<()>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -519,7 +595,7 @@ impl ManyChanges {
         state_dir: Option<&Path>,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        let file = state_dir.map(|d| d.join("state").join(format!("many-changes-{id}.json")));
+        let file = state_dir.map(|d| note_file(d, id));
         let mut state = State::default();
         match file.as_deref().map(load) {
             None => tracing::warn!(
@@ -558,6 +634,8 @@ impl ManyChanges {
             desk: Mutex::new(desk),
             signal: Mutex::default(),
             wake: Condvar::new(),
+            failed: AtomicBool::new(false),
+            sync: sync_folder,
         }
     }
 
@@ -566,12 +644,29 @@ impl ManyChanges {
         self.clock.monotonic().as_nanos() / 1_000_000_000
     }
 
+    /// Counting never fails the call that it belongs to, which may have changed the dataset already.
+    fn safely<T: Default>(&self, count: impl FnOnce() -> T) -> T {
+        catch_unwind(AssertUnwindSafe(count)).unwrap_or_else(|_| {
+            if !self.failed.swap(true, Ordering::Relaxed) {
+                tracing::error!(
+                    dataset = self.dataset,
+                    "a changed file could not be counted because of a mistake in the program; the change itself was made. This is \
+                     said once"
+                );
+            }
+            T::default()
+        })
+    }
+
     /// A file was made.
     pub(crate) fn made(&self, ino: InodeId) {
-        let now = self.now();
-        if now >= self.young.until.load(Ordering::SeqCst) {
-            self.young.learn(ino, now, now + OLD.unsigned_abs());
-        }
+        self.safely(|| {
+            let now = self.now();
+            if now >= self.young.until.load(Ordering::SeqCst) {
+                let until = now.saturating_add(OLD.unsigned_abs());
+                self.young.learn(ino, now, until);
+            }
+        });
     }
 
     fn is_old(&self, ino: InodeId, btime: Timestamp) -> bool {
@@ -584,8 +679,8 @@ impl ManyChanges {
         if !(-CLOCK_SLACK..OLD).contains(&age) {
             return true;
         }
-        let left = OLD - age.max(0);
-        self.young.learn(ino, now, now + left.unsigned_abs());
+        let left = OLD.saturating_sub(age.max(0)).unsigned_abs();
+        self.young.learn(ino, now, now.saturating_add(left));
         false
     }
 
@@ -602,7 +697,8 @@ impl ManyChanges {
     ) -> Option<Change> {
         let end = offset.saturating_add(len as u64);
         self.rewrites(uid, ino, before, attr, |size| {
-            let only_longer = offset >= size || (offset > 0 && size - offset < PAGE && end > size);
+            let only_longer =
+                offset >= size || (offset > 0 && size.saturating_sub(offset) < PAGE && end > size);
             len > 0 && !only_longer
         })
     }
@@ -620,6 +716,17 @@ impl ManyChanges {
     }
 
     fn rewrites(
+        &self,
+        uid: u32,
+        ino: InodeId,
+        before: u64,
+        attr: impl FnOnce() -> Option<Attr>,
+        loses: impl FnOnce(u64) -> bool,
+    ) -> Option<Change> {
+        self.safely(|| self.is_rewritten(uid, ino, before, attr, loses))
+    }
+
+    fn is_rewritten(
         &self,
         uid: u32,
         ino: InodeId,
@@ -656,19 +763,33 @@ impl ManyChanges {
         before: u64,
         folders: &impl Folders,
     ) {
-        if self.is_lost(gone) && !is_stream(name) && !self.in_bin(folder, folders) {
-            self.note(Change {
-                uid,
-                ino: gone.ino,
-                what: What::Deleted,
-                stays: false,
-                before,
-            });
-        }
+        self.safely(|| {
+            if self.is_lost(gone) && !is_stream(name) && !self.in_bin(folder, folders) {
+                self.count(Change {
+                    uid,
+                    ino: gone.ino,
+                    what: What::Deleted,
+                    stays: false,
+                    before,
+                });
+            }
+        });
     }
 
     /// Something got the name `to`.
     pub(crate) fn renamed(
+        &self,
+        uid: u32,
+        from: InodeId,
+        (to, name): (InodeId, &[u8]),
+        moved: &Moved,
+        before: u64,
+        folders: &impl Folders,
+    ) {
+        self.safely(|| self.is_renamed(uid, from, (to, name), moved, before, folders));
+    }
+
+    fn is_renamed(
         &self,
         uid: u32,
         from: InodeId,
@@ -711,15 +832,21 @@ impl ManyChanges {
         }
     }
 
-    /// Whether `folder` is a bin of the SMB bridge or below one.
+    /// Whether `folder` is a bin of the SMB bridge or below one. If nobody can say, it is none, and the file counts.
     fn in_bin(&self, folder: InodeId, folders: &impl Folders) -> bool {
+        self.safely(|| self.climb(folder, folders))
+    }
+
+    fn climb(&self, folder: InodeId, folders: &impl Folders) -> bool {
         let now = self.now();
         let mut passed = Vec::new();
         let mut at = folder;
         let mut found = false;
         while passed.len() < MAX_CLIMB {
             let known = lock(&self.folders).get(&at).copied();
-            if let Some((is, _)) = known.filter(|(_, since)| now - since < FOLDER_KNOWN) {
+            if let Some((is, _)) =
+                known.filter(|(_, since)| now.saturating_sub(*since) < FOLDER_KNOWN)
+            {
                 found = is;
                 break;
             }
@@ -743,6 +870,10 @@ impl ManyChanges {
 
     /// Counts a change that was made.
     pub(crate) fn note(&self, c: Change) {
+        self.safely(|| self.count(c));
+    }
+
+    fn count(&self, c: Change) {
         let now = self.now();
         let wall = self.clock.now().secs();
         let key = Counted::key(c.uid, c.ino);
@@ -757,14 +888,16 @@ impl ManyChanges {
             users,
             incident,
             totals,
+            open,
             ..
         } = &mut *state;
         let [deleted, rewritten, replaced] = totals;
-        *match c.what {
+        let total = match c.what {
             What::Deleted => deleted,
             What::Rewritten => rewritten,
             What::Replaced => replaced,
-        } += 1;
+        };
+        *total = total.saturating_add(1);
         if let Some(i) = incident.as_mut().filter(|i| i.users.contains(&c.uid)) {
             let mut one = Tally::default();
             one.add(c.what);
@@ -782,31 +915,31 @@ impl ManyChanges {
         user.last = now;
         user.minutes.add(now, &c, wall);
         user.hours.add(now, &c, wall);
-        let (short, long) = (user.minutes.sum(now), user.hours.sum(now));
-        let over = if short.all() >= self.files {
-            short
-        } else if long.all() >= self.files_a_day {
-            long
-        } else {
+        // The day has more than the ten minutes: what was changed slowly before belongs to it.
+        let (burst, day) = (user.minutes.sum(now), user.hours.sum(now));
+        let fast = burst.all() >= self.files;
+        if !fast && day.all() < self.files_a_day {
             return;
-        };
-        match incident {
-            // Nothing more is kept for it.
-            Some(i) if i.users.len() < MAX_NAMED => {
-                i.users.push(c.uid);
-                i.add(&over);
-                users.remove(&c.uid);
-            }
-            Some(_) => {}
-            None => {
-                *incident = Some(Incident::new(c.uid, &over));
-                state.open = false;
-                state.users.remove(&c.uid);
-                drop(state);
-                lock(&self.signal).hurry = true;
-                self.wake.notify_all();
-            }
         }
+        if incident.is_none() {
+            *open = false;
+        }
+        let i = incident.get_or_insert_with(Incident::new);
+        if i.users.len() >= MAX_NAMED {
+            i.others = true;
+            return;
+        }
+        let more = i.join(c.uid, &day, fast.then_some(burst.before));
+        users.remove(&c.uid);
+        drop(state);
+        if more {
+            self.hurry();
+        }
+    }
+
+    fn hurry(&self) {
+        lock(&self.signal).hurry = true;
+        self.wake.notify_all();
     }
 
     /// Never waits for a disk.
@@ -820,10 +953,13 @@ impl ManyChanges {
                 rewritten: i.rewritten,
                 replaced: i.replaced,
                 users: i.users.clone(),
-                snapshot: match (&i.snapshot, i.no_snapshot) {
-                    (Some(s), _) => Ok((s.name.clone(), s.before)),
-                    (None, why) => Err(why.unwrap_or(NoSnapshot::Failed)),
-                },
+                others: i.others,
+                snapshots: i
+                    .kept
+                    .iter()
+                    .map(|s| (s.name.clone(), s.id <= i.before))
+                    .collect(),
+                no_snapshot: i.no_snapshot,
             }),
             unreadable: state.unreadable,
             totals: state.totals,
@@ -839,7 +975,7 @@ impl ManyChanges {
     pub(crate) fn by_hand(&self, id: u64, kept: bool, keeper: &impl Keeper) {
         let mut desk = lock(&self.desk);
         if let Some(i) = &mut lock(&self.state).incident
-            && let Some(s) = i.snapshot.as_mut().filter(|s| kept && s.id == id)
+            && let Some(s) = i.kept.iter_mut().find(|s| kept && s.id == id)
         {
             // From now on it is theirs.
             s.marked = false;
@@ -852,46 +988,24 @@ impl ManyChanges {
             let state = lock(&self.state);
             (state.incident.clone(), state.open)
         };
-        let Some(i) = incident else { return };
-        let (snapshot, why) = match (&i.snapshot, i.no_snapshot) {
-            (Some(held), _) => match still_kept(keeper, held.id) {
-                Some(false) => (None, Some(NoSnapshot::ByHand)),
-                Some(true) | None => (i.snapshot.clone(), None),
-            },
-            (None, None | Some(NoSnapshot::Failed)) => {
-                match find(keeper, i.before, self.clock.now()) {
-                    Ok(held) => (Some(held), None),
-                    Err(e) if e.kind() == ErrorKind::Unsupported && !can_have(keeper) => {
-                        (None, Some(NoSnapshot::PlainFiles))
-                    }
-                    Err(e) => {
-                        if i.no_snapshot.is_none() {
-                            tracing::warn!(
-                                dataset = self.dataset, error = %e,
-                                "no snapshot could be kept or taken for many files that were changed at once; it is tried again"
-                            );
-                        }
-                        (None, Some(NoSnapshot::Failed))
-                    }
-                }
-            }
-            (None, why) => (None, why),
-        };
+        let Some(first) = incident else { return };
+        let (kept, why, done) = self.see_to(&first, keeper);
         let now = {
             let mut state = lock(&self.state);
-            // Only whoever has the desk ends an incident, so it is the same one.
+            // Only whoever has the desk ends an incident, so it is the same one. More may be wanted by now.
             let Some(i) = &mut state.incident else { return };
-            (i.snapshot, i.no_snapshot) = (snapshot, why);
+            i.wanted.retain(|at| !done.contains(at));
+            (i.kept, i.no_snapshot) = (kept, why);
             i.clone()
         };
-        if !open || (i.snapshot != now.snapshot && now.snapshot.is_some()) {
+        if !open || first.kept.len() < now.kept.len() {
             tracing::warn!(
                 dataset = self.dataset,
                 users = ?now.users,
                 deleted = now.deleted,
                 rewritten = now.rewritten,
                 replaced = now.replaced,
-                snapshot = now.snapshot.as_ref().map(|s| s.name.as_str()),
+                snapshots = ?now.kept.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
                 "many old files were changed at once"
             );
         }
@@ -900,6 +1014,51 @@ impl ManyChanges {
         state.open = true;
         // The new one is in its place.
         state.unreadable &= !saved;
+    }
+
+    /// Which snapshots `i` has now, what is missing, and which of its wishes are settled.
+    fn see_to(
+        &self,
+        i: &Incident,
+        keeper: &impl Keeper,
+    ) -> (Vec<Held>, Option<NoSnapshot>, Vec<u64>) {
+        let mut kept = i.kept.clone();
+        let mut wanted = i.wanted.clone();
+        if let Ok(all) = keeper.list() {
+            kept.retain(|h| stays(&all, h.id));
+        }
+        // What somebody decided holds for the whole incident.
+        if kept.len() < i.kept.len() || i.no_snapshot == Some(NoSnapshot::ByHand) {
+            return (kept, Some(NoSnapshot::ByHand), wanted);
+        }
+        if i.no_snapshot == Some(NoSnapshot::PlainFiles) {
+            return (kept, i.no_snapshot, wanted);
+        }
+        let (mut why, mut done) = (None, Vec::new());
+        // The oldest first: it has everything.
+        wanted.sort_unstable();
+        for at in wanted {
+            match find(keeper, at, &kept, self.clock.now()) {
+                Ok(held) => {
+                    kept.extend(held);
+                    kept.sort_by_key(|h| h.id);
+                    done.push(at);
+                }
+                Err(e) if e.kind() == ErrorKind::Unsupported && !can_have(keeper) => {
+                    return (kept, Some(NoSnapshot::PlainFiles), i.wanted.clone());
+                }
+                Err(e) => {
+                    if i.no_snapshot.is_none() && why.is_none() {
+                        tracing::warn!(
+                            dataset = self.dataset, error = %e,
+                            "a snapshot could not be kept or taken for many files that were changed at once; it is tried again"
+                        );
+                    }
+                    why = Some(NoSnapshot::Failed);
+                }
+            }
+        }
+        (kept, why, done)
     }
 
     /// Whether the file holds `incident` now.
@@ -911,7 +1070,7 @@ impl ManyChanges {
         let written = serde_json::to_vec(incident)
             .map_err(std::io::Error::from)
             .and_then(|bytes| save(file, &bytes))
-            .and_then(|()| sync_folder(file));
+            .and_then(|()| (self.sync)(file));
         match written {
             Ok(()) => {
                 desk.saved = Some(incident.clone());
@@ -931,19 +1090,28 @@ impl ManyChanges {
         }
     }
 
-    /// Writes the numbers since the last turn, at the end.
-    fn save_last(&self) {
+    /// The marks of an earlier run are ours only if the journal is where that run left it. Otherwise the server may have
+    /// run without this module, and a person may have kept one of the snapshots: then all stay.
+    fn begin(&self, journal_end: u64) {
+        if let Some(i) = &mut lock(&self.state).incident
+            && i.stopped.take() != Some(journal_end)
+        {
+            i.kept.iter_mut().for_each(|h| h.marked = false);
+        }
+    }
+
+    /// The last turn, when nobody changes the dataset any more: also for an incident of the last moment.
+    fn finish(&self, keeper: &impl Keeper) {
         let mut desk = lock(&self.desk);
-        let open = {
-            let state = lock(&self.state);
-            state.incident.clone().filter(|_| state.open)
-        };
-        if let Some(i) = open {
+        self.look(&mut desk, keeper);
+        let incident = lock(&self.state).incident.clone();
+        if let Some(mut i) = incident {
+            i.stopped = Some(keeper.journal_end());
             self.save(&mut desk, &i);
         }
     }
 
-    /// It was meant: ends the incident, and gives its snapshot back unless `keep`. Counting begins anew.
+    /// It was meant: ends the incident, and gives its snapshots back unless `keep`. Counting begins anew.
     ///
     /// The file goes first. A stop in between leaves a snapshot that is kept without reason, and no incident that names one
     /// that is not.
@@ -959,20 +1127,19 @@ impl ManyChanges {
             if !state.unreadable && !(state.open && state.incident.is_some()) {
                 return Ok(Ended {
                     changed: false,
-                    snapshot: None,
+                    snapshots: Vec::new(),
                 });
             }
         }
-        if let Some(file) = &self.file {
-            remove(file).map_err(|e| {
-                Error::new(
-                    ErrorKind::Io,
-                    format!("cannot remove {}, so nothing was ended", file.display()),
-                )
-                .with_source(e)
-            })?;
-        }
+        // Even if this fails the file may be gone, and then it is written again.
         *desk = Desk::default();
+        if let Some(file) = &self.file
+            && let Err(e) = remove(file, self.sync)
+        {
+            self.hurry();
+            let text = format!("cannot remove {}, so nothing was ended", file.display());
+            return Err(Error::new(ErrorKind::Io, text).with_source(e));
+        }
         let held = {
             let mut state = lock(&self.state);
             state.unreadable = false;
@@ -985,29 +1152,21 @@ impl ManyChanges {
             } else {
                 None
             };
-            ended.and_then(|i| i.snapshot)
+            ended.map(|i| i.kept).unwrap_or_default()
         };
-        let Some(held) = held else {
-            return Ok(Ended {
-                changed: true,
-                snapshot: None,
-            });
-        };
-        if held.marked
-            && !keep
-            && let Err(e) = keeper.keep(held.id, false)
-        {
-            tracing::warn!(
-                dataset = self.dataset, snapshot = held.name, error = %e,
-                "the snapshot could not be given back to the schedule; it stays until somebody does it"
-            );
+        for held in held.iter().filter(|h| h.marked && !keep) {
+            if let Err(e) = keeper.keep(held.id, false) {
+                tracing::warn!(
+                    dataset = self.dataset, snapshot = held.name, error = %e,
+                    "the snapshot could not be given back to the schedule; it stays until somebody does it"
+                );
+            }
         }
-        let all = keeper.list().unwrap_or_default();
+        let mut snapshots = keeper.list().unwrap_or_default();
+        snapshots.retain(|s| is_live(s) && held.iter().any(|h| h.id == s.snapshot_id));
         Ok(Ended {
             changed: true,
-            snapshot: all
-                .into_iter()
-                .find(|s| s.snapshot_id == held.id && is_live(s)),
+            snapshots,
         })
     }
 
@@ -1031,20 +1190,19 @@ fn is_live(s: &SnapshotRecord) -> bool {
     s.state == SnapshotState::Live
 }
 
-/// Whether the snapshot is there and stays; `None` if nobody can say.
-fn still_kept(keeper: &impl Keeper, id: u64) -> Option<bool> {
-    let all = keeper.list().ok()?;
+/// Whether the snapshot `id` is there and stays.
+fn stays(all: &[SnapshotRecord], id: u64) -> bool {
     let found = all.iter().find(|s| s.snapshot_id == id && is_live(s));
-    Some(found.is_some_and(|s| s.origin != SnapshotOrigin::Schedule || s.is_kept()))
+    found.is_some_and(|s| s.origin != SnapshotOrigin::Schedule || s.is_kept())
 }
 
 fn can_have(keeper: &impl Keeper) -> bool {
     !matches!(keeper.list(), Err(e) if e.kind() == ErrorKind::Unsupported)
 }
 
-/// Makes sure that a snapshot stays: the newest one from before the first change; if there is none, the oldest one since,
-/// which holds more than a new one; if there is none either, a new one.
-fn find(keeper: &impl Keeper, before: u64, now: Timestamp) -> Result<Held> {
+/// Makes sure that a snapshot stays: the newest one from before the change after record `before`; if there is none, the
+/// oldest one since, which holds more than a new one; if there is none either, a new one. `None` if it is in `kept`.
+fn find(keeper: &impl Keeper, before: u64, kept: &[Held], now: Timestamp) -> Result<Option<Held>> {
     // The schedule may remove one between the look and the mark.
     for _ in 0..3 {
         let mut all = keeper.list()?;
@@ -1061,15 +1219,17 @@ fn find(keeper: &impl Keeper, before: u64, now: Timestamp) -> Result<Held> {
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                 taken => {
                     let s = taken?;
-                    return Ok(Held {
+                    return Ok(Some(Held {
                         id: s.snapshot_id,
                         name: s.name,
-                        before: false,
                         marked: false,
-                    });
+                    }));
                 }
             }
         };
+        if kept.iter().any(|h| h.id == best.snapshot_id) {
+            return Ok(None);
+        }
         let marked = if best.origin == SnapshotOrigin::Schedule {
             match keeper.keep(best.snapshot_id, true) {
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::Stale) => continue,
@@ -1078,12 +1238,11 @@ fn find(keeper: &impl Keeper, before: u64, now: Timestamp) -> Result<Held> {
         } else {
             false
         };
-        return Ok(Held {
+        return Ok(Some(Held {
             id: best.snapshot_id,
             name: best.name.clone(),
-            before: best.snapshot_id <= before,
             marked,
-        });
+        }));
     }
     Err(Error::new(
         ErrorKind::Unavailable,
@@ -1101,18 +1260,41 @@ fn load(file: &Path) -> std::result::Result<Option<Incident>, String> {
     }
 }
 
+fn note_file(state_dir: &Path, id: DatasetId) -> PathBuf {
+    let name = format!("many-changes-{id}.json");
+    state_dir.join("state").join(name)
+}
+
+/// For a dataset that is not watched in this run: whoever keeps a snapshot now is not noticed, so a later run gives none
+/// back.
+pub(crate) fn not_watched(dataset: &str, id: DatasetId, state_dir: &Path) {
+    let file = note_file(state_dir, id);
+    let Ok(Some(mut i)) = load(&file) else { return };
+    if i.stopped.is_none() {
+        return;
+    }
+    i.stopped = None;
+    let written = serde_json::to_vec(&i)
+        .map_err(std::io::Error::from)
+        .and_then(|bytes| save(&file, &bytes))
+        .and_then(|()| sync_folder(&file));
+    if let Err(e) = written {
+        tracing::warn!(dataset, error = %e, "cannot write the note about many files that were changed at once");
+    }
+}
+
 /// So that a power cut does not undo a change of the name of `file`.
 fn sync_folder(file: &Path) -> std::io::Result<()> {
     file.parent()
         .map_or(Ok(()), |dir| std::fs::File::open(dir)?.sync_all())
 }
 
-fn remove(file: &Path) -> std::io::Result<()> {
+fn remove(file: &Path, sync: fn(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
     match std::fs::remove_file(file) {
         Err(e) if e.kind() == IoKind::NotFound => {}
         done => done?,
     }
-    match sync_folder(file) {
+    match sync(file) {
         // Without the folder there was no file.
         Err(e) if e.kind() == IoKind::NotFound => Ok(()),
         done => done,
@@ -1120,10 +1302,10 @@ fn remove(file: &Path) -> std::io::Result<()> {
 }
 
 /// The running thread. It must end before the dataset is closed: it holds a reference to it.
-#[derive(Debug)]
 pub(crate) struct Watching {
     pub(crate) changes: Arc<ManyChanges>,
     thread: Option<JoinHandle<()>>,
+    finish: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl Watching {
@@ -1133,8 +1315,10 @@ impl Watching {
         changes: ManyChanges,
         keeper: Arc<K>,
     ) -> Result<Self> {
+        changes.begin(keeper.journal_end());
         let changes = Arc::new(changes);
         let theirs = Arc::clone(&changes);
+        let (last, at_last) = (Arc::clone(&changes), Arc::clone(&keeper));
         let thread = std::thread::Builder::new()
             .name("nerofs-changes".to_owned())
             .spawn(move || {
@@ -1147,11 +1331,6 @@ impl Watching {
                         tracing::error!(dataset = theirs.dataset, error = %e, "the watch over changed files failed");
                     }
                     if !theirs.wait() {
-                        // The numbers of the last minute.
-                        let _ = attempt(|| {
-                            theirs.save_last();
-                            Ok(())
-                        });
                         return;
                     }
                 }
@@ -1166,6 +1345,7 @@ impl Watching {
         Ok(Self {
             changes,
             thread: Some(thread),
+            finish: Some(Box::new(move || last.finish(&*at_last))),
         })
     }
 
@@ -1185,6 +1365,14 @@ impl Drop for Watching {
                 dataset = self.changes.dataset,
                 "the thread that watches for many changed files panicked"
             );
+        }
+        if let Some(finish) = self.finish.take()
+            && let Err(e) = attempt(|| {
+                finish();
+                Ok(())
+            })
+        {
+            tracing::error!(dataset = self.changes.dataset, error = %e, "the watch over changed files failed");
         }
     }
 }

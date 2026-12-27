@@ -190,6 +190,8 @@ impl NfsStack {
                 }
                 if let Some(changes) = &cfg.many_changes {
                     open.watch_changes(changes, state_dir)?;
+                } else if let Some(dir) = state_dir {
+                    crate::many_changes::not_watched(&cfg.name, open.id(), dir);
                 }
                 Ok(open)
             },

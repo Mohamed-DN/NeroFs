@@ -361,3 +361,65 @@ fn what_counting_costs() {
     drop(views);
     d.close().unwrap();
 }
+
+/// Not a test: how long the slowest deletion takes while a snapshot is kept, and while one is taken as by the schedule.
+/// Run it like the one above, with `how_long_a_kept_snapshot_holds_up_writers`.
+#[test]
+#[ignore = "a measurement"]
+fn how_long_a_kept_snapshot_holds_up_writers() {
+    const FILES: usize = 20_000;
+    const LIMIT: usize = 6_000;
+    let lab = Lab::new();
+    let config = lab.config("", &[OBJECT, PLAIN].concat(), ADMIN);
+    lab.start(&config).term();
+    let config = Config::from_toml_str(&std::fs::read_to_string(config).unwrap()).unwrap();
+    let services = nerofs_server::StorageServices::open(&config).unwrap();
+    let pool: Arc<dyn IoBackend> =
+        Arc::new(BlockingPool::new(BlockingPoolConfig::default()).unwrap());
+    let p = Principal::new(1000, 1000, &[]).unwrap();
+    let hourly = SnapshotSchedule {
+        hourly: 1,
+        daily: 0,
+        weekly: 0,
+        monthly: 0,
+    };
+    for round in 0..5 {
+        let time = clock(DAY - HOUR * (2 * round), Duration::ZERO);
+        let v = open_object(&lab, &time);
+        fill(&v, (0..FILES).map(|n| format!("f{n}")));
+        v.run_snapshot_schedule(&hourly, Expiry::Paused).unwrap();
+        v.close().unwrap();
+        let mut d =
+            nerofs_server::OpenDataset::open(&config.datasets[0], &pool, &services, 64).unwrap();
+        let mut limits = nerofs_core::config::ManyChangesConfig::default();
+        (limits.files, limits.files_a_day) = (u32::try_from(LIMIT).unwrap(), 1_000_000);
+        d.watch_changes(&limits, None).unwrap();
+        let view = d.dataset();
+        let slowest = |from: usize, to: usize| {
+            let took = (from..to).map(|n| {
+                let start = Instant::now();
+                let name = format!("f{n}");
+                view.unlink(&p, InodeId::ROOT, name.as_bytes()).unwrap();
+                start.elapsed()
+            });
+            took.max().unwrap()
+        };
+        let before = slowest(0, LIMIT - 1);
+        let kept = slowest(LIMIT - 1, 12_000);
+        let incident = || d.health().sample()?.many_changes?.incident;
+        wait_until("the alert", || incident().is_some());
+        assert_eq!(incident().unwrap().snapshots.len(), 1);
+        let taken = std::thread::scope(|s| {
+            let vfs = d.object_vfs().unwrap();
+            let take = s.spawn(move || vfs.create_snapshot(&format!("by-hand-{round}")).unwrap());
+            let taken = slowest(12_000, FILES);
+            take.join().unwrap();
+            taken
+        });
+        println!(
+            "slowest deletion: before {before:?}, while kept {kept:?}, while another is taken {taken:?}"
+        );
+        drop(view);
+        d.close().unwrap();
+    }
+}

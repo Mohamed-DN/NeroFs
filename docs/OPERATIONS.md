@@ -890,9 +890,9 @@ Restart the server. From then on, 200 old files of one user in ten minutes, or 1
 
 When the alert comes:
 
-1. `sudo nerofs status` says how many files, which user number, and the name of the snapshot that is kept.
-2. **Was it you?** Then `sudo nerofs changes ok main`. The alert goes within a minute, and the snapshot belongs to the schedule again, which may then remove it.
-   `sudo nerofs changes ok main --keep` keeps it.
+1. `sudo nerofs status` says how many files, which user number, and the names of the snapshots that are kept.
+2. **Was it you?** Then `sudo nerofs changes ok main`. The alert goes within a minute, and its snapshots belong to the schedule again, which may then remove them.
+   `sudo nerofs changes ok main --keep` keeps them. After a power cut, or if the table was away meanwhile, they stay kept in any case, and the command says how to give them back.
 3. **If nobody meant it, first stop the device that does it:** switch it off or take it off the network. If you do not know which one it is, stop the service: `sudo systemctl stop nerofs`.
    With a record (section 5.17), `sudo nerofs audit list main --user 1000 --since 1h` shows the address.
 4. Look into the snapshot with `sudo nerofs snapshot files main NAME`, and bring folders back with `sudo nerofs snapshot recover main NAME /FOLDER` (section 5.7). They come back beside what is there now.
@@ -901,7 +901,10 @@ When the alert comes:
 
 - **Which snapshot:** the newest one from before the first of these changes. If there is none, the oldest one from after it, or the server takes one now. Then what was gone by that time is not
   in it, and the alert says so. So let the schedule take one every hour.
-- As long as the alert is open, its numbers grow, and no other snapshot is kept or taken for it.
+- **Sometimes there are two:** if a few old files were deleted slowly before, and then many fast, the older snapshot has everything and the newer one has more of that day's work. Take what you can from the newer one,
+  and the rest from the older one. If another user began earlier, an older one is kept for that too.
+- As long as the alert is open, its numbers grow. No more than one snapshot is ever taken for it.
+- While a snapshot is kept or taken, everybody who writes waits for a moment, as when the schedule takes one.
 - `changes ok` gives back only what the alert itself kept. A snapshot that you kept with `snapshot keep` stays, and so does one that the server took for the alert: delete that yourself.
 - **A dataset in native mode has no snapshots.** There the alert only tells you; a backup is what helps.
 - **What counts:** deleting a file, moving it into the bin of the SMB bridge, replacing it with another file, and writing over what it holds or making it shorter, once a day for each file.

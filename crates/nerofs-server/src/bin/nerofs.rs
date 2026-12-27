@@ -120,7 +120,7 @@ Commands:
   space close   End the access. The files stay, and nobody else gets the name by accident
   space open    Let a closed space be used again
   changes ok    The alert many-changes was no accident and no attack: end it, and give its
-                snapshot back to the schedule
+                snapshots back to the schedule
   alerts neronet
                 Whether what needs you also goes to the NeroNet node on this machine, which
                 can bring it to your phone. No names of files, folders or datasets go there
@@ -131,7 +131,7 @@ Options:
   --size SIZE      The limit of a space, written the same way
   --id NUMBER      Which space, when several closed ones have one name
   --beside-closed  Give the name of a closed space to a new one; both keep their own files
-  --keep           With `changes ok`: keep that snapshot until you delete it
+  --keep           With `changes ok`: keep them until you delete them
   --s3-full        Also read the whole copy in the S3 store, which may charge for it
   --kind KIND      made, deleted, renamed, written, changed, admin or record; some of them
                    with commas between them. Or read, refused: these are never together
@@ -2285,7 +2285,7 @@ fn changes_ok_text(dataset: &str, result: &JobResult) -> String {
         "The alert about many changed files on dataset {dataset} is over; `nerofs status` stops showing it within a \
          minute. Counting begins anew.\n"
     );
-    if let Some(s) = &result.snapshot {
+    for s in &result.snapshots {
         let name = &s.name;
         let _ = if s.taken_by != SnapshotOrigin::Schedule {
             writeln!(

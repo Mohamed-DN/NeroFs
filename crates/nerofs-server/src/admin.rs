@@ -1787,7 +1787,7 @@ impl State {
             })?;
             Ok(JobResult {
                 changed: ended.changed,
-                snapshot: ended.snapshot.as_ref().map(to_api),
+                snapshots: ended.snapshots.iter().map(to_api).collect(),
                 ..JobResult::default()
             })
         };
@@ -2645,7 +2645,9 @@ mod tests {
             rewritten: 0,
             replaced: 0,
             users: vec![1000],
-            snapshot: Ok(("auto-x".into(), true)),
+            others: false,
+            snapshots: vec![("auto-x".into(), true)],
+            no_snapshot: None,
         };
         let about = Facts {
             many_changes: Some(crate::ManyChangesSample {

@@ -709,11 +709,11 @@ pub struct SnapshotKeep {
 }
 
 /// `POST /v1/datasets/{name}/changes-ok`: the many changes that the alert `many-changes` tells of were meant. The alert ends.
-/// The answer is a [`Job`]; its result has `changed` false if there was no such alert, and the snapshot of it as it is now.
+/// The answer is a [`Job`]; its result has `changed` false if there was no such alert, and its `snapshots` as they are now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChangesOk {
-    /// `false` gives the snapshot back to the schedule, unless somebody else had kept it.
+    /// `false` gives its snapshots back to the schedule, except those that somebody else had kept.
     pub keep: bool,
 }
 
@@ -925,6 +925,9 @@ pub struct JobResult {
     /// The snapshot that was taken, deleted or read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Snapshot>,
+    /// The snapshots of the alert that ended, the oldest first ([`JobAction::ChangesOk`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshots: Vec<Snapshot>,
     /// What was brought back ([`JobAction::SnapshotRecover`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovered: Option<RecoveredPath>,
