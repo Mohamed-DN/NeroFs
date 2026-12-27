@@ -683,6 +683,9 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   SMB bridge, which are moved back without needing room.
 - 2026-12-25 — Web console (`nerofs-console`): a new access closes the old one at once. Before, a lost phone that knew the password could sign in again
   until the code was used. Now password, app and the way through NeroID end when an owner makes the code, and stay closed if it is cancelled or never used.
+- 2026-12-26 — Web console (`nerofs-console`): titles, labels and buttons are names and verbs instead of sentences, in Italian and English, and use the words of NeroNet and NeroID. The theme is chosen as light, dark or like the device.
+- 2026-12-26 — Web console (`nerofs-console`), page "Log", off without `audit` in `console.toml`: owners see who deleted, made, changed or renamed what, first of all what was
+  deleted in the last 7 days, and search by name, person and time. At home or through NeroNet only, after the password and a new code, for a quarter of an hour. The server records who looked.
 - 2026-12-26 — Web console: turning NeroID off, and disconnecting one's own account, now also give the renewal tokens of the sessions that end back to it; the page of the connection says
   that a block there leaves the password for the files. A space shows the name of whoever has it, to owners, and says when it is chosen for somebody else already. A second
   `nerofs-console` on the same `state_dir` does not start: it would have written old accounts back.
@@ -724,3 +727,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-27 — **Many files deleted or rewritten at once** (off until a dataset has `[dataset.many_changes]`): when one user changes 200 files older than an hour in ten minutes, or 1000 in a day, the urgent
   alert `many-changes` opens and the newest snapshot from before is kept, and a second one if many files went fast after a few went slowly. Nobody is blocked. `nerofs changes ok DATASET [--keep]` (`POST /v1/datasets/{name}/changes-ok`) says that it was meant. A dataset in native mode
   only gets the alert. New metric `nerofs_dataset_old_files_changed_total`. An older `nerofs-backup` refuses a configuration with this table, so upgrade the whole package. `docs/OPERATIONS.md`, section 5.18.
+- 2026-12-26 — NFS on a small machine: the two memory bounds, for large requests and for replies that wait, are an eighth of the memory each where the server may use less than 2 GiB
+  (at least 16 MiB). A limit of the control group, such as `MemoryMax=` of systemd, counts. With 2 GiB or more nothing changes: 256 MiB each.

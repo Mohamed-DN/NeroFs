@@ -121,7 +121,7 @@ fn nothing_to_do_is_said_only_if_it_is_so() {
     let mut v = view(vec![good("a")]);
     v.alerts_checked_at = Some(NOW - 500);
     let page = pages::today(&words(), &me(Role::Owner), &v).into_string();
-    assert!(page.contains("I cannot tell"), "{page}");
+    assert!(page.contains("State unknown"), "{page}");
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn how_long_the_disk_lasts_is_said_only_if_it_is_known() {
     };
     let few = space(days(4, 100 * GB));
     assert!(
-        few.contains("known in some days")
+        few.contains("Forecast in a few days")
             && !few.contains("two years")
             && !few.contains("a month")
             && !few.contains("class=\"ahead\""),
@@ -181,15 +181,11 @@ fn not_counted_not_read_and_empty_are_three_things() {
         (space, own)
     };
     let (space, own) = page(&|_| {});
-    assert!(
-        space.contains("Nobody has files here yet") && own.contains("You have no files here yet")
-    );
+    assert!(space.contains("No files") && own.contains("No files"));
     let (space, own) = page(&|d| d.people = None);
-    assert!(
-        space.contains("did not say who uses") && own.contains("I cannot tell how much you use")
-    );
+    assert!(space.contains("did not say who uses") && own.contains("Space unknown"));
     let (space, own) = page(&|d| (d.people, d.counted) = (None, false));
-    assert!(space.contains("nerofs quota on a") && own.contains("I cannot tell how much you use"));
+    assert!(space.contains("nerofs quota on a") && own.contains("Space unknown"));
     let (space, _) =
         page(&|d| (d.people, d.counted, d.state) = (None, false, DatasetState::NotOpen));
     assert!(space.contains("did not open") && !space.contains("quota on"));
@@ -232,6 +228,8 @@ fn a_share_can_be_mounted_as_the_page_says() {
     v.shares = vec![share(vec![zone(None)])];
     let page = pages::shares(&words(), &me(Role::Viewer), &v).into_string();
     assert!(!page.contains("mount -t"), "nobody can reach it");
+    // The SMB bridge may let them in, which this page does not know.
+    assert!(page.contains("Other devices, over NFS"));
 }
 
 #[test]
@@ -374,12 +372,11 @@ fn in_sight(page: &str) -> String {
 fn what_a_choice_gives_or_takes_is_in_sight() {
     let page = forms::invite(&words(), &me(Role::Owner), "nero", &Typed::default(), None);
     let page = page.into_string();
-    assert!(page.contains("class=\"bubble\""));
     let seen = in_sight(&page);
     for text in [
-        "sees everything and decides who comes in",
-        "sees everything, does not decide who comes in",
-        "brings back their own earlier files",
+        "Sees everything and decides who comes in",
+        "Sees everything, changes nothing",
+        "Sees their own space and earlier files",
         "will also see the names of old and deleted files",
     ] {
         assert!(seen.contains(text), "{text}");

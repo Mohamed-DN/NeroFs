@@ -32,11 +32,17 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 
-/// Bytes of replies that may wait in the whole process before calls that return data do. A fixed
-/// constant until a configuration key reads it.
+/// Bytes of replies that may wait in the whole process before calls that return data do. Fewer on a small
+/// machine ([`Waiting::for_memory`]).
 pub const ALL_WAITING: usize = 256 * 1024 * 1024;
 /// The same for one client address.
-pub const CLIENT_WAITING: usize = 64 * 1024 * 1024;
+pub const CLIENT_WAITING: usize = ALL_WAITING / CLIENT_PART;
+/// One client address has this part of the whole.
+const CLIENT_PART: usize = 4;
+/// Replies, and requests, each have this part of the memory at most.
+const MEMORY_PART: u64 = 8;
+/// Never less than this for all, so that every client goes on with several calls of 1 MiB at once.
+const LEAST_WAITING: usize = 16 * 1024 * 1024;
 
 /// A number, and who waits for it to fall below its limit.
 #[derive(Debug)]
@@ -89,6 +95,15 @@ impl Waiting {
             all: Pile::new(limit),
             clients: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The limits for a process that may use `memory` bytes: an eighth of it for all, between 16 MiB and
+    /// [`ALL_WAITING`], which 2 GiB reach.
+    #[must_use]
+    pub fn for_memory(memory: u64) -> Self {
+        let part = usize::try_from(memory / MEMORY_PART).unwrap_or(usize::MAX);
+        let limit = part.clamp(LEAST_WAITING, ALL_WAITING);
+        Self::new(limit, limit / CLIENT_PART)
     }
 
     /// Bytes that wait now.
@@ -334,6 +349,21 @@ mod tests {
     /// A reply with data that waits.
     fn data(conn: &Arc<ConnWaiting>, bytes: usize) -> Held {
         start(conn).expect("it may start").end(bytes)
+    }
+
+    #[test]
+    fn a_small_machine_has_smaller_limits() {
+        const MIB: u64 = 1024 * 1024;
+        for (memory, all, client) in [
+            (64 * 1024 * MIB, 256, 64),
+            (2048 * MIB, 256, 64),
+            (1024 * MIB, 128, 32),
+            (512 * MIB, 64, 16),
+            (0, 16, 4),
+        ] {
+            let w = Waiting::for_memory(memory);
+            assert_eq!((w.all.limit, w.client_limit), (all << 20, client << 20));
+        }
     }
 
     #[test]

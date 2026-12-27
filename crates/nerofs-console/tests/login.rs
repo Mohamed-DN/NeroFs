@@ -650,7 +650,7 @@ async fn somebody_new_gets_the_role_of_their_group_and_no_space() {
     assert!(!b.session.is_empty() && b.attempt.is_empty());
     let page = h.get(&mut b, "/").await;
     assert!(
-        page.body.contains("anna") && page.body.contains("not chosen yet"),
+        page.body.contains("anna") && page.body.contains("Space not chosen"),
         "{}",
         page.body
     );
@@ -890,7 +890,7 @@ async fn a_new_access_closes_the_way_through_the_shared_sign_in_too() {
         .await;
     assert_eq!(r.status, 403);
     let page = h.get(&mut ada, "/people").await.body;
-    assert!(page.contains("out, needs a new access"), "{page}");
+    assert!(page.contains("out, new access to be used"), "{page}");
     let page = h.get(&mut ada, "/person?name=Vera").await.body;
     assert!(page.contains("action=\"/people/again\""), "{page}");
 }

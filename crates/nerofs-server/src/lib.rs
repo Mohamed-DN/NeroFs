@@ -33,6 +33,7 @@ mod listen;
 mod logging;
 mod maintenance;
 mod many_changes;
+mod memory;
 mod metrics;
 mod neronet;
 mod nfs_stack;

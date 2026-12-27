@@ -7,7 +7,7 @@
 //! about which share stands here: every question begins with [`Versions::share`], also the one after a click on a
 //! link of our own.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hyper::Method;
@@ -154,6 +154,29 @@ fn number(text: &str) -> Result<&str, Trouble> {
     good.then_some(text).ok_or(Trouble::NotThere)
 }
 
+/// One question to a socket of the server.
+pub(crate) async fn call<T: DeserializeOwned>(
+    socket: &Path,
+    method: Method,
+    path: &str,
+    body: Bytes,
+) -> Result<T, Trouble> {
+    let asked = tokio::time::timeout(PATIENCE, ask(socket, method, path, body)).await;
+    let (status, body) = asked
+        .unwrap_or_else(|_| Err("no answer in time".to_owned()))
+        .map_err(Trouble::Silent)?;
+    if status.is_success() {
+        // Not the path: it names somebody's files.
+        return serde_json::from_slice(&body)
+            .map_err(|e| Trouble::Silent(format!("an answer that makes no sense: {e}")));
+    }
+    match serde_json::from_slice::<ErrorReply>(&body) {
+        Ok(e) if e.error.code == nerofs_api::my::NOT_THERE => Err(Trouble::NotThere),
+        Ok(e) => Err(Trouble::Said(e.error)),
+        Err(_) => Err(Trouble::Silent(format!("the server answered {status}"))),
+    }
+}
+
 /// The door of the server for old versions.
 #[derive(Debug)]
 pub struct Versions {
@@ -173,20 +196,7 @@ impl Versions {
         path: &str,
         body: Bytes,
     ) -> Result<T, Trouble> {
-        let asked = tokio::time::timeout(PATIENCE, ask(&self.socket, method, path, body)).await;
-        let (status, body) = asked
-            .unwrap_or_else(|_| Err("no answer in time".to_owned()))
-            .map_err(Trouble::Silent)?;
-        if status.is_success() {
-            // Not the path: it names somebody's files.
-            return serde_json::from_slice(&body)
-                .map_err(|e| Trouble::Silent(format!("an answer that makes no sense: {e}")));
-        }
-        match serde_json::from_slice::<ErrorReply>(&body) {
-            Ok(e) if e.error.code == nerofs_api::my::NOT_THERE => Err(Trouble::NotThere),
-            Ok(e) => Err(Trouble::Said(e.error)),
-            Err(_) => Err(Trouble::Silent(format!("the server answered {status}"))),
-        }
+        call(&self.socket, method, path, body).await
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Trouble> {

@@ -54,6 +54,8 @@ const WORTH_TELLING: u32 = 5;
 const MAX_NOTED: u32 = 30;
 /// Longest name.
 const MAX_NAME: usize = 64;
+/// How long the record of who changed what stays open after password and code.
+const RECORD_OPEN: Duration = Duration::from_secs(15 * 60);
 
 /// Why somebody did not get in, or did not get what they asked for.
 #[derive(Debug)]
@@ -222,6 +224,8 @@ struct Session {
     stay: Option<Arc<Stay>>,
     began: Instant,
     seen: Instant,
+    /// When they last proved who they are to open the record of who changed what.
+    record: Option<Instant>,
 }
 
 impl Session {
@@ -456,6 +460,42 @@ impl Door {
             Err(Denied::Wrong) => Err(Denied::NotProved),
             Err(d) => Err(d),
         }
+    }
+
+    /// Opens the record of who changed what for the session `token` of an owner, after password and code. It shows
+    /// the names of everybody's files, so an open browser is not enough.
+    ///
+    /// # Errors
+    ///
+    /// `NotAllowed`, and as [`Self::prove`].
+    pub fn open_record(
+        &self,
+        by: &Who,
+        token: &str,
+        [password, code]: [&str; 2],
+        m: &Moment,
+    ) -> Result<(), Denied> {
+        lock(&self.inside).owner(by)?;
+        self.prove(by, password, code, m)?;
+        let mut inside = lock(&self.inside);
+        inside.owner(by)?;
+        let entry = m.entry(&by.name, Event::OpenedRecord);
+        inside.store.note(entry).map_err(Refusal::Disk)?;
+        let session = inside.sessions.get_mut(&fingerprint(token.as_bytes()));
+        let session = session.filter(|s| s.name == by.name && s.lives(m.tick));
+        session.ok_or(Denied::NotValid)?.record = Some(m.tick);
+        Ok(())
+    }
+
+    /// Whether the session `token` may read the record now.
+    #[must_use]
+    pub fn reads_record(&self, by: &Who, token: &str, m: &Moment) -> bool {
+        let inside = lock(&self.inside);
+        let session = inside.sessions.get(&fingerprint(token.as_bytes()));
+        let session = session.filter(|s| s.name == by.name && s.public == m.public);
+        let proved = session.and_then(|s| s.record);
+        let fresh = proved.is_some_and(|at| m.tick.saturating_duration_since(at) < RECORD_OPEN);
+        fresh && !m.public && inside.owner(by).is_ok()
     }
 
     /// Gives somebody who is signed in a new password: only with the old one and a fresh code. Their other
@@ -1408,6 +1448,7 @@ impl Inside {
                 stay,
                 began: m.tick,
                 seen: m.tick,
+                record: None,
             },
         );
         Ok(())
@@ -2024,6 +2065,38 @@ mod tests {
         let count = |what: &Event| inside.store.recent().filter(|e| e.what == *what).count();
         assert_eq!(count(&Event::NewAccess("Bea".into())), 2);
         assert_eq!(count(&Event::NewAccessUsed), 1);
+    }
+
+    #[test]
+    fn the_record_stays_open_for_a_quarter_of_an_hour_in_one_browser_at_home() {
+        let h = Home::new();
+        let ada = h.ada();
+        let m = h.at(60, "::1");
+        let token = |m: &Moment| {
+            let came = h.door.sign_in("Ada", PASSWORD, &h.code("Ada", m), m);
+            came.unwrap().token
+        };
+        let (one, two) = (token(&m), token(&h.at(120, "::1")));
+        let m = h.at(180, "::1");
+        assert!(!h.door.reads_record(&ada, &one, &m));
+        let code = h.code("Ada", &m);
+        let open = |password| h.door.open_record(&ada, &one, [password, &code], &m);
+        assert!(matches!(open("not this one"), Err(Denied::NotProved)));
+        assert!(!h.door.reads_record(&ada, &one, &m));
+        open(PASSWORD).unwrap();
+        assert!(h.door.reads_record(&ada, &one, &m));
+        assert!(!h.door.reads_record(&ada, &two, &m));
+        let outside = Moment { public: true, ..m };
+        assert!(!h.door.reads_record(&ada, &one, &outside));
+        assert!(h.door.reads_record(&ada, &one, &h.at(180 + 899, "::1")));
+        assert!(!h.door.reads_record(&ada, &one, &h.at(180 + 900, "::1")));
+        // Whoever is no owner any more reads nothing.
+        let code = h.door.invite(&ada, "Bob", Role::Owner, None, &m).unwrap();
+        let bob = h.come(&code, &m);
+        h.door
+            .set_role(&bob, "Ada", Role::Viewer, None, &m)
+            .unwrap();
+        assert!(!h.door.reads_record(&ada, &one, &m));
     }
 
     #[test]

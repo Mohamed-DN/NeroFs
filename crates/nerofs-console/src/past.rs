@@ -130,11 +130,9 @@ impl Past<'_> {
     pub fn days(&self, all: &[Kept]) -> Html {
         let w = self.w;
         let title = w.t("Ritrova un file", "Find a file again");
-        let earlier = w.t("Com'era in un altro momento", "As it was at another moment");
-        let bin = self.files.bin(w);
-        let how = w.t(
-            "Apri i tuoi file com'erano allora e ne riporti indietro uno. Niente viene sostituito. I momenti più vecchi se ne vanno con il tempo, e se il disco si rompe se ne vanno tutti.",
-            "You open your files as they were then and bring one back. Nothing is replaced. The oldest moments go away with time, and if the disk breaks all of them do.",
+        let earlier = w.t("Versioni di prima", "Earlier versions");
+        let bin = self.files.bin(w, !all.is_empty());
+        let how = w.t("Riporti indietro un file com'era quel giorno. Niente viene sostituito. Se il disco si rompe, queste versioni si perdono.", "You bring a file back as it was that day. Nothing is replaced. If the disk breaks, these versions are lost.",
         );
         let gone = w.t("Cancellati da poco", "Deleted lately");
         let body = html! {
@@ -151,7 +149,7 @@ impl Past<'_> {
                     }
                 }
             }
-            @if let Some(bin) = &bin { @if all.is_empty() { (bin) } @else { details { summary { (w.t("Altri file cancellati, dall'app File", "Other deleted files, from the app Files")) } (bin) } } }
+            @if let Some(bin) = &bin { (bin) }
             @if all.is_empty() && bin.is_none() { p { (w.t("Per i tuoi file le versioni di prima non sono accese. Le accende chi gestisce il server.", "Earlier versions are not turned on for your files. Whoever runs the server can do that.")) } }
             @for (id, kept) in all.iter().enumerate() {
                 section {
@@ -161,7 +159,7 @@ impl Past<'_> {
                             (heading)
                             p.lead { (w.t("Di questi file non si tengono le versioni di prima.", "No earlier versions of these files are kept.")) @if bin.is_none() { " " (w.t("Se ne hai cancellato uno per sbaglio, dillo subito a chi gestisce il server.", "If you deleted one by mistake, tell whoever runs the server at once.")) } }
                         },
-                        Some(days) if days.is_empty() => { (heading) p.lead { (w.t("Non c'è ancora nessuna versione di prima.", "There is no earlier version yet.")) } },
+                        Some(days) if days.is_empty() => { (heading) p.lead { (w.t("Nessuna versione di prima", "No earlier versions")) } },
                         Some(days) => { (beside(heading, info(w, &format!("days-{id}"), earlier, how))) p.lead { (w.t("Non è una copia di sicurezza.", "This is not a backup.")) } (self.calendar(&kept.share, days)) },
                     }
                 }
@@ -174,7 +172,7 @@ impl Past<'_> {
     /// The field for a name.
     fn asks(&self, share: &str, name: &str, id: usize) -> Html {
         let w = self.w;
-        let what = w.t("Nome, o una parte", "Name, or a part of it");
+        let what = w.t("Nome", "Name");
         html! { form.find method="get" action="/past/find" role="search" {
             input type="hidden" name="share" value=(share);
             (beside(html! { label for=(format!("name-{id}")) { (what) } }, info(w, &format!("find-{id}"), what, w.t("Cerca tra i file che hai adesso, tra quelli cancellati e in quelli di prima. Quello che riporti torna dov'era. Se il nome è già preso ne riceve uno con la data, e niente viene sostituito.", "Looks among the files you have now, the deleted ones and the earlier ones. What you bring back returns to where it was. If the name is taken it gets one with the date, and nothing is replaced."))))
@@ -189,7 +187,7 @@ impl Past<'_> {
         let w = self.w;
         html! {
             @if hits.all.is_empty() {
-                p.lead { @if s.name.is_empty() { (w.t("Niente.", "Nothing.")) } @else if hits.partial { (w.t("Finora niente.", "Nothing so far.")) } @else { (w.t("Non c'è niente con questo nome.", "There is nothing with this name.")) } }
+                p.lead { @if s.name.is_empty() { (w.t("Nessun file", "No files")) } @else if hits.partial { (w.t("Finora niente", "Nothing so far")) } @else { (w.t("Nessun risultato", "No results")) } }
             } @else { ol.kept { @for h in &hits.all { (self.hit(s, h)) } } }
             @if hits.partial { p.note { (w.t("Non ho guardato dappertutto. Scrivi un nome più preciso.", "Not everything was looked at. Type a more exact name.")) } }
             @if hits.nameless > 0 { p.note { (w.count(hits.nameless)) " " (w.t("appena cancellati: arrivano qui entro un'ora.", "just deleted: they arrive here within the hour.")) } }
@@ -245,7 +243,7 @@ impl Past<'_> {
                     button.go type="submit" aria-label={ (w.t("Riporta indietro", "Bring back")) " " (name) } { (w.t("Riporta indietro", "Bring back")) }
                 }
             } @else if let Some(link) = link {
-                a href=(link) aria-label={ (w.t("Com'era prima", "As it was before")) ": " (name) } { (w.t("Com'era prima", "As it was before")) }
+                a href=(link) aria-label={ (w.t("Versioni di prima", "Earlier versions")) ": " (name) } { (w.t("Versioni di prima", "Earlier versions")) }
             } @else { span.quiet { (w.t("C'è ancora", "Still there")) } }
         } }
     }
@@ -303,7 +301,7 @@ impl Past<'_> {
             FileKind::File | FileKind::Other => "",
         };
         let body = html! {
-            @if held.items.is_empty() { p { (w.t("Qui non c'era niente di tuo.", "Nothing of yours was here.")) } } @else { section {
+            @if held.items.is_empty() { p { (w.t("Nessun file tuo", "No files of yours")) } } @else { section {
                 table.names {
                     caption.hidden { (title) }
                     thead { tr { th scope="col" { (w.t("Nome", "Name")) } th.n scope="col" { (w.t("Grandezza", "Size")) } th.n scope="col" { (w.t("Cambiato", "Changed")) } } }
@@ -365,7 +363,7 @@ impl Past<'_> {
                             FileKind::Other => (w.t("non si può riportare indietro", "cannot be brought back")),
                         } span.hidden { ". " (w.t("Vista l'ultima volta", "Last seen")) " " (w.moment(v.newest.taken_at, self.now)) } }
                     }
-                    @if v.current { span.quiet { (w.t("Quella di oggi", "The one of today")) } }
+                    @if v.current { span.quiet { (w.t("Versione attuale", "Current version")) } }
                     @else if v.kind != FileKind::Other { (self.bring(share, &v.newest.id, at, w.t("Riporta indietro", "Bring back"), false)) }
                 } } }
             }
@@ -384,7 +382,7 @@ impl Past<'_> {
             (JobState::Running, _) => {
                 to = Some((AGAIN, link.as_str()));
                 (
-                    w.t("Lo sto riportando indietro", "Bringing it back"),
+                    w.t("In corso", "In progress"),
                     html! { p role="status" { (w.t("Per una cartella grande ci vuole un po'. Puoi chiudere questa pagina: il lavoro continua sul server.", "A large folder takes a while. You can close this page: the work goes on in the server.")) } },
                 )
             }
@@ -397,7 +395,7 @@ impl Past<'_> {
                     .filter_map(|s| s.name().map(shown))
                     .collect();
                 (
-                    w.t("È tornato", "It is back"),
+                    w.t("File riportato", "File brought back"),
                     html! { section {
                         p.state { (sign("good")) span { (w.t("Si chiama", "It is called")) " " strong { bdi { (shown(at.name().unwrap_or_default())) } } } }
                         p.lead { @if names.is_empty() { (w.t("È nella prima cartella dei tuoi file.", "It is in the first folder of your files.")) } @else { (w.t("È nella cartella", "It is in the folder")) " " strong { bdi { (names.join(" / ")) } } "." } }
@@ -411,10 +409,10 @@ impl Past<'_> {
                     || html! { p { (w.t("Riprova. Se succede ancora, dillo a chi gestisce il server.", "Try again. If it happens again, tell whoever runs the server.")) } },
                     |e| self.said(e),
                 );
-                (w.t("Non è tornato", "It did not come back"), html)
+                (w.t("File non riportato", "File not brought back"), html)
             }
             _ => (
-                w.t("Non so com'è finita", "I cannot tell how it ended"),
+                w.t("Esito sconosciuto", "Outcome unknown"),
                 html! { p { (w.t("Guarda nella cartella dove stava il file: la copia ha lo stesso nome, o la data nel nome. Se non c'è, riprova.", "Look in the folder where the file was: the copy has the same name, or the date in its name. If it is not there, try again.")) } },
             ),
         };
@@ -466,7 +464,7 @@ impl Past<'_> {
     /// Why a page cannot be shown.
     #[must_use]
     pub fn refused(&self, e: &ApiError) -> Html {
-        let title = self.w.t("Adesso non si può", "Not possible now");
+        let title = self.w.t("Non disponibile adesso", "Not available now");
         let body = html! { (self.said(e)) p { a href="/past" { (self.w.t("Torna indietro", "Go back")) } } };
         self.page(title, html! { h1 { (title) } }, body)
     }

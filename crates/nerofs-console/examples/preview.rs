@@ -5,14 +5,19 @@
 //! Writes every page with made-up data to a directory, to look at. It is not part of the product.
 //! Usage: `cargo run -p nerofs-console --example preview -- DIR`
 
+use std::collections::BTreeMap;
+
+use nerofs_api::audit::{AuditPage, Audited};
 use nerofs_api::my::{MyDay, MyJob, MyVersion};
 use nerofs_api::{Bytes, DatasetState, FileKind, JobState, RecoveredPath};
+use nerofs_console::audit::Question;
 use nerofs_console::auth::People;
 use nerofs_console::forms;
 use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
 use nerofs_console::past::{Kept, Past, Search};
 use nerofs_console::text::{Lang, Theme, Words};
+use nerofs_console::trail::Trail;
 use nerofs_console::versions::{Folder, Hit, Hits, Item, Way as Place};
 
 const NOW: Time = 1_798_044_120; // 2026-12-23 17:42 in Rome
@@ -437,6 +442,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             left_out: 0,
             owner_only: 0,
         };
+        let known = BTreeMap::from([(1000, "Anna".to_owned()), (1001, "Marco".to_owned())]);
+        let trail = Trail {
+            w: &w,
+            me: &me,
+            server: "nero",
+            now: NOW,
+            known: &known,
+            past: true,
+        };
+        let asked = Question::default();
+        let recorded = Audited {
+            name: "main".into(),
+            opened: true,
+            strict: false,
+            keep_days: 90,
+        };
+        let all = [recorded.clone()];
+        let events = deeds();
+        let hidden = gaps();
+        let sought = Question {
+            name: "busta paga".into(),
+            ..Question::default()
+        };
         for (name, page) in [
             ("past", past.days(&[kept])),
             (
@@ -460,6 +488,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "past-back",
                 past.job("space-1", &job(JobState::Done, Some(back))),
             ),
+            (
+                "record",
+                trail.events(&asked, &recorded, &all, &events, false),
+            ),
+            (
+                "record-gaps",
+                trail.events(&sought, &recorded, &all, &hidden, true),
+            ),
+            ("record-locked", trail.locked(&asked, None)),
+            ("record-off", trail.off()),
             ("today", pages::today(&w, &me, &v)),
             ("calm", pages::today(&w, &me, &calm)),
             ("space", pages::space(&w, &me, &v)),
@@ -473,7 +511,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &v.server,
                     v.now,
                     &people,
-                    Some(("NeroID", w.t("È acceso.", "It is on."))),
+                    Some(("NeroID", w.t("Acceso", "On"))),
                 ),
             ),
             ("own", pages::own(&w, &anna, &v, Some(own.uid), &files)),
@@ -515,4 +553,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// What Anna and Marco deleted, the newest first.
+/// Nothing that was looked for, but places where it can be hidden.
+fn gaps() -> AuditPage {
+    let text = format!(
+        r#"{{"events":[
+{{"number":"14","kind":"started","at":{},"since":{}}},
+{{"number":"13","kind":"deleted","at":{},"since":{},"count":15000,"uid":1000,"address":"192.168.1.20","path":{{"known":"/Foto/1.jpg"}},"to_path":{{"known":"/Foto/9.jpg"}}}},
+{{"number":"12","kind":"lost","at":{},"since":{},"count":12,"what":"deleted"}}],"next":null}}"#,
+        NOW - 900,
+        NOW - 5400,
+        NOW - DAY,
+        NOW - DAY - 7200,
+        NOW - 3 * DAY,
+        NOW - 3 * DAY - 60,
+    );
+    serde_json::from_str(&text).unwrap_or(AuditPage {
+        events: Vec::new(),
+        next: None,
+    })
+}
+
+fn deeds() -> AuditPage {
+    let deed = |at: i64, uid: u32, more: &str| {
+        let text = format!(
+            "{{\"number\":\"{at}\",\"at\":{at},\"uid\":{uid},\"address\":\"192.168.1.{}\",{more}}}",
+            uid % 200 + 20
+        );
+        serde_json::from_str(&text)
+    };
+    let gone = |path: &str| format!("\"kind\":\"deleted\",\"path\":{{\"known\":\"{path}\"}}");
+    let mut all = vec![
+        deed(
+            NOW - 900,
+            1000,
+            r#""kind":"renamed","path":{"known":"/Foto/2026/vacanze.jpg"},"to_path":{"known":"/.bin/1"},"into_bin":true"#,
+        ),
+        deed(
+            NOW - 5400,
+            1001,
+            r#""kind":"renamed","path":{"known":"/Documenti/.conti.tmp"},"to_path":{"known":"/Documenti/conti di casa.ods"},"replaced":true"#,
+        ),
+    ];
+    for i in 0..23 {
+        let path = format!("/Foto/vecchie/DSC_{:04}.jpg", 4100 - i);
+        all.push(deed(NOW - DAY - i * 7, 1001, &gone(&path)));
+    }
+    all.push(deed(
+        NOW - DAY - 9000,
+        1000,
+        r#""kind":"folder_deleted","path":{"known":"/Documenti/Bozze"}"#,
+    ));
+    all.push(deed(
+        NOW - 3 * DAY,
+        4242,
+        r#""kind":"deleted","path":"erased""#,
+    ));
+    AuditPage {
+        events: all.into_iter().filter_map(Result::ok).collect(),
+        next: Some("12".into()),
+    }
 }
