@@ -1077,7 +1077,7 @@ pub fn shares(w: &Words, me: &Me, v: &View) -> Html {
     };
     let head = beside(title, info(w, "shares", w.t("Cartelle", "Shares"), w.t("Solo Linux e Mac (NFS). Con NFS ogni dispositivo dice da solo chi è, tranne quelli riconosciuti da NeroNet. iPhone e Windows passano dal ponte SMB: qui non si vedono.", "Linux and Mac (NFS) only. Over NFS each device says by itself who it is, except those that NeroNet recognises. iPhone and Windows go through the SMB bridge: they do not show here.")));
     let body = html! {
-    @if me.role == Role::Owner { p { a.button.quiet href="/record" { (w.t("Registro", "Log")) } } }
+    @if me.role == Role::Owner { p.doors { a.button.quiet href="/permissions" { (w.t("Permessi", "Permissions")) } " " a.button.quiet href="/record" { (w.t("Registro", "Log")) } } }
     @for s in &v.shares { (share(w, v, s)) }
     section { ul.arrivals { li.stop {
                        div.from { strong { (w.t("Altri dispositivi, con NFS", "Other devices, over NFS")) } }
@@ -1423,7 +1423,7 @@ fn event(w: &Words, e: &Event) -> String {
             )
             .to_owned(),
         Event::OpenedRecord => w
-            .t("ha aperto il registro", "opened the log")
+            .t("ha aperto il registro e i permessi", "opened the log and the permissions")
             .to_owned(),
         Event::BroughtBack => w
             .t(

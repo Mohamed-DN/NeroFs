@@ -112,7 +112,7 @@ When size removes what `keep_days` promised, the alert `audit-short` is raised. 
 - `--kind deleted` also finds what a rename made disappear: a file that was replaced, and one that the SMB bridge moved into its bin.
 - Reading is an event of its own (`record_read`), once for all pages of one question within ten minutes. It says what was asked, but not the path that was looked for.
 - An event that is damaged or from a newer version is a line that says so; the list goes on.
-- For the console `[audit] socket`, with group `nerofs-audit`, a reading place and connections of its own. It answers `GET /v1/audit` (which datasets, and how) and `GET /v1/datasets/D/audit`, and
+- For the console `[audit] socket`, with group `nerofs-audit`, a reading place and connections of its own. It answers `GET /v1/audit` (which datasets, and how), `GET /v1/datasets/D/audit` and `GET /v1/datasets/D/permissions` (who may open a path, ADR-0022), and
   nothing else, because it shows names of all files; the page is for owners only and asks for a fresh second factor. Each question carries `by`, the person who asks, and `by` and what was asked go into the
   record. The server gives 240 pages of at most 200 events in an hour, for all datasets together. A person's own view ("what happened in my space") is a later step.
 - Names are hostile text: escaped on the terminal, text on the page, never in the system log.

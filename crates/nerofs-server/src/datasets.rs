@@ -56,8 +56,8 @@ use nerofs_vfs::data::DataStore;
 use nerofs_vfs::data_native::NativeData;
 use nerofs_vfs::data_object::{DEFAULT_OBJECT_MAX_FILE_SIZE, ObjectData};
 use nerofs_vfs::vfs::{
-    FoundList, InBin, PathVersion, Person, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered,
-    SnapshotRecord, SnapshotSchedule, SnapshotState,
+    FoundList, InBin, MAX_READDIR, PathVersion, Person, QuotaMismatch, QuotaStatus, RecoverRequest,
+    Recovered, SnapshotRecord, SnapshotSchedule, SnapshotState,
 };
 use nerofs_vfs::{
     Attr, DirPage, FailureCause, FileType, Gone, Limits, Moved, PathConf, SetAttr, StatFs, Vfs,
@@ -1486,6 +1486,30 @@ pub trait AdminDataset: Send + Sync + 'static {
         after: u64,
         limit: u32,
     ) -> Result<FolderNow>;
+    /// The top of the dataset and everything on the way to `path`, which must be there. Links are not followed.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` or `NotADirectory` if there is no such path; engine errors.
+    fn way(&self, path: &[Vec<u8>]) -> Result<Vec<Attr>>;
+    /// The folders in `folder` among its first `limit` names, and whether it has more names.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vfs::readdir`].
+    fn folders(&self, folder: InodeId, limit: u32) -> Result<(Vec<Vec<u8>>, bool)>;
+    /// See [`Vfs::access_with`].
+    ///
+    /// # Errors
+    ///
+    /// As there.
+    fn access_with(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        requested: AccessMask,
+        flags: AccessFlags,
+    ) -> Result<AccessMask>;
     /// See [`Vfs::path_versions`].
     ///
     /// # Errors
@@ -1724,6 +1748,51 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
             let entries = entries.map(|e| Ok((e.name, view.getattr(e.ino)?)));
             Ok((entries.collect::<Result<_>>()?, last.filter(|_| !page.eof)))
         })
+    }
+
+    fn way(&self, path: &[Vec<u8>]) -> Result<Vec<Attr>> {
+        self.with(|vfs| {
+            let mut way = vec![vfs.getattr(InodeId::ROOT)?];
+            for name in path {
+                let folder = way.last().map_or(InodeId::ROOT, |a| a.ino);
+                way.push(vfs.lookup(&Principal::root(), folder, name)?);
+            }
+            Ok(way)
+        })
+    }
+
+    fn folders(&self, folder: InodeId, limit: u32) -> Result<(Vec<Vec<u8>>, bool)> {
+        self.with(|vfs| {
+            let (mut found, mut left) = (Vec::new(), limit);
+            let (mut after, mut verifier) = (0, 0);
+            while left > 0 {
+                let some = left.min(MAX_READDIR);
+                let page = vfs.readdir(&Principal::root(), folder, after, verifier, some)?;
+                (after, verifier) = (
+                    page.entries.last().map_or(after, |e| e.cookie),
+                    page.verifier,
+                );
+                found.extend(page.entries.into_iter().filter_map(|e| {
+                    let itself = e.name == b"." || e.name == b"..";
+                    (e.file_type == FileType::Directory && !itself).then_some(e.name)
+                }));
+                if page.eof {
+                    return Ok((found, false));
+                }
+                left -= some;
+            }
+            Ok((found, true))
+        })
+    }
+
+    fn access_with(
+        &self,
+        p: &Principal,
+        ino: InodeId,
+        requested: AccessMask,
+        flags: AccessFlags,
+    ) -> Result<AccessMask> {
+        self.with(|vfs| vfs.access_with(p, ino, requested, flags))
     }
 
     fn path_versions(&self, path: &[Vec<u8>]) -> Result<Vec<PathVersion>> {
