@@ -942,7 +942,7 @@ required = false
 
 Run `sudo -u nerofs nerofs-server check --config /etc/nerofs/nerofs.toml`, as the user of the service, because root could read a key that the service cannot. Then restart. `required = false` serves
 old and new clients side by side. Once all of them use TLS, take that line out: from then on files are reachable through TLS only **on this listener**. Another NFS listener for the same zone needs the
-table too, or it serves the same files in clear text; `check` says so.
+table too, or it serves the same files in clear text; `check` and the log of each start say so.
 
 A Linux client needs a kernel with TLS for RPC (6.5 or newer), and the service `tlshd` of the package `ktls-utils`, which must trust your CA (`x509.truststore` in
 `/etc/tlshd.conf`) if the system does not. Then:
@@ -956,11 +956,13 @@ the option is `xprtsec=mtls`.
 
 - **What it does not do.** TLS protects the way and tells the client that it talks to the right server. `client_ca_file` says which **computers** may come. Who the user is remains what
   that computer claims, so its zone must still be one you trust.
+- A client's certificate must come directly or through its own chain from that CA. If it names purposes (extended key usage), `clientAuth` must be among them.
 - The mount itself goes in clear text on Linux, so others on the network can see the name of the share and its handle. The handle alone is of no use without TLS, and
   with `client_ca_file` not without a certificate. But without `client_ca_file` every computer of the zone can still mount.
 - Somebody who can change what is on the way can keep the client from TLS. `xprtsec=tls` then fails and does not go on in clear text; a mount without that option would.
 - A renewed certificate needs no restart: replace both files. Certificates of clients cannot be called back one by one; use a CA for this purpose alone, and a new one if a key was lost.
-- The log says `tls_refused` with the reason when a client does not come in.
+- The log says `tls_refused` with the start of the reason when a client does not come in. With `client_ca_file` it says `tls_client` with the SHA-256 fingerprint of the
+  certificate when one does, so that you can find the computer behind a connection.
 - Tried with a client written for the tests and, on 27 December 2026, in the lab with the client of Linux. Try it with your own clients before you rely on it.
 
 ### 5.19 Many files deleted or rewritten at once

@@ -752,6 +752,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-27 — **Security** (NFS): NFS over TLS 1.3 (RFC 9289), off until a listener has a `[listener.tls]` table with a certificate. By default such a listener then answers no NFS
   call in clear text; with `client_ca_file` only computers with a certificate of that CA get at files. A renewed certificate needs no restart. Users are still what the client claims.
   Tried in the lab with the client of Linux. `docs/OPERATIONS.md`, section 5.18.
+- 2026-12-27 — **Changed** (NFS): with NFS over TLS the log names the certificate of each computer that comes in (`tls_client`, SHA-256), shortens the reason of a refusal, and
+  warns at each start if another listener gives the same files in clear text.
 - 2026-12-27 — **Fixed** (`nerofs-server`): people can bring back their old versions right after a restart. Until now nobody could for an hour, also after a power cut or
   the nightly backup. Each share now has 60 an hour and not 6. A copy for a person never takes the last hundredth of the room for files (4 GiB at most).
 - 2026-12-27 — **Changed** (`nerofs-spaces`): a space that is ordered as 20 GB gets 20,000,000,000 bytes, as on the box of a disk and as the web console shows it. Before, it got 20 GiB. Spaces that exist
