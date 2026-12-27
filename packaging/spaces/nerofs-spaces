@@ -49,7 +49,8 @@ ALERTS_SOCKET = "/run/nerofs-alerts/neronet.sock"
 # The second line of the file with the address, if NeroNet orders nothing here.
 ALERTS_ONLY = "alerts-only"
 API = "/api/spaces/provider"
-GIB = 1024 ** 3
+# What NeroNet means by a size, although its field is called size_gib: the GB of a disk's box.
+GB = 1000 ** 3
 MOST_BYTES = 1024 * 1024
 WAIT = 3
 REPORT_EVERY = 60
@@ -471,7 +472,7 @@ def make(record, order, new):
         # Written down before the first try reaches NeroFS. Numbers only go up, so what this order made has a higher one.
         highest = max((s["id"] for s in nerofs("GET", "")["spaces"]), default=0)
         record.remember_highest(order["id"], highest)
-    answer = nerofs("POST", "", {"name": name, "space_limit": str(size * GIB)})
+    answer = nerofs("POST", "", {"name": name, "space_limit": str(size * GB)})
     number = answer["space"]["id"]
     # It was there already. That is this order's own work only if a try of it was cut short, never somebody else's.
     if not answer["changed"] and number <= highest:
@@ -482,13 +483,13 @@ def make(record, order, new):
         # Something else on this machine has the name, so nobody could ever open the space.
         close_again(name, number)
         raise Refused("name_taken")
-    log(f"made the space {name} ({number}) with {size} GiB")
+    log(f"made the space {name} ({number}) with {size} GB")
     return {"done": True, "number": number}
 
 
 def limit(record, order, new):
-    nerofs("PATCH", f"/{order['name']}", {"id": order["number"], "space_limit": str(order["size_gib"] * GIB)})
-    log(f"the space {order['name']} ({order['number']}) has {order['size_gib']} GiB")
+    nerofs("PATCH", f"/{order['name']}", {"id": order["number"], "space_limit": str(order["size_gib"] * GB)})
+    log(f"the space {order['name']} ({order['number']}) has {order['size_gib']} GB")
     return {"done": True}
 
 
@@ -583,8 +584,8 @@ def report(record, neronet):
     """How full the spaces are that came from an order. Others are not told."""
     neronet.request("PUT", "/spaces", {"spaces": [
         {"number": s["id"], "name": s["name"], "open": s["open"], "used_bytes": int(s["space_used"]),
-         # NeroNet knows whole GiB. A limit that root set to something else is told as a little less.
-         **({"size_gib": int(s["space_limit"]) // GIB} if int(s["space_limit"]) >= GIB else {})}
+         # NeroNet knows whole GB. A limit that root set to something else is told as a little less.
+         **({"size_gib": int(s["space_limit"]) // GB} if int(s["space_limit"]) >= GB else {})}
         for s in nerofs("GET", "")["spaces"] if record.owns(s["name"], s["id"])]})
 
 

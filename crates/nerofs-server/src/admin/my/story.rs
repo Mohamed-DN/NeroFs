@@ -77,7 +77,7 @@ mod tests {
     /// Each person gets the story of their own folder, and nothing says what else there is.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_person_gets_the_story_of_their_folder() {
-        let served = serve(Duration::ZERO);
+        let served = serve();
         let socket = &served.socket;
         let people = served.stack.dataset("people").unwrap();
         let held = people.dataset();
@@ -234,7 +234,7 @@ mod tests {
     /// The limits are those of a search, and a search counts apart.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_share_asks_one_thing_at_a_time_and_not_too_often() {
-        let served = serve(Duration::ZERO);
+        let served = serve();
         let socket = &served.socket;
         let url = |share: &str| format!("/v1/my/{share}/story?path=/");
         let my = served.channel.state.my.get().unwrap();
@@ -266,7 +266,7 @@ mod tests {
     async fn work_ends_with_the_caller() {
         use tokio::io::AsyncWriteExt;
 
-        let served = serve(Duration::ZERO);
+        let served = serve();
         let state = Arc::clone(&served.channel.state);
         let my = state.my.get().unwrap();
         let until = async |is_so: &dyn Fn() -> bool| {
@@ -329,7 +329,7 @@ mod tests {
     /// When no turn comes free in time there is still an answer, before the page gives up: the days without numbers.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_late_story_has_its_days() {
-        let served = serve(Duration::ZERO);
+        let served = serve();
         let people = served.stack.dataset("people").unwrap();
         for name in ["one", "two"] {
             people.admin().create_snapshot(name).unwrap();
