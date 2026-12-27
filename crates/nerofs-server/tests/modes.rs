@@ -2327,6 +2327,93 @@ fn ask_socket(socket: &Path, method: &str, path: &str, body: &str) -> (u16, Stri
     (status, body.to_owned())
 }
 
+/// Killed while a person's file comes back: right after the next start they ask again and have it, however often that
+/// happens, and never see half of one.
+#[test]
+fn a_person_brings_a_file_back_right_after_each_kill() {
+    let lab = Lab::new();
+    lab.keygen("kek");
+    let config = lab.config(
+        "",
+        &[OBJECT, SEALED].concat(),
+        &[
+            DISK,
+            ADMIN,
+            "versions_socket = \"@/door/my.sock\"\nversions_shares = [\"mine\"]\n\
+             [[export]]\nname = \"mine\"\ndataset = \"tank\"\nzones = [\"lan\"]\nrequire_reserved_port = false\n\
+             all_squash = true\nanon_uid = 1000\nanon_gid = 1000\n",
+        ]
+        .concat(),
+    );
+    std::fs::create_dir(lab.path("door")).unwrap();
+    std::fs::set_permissions(lab.path("door"), PermissionsExt::from_mode(0o700)).unwrap();
+    let ask = |method: &str, path: &str, body: &str| {
+        let (status, text) = ask_socket(&lab.path("door/my.sock"), method, path, body);
+        let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+        (status, answer)
+    };
+    let photo = noise(7, 12 * MIB + 77);
+    let s = lab.start(&config);
+    let mut c = s.client();
+    let fh = c.create("photo.jpg");
+    c.write(&fh, 0, &photo, true);
+    let (code, text) = lab.nerofs("snapshot create tank before");
+    assert_eq!(code, Some(0), "{text}");
+    c.remove("photo.jpg");
+    drop(c);
+    s.kill();
+
+    let mut cut = 0;
+    // More rounds than a share had turns in an hour before.
+    for wait in [0, 2, 5, 10, 15, 20, 30, 40, 60, 90] {
+        let s = lab.start(&config);
+        let (_, days) = ask("GET", "/v1/my/mine/days", "");
+        let day = days["days"][0]["id"].as_str().unwrap();
+        let recover = format!("/v1/my/mine/days/{day}/recover");
+        let begin = || {
+            let (status, job) = ask("POST", &recover, "{\"path\":\"/photo.jpg\"}");
+            assert_eq!(status, 202, "{job}");
+            format!("/v1/my/mine/jobs/{}", job["id"].as_str().unwrap())
+        };
+        let job = begin();
+        std::thread::sleep(Duration::from_millis(wait));
+        let is_done = ask("GET", &job, "").1["state"] == "done";
+        cut += usize::from(!is_done);
+        s.kill();
+
+        let s = lab.start(&config);
+        let mut c = s.client();
+        let copies = |c: &mut Client| {
+            let root = c.root.clone();
+            let mut all = c.list(&root);
+            all.retain(|f| f.2 != DIRECTORY);
+            all
+        };
+        let before = copies(&mut c);
+        assert!(before.len() <= 1 && (!is_done || before.len() == 1));
+        // The server was started this moment.
+        let job = begin();
+        wait_until("the copy", || {
+            let now = ask("GET", &job, "").1;
+            assert_ne!(now["state"], "failed", "{now}");
+            now["state"] == "done"
+        });
+        let root = c.root.clone();
+        assert_eq!(
+            c.list(&root).len(),
+            before.len() + 1,
+            "something was left behind"
+        );
+        for (name, fh, ..) in copies(&mut c) {
+            assert!(c.read_all(&fh) == photo, "{name} after {wait} ms");
+            c.remove(&name);
+        }
+        drop(c);
+        s.kill();
+    }
+    assert!(cut >= 2, "{cut} of the recoveries were cut off");
+}
+
 #[test]
 fn snapshots_are_listed_taken_and_deleted_by_command() {
     let lab = Lab::new();
