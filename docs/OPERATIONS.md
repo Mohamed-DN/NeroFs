@@ -881,7 +881,7 @@ Owners then find the *Log* under *Shares*. It opens with what was deleted in the
 works only at home or through NeroNet. Your viewers never see it. All owners together have 240 pages an hour.
 
 *Permissions* stands beside it and opens the same way. Type a folder or a file, or go down from the top: for each share that leads there you see who can read and change it, and for those without access which folder on the way is
-closed. "Depends on group 50" means that the device says in which groups its user is, and this server cannot know that before. It is about NFS. Whoever comes through the SMB bridge
+closed. "Depends on group 50" means that the device says in which groups its user is, and this server cannot know that before. It is about NFS, and about people, not computers: it does not say that a listener asks for TLS or for a certificate (section 5.18). Whoever comes through the SMB bridge
 counts as the one user of that share. The page changes nothing.
 "Deletion of the file: yes" stands beside somebody who may not change a file but may write in its folder: they can delete it, or put another one in its place.
 
@@ -1147,6 +1147,7 @@ that record back where there is none, and never over a newer one. It holds the n
 | The root key and the key copies of encrypted datasets | section 6.2 | nobody opens the backup |
 | The record of who changed what, silenced alerts | `/var/lib/nerofs/state` | the record begins anew |
 | The other settings | `/etc/nerofs/console.toml`, `/etc/nerofs/backup.env`, what you added with `systemctl edit` | set them again |
+| The certificate and key of NFS over TLS, if a listener has them | `/etc/nerofs/tls` (section 5.18) | the server does not start until they are there again: ask your CA for new ones |
 | The people of the web console, its certificate | `/var/lib/nerofs-console` | invite them again |
 | Names, passwords and settings of the SMB bridge | `/etc/nerosmb`, whole: with its `private/spaces.json` alone, nobody whose account is gone could get a first password again | add the users again, with new passwords |
 | **The number of the user `nerosmb`** | `id nerosmb`; also `anon_uid` in `nerofs.toml` if you added the bridge as it printed | **all files from phones belong to this number** |

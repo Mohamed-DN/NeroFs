@@ -3,8 +3,9 @@
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
 //! Who may open a file or folder over NFS, and what stops the others. Every answer is the decision of the file
-//! system for the user that a client would be, so it cannot differ from what the client gets. It names files, so it
-//! stands beside the record of who changed what: the same socket, the same pages in an hour, and a note in the record.
+//! system for the user that a client would be, so it cannot differ from what the client gets once its computer is let
+//! in; whether a listener asks that computer for TLS or a certificate is not looked at. It names files, so it stands
+//! beside the record of who changed what: the same socket, the same pages in an hour, and a note in the record.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
