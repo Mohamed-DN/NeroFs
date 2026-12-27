@@ -1263,7 +1263,7 @@ async fn a_person_brings_an_old_version_back() {
 
     let days = h.get("/past", &anna).await;
     assert_eq!(days.status, 200);
-    // The server Count not available today: the days are there all the same, and say so.
+    // The server did not count today: the days are there all the same, and say so.
     for day in [3, 4] {
         let link = format!("/past/story?share=space%2D1&amp;path=%2F&amp;day={day}");
         assert!(days.body.contains(&link), "{}", days.body);

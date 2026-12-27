@@ -715,6 +715,7 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   longer keeps the console from starting: the shared sign-in is off, owners come in with their password and read why. The log says "turned on" or "turned off" only after it was done.
 - 2026-12-27 — Web console (`nerofs-console`): every text uses the standard terms of enterprise products, in Italian and English, the same as in the other Nero consoles: "People" is now "Users", "Shares" "Shared folders",
   "Log" "Audit log", "Story" "History", "Find a file again" "Restore files", "New access" "Reset sign-in". No function moved. The bar of a phone stays on one line.
+- 2026-12-27 — Fix (`nerofs-console`): a cookie of another program under the same domain that is not ASCII no longer makes a person look signed out.
 - 2026-12-27 — Web console (`nerofs-console`): every answer carries `X-Nero-Console: 1`, by which NeroNet knows a console and never opens it through a shared link.
 - 2026-12-27 — Web console (`nerofs-console`): the shown names of the products stand in one place, `src/names.rs`, and a test keeps it so. Nothing on a page changes.
 - 2026-12-27 — Web console (`nerofs-console`): an alert about a known state, such as "no backup", can be put aside for 30 days (a late backup for 7); it comes back earlier if it gets worse. An invitation is one link, with copy

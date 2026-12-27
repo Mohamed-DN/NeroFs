@@ -334,15 +334,20 @@ fn language(headers: &HeaderMap, otherwise: Lang) -> Lang {
     ours.next().unwrap_or(otherwise)
 }
 
+/// The cookies are compared as bytes: a neighbour under the same domain may set one that is not ASCII, and it must not hide ours.
 fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    let all = headers
+    let mut all = headers
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|v| v.to_str().ok());
-    let found = all
-        .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('='))?;
-    Some(found.to_owned())
+        .flat_map(|v| v.as_bytes().split(|b| *b == b';'));
+    all.find_map(|c| {
+        let value = c.trim_ascii().strip_prefix(name.as_bytes())?;
+        let value = std::str::from_utf8(value.strip_prefix(b"=")?).ok()?;
+        value
+            .bytes()
+            .all(|b| b.is_ascii_graphic())
+            .then(|| value.to_owned())
+    })
 }
 
 impl Visit {
@@ -2551,5 +2556,11 @@ mod tests {
             cookie(&h("nerofs=1; __Host-nerofs2=2; x__Host-nerofs=3"), COOKIE),
             None
         );
+        let raw = |v: &[u8]| {
+            HeaderMap::from_iter([(header::COOKIE, HeaderValue::from_bytes(v).unwrap())])
+        };
+        let beside = raw(b"x=\xc3\xa8; __Host-nerofs=abc; y=\xff");
+        assert_eq!(cookie(&beside, COOKIE).as_deref(), Some("abc"));
+        assert_eq!(cookie(&raw(b"__Host-nerofs=\xc3\xa8"), COOKIE), None);
     }
 }
