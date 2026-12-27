@@ -37,6 +37,8 @@ use nerofs_nfs::xdr::{XdrReader, XdrWriter};
 use nerofs_security::keyholder::openbao::{base64_decode, base64_encode};
 use nerofs_server::NfsStack;
 
+#[path = "modes/backup_image.rs"]
+mod backup_image;
 #[path = "modes/key_copies.rs"]
 mod key_copies;
 

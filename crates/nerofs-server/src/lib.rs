@@ -25,6 +25,7 @@ mod admin_socket;
 mod alerts;
 mod alerts_neronet;
 mod audit;
+mod backup_image;
 mod conn;
 mod datasets;
 mod hardening;

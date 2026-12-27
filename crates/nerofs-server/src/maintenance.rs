@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_storage::object::gc::GcPolicy;
 
+use crate::backup_image::Images;
 use crate::datasets::ObjectVfs;
 use crate::snapshots::{Ran, Shown, Snapshots};
 
@@ -46,6 +47,8 @@ pub(crate) struct Schedule {
     pub(crate) snapshots: Option<Snapshots>,
     /// Whether the keys have copies.
     pub(crate) key_copy: bool,
+    /// The backup images, which go after a day or when room gets short.
+    pub(crate) images: Arc<Images>,
 }
 
 /// How often the copy of the keys is opened again.
@@ -116,6 +119,16 @@ struct Signal {
 impl Signal {
     fn stopped(&self) -> bool {
         *self.stop.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for `how_long`, or until the thread should end; then `true`.
+    fn pause(&self, how_long: Duration) -> bool {
+        let stop = self.stop.lock().unwrap_or_else(PoisonError::into_inner);
+        let (stop, _) = self
+            .wake
+            .wait_timeout_while(stop, how_long, |stop| !*stop)
+            .unwrap_or_else(PoisonError::into_inner);
+        *stop
     }
 }
 
@@ -390,19 +403,17 @@ fn run(dataset: &str, vfs: &ObjectVfs, mut schedule: Schedule, signal: &Signal) 
         .flatten()
         .min()
         .map_or(SPACE_TICK, |due| due.saturating_duration_since(now));
-        {
-            let stop = signal.stop.lock().unwrap_or_else(PoisonError::into_inner);
-            let (stop, _) = signal
-                .wake
-                .wait_timeout_while(stop, wait, |stop| !*stop)
-                .unwrap_or_else(PoisonError::into_inner);
-            if *stop {
-                return;
-            }
+        if signal.pause(wait) {
+            return;
         }
+        schedule.images.tend();
         if !vfs.failures().is_empty() {
             // Read-only until it is reopened; the VFS has already logged why.
             tracing::error!(dataset, "the dataset has failed; background work stops");
+            // A full disk may be why, and an image still has to go then.
+            while !signal.pause(SPACE_TICK) {
+                schedule.images.tend();
+            }
             return;
         }
         if let Some((t, s)) = &mut snapshots
@@ -432,7 +443,8 @@ fn run(dataset: &str, vfs: &ObjectVfs, mut schedule: Schedule, signal: &Signal) 
                     let wanted = snapshots.as_ref().is_some_and(|(t, s)| {
                         t.due <= Instant::now() && s.overdue(SNAPSHOT_PATIENCE)
                     }) || gc.as_ref().is_some_and(|gc| gc_wanted(gc, last_gc))
-                        || key_copy.as_ref().is_some_and(|t| t.wanted(vfs));
+                        || key_copy.as_ref().is_some_and(|t| t.wanted(vfs))
+                        || schedule.images.due();
                     interrupted.set(wanted);
                     wanted
                 };
