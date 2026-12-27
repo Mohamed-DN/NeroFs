@@ -1038,14 +1038,14 @@ sudo sh -c 'runuser -u nerofs -- nerofs-server key-copy check --config /etc/nero
 ```
 
 It refuses the file that the server uses. It cannot know where another file came from: a copy that you make now, beside
-the original, passes too and proves nothing. Until a check has passed, the drill of such a backup ends with an error, and the backup does not count as
+the original, passes too and proves nothing. It fails too when this key opens a copy but not one that may be newer, as an older root key would. Until a check has passed, the drill of such a backup ends with an error, and the backup does not count as
 proven. After six months `nerofs status` asks you to try it again.
 
 **Restore.** `sudo nerofs-backup restore` as in section 7, with `--original-is-gone`: the restored dataset takes over the keys of its original,
 so the two must never be in use together. The root key must be at `kek_file` first (owner `nerofs`, mode 0600) and the disk with the key copy
 mounted; `--keys DIR` names it if it is somewhere else now. What was erased for good after the backup was made
 is erased again, if the key copy was good at the time of that erase: while `key-copy-failed` is open it is not. A key holder that still knows newer keys
-makes the restore refuse such an old copy; `--accept-older-keys` overrules that. If the restore stops half way, the dataset stays closed and the message names the command that ends it, `nerofs-server key-copy restore`; it can be repeated. Then make the
+makes the restore refuse such an old copy; `--accept-older-keys` overrules that. It names every key copy that may be newer and does not open. If the restore stops half way, the dataset stays closed and the message names the command that ends it, `nerofs-server key-copy restore`; it can be repeated. Then make the
 place yours, before you start the server:
 
 ```sh

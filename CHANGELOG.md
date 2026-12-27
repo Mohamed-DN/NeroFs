@@ -719,3 +719,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   Start this version once and stop it in order. After a command that ended, or an orderly stop, nothing is in the way.
 - 2026-12-26 — Fix (record of who changed what): a power cut just after a start could be written down as an orderly end. Reads and refusals take at most half of the room that events have in
   memory, so they cannot crowd out a change; until now a flood of them could, without `strict`, and the change was then only counted.
+- 2026-12-27 — A key copy that may be newer than the one in use and does not open is no longer passed over in silence: `key-copy restore` and `nerofs-backup restore` name the file, and `key-copy check` fails
+  and notes nothing, because an older root key would open an older copy too.
