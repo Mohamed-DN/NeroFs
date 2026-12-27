@@ -479,7 +479,7 @@ private networks, and runs as a user that cannot reach your files or keys.
 
 Changed `hosts` later? Restart the console: it makes a certificate for the new names, and browsers ask once more.
 
-Invite others from the page, under *Users*. An **owner** manages users and sees the state of the server, but cannot open other people's files here. Somebody with **read-only** sees the state of the server and changes nothing. Somebody with
+Invite others from the page, under *Users*. An **owner** manages users and sees the state of the server, and the names of files in the audit log. The page shows nobody the content of other people's files, but an owner decides who gets which space, so they can give themselves access to one; the log of the page shows it. Somebody with **read-only** sees the state of the server and changes nothing. Somebody with
 **personal space only** sees how much they use, the time of the last backup and, if `files` is set in `console.toml`, how to open their files. Choose their space by its name. These roles are about the page; who opens which file is decided by the shares and their permissions.
 
   Deciding about people needs your password and a new code of the app each time, so an open browser is not enough.

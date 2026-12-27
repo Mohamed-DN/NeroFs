@@ -386,8 +386,8 @@ pub const fn role_value(r: Role) -> &'static str {
 fn what(w: &Words, r: Role) -> &'static str {
     match r {
         Role::Owner => w.t(
-            "Gestisce gli utenti e visualizza lo stato del server. Non può aprire i file degli altri utenti.",
-            "Manages users and views the server's status. Can't open other users' files.",
+            "Gestisce gli utenti e visualizza lo stato del server e i nomi dei file nel registro attività. La console non mostra il contenuto dei file degli altri utenti.",
+            "Manages users and views the server's status and file names in the audit log. The console doesn't show the content of other users' files.",
         ),
         Role::Operator => w.t("Gestisce l'archiviazione", "Manages storage"),
         Role::Viewer => w.t(

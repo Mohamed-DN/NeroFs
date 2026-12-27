@@ -1493,7 +1493,10 @@ pub fn people(
             [true, false, false],
         ),
         (
-            w.t("Legge i file di altri utenti", "Reads other users' files"),
+            w.t(
+                "Visualizza il contenuto dei file di altri utenti",
+                "Views the content of other users' files",
+            ),
             [false, false, false],
         ),
     ];

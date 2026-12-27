@@ -24,7 +24,9 @@ if (again) {
     const links = [...document.querySelectorAll(places)];
     if (open.length === lines.length) lines.forEach((d, i) => { d.open = open[i]; });
     // Another number of links means another page: the same place would be something else.
-    if (of === links.length) links[at]?.focus({ preventScroll: true });
+    // A button that sends a form never gets the focus back: it may belong to another alert now.
+    const link = of === links.length ? links[at] : undefined;
+    if (link?.type !== "submit") link?.focus({ preventScroll: true });
     scrollTo(0, y);
   } catch { /* Nothing was kept. */ }
 }
