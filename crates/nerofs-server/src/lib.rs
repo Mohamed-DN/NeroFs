@@ -42,6 +42,7 @@ mod snapshots;
 mod spaces;
 mod storage;
 mod store_answers;
+mod tls;
 mod verify_copy;
 
 pub use admin::{AdminChannel, shares};

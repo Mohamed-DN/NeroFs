@@ -228,7 +228,7 @@ pub(crate) fn parse_kek_text(text: &str, path: &Path) -> Result<SecretKey> {
 
 /// Reads a file of CA certificates. It is not secret, but whoever can change it chooses which
 /// server is trusted with the token or the data.
-fn read_ca(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_ca(path: &Path) -> Result<Vec<u8>> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     // Of the name that is configured, and of the file if that is a link.

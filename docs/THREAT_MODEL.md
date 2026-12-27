@@ -138,10 +138,10 @@ server has no configuration that uses it.
 
 | State | Rows | What to know |
 |---|---|---|
-| Partly built | TM-AC-01, 02, 06, TM-CR-05, 07, 08, TM-CX-06, TM-DS-04, TM-JR-01, TM-MC-03, 06, TM-MP-02, 05, TM-NW-01, 02, 03, 04, TM-PA-01, 04, TM-PE-02, 03, 04, 05, TM-PT-04, 05, TM-SC-01, 06, 07, TM-XT-01, 04, 05 | See the notes below |
+| Partly built | TM-AC-01, 02, 06, TM-CR-04, 05, 07, 08, TM-CX-06, TM-DS-04, TM-JR-01, TM-MC-03, 06, TM-MP-02, 05, TM-NW-01, 02, 03, 04, 05, TM-PA-01, 04, TM-PE-02, 03, 04, 05, TM-PT-04, 05, TM-SC-01, 06, 07, TM-XT-01, 04, 05 | See the notes below |
 | Built and tested | TM-AC-03, TM-AC-05 (NFS), TM-CF-01, TM-CX-01, TM-DS-03 (explicit failure), TM-MC-01, 02, 05, 07, 08, TM-MP-01, 03, 04, 06, TM-PE-01, 07, 08, TM-PT-01, 02, 03, 07, TM-RP-01, 03, TM-SC-05, 08 | TM-MC-05: the journal header carries the dataset id, there is no instance id. TM-AC-05: `AUTH_NONE` is accepted as the anonymous user |
 | Experimental, off by default | TM-CX-02, 03, TM-MC-04, TM-PA-03, TM-RP-02, TM-XT-02 | Encryption, the remote tier and object mode can be switched on for a new dataset (WP-2.2c). Going back to an old copy of the metadata, whole or of a single row, is not detected. Separate S3 credentials for each dataset are up to the configuration. **In a dataset without them, the default, data, metadata and journal are plaintext on disk** |
-| Not built | TM-CR-04, TM-DS-01, TM-NW-05, TM-PE-06, TM-RW-01 to 04, TM-SC-02, 03 | No Kerberos or TLS: **NFS traffic and identities are cleartext**. The record of who changes what (`[audit]`) is off until an administrator turns it on. Quotas exist, but are off until an administrator turns them on. No signed releases or SBOM |
+| Not built | TM-DS-01, TM-PE-06, TM-RW-01 to 04, TM-SC-02, 03 | No Kerberos: the server believes the user id that a client claims. The record of who changes what (`[audit]`) is off until an administrator turns it on. Quotas exist, but are off until an administrator turns them on. No signed releases or SBOM |
 | Not applicable yet | TM-AC-04, 07, 08, 09, TM-CC-01 to 05, TM-CR-01, 02, 03, 06, TM-CX-04, 05, TM-DS-02, TM-NW-06, TM-PA-02, TM-PL-01 to 08, TM-PT-06, TM-RA-01 to 08, TM-SC-04, TM-XT-03 | The component does not exist |
 
 Notes on the partly built rows:
@@ -153,6 +153,11 @@ Notes on the partly built rows:
   cannot forge a uid. Root on such a client still can.
 - **TM-AC-06:** `[audit]` records every change over NFS, reads and refusals if asked, and administrative changes, for the datasets it names. It is a record of what
   was done, not of each decision: a failed LOOKUP is in it, a "no" to an ACCESS call is not. `strict = true` is the `fail = closed` of the row. The uid is the one that the client claims.
+- **TM-CR-04, TM-NW-05:** NFS over TLS 1.3 (RFC 9289) exists and is off by default: **without `[listener.tls]` NFS traffic and identities are cleartext**.
+  With `required = true` no NFS call is answered in clear text; MOUNT is, because Linux clients of NFSv3 send it that way, so share names and handles stay visible, and
+  somebody on the way can answer a mount with another handle of the same server. `client_ca_file` limits it to computers with a certificate, without
+  revocation lists. The listener's port answers the probe in clear text, and a client that does not insist on TLS can be kept from it. A client
+  without `client_ca_file` is not asked for a certificate, which RFC 9289 wants. Tests: `nerofs-server/tests/tls.rs`, `nerofs-nfs/src/starttls.rs`.
 - **TM-CR-05, TM-CX-06:** the server process is not dumpable and secrets are redacted in debug output. Not every key
   buffer is wiped and none is locked in memory; the S3 client library keeps its own unwiped copies of the credentials.
 - **TM-CR-07:** handle keys are plaintext in `metadata_dir` (mode 0600), and so are backups of it.
