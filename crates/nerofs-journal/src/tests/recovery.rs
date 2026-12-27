@@ -7,13 +7,14 @@
 use nerofs_core::ErrorKind;
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, Lsn};
+use nerofs_core::rand::SeededRng;
 
 use super::{DATASET, kind, open_sim, payload, small};
 use crate::dir::JournalDir;
 use crate::format::{SegmentHeader, SegmentTag, encode_record};
 use crate::journal::{Journal, segment_name};
-use crate::sim::SimDir;
-use crate::watermark::MARK_NAME;
+use crate::sim::{CrashMode, SimDir};
+use crate::watermark::{MARK_NAME, MarkState};
 
 /// A synced journal with `n` records and its segment names (oldest first).
 fn filled(n: u64) -> (SimDir, Vec<String>) {
@@ -652,4 +653,56 @@ fn a_newer_format_is_never_retired_as_damage() {
     let covered = Lsn::new(first_of(&names[1]) - 1);
     let err = Journal::open_covered(dir, DATASET, small(), Lsn::ZERO, covered).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::UnsupportedFormat);
+}
+
+/// What a copy of a dataset gets: a journal that goes on after the last change of the copy.
+#[test]
+fn a_journal_made_at_an_lsn_goes_on_from_there() {
+    for before in [0, 1, 41, 1_000_000] {
+        let (dir, before) = (SimDir::new(), Lsn::new(before));
+        let first = before.checked_next().unwrap();
+        Journal::create_at(&dir, DATASET, first).unwrap();
+        assert_eq!(dir.list().unwrap(), [segment_name(first)], "no mark yet");
+        dir.crash(CrashMode::PowerLoss, &mut SeededRng::new(before.get()))
+            .unwrap();
+        assert_eq!(dir.list().unwrap(), [segment_name(first)], "durable");
+
+        // One that ends before what the caller knows is refused as ever.
+        let known = Lsn::new(first.get());
+        let refused = Journal::open(dir.clone(), DATASET, small(), known).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Corrupt);
+
+        let (mut j, report) = Journal::open(dir.clone(), DATASET, small(), before).unwrap();
+        assert!(!report.initialized);
+        assert_eq!((report.records, report.truncated_bytes), (0, 0));
+        assert_eq!((report.mark, report.mark_error), (MarkState::Missing, None));
+        assert!(j.has_mark());
+        assert_eq!((j.last_lsn(), j.durable_lsn()), (before, before));
+        assert_eq!(j.first_lsn(), first);
+        assert_eq!(j.replay(first).unwrap().count(), 0);
+        for _ in 0..50 {
+            let lsn = j.next_lsn().unwrap();
+            j.append_at(lsn, kind(lsn), &payload(lsn), Durability::LocalDurable)
+                .unwrap();
+        }
+        let last = j.last_lsn();
+        drop(j);
+        let j = open_sim(&dir, last);
+        let lsns: Vec<_> = j.replay(first).unwrap().map(|r| r.unwrap().lsn).collect();
+        assert_eq!(lsns.len(), 50);
+        assert_eq!((lsns[0], lsns[49]), (first, last));
+    }
+}
+
+#[test]
+fn a_journal_is_made_only_in_an_empty_directory() {
+    let kind = |r: nerofs_core::Result<()>| r.unwrap_err().kind();
+    let new = |dir: &SimDir, lsn| Journal::create_at(dir, DATASET, Lsn::new(lsn));
+    assert_eq!(kind(new(&SimDir::new(), 0)), ErrorKind::InvalidArgument);
+    for name in [segment_name(Lsn::new(5)), MARK_NAME.to_owned()] {
+        let dir = SimDir::new();
+        dir.create_new(&name).unwrap();
+        assert_eq!(kind(new(&dir, 9)), ErrorKind::AlreadyExists);
+        assert_eq!(dir.list().unwrap(), [name]);
+    }
 }

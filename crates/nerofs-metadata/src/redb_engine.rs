@@ -34,6 +34,8 @@
 //! file has to be made in place: in an existing empty file, behind a symbolic link without a target,
 //! and on a file system without hard links.
 
+mod copy;
+
 use std::io;
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -54,6 +56,9 @@ use crate::batch::{Backend, Batch, BatchEngine, Snapshot, lsn_conflict};
 use crate::checked_backend::{
     CheckedBackend, CheckedFile, CowView, Health, Medium, RawFile, Upkeep, ViewBackend,
 };
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) use copy::write_rows;
+
 use crate::engine::{Commit, Entry, MetaScrubStep, OpenReport, bounds_valid};
 
 const KV: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv");
@@ -1321,6 +1326,15 @@ impl Backend for RedbBackend {
 
     fn has_older_readers(&self) -> bool {
         self.generations().has_older()
+    }
+
+    fn write_copy(
+        &self,
+        from: RedbSnap,
+        dir: &Path,
+        go_on: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
+        copy::write(from, dir, go_on)
     }
 
     fn reusable_bytes(&self) -> Result<u64> {

@@ -64,6 +64,7 @@
 //! durability survives into steady operation.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use nerofs_core::id::{ChunkAddress, DatasetId, DomainId, InodeId};
@@ -526,6 +527,19 @@ pub trait DataStore: Send + Sync {
     /// `ReadOnly` or backend I/O errors.
     fn remove_local_packs(&self, _pack_ids: &[u64]) -> Result<u64> {
         Ok(0)
+    }
+
+    /// Links every pack of the local tier into the directory `to`, durably, and returns how many there
+    /// are and their size. The caller keeps them from being removed. `go_on` can end it with an error.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` without packs; `NotFound` if one is missing; what `go_on` returns; I/O errors.
+    fn link_local_packs(&self, _to: &Path, _go_on: &dyn Fn() -> Result<()>) -> Result<(u64, u64)> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "this data store has no packs",
+        ))
     }
 
     /// Borrows the attached [`RemoteBridge`], if any (`WP-2.2b`).

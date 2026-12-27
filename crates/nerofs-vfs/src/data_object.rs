@@ -25,6 +25,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -1313,6 +1314,10 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
 
     fn remove_local_packs(&self, pack_ids: &[u64]) -> Result<u64> {
         self.tier.remove_packs(pack_ids)
+    }
+
+    fn link_local_packs(&self, to: &Path, go_on: &dyn Fn() -> Result<()>) -> Result<(u64, u64)> {
+        self.tier.link_packs(to, go_on)
     }
 
     fn remote_bridge(&self) -> Option<Arc<RemoteBridge>> {

@@ -106,6 +106,22 @@ pub trait PackBackend: Send + Sync {
     /// I/O errors.
     fn remove_pack(&self, pack_id: u64) -> Result<()>;
 
+    /// Gives a pack file a second name, the same one in the directory `to`, and returns its size. The
+    /// name is not durable yet, the content is. A pack never changes, so this is a copy of it that
+    /// outlives [`Self::remove_pack`].
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` if there is no such pack; `Unsupported` if the backend has no such names; I/O errors,
+    /// also when `to` is on another file system.
+    fn link_pack(&self, pack_id: u64, to: &Path) -> Result<u64> {
+        let _ = (pack_id, to);
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "packs of this backend cannot be linked",
+        ))
+    }
+
     /// Makes a previously written pack file durable.
     ///
     /// # Errors
@@ -165,7 +181,7 @@ impl FsPackBackend {
     }
 
     fn pack_path(&self, pack_id: u64) -> PathBuf {
-        self.root.join(format!("{pack_id:016x}.nfpk"))
+        self.root.join(pack_filename(pack_id))
     }
 
     fn tmp_path(&self, pack_id: u64) -> PathBuf {
@@ -244,6 +260,10 @@ fn map_io(what: &str, e: std::io::Error) -> Error {
 
 /// Suffix of every pack file name.
 pub const PACK_SUFFIX: &str = ".nfpk";
+
+fn pack_filename(pack_id: u64) -> String {
+    format!("{pack_id:016x}{PACK_SUFFIX}")
+}
 
 fn parse_pack_filename(name: &str) -> Option<u64> {
     let hex = name.strip_suffix(PACK_SUFFIX)?;
@@ -336,6 +356,13 @@ impl PackBackend for FsPackBackend {
 
     fn remove_pack(&self, pack_id: u64) -> Result<()> {
         fs::remove_file(self.pack_path(pack_id)).map_err(|e| map_io("remove pack", e))
+    }
+
+    fn link_pack(&self, pack_id: u64, to: &Path) -> Result<u64> {
+        let link = to.join(pack_filename(pack_id));
+        fs::hard_link(self.pack_path(pack_id), &link).map_err(|e| map_io("link pack", e))?;
+        let meta = fs::symlink_metadata(&link).map_err(|e| map_io("stat pack", e))?;
+        Ok(meta.len())
     }
 
     fn sync_pack(&self, pack_id: u64) -> Result<()> {
@@ -647,6 +674,10 @@ impl SimObject {
 }
 
 #[cfg(any(test, feature = "test-util"))]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a link of a simulated pack is a real file, to be opened by a real backend"
+)]
 impl PackBackend for SimObject {
     fn list_packs(&self) -> Result<Vec<u64>> {
         let s = self.lock()?;
@@ -712,6 +743,16 @@ impl PackBackend for SimObject {
         s.dir_dirty_packs.insert(pack_id);
         s.dir_dirty = true;
         Ok(())
+    }
+
+    /// Only what a power cut would leave.
+    fn link_pack(&self, pack_id: u64, to: &Path) -> Result<u64> {
+        let s = self.lock()?;
+        let durable = s.durable.get(&pack_id);
+        let bytes = durable
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "simulated pack is not durable"))?;
+        fs::write(to.join(pack_filename(pack_id)), bytes).map_err(|e| map_io("link pack", e))?;
+        Ok(bytes.len() as u64)
     }
 
     fn sync_pack(&self, pack_id: u64) -> Result<()> {
@@ -1836,6 +1877,32 @@ impl<B: PackBackend> LocalTier<B> {
         Ok(reclaimed)
     }
 
+    /// Links every stored pack, damaged ones included, into the directory `to` and makes the links
+    /// durable. Returns how many there are and their size. Before each one it asks `go_on` and ends with
+    /// the error that this gives.
+    ///
+    /// The caller must keep every pack from being removed meanwhile: one that is gone is an error. A
+    /// pack that is written while this runs may be left out.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` for a pack that is not there; `Unsupported`; what `go_on` returns; I/O errors. None of
+    /// them makes the tier fail.
+    pub fn link_packs(&self, to: &Path, go_on: &dyn Fn() -> Result<()>) -> Result<(u64, u64)> {
+        // From the index and not from the directory, where a lost pack would not be missed.
+        let ids: Vec<u64> = self.lock()?.pack_sizes.keys().copied().collect();
+        let mut bytes = 0u64;
+        for &id in &ids {
+            go_on()?;
+            let len = self.backend.link_pack(id, to).map_err(|e| {
+                Error::new(e.kind(), format!("pack {id:016x}: {}", e.message())).with_source(e)
+            })?;
+            bytes = bytes.saturating_add(len);
+        }
+        fsync_dir_path(to)?;
+        Ok((ids.len() as u64, bytes))
+    }
+
     /// Removes every sealed pack file from this local tier and clears in-memory state (`WP-2.2b`
     /// dataset purge). Returns `(packs_removed, bytes_reclaimed)`.
     ///
@@ -1952,6 +2019,63 @@ mod tests {
         );
         assert_eq!(backend.pack_len(8).unwrap_err().kind(), ErrorKind::NotFound);
         assert!(!backend.tmp_path(7).exists());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "looks at the real links")]
+    fn linked_packs_outlive_the_tier() {
+        let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let backend = FsPackBackend::open(from.path().to_owned()).unwrap();
+        let tier = LocalTier::open(backend, DS, 1 << 20, 1024).unwrap();
+        assert_eq!(tier.link_packs(to.path(), &|| Ok(())).unwrap(), (0, 0));
+        let envs: Vec<Vec<u8>> = (1..4u8).map(|n| vec![n; 300]).collect();
+        for env in &envs {
+            tier.stage_chunk(env.clone()).unwrap();
+            tier.sync().unwrap();
+        }
+        drop(tier);
+        // A damaged pack is linked like the others: what can be read of it may be the last copy.
+        let bad = from.path().join(pack_filename(2));
+        let mut bytes = fs::read(&bad).unwrap();
+        bytes[20] ^= 1;
+        fs::write(&bad, bytes).unwrap();
+        let backend = FsPackBackend::open(from.path().to_owned()).unwrap();
+        let tier = LocalTier::open_degraded(backend, DS, 1 << 20, 1024).unwrap();
+        assert_eq!(tier.quarantined_packs().unwrap().len(), 1);
+        fs::write(from.path().join("0000000000000009.nfpk.tmp"), b"part").unwrap();
+
+        let used = tier.used_bytes().unwrap();
+        assert_eq!(tier.link_packs(to.path(), &|| Ok(())).unwrap(), (3, used));
+        tier.remove_packs(&[1, 2, 3]).unwrap();
+        let copy = FsPackBackend::open(to.path().to_owned()).unwrap();
+        let copy = LocalTier::open_degraded(copy, DS, 1 << 20, 1024).unwrap();
+        assert_eq!(fs::read_dir(to.path()).unwrap().count(), 3, "packs only");
+        for (env, there) in envs.iter().zip([true, false, true]) {
+            let read = copy.get_chunk_if_present(chunk_address(env)).unwrap();
+            assert_eq!(read, there.then(|| env.clone()));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "looks at the real links")]
+    fn a_pack_that_is_gone_is_not_left_out_of_the_links() {
+        let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let backend = FsPackBackend::open(from.path().to_owned()).unwrap();
+        let tier = LocalTier::open(backend, DS, 1 << 20, 1024).unwrap();
+        for n in 0..2 {
+            tier.stage_chunk(vec![n; 300]).unwrap();
+            tier.sync().unwrap();
+        }
+        let enough = || Err(Error::new(ErrorKind::Unavailable, "enough"));
+        let ended = tier.link_packs(to.path(), &enough).unwrap_err();
+        assert_eq!(ended.kind(), ErrorKind::Unavailable);
+        fs::remove_file(from.path().join(pack_filename(2))).unwrap();
+        let missing = tier.link_packs(to.path(), &|| Ok(())).unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::NotFound);
+        assert!(missing.message().contains("0000000000000002"), "{missing}");
+        // Neither made it fail.
+        tier.stage_chunk(vec![9; 300]).unwrap();
+        tier.sync().unwrap();
     }
 
     #[test]

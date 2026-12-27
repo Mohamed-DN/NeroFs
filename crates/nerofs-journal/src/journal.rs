@@ -450,6 +450,30 @@ fn has_proven_durable_witness(
 }
 
 impl<D: JournalDir> Journal<D> {
+    /// Makes, in the empty directory `dir`, a durable journal without records whose first one will be
+    /// `first_lsn`: for a copy of a dataset that has everything before it. [`Self::open`] takes it like
+    /// one whose older segments were retired.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidArgument`] for LSN 0; [`ErrorKind::AlreadyExists`] if anything is in the
+    /// directory; I/O errors.
+    pub fn create_at(dir: &D, dataset: DatasetId, first_lsn: Lsn) -> Result<()> {
+        if first_lsn == Lsn::ZERO {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "the first LSN of a journal is at least 1",
+            ));
+        }
+        if let Some(name) = dir.list()?.first() {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                format!("a new journal needs an empty directory, but it has {name}"),
+            ));
+        }
+        Self::create_segment(dir, dataset, first_lsn).map(drop)
+    }
+
     /// Opens (or, in an empty directory, starts) the journal of `dataset`, repairing what a crash
     /// may have left (WP-1.2d).
     ///

@@ -621,6 +621,9 @@ pub(crate) trait Upkeep: Send + Sync {
 
     /// See [`crate::engine::MetadataEngine::stop_writes`].
     fn stop_writes(&self);
+
+    /// Whether a write or sync failed. redb does not tell of one that fails while it closes the file.
+    fn has_failed(&self) -> bool;
 }
 
 impl<M: Medium> Upkeep for CheckedFile<M> {
@@ -698,6 +701,10 @@ impl<M: Medium> Upkeep for CheckedFile<M> {
 
     fn stop_writes(&self) {
         self.io_failed.store(true, Ordering::Release);
+    }
+
+    fn has_failed(&self) -> bool {
+        self.io_failed.load(Ordering::Acquire) || self.health.check().is_err()
     }
 }
 

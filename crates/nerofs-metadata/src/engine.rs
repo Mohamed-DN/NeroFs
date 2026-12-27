@@ -35,6 +35,7 @@
 //! reuse its LSN (G2 finding 4).
 
 use std::ops::Bound;
+use std::path::Path;
 
 use nerofs_core::format::FormatStamp;
 use nerofs_core::id::Lsn;
@@ -204,6 +205,14 @@ pub(crate) fn scrub_unsupported() -> Error {
     )
 }
 
+/// The error of an engine that cannot copy itself.
+pub(crate) fn copy_unsupported() -> Error {
+    Error::new(
+        ErrorKind::Unsupported,
+        "this metadata engine cannot be copied while it runs",
+    )
+}
+
 /// A metadata engine.
 pub trait MetadataEngine: Send + Sync {
     /// Snapshot type.
@@ -286,6 +295,28 @@ pub trait MetadataEngine: Send + Sync {
     /// room on the host, also one that only removes rows. The default is for engines without a file.
     fn has_older_readers(&self) -> bool {
         false
+    }
+
+    /// Writes what `from` shows to a new engine file in the empty directory `dir`, which
+    /// [`crate::redb_engine::open`] opens like any other, and returns the size of the file. It is durable
+    /// when this returns. The memory needed does not depend on the number of rows. `go_on` is asked
+    /// again and again and can end the copy with an error; the caller then removes the directory.
+    ///
+    /// `from` keeps old pages, so it ends as soon as everything is read.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unsupported`] for an engine that cannot do this (the default);
+    /// [`ErrorKind::AlreadyExists`] if the directory is not empty; [`ErrorKind::NoSpace`]; what
+    /// `go_on` returns; engine errors. An error of the copy does not stop this engine.
+    fn write_copy(
+        &self,
+        from: Self::Read<'_>,
+        dir: &Path,
+        go_on: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
+        let _ = (from, dir, go_on);
+        Err(copy_unsupported())
     }
 
     /// Bytes the engine holds on the host and can use again without asking for more, for example
