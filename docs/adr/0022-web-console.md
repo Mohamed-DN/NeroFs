@@ -133,7 +133,7 @@ Owners can ask who may open a folder or file, through which share, and what stop
   rules. Only two rules of NFS are added: the owner of a file always reads it, and whoever may run a file reads it too, although the request ACCESS says no. A test reads, writes and deletes as each kind of
   user, in each combination of modes, and compares.
 - **Nobody is left out silently.** A share names whoever was asked for, every person of NeroNet in the configuration (100, and the number of the rest), the owners on the way, and everybody else.
-- **Deletion stands apart.** Whoever may write in a folder can delete and replace what is in it, also what they may not change. The page says so where it surprises.
+- **Deletion stands apart.** Whoever may write in a folder can delete and replace what is in it, also what they may not change. The page says so where it surprises. It looks at the last folder only: whoever may write in a folder further up can move the whole branch away and put another in its place.
 - **What only the client knows is not guessed.** Over NFS a device says by itself in which groups its user is, so the answer is then "Depends on group 50", with what holds in that group and
   outside it: a group can also have less than everybody else. If several groups decide, the page says only what is the most.
   People whom NeroNet recognises have the groups of the configuration, so for them the answer is exact.
