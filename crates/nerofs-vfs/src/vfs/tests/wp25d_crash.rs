@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nerofs_core::crypto::DomainKeyStore;
@@ -23,7 +24,7 @@ use nerofs_metadata::mem::MemEngine;
 use nerofs_storage::object::cdc::ChunkPolicy;
 use nerofs_storage::object::tier::{LocalTier, PackBackend, SimObject, SimObjectCrashMode};
 
-use super::crash::{Countdown, CrashDir, CrashEngine, Io};
+use super::crash::{AmidRead, Countdown, CrashDir, CrashEngine, Io};
 use super::sim_keys::SimKeys;
 use super::wp25d::envelope_keys;
 use super::wp25d_domains::{admin, root};
@@ -56,7 +57,12 @@ impl PackBackend for CrashPacks {
     }
 
     fn read_pack_range(&self, pack_id: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
-        self.inner.read_pack_range(pack_id, offset, len)
+        let bytes = self.inner.read_pack_range(pack_id, offset, len);
+        let amid = self.cd.amid_reads.lock().unwrap().take();
+        if let Some(AmidRead(call)) = amid {
+            call();
+        }
+        bytes
     }
 
     fn remove_pack(&self, pack_id: u64) -> Result<()> {
@@ -643,4 +649,48 @@ fn a_new_domain_survives_a_crash() {
         assert!(hits.contains_key(&Some(Io::Keys)) && hits.contains_key(&None));
     }
     assert!(creating.contains_key(&Some(Io::Journal)));
+}
+
+/// Reads do not hold the overlay while they wait for the disk, so a seal does not wait for them. Once it is
+/// over none may give out what it was reading, with or without pending changes to the file.
+#[test]
+fn a_read_that_a_seal_overtakes_gives_nothing() {
+    for (pending, deleted) in [(false, false), (true, false), (false, true), (true, true)] {
+        let m = Matrix::new(0x25D_0930, Duration::ZERO);
+        let v = Arc::new(m.open().unwrap());
+        let p = root();
+        let dir = v.mkdir(&p, ROOT, b"secret", 0o700).unwrap().ino;
+        let domain = v.set_directory_domain(&admin(), dir).unwrap();
+        let file = v.create(&p, dir, b"f", 0o600).unwrap().ino;
+        let write = |offset, data: &[u8]| {
+            v.write(&p, file, offset, data, Durability::LocalDurable)
+                .unwrap();
+        };
+        write(0, b"the secret");
+        v.checkpoint().unwrap();
+        if pending {
+            write(4, b"SECRET");
+        }
+        let now = EraseOptions {
+            delay: Duration::ZERO,
+        };
+        let job = v.request_erase(&admin(), domain, now).unwrap();
+
+        let (other, ran) = (Arc::clone(&v), Arc::new(AtomicBool::new(false)));
+        let seen = Arc::clone(&ran);
+        let call = move || {
+            other.seal_erase(job.id).unwrap();
+            if deleted {
+                let moved = other.advance_erases().unwrap().moved;
+                assert_ne!(moved[0].state, EraseState::Sealed);
+            }
+            seen.store(true, Ordering::SeqCst);
+        };
+        *m.cd.amid_reads.lock().unwrap() = Some(AmidRead(Arc::new(call)));
+        let got = v.read(&p, file, 0, 99);
+        let case = format!("pending {pending}, keys deleted {deleted}");
+        assert!(ran.load(Ordering::SeqCst), "{case}: read from a cache");
+        assert_eq!(got.unwrap_err().kind(), ErrorKind::Stale, "{case}");
+        assert!(v.failures().is_empty(), "{case}");
+    }
 }

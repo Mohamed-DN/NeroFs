@@ -41,6 +41,7 @@ use nerofs_metadata::schema::{
 };
 use nerofs_metadata::snapshot::{snapshot_domain_key, snapshot_global_key};
 
+use super::file_ops::{FileOps, Logged, ReadGuard, Reads};
 use super::quota;
 use crate::crypto::DatasetCrypto;
 use crate::record::{self, CreateAclKind, EngineEffect, Record, record_domain};
@@ -594,10 +595,13 @@ pub(crate) struct Overlay {
     /// Newest pending value per engine key: `(lsn, Some(value))` put, `(lsn, None)` delete.
     keys: BTreeMap<Vec<u8>, (Lsn, Option<Vec<u8>>)>,
     /// Pending records with a data effect, per inode, in LSN order.
-    data: BTreeMap<InodeId, VecDeque<(Lsn, Arc<Record>)>>,
+    data: BTreeMap<InodeId, FileOps>,
     /// Every pending record in LSN order.
     queue: VecDeque<Pending>,
     bytes: u64,
+    /// The newest record that was ever added.
+    last: Lsn,
+    reads: Reads,
 }
 
 impl Overlay {
@@ -615,12 +619,10 @@ impl Overlay {
         let mut ids: Vec<InodeId> = data_ops(&p.record).iter().map(DataOp::id).collect();
         ids.dedup();
         for id in ids {
-            self.data
-                .entry(id)
-                .or_default()
-                .push_back((p.lsn, Arc::clone(&p.record)));
+            self.data.entry(id).or_default().push(p.lsn, id, &p.record);
         }
         self.bytes = self.bytes.saturating_add(p.bytes);
+        self.last = p.lsn;
         self.queue.push_back(p);
         Ok(())
     }
@@ -648,9 +650,7 @@ impl Overlay {
             for op in data_ops(&p.record) {
                 let id = op.id();
                 if let Some(list) = self.data.get_mut(&id) {
-                    while list.front().is_some_and(|(lsn, _)| *lsn <= applied) {
-                        list.pop_front();
-                    }
+                    list.prune(id, applied, &self.reads);
                     if list.is_empty() {
                         self.data.remove(&id);
                     }
@@ -709,9 +709,22 @@ impl Overlay {
         self.queue.len()
     }
 
-    /// Pending records with a data effect on `id`, in LSN order.
-    pub(crate) fn data_of(&self, id: InodeId) -> Option<&VecDeque<(Lsn, Arc<Record>)>> {
+    /// The pending records with a data effect on `id`.
+    pub(crate) fn data_of(&self, id: InodeId) -> Option<&FileOps> {
         self.data.get(&id)
+    }
+
+    /// The pending records that touch `[from, to)` of the file `id`, in LSN order.
+    pub(crate) fn touching(&self, id: InodeId, from: u64, to: u64) -> Vec<Logged> {
+        self.data_of(id)
+            .map_or_else(Vec::new, |ops| ops.touching(from, to))
+    }
+
+    /// Begins a read of `[from, to)` of the file `id` that does not hold the overlay while it waits for the
+    /// data store. Returns the pending records that touch the range.
+    pub(crate) fn begin_read(&self, id: InodeId, from: u64, to: u64) -> (ReadGuard, Vec<Logged>) {
+        let guard = self.reads.begin(id, from, to, self.last);
+        (guard, self.touching(id, from, to))
     }
 }
 
