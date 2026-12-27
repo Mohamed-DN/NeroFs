@@ -748,3 +748,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   stays and comes again. A change to a space does not wait for a person who brings back old files, and closing a space ends the recovery that runs in it.
 - 2026-12-27 — **Fixed** (`nerofs-server`): people can bring back their old versions right after a restart. Until now nobody could for an hour, also after a power cut or
   the nightly backup. Each share now has 60 an hour and not 6. A copy for a person never takes the last hundredth of the room for files (4 GiB at most).
+- 2026-12-27 — **Changed** (`nerofs-spaces`): a space that is ordered as 20 GB gets 20,000,000,000 bytes, as on the box of a disk and as the web console shows it. Before, it got 20 GiB. Spaces that exist
+  keep their limit.
