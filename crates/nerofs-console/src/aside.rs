@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{Alert, Dataset, Severity, Time};
 
-/// For how long at most.
-pub const LASTS: i64 = 30 * 86_400;
+const DAY: i64 = 86_400;
 /// What can wait. Never a disk that breaks, data that is damaged, or something that this page does not know.
 const CAN_WAIT: [&str; 4] = [
     "backup-unknown",
@@ -18,6 +17,12 @@ const CAN_WAIT: [&str; 4] = [
     "backup-incomplete",
     "disk-low",
 ];
+
+/// For how many days at most. A late backup gets worse by itself with each day, so it waits less.
+#[must_use]
+pub fn days(code: &str) -> i64 {
+    if code == "backup-late" { 7 } else { 30 }
+}
 
 /// An alert that waits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,15 +63,15 @@ impl Aside {
             severity: a.severity,
             free: free(d, &a.code),
             by: by.to_owned(),
-            until: now + LASTS,
+            until: now + days(&a.code) * DAY,
         })
     }
 
     /// Whether it is over, also if the clock was turned back since. What the server said last can be a little older
     /// than the moment in which somebody pressed the button.
     #[must_use]
-    pub const fn is_over(&self, now: Time) -> bool {
-        self.until <= now || self.until - now > LASTS + 3600
+    pub fn is_over(&self, now: Time) -> bool {
+        self.until <= now || self.until - now > days(&self.code) * DAY + 3600
     }
 
     /// Whether `a` still waits: it is this alert, in time, and not worse than it was.

@@ -903,7 +903,7 @@ pub fn today(w: &Words, me: &Me, v: &View, aside: &[Aside], home: bool) -> Html 
                             p { (meaning) @if !meaning.is_empty() { " " } (next) }
                             (terminal(w, &typed(w, a), if a.code.starts_with("disk-") { held(w, d).1 } else { String::new() }))
                             @if a.code.starts_with("dataset-") { @for p in &d.problems { p.where { (w.t("Il server dice:", "The server says:")) " " span lang="en" { (p.message) ". " (p.next_step) } } } }
-                            @if may && crate::aside::can_wait(a) { (alert_button(w, "/alert/aside", d, a, &title)) }
+                            @if may && crate::aside::can_wait(a) { (beside(alert_button(w, "/alert/aside", d, a, &title), info(w, &format!("wait-{i}"), &title, &format!("{} {} {}", w.t("Per", "For"), crate::aside::days(&a.code), w.t("giorni al massimo. Torna prima se peggiora.", "days at most. It comes back sooner if it gets worse."))))) }
                         }
                     }
                 }
@@ -911,7 +911,7 @@ pub fn today(w: &Words, me: &Me, v: &View, aside: &[Aside], home: bool) -> Html 
         }
         @if !waiting.is_empty() { section.apart {
             @let title = w.t("Da parte", "Put aside");
-            (beside(html! { h2 { (title) } }, info(w, "aside", title, w.t("Un avviso messo da parte torna da solo dopo 30 giorni, o prima se peggiora. Quelli sui dischi rotti e sui dati rovinati non si possono mettere da parte.", "An alert that is put aside comes back by itself after 30 days, or before if it gets worse. Those about broken disks and damaged data cannot be put aside."))))
+            (beside(html! { h2 { (title) } }, info(w, "aside", title, w.t("Un avviso messo da parte torna da solo alla data scritta, o prima se peggiora. Quelli sui dischi rotti e sui dati rovinati non si possono mettere da parte.", "An alert that is put aside comes back by itself on the day that is written, or before if it gets worse. Those about broken disks and damaged data cannot be put aside."))))
             ul.kept { @for (d, a) in &waiting { @if let Some(x) = waits(d, a) {
                 @let name = explain(w, a, d).0;
                 li {

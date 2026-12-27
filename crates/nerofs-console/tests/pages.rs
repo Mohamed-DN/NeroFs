@@ -614,6 +614,12 @@ fn an_alert_that_waits_comes_back_when_it_is_worse_or_its_time_is_over() {
         !holds(NOW + 30 * 86_400) && !holds(NOW - 86_400),
         "also with a clock that went back"
     );
+    // A backup that is late gets later with each day.
+    let late = alert("backup-late", Severity::Warning);
+    let aside = Aside::new(&d, &late, "Ada", NOW).unwrap();
+    assert!(
+        aside.holds(&d, &late, NOW + 7 * 86_400 - 1) && !aside.holds(&d, &late, NOW + 7 * 86_400)
+    );
     for code in [
         "disk-worn",
         "disk-errors",

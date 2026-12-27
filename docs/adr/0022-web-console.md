@@ -57,7 +57,7 @@ Option 3, with HTML made on the server.
 7. **The page never claims more than is known.** Unknown is shown as unknown (also a night of which no later check of the backups was seen), a dataset without a proven backup or one that does not work is something to do until an owner puts that alert aside (below), and a silent server is said to be silent instead of
    showing its last numbers. It does not say that all files are intact, and it does not promise a single file back, because `nerofs-backup restore` restores a dataset.
    An owner can put four alerts about known states aside: no known backup, a late one, an incomplete one, and a disk that is getting full. The alert then stands below under "Set aside", with who did it and until
-   when, and the page no longer counts it. It comes back after 30 days, when it gets more severe, when a quarter of the free space of that moment is gone, and when the clock was turned back. Everything else, damage above
+   when, and the page no longer counts it. It comes back after 30 days (a late backup after 7, because it gets later each day), when it gets more severe, when a quarter of the free space of that moment is gone, and when the clock was turned back. Everything else, damage above
    all, cannot be put aside. It changes only this page: the server, its log and its other ways to warn go on. At home only, and the activity names who did it.
 8. **History belongs to the page**: used space of each day for 400 days, the largest twenty users of each of the last 30 days, and the backups it has seen. What was before its first look is empty.
 
