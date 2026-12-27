@@ -363,6 +363,7 @@ sudo nerofs snapshot files main before-update /docs      # what a folder held th
 sudo nerofs snapshot recover main before-update /docs/plan.txt    # bring it back beside that of today
 sudo nerofs scrub status            # was the stored data checked, and is it intact (section 5.10)
 sudo nerofs audit list main --kind deleted    # who deleted what (section 5.17)
+sudo nerofs changes ok main         # many files were changed at once, and it was meant (section 5.18)
 ```
 
 - **`quota on` and `quota repair` count every file, and everybody who writes to the dataset waits until the count is
@@ -873,6 +874,40 @@ sudo nerofs audit verify main                                # is the record who
   of the record: one that began anew, because `/var/lib/nerofs/state` was not brought along to another machine, has another one.
 - Alerts tell you when the record cannot be written, is damaged, or does not reach back as far as `keep_days`.
 - A backup does not hold the record. Going back to a snapshot does not change it. After a restore bring it back as in section 7.
+
+### 5.18 Many files deleted or rewritten at once
+
+A program that encrypts files, or a mistake with a large folder, changes many old files in a short time. NeroFS can notice that, tell you, and keep a
+snapshot from before. It is off until the dataset has this table (all keys: [CONFIGURATION.md](CONFIGURATION.md#many-changes)):
+
+```toml
+[dataset.many_changes]
+```
+
+Restart the server. From then on, 200 old files of one user in ten minutes, or 1000 in 24 hours, open the urgent alert `many-changes`. A file is old after an hour, so imports and downloads do not count.
+
+**Nobody is ever blocked**, because a clean-up looks the same as an attack.
+
+When the alert comes:
+
+1. `sudo nerofs status` says how many files, which user number, and the name of the snapshot that is kept.
+2. **Was it you?** Then `sudo nerofs changes ok main`. The alert goes within a minute, and the snapshot belongs to the schedule again, which may then remove it.
+   `sudo nerofs changes ok main --keep` keeps it.
+3. **If nobody meant it, first stop the device that does it:** switch it off or take it off the network. If you do not know which one it is, stop the service: `sudo systemctl stop nerofs`.
+   With a record (section 5.17), `sudo nerofs audit list main --user 1000 --since 1h` shows the address.
+4. Look into the snapshot with `sudo nerofs snapshot files main NAME`, and bring folders back with `sudo nerofs snapshot recover main NAME /FOLDER` (section 5.7). They come back beside what is there now.
+   Delete no backup until all is well.
+5. At the end `sudo nerofs changes ok main --keep`.
+
+- **Which snapshot:** the newest one from before the first of these changes. If there is none, the oldest one from after it, or the server takes one now. Then what was gone by that time is not
+  in it, and the alert says so. So let the schedule take one every hour.
+- As long as the alert is open, its numbers grow, and no other snapshot is kept or taken for it.
+- `changes ok` gives back only what the alert itself kept. A snapshot that you kept with `snapshot keep` stays, and so does one that the server took for the alert: delete that yourself.
+- **A dataset in native mode has no snapshots.** There the alert only tells you; a backup is what helps.
+- **What counts:** deleting a file, moving it into the bin of the SMB bridge, replacing it with another file, and writing over what it holds or making it shorter, once a day for each file.
+  Not a write at the end, as in a log.
+- **What it does not see:** changes below both limits, a folder that is moved into the bin as a whole, and somebody with root on this server. A client that can claim any user number can spread its changes over many. It does not look into the files.
+- People who share a folder of the SMB bridge are one user here, and so is everybody behind an export with `all_squash`: their changes add up.
 
 ## 6. Backup
 

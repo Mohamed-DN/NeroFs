@@ -186,7 +186,7 @@ fn link_counts_and_last_unlink() {
     let d = v.mkdir(&root(), ROOT, b"d", 0o755).unwrap();
     assert_eq!(v.link(&root(), f.ino, d.ino, b"k").unwrap().nlink, 3);
     // Removing a name keeps the inode and its bytes.
-    v.unlink(&root(), ROOT, b"f").unwrap();
+    assert_eq!(v.unlink(&root(), ROOT, b"f").unwrap().names, 3);
     assert_eq!(v.getattr(f.ino).unwrap().nlink, 2);
     assert_eq!(v.read(&root(), f.ino, 0, 10).unwrap(), b"data");
     v.apply_pending().unwrap();
@@ -194,7 +194,7 @@ fn link_counts_and_last_unlink() {
     v.unlink(&root(), ROOT, b"h").unwrap();
     assert_eq!(v.getattr(f.ino).unwrap().nlink, 1);
     // The last name takes the inode and the host file with it.
-    v.unlink(&root(), d.ino, b"k").unwrap();
+    assert_eq!(v.unlink(&root(), d.ino, b"k").unwrap().names, 1);
     assert_eq!(kind(v.getattr(f.ino)), ErrorKind::Stale);
     v.apply_pending().unwrap();
     assert!(!s.data.files().unwrap().contains(&f.ino));

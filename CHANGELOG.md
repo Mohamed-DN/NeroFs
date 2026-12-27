@@ -721,3 +721,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   memory, so they cannot crowd out a change; until now a flood of them could, without `strict`, and the change was then only counted.
 - 2026-12-27 — A key copy that may be newer than the one in use and does not open is no longer passed over in silence: `key-copy restore` and `nerofs-backup restore` name the file, and `key-copy check` fails
   and notes nothing, because an older root key would open an older copy too.
+- 2026-12-27 — **Many files deleted or rewritten at once** (off until a dataset has `[dataset.many_changes]`): when one user changes 200 files older than an hour in ten minutes, or 1000 in a day, the urgent
+  alert `many-changes` opens and the newest snapshot from before is kept. Nobody is blocked. `nerofs changes ok DATASET [--keep]` (`POST /v1/datasets/{name}/changes-ok`) says that it was meant. A dataset in native mode
+  only gets the alert. New metric `nerofs_dataset_old_files_changed_total`. An older `nerofs-backup` refuses a configuration with this table, so upgrade the whole package. `docs/OPERATIONS.md`, section 5.18.

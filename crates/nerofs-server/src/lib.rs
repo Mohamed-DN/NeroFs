@@ -32,6 +32,7 @@ mod key_copies;
 mod listen;
 mod logging;
 mod maintenance;
+mod many_changes;
 mod metrics;
 mod neronet;
 mod nfs_stack;
@@ -65,6 +66,7 @@ pub use key_copies::{
     give_up_key_copies, prepare_key_copies, restore_keys, save_key_copy,
 };
 pub use logging::{AUDIT_TARGET, level_filter, log_filter};
+pub use many_changes::{Ended, IncidentShown, ManyChangesSample, NoSnapshot};
 pub use metrics::{DatasetSample, HealthSource, MetricsHandler};
 pub use nfs_stack::{NfsHandler, NfsStack};
 pub use scrub::{ScrubActivity, ScrubSample, ScrubView};

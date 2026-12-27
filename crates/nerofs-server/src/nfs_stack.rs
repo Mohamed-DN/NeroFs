@@ -152,7 +152,8 @@ impl NfsStack {
         Self::open_with_state(config, None)
     }
 
-    /// As [`NfsStack::open`]. `state_dir` is the server's own directory, which `[audit]` needs.
+    /// As [`NfsStack::open`]. `state_dir` is the server's own directory, which `[audit]` needs, and in which
+    /// the note about many changed files outlives a restart.
     ///
     /// # Errors
     ///
@@ -186,6 +187,9 @@ impl NfsStack {
                         keep_days: audit.keep_days,
                         max_bytes: audit.max_size_mib << 20,
                     })?;
+                }
+                if let Some(changes) = &cfg.many_changes {
+                    open.watch_changes(changes, state_dir)?;
                 }
                 Ok(open)
             },

@@ -1527,6 +1527,7 @@ pub(crate) mod tests {
             file_type: a.file_type,
             uid: a.uid,
             btime: a.btime,
+            names: a.nlink,
         }
     }
 

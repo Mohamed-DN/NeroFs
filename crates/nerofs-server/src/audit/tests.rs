@@ -186,6 +186,7 @@ impl Fixture {
             file_type: FileType::Regular,
             uid,
             btime: Timestamp::new(self.clock.now().secs() - age, 0).unwrap(),
+            names: 1,
         }
     }
 }

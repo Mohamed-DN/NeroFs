@@ -241,6 +241,13 @@ fn typed<'w>(w: &'w Words, a: &Alert) -> Vec<(&'w str, &'static str)> {
             "sudo nerofs audit verify",
         )],
         "audit-crowded" => vec![(w.t("Chi lo fa:", "Who does it:"), "sudo nerofs audit list")],
+        "many-changes" => vec![(
+            w.t(
+                "Chi, quanti file e come tornare indietro:",
+                "Who, how many files and how to go back:",
+            ),
+            "sudo nerofs status",
+        )],
         "snapshots-stopped" | "audit-broken" | "audit-stops-changes" | UNKNOWN => vec![(
             w.t("Il motivo e cosa fare:", "The reason and what to do:"),
             "sudo nerofs status",
@@ -550,6 +557,20 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
             (
                 "Se non lo sta facendo nessuno di voi, ferma quel dispositivo. Quello che c'era prima è nelle versioni vecchie, se le hai attivate.",
                 "If none of you is doing this, stop that device. What was there before is in the earlier versions, if you keep them.",
+            ),
+        ),
+        "many-changes" => texts(
+            (
+                "Molti file cancellati o riscritti in poco tempo",
+                "Many files deleted or rewritten in a short time",
+            ),
+            (
+                "Può essere una pulizia, un errore o un programma che rovina i file. NeroFS non blocca nessuno.",
+                "It can be a clean-up, a mistake or a program that ruins files. NeroFS blocks nobody.",
+            ),
+            (
+                "Se non è stato nessuno di voi, ferma quel dispositivo. NeroFS tiene la versione di prima, se ne ha una. Se era voluto, chi gestisce il server lo conferma con: sudo nerofs changes ok NOME",
+                "If none of you did it, stop that device. NeroFS keeps the version from before, if it has one. If it was meant, whoever runs the server says so with: sudo nerofs changes ok NAME",
             ),
         ),
         "audit-short" => texts(

@@ -23,7 +23,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use nerofs_core::config::{ChunkingConfig, Config, DataMode, DatasetConfig, ProfileConfig};
+use nerofs_core::config::{
+    ChunkingConfig, Config, DataMode, DatasetConfig, ManyChangesConfig, ProfileConfig,
+};
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, InodeId};
 use nerofs_core::principal::{AccessFlags, AccessMask, Principal};
@@ -57,7 +59,7 @@ use nerofs_vfs::data_native::NativeData;
 use nerofs_vfs::data_object::{DEFAULT_OBJECT_MAX_FILE_SIZE, ObjectData};
 use nerofs_vfs::vfs::{
     FoundList, InBin, PathVersion, Person, QuotaMismatch, QuotaStatus, RecoverRequest, Recovered,
-    SnapshotRecord, SnapshotSchedule, SnapshotState,
+    SnapshotOrigin, SnapshotRecord, SnapshotSchedule, SnapshotState,
 };
 use nerofs_vfs::{
     Attr, DirPage, FailureCause, FileType, Gone, Limits, Moved, PathConf, SetAttr, StatFs, Vfs,
@@ -67,6 +69,7 @@ use nerofs_vfs::{
 use crate::audit::{AuditSettings, Names, Recorder};
 use crate::key_copies::{self, KeyCopyShown};
 use crate::maintenance::{Maintenance, Schedule};
+use crate::many_changes::{Change, Ended, Folders, Keeper, ManyChanges, Watching};
 use crate::metrics::{DatasetSample, HealthSource};
 use crate::scrub::{self, Scrub, ScrubThread, ScrubView};
 use crate::snapshots::{Shown, SnapshotSample, Snapshots};
@@ -115,6 +118,8 @@ pub struct OpenDataset {
     scrub: Option<ScrubThread>,
     /// The record of who changed what, if one is kept.
     audit: Option<Arc<Recorder>>,
+    /// Whether many old files are changed at once, if somebody wants to know.
+    changes: Option<Watching>,
     encrypted: bool,
     /// Keeps other processes out of the directories while anything uses the dataset.
     locks: Arc<DirLocks>,
@@ -653,6 +658,12 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
     }
     let mut canonical: Vec<(String, PathBuf)> = Vec::new();
     for d in &config.datasets {
+        if d.many_changes.is_some() && d.mode == DataMode::Native {
+            notes.push(format!(
+                "dataset \"{}\": [dataset.many_changes] tells you and keeps no snapshot, because plain files have none",
+                d.name
+            ));
+        }
         for (key, dir) in [
             ("journal_dir", &d.journal_dir),
             ("metadata_dir", &d.metadata_dir),
@@ -1039,6 +1050,7 @@ impl OpenDataset {
             store,
             scrub,
             audit: None,
+            changes: None,
             encrypted: cfg.encrypted(),
             locks,
         })
@@ -1059,6 +1071,31 @@ impl OpenDataset {
             .map_err(|e| with_dataset(&self.name, e))?;
         self.audit = Some(recorder);
         Ok(())
+    }
+
+    /// Notices from now on when one user deletes or rewrites many old files at once, also through views that are asked for
+    /// later. `state_dir` is the server's own directory.
+    ///
+    /// # Errors
+    ///
+    /// The thread does not start.
+    pub fn watch_changes(
+        &mut self,
+        config: &ManyChangesConfig,
+        state_dir: Option<&Path>,
+    ) -> Result<()> {
+        let clock = Arc::new(SystemClock::new());
+        let changes = ManyChanges::new(&self.name, self.id, config, state_dir, clock);
+        let watching = match &self.plane {
+            Plane::Native(vfs) => Watching::start(changes, Arc::clone(vfs)),
+            Plane::Object(vfs) => Watching::start(changes, Arc::clone(vfs)),
+        };
+        self.changes = Some(watching.map_err(|e| with_dataset(&self.name, e))?);
+        Ok(())
+    }
+
+    fn changes(&self) -> Option<Arc<ManyChanges>> {
+        self.changes.as_ref().map(|w| Arc::clone(&w.changes))
     }
 
     /// The record of who changed what, if one is kept.
@@ -1194,12 +1231,14 @@ impl OpenDataset {
                 id: self.id,
                 vfs: Arc::clone(vfs),
                 audit: self.audit.clone(),
+                changes: self.changes(),
                 _locks: Arc::clone(&self.locks),
             }),
             Plane::Object(vfs) => Arc::new(RealDataset {
                 id: self.id,
                 vfs: Arc::clone(vfs),
                 audit: self.audit.clone(),
+                changes: self.changes(),
                 _locks: Arc::clone(&self.locks),
             }),
         }
@@ -1228,6 +1267,9 @@ impl OpenDataset {
         if let Some(s) = &self.scrub {
             s.0.request_stop();
         }
+        if let Some(c) = &self.changes {
+            c.request_stop();
+        }
         if let Some(a) = &self.audit {
             a.request_stop();
         }
@@ -1246,6 +1288,7 @@ impl OpenDataset {
                 key_copy: None,
                 store: None,
                 audit: self.audit.clone(),
+                changes: self.changes(),
                 collects: None,
             }),
             Plane::Object(vfs) => Arc::new(RealHealth {
@@ -1257,6 +1300,7 @@ impl OpenDataset {
                 key_copy: self.key_copy.clone(),
                 store: self.store.clone(),
                 audit: self.audit.clone(),
+                changes: self.changes(),
             }),
         }
     }
@@ -1288,6 +1332,7 @@ impl OpenDataset {
             scrub: self.scrub.as_ref().map(|s| Arc::clone(&s.0)),
             contents: matches!(self.plane, Plane::Object(_)),
             audit: self.audit.clone(),
+            changes: self.changes(),
             encrypted: self.encrypted,
         })
     }
@@ -1306,6 +1351,8 @@ impl OpenDataset {
         if let Some(s) = self.scrub.take() {
             s.0.stop();
         }
+        // Waits for its thread.
+        drop(self.changes.take());
         // After them: what they still do belongs into it. Before the dataset: it asks for names.
         if let Some(a) = self.audit.take() {
             a.stop();
@@ -1369,6 +1416,7 @@ struct RealHealth<S: DataStore + 'static> {
     key_copy: Option<KeyCopyShown>,
     store: Option<Arc<StoreAnswers>>,
     audit: Option<Arc<Recorder>>,
+    changes: Option<Arc<ManyChanges>>,
 }
 
 impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
@@ -1397,6 +1445,7 @@ impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
             key_copy: self.key_copy.as_ref().map(KeyCopyShown::get),
             store: self.store.as_ref().map(|s| s.sample()),
             audit: self.audit.as_ref().map(|a| a.sample()),
+            many_changes: self.changes.as_ref().map(|c| c.sample()),
         })
     }
 }
@@ -1506,6 +1555,16 @@ pub trait AdminDataset: Send + Sync + 'static {
     ///
     /// As there.
     fn keep_snapshot(&self, id: u64, keep: bool) -> Result<(SnapshotRecord, bool)>;
+    /// The owner says that the many changes were meant: their alert ends, and their snapshot goes back to the schedule unless
+    /// `keep`. `None` if nobody watches for them.
+    ///
+    /// # Errors
+    ///
+    /// `Io` if the note about them cannot be removed; then nothing was changed.
+    fn changes_ok(&self, keep: bool) -> Result<Option<Ended>> {
+        let _ = keep;
+        Ok(None)
+    }
     /// Up to `limit` entries of the folder at `path` in snapshot `id`, after the one that `after` came with,
     /// and what to give as `after` for more.
     ///
@@ -1638,6 +1697,7 @@ struct VfsAdmin<S: DataStore + 'static> {
     /// Whether file data has checksums.
     contents: bool,
     audit: Option<Arc<Recorder>>,
+    changes: Option<Arc<ManyChanges>>,
     encrypted: bool,
 }
 
@@ -1737,11 +1797,30 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
     }
 
     fn delete_snapshot(&self, id: u64) -> Result<()> {
-        self.with(|vfs| vfs.delete_snapshot(id))
+        self.with(|vfs| {
+            let done = vfs.delete_snapshot(id);
+            if let Some(changes) = &self.changes {
+                changes.by_hand(id, false, vfs);
+            }
+            done
+        })
     }
 
     fn keep_snapshot(&self, id: u64, keep: bool) -> Result<(SnapshotRecord, bool)> {
-        self.with(|vfs| vfs.keep_snapshot(id, keep))
+        self.with(|vfs| {
+            let done = vfs.keep_snapshot(id, keep);
+            if let Some(changes) = &self.changes {
+                changes.by_hand(id, keep && done.is_ok(), vfs);
+            }
+            done
+        })
+    }
+
+    fn changes_ok(&self, keep: bool) -> Result<Option<Ended>> {
+        self.with(|vfs| {
+            let ended = self.changes.as_ref().map(|c| c.end(keep, vfs));
+            ended.transpose()
+        })
     }
 
     fn snapshot_folder(
@@ -1855,7 +1934,55 @@ struct RealDataset<S: DataStore + 'static> {
     id: DatasetId,
     vfs: Arc<AnyVfs<S>>,
     audit: Option<Arc<Recorder>>,
+    changes: Option<Arc<ManyChanges>>,
     _locks: Arc<DirLocks>,
+}
+
+impl<S: DataStore + 'static> Keeper for AnyVfs<S> {
+    fn list(&self) -> Result<Vec<SnapshotRecord>> {
+        self.list_snapshots()
+    }
+
+    fn keep(&self, id: u64, keep: bool) -> Result<(SnapshotRecord, bool)> {
+        self.keep_snapshot(id, keep)
+    }
+
+    fn take(&self, name: &str) -> Result<SnapshotRecord> {
+        self.create_snapshot_for(name, SnapshotOrigin::Alarm, None)
+    }
+}
+
+impl<S: DataStore + 'static> Folders for AnyVfs<S> {
+    fn above(&self, folder: InodeId) -> Option<InodeId> {
+        self.getattr(folder).ok()?.parent
+    }
+
+    fn child(&self, folder: InodeId, name: &[u8]) -> Option<InodeId> {
+        let found = self.lookup(&Principal::root(), folder, name);
+        found.ok().map(|a| a.ino)
+    }
+}
+
+impl<S: DataStore + 'static> RealDataset<S> {
+    /// For [`ManyChanges`]: where the journal is before a call.
+    fn journal_end(&self) -> u64 {
+        self.vfs.last_lsn().get()
+    }
+
+    /// Counts `change` if the call that made it succeeded.
+    fn counted<T>(&self, change: Option<Change>, done: Result<T>) -> Result<T> {
+        if let (Some(changes), Some(change), Ok(_)) = (&self.changes, change, &done) {
+            changes.note(change);
+        }
+        done
+    }
+
+    /// Notes that a file was made.
+    fn made(&self, attr: &Attr) {
+        if let Some(changes) = &self.changes {
+            changes.made(attr.ino);
+        }
+    }
 }
 
 impl<S: DataStore + 'static> Dataset for RealDataset<S> {
@@ -1898,7 +2025,9 @@ impl<S: DataStore + 'static> Dataset for RealDataset<S> {
     }
 
     fn create(&self, p: &Principal, dir: InodeId, name: &[u8], mode: u32) -> Result<Attr> {
-        self.vfs.create(p, dir, name, mode)
+        let made = self.vfs.create(p, dir, name, mode)?;
+        self.made(&made);
+        Ok(made)
     }
 
     fn create_exclusive(
@@ -1909,7 +2038,11 @@ impl<S: DataStore + 'static> Dataset for RealDataset<S> {
         mode: u32,
         verifier: [u8; CREATE_VERIFIER_LEN],
     ) -> Result<(Attr, bool)> {
-        self.vfs.create_exclusive(p, dir, name, mode, verifier)
+        let made = self.vfs.create_exclusive(p, dir, name, mode, verifier)?;
+        if made.1 {
+            self.made(&made.0);
+        }
+        Ok(made)
     }
 
     fn mkdir(&self, p: &Principal, dir: InodeId, name: &[u8], mode: u32) -> Result<Attr> {
@@ -1948,7 +2081,13 @@ impl<S: DataStore + 'static> Dataset for RealDataset<S> {
         class: Durability,
         flags: AccessFlags,
     ) -> Result<WriteReply> {
-        self.vfs.write_with(p, ino, offset, data, class, flags)
+        let change = self.changes.as_ref().and_then(|c| {
+            c.writes(p.uid(), ino, offset, data.len(), self.journal_end(), || {
+                self.vfs.getattr(ino).ok()
+            })
+        });
+        let done = self.vfs.write_with(p, ino, offset, data, class, flags);
+        self.counted(change, done)
     }
 
     fn setattr(
@@ -1958,11 +2097,22 @@ impl<S: DataStore + 'static> Dataset for RealDataset<S> {
         set: SetAttr,
         flags: AccessFlags,
     ) -> Result<Attr> {
-        self.vfs.setattr_with(p, ino, set, flags)
+        let change = self.changes.as_ref().zip(set.size).and_then(|(c, size)| {
+            c.resizes(p.uid(), ino, size, self.journal_end(), || {
+                self.vfs.getattr(ino).ok()
+            })
+        });
+        let done = self.vfs.setattr_with(p, ino, set, flags);
+        self.counted(change, done)
     }
 
     fn unlink(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Gone> {
-        self.vfs.unlink(p, dir, name)
+        let before = self.journal_end();
+        let gone = self.vfs.unlink(p, dir, name)?;
+        if let Some(c) = &self.changes {
+            c.unlinked(p.uid(), (dir, name), &gone, before, &*self.vfs);
+        }
+        Ok(gone)
     }
 
     fn rmdir(&self, p: &Principal, dir: InodeId, name: &[u8]) -> Result<Gone> {
@@ -1977,7 +2127,12 @@ impl<S: DataStore + 'static> Dataset for RealDataset<S> {
         ddir: InodeId,
         dname: &[u8],
     ) -> Result<Option<Moved>> {
-        self.vfs.rename(p, sdir, sname, ddir, dname)
+        let before = self.journal_end();
+        let moved = self.vfs.rename(p, sdir, sname, ddir, dname)?;
+        if let (Some(c), Some(moved)) = (&self.changes, &moved) {
+            c.renamed(p.uid(), sdir, (ddir, dname), moved, before, &*self.vfs);
+        }
+        Ok(moved)
     }
 
     fn readdir(

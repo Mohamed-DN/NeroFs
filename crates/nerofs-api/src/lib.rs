@@ -708,6 +708,15 @@ pub struct SnapshotKeep {
     pub keep: bool,
 }
 
+/// `POST /v1/datasets/{name}/changes-ok`: the many changes that the alert `many-changes` tells of were meant. The alert ends.
+/// The answer is a [`Job`]; its result has `changed` false if there was no such alert, and the snapshot of it as it is now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangesOk {
+    /// `false` gives the snapshot back to the schedule, unless somebody else had kept it.
+    pub keep: bool,
+}
+
 /// `POST /v1/datasets/{name}/snapshots/{id}/recover`: copies a file or folder back. Nothing that exists is
 /// replaced; the answer says under which name the copy is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -845,6 +854,8 @@ pub enum JobAction {
     SnapshotKeep,
     /// Copies a file or folder of a snapshot back.
     SnapshotRecover,
+    /// Ends the alert about many changed files.
+    ChangesOk,
     /// Looks whether the record of who changed what is whole.
     AuditVerify,
     /// Something a newer server knows. A server never sends it.
@@ -865,6 +876,7 @@ impl JobAction {
             Self::SnapshotDelete => "snapshot_delete",
             Self::SnapshotKeep => "snapshot_keep",
             Self::SnapshotRecover => "snapshot_recover",
+            Self::ChangesOk => "changes_ok",
             Self::AuditVerify => "audit_verify",
             Self::Unknown => "unknown",
         }

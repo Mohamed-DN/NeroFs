@@ -34,8 +34,8 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use nerofs_api::audit::AuditVerify;
 use nerofs_api::my::{MyFindRecover, MyJob, MyRecover};
 use nerofs_api::{
-    ApiError, BackupState, Bytes, DatasetState, DatasetStatus, Difference, ErrorReply, Job,
-    JobAction, JobResult, JobState, LimitsPatch, MAX_PAGE, NeroNetSetting, NeroNetSubject,
+    ApiError, BackupState, Bytes, ChangesOk, DatasetState, DatasetStatus, Difference, ErrorReply,
+    Job, JobAction, JobResult, JobState, LimitsPatch, MAX_PAGE, NeroNetSetting, NeroNetSubject,
     NoOptions, Overview, Places, Problem, Quota, QuotaAccounting, QuotaChange, QuotaPage, Scrub,
     ScrubActivity as Activity, ScrubCheck, ScrubResult, ScrubStart, Share, ShareZone,
     SnapshotCreate, SnapshotDelete, SnapshotKeep, SnapshotList, SnapshotPlan, SnapshotRecover,
@@ -1063,6 +1063,12 @@ impl State {
                         let job = self.verify_audit(caller, &slot, &wanted)?;
                         Ok(job_answer(&job))
                     }
+                    ["changes-ok"] => {
+                        only(Method::POST)?;
+                        let wanted: ChangesOk = read_body(caller, body).await?;
+                        let job = self.changes_ok(caller, &slot, wanted)?;
+                        Ok(job_answer(&job))
+                    }
                     ["scrub"] => {
                         only(Method::GET)?;
                         let view = self.read(caller, &slot, |d| d.scrub()).await?;
@@ -1759,6 +1765,65 @@ impl State {
         self.work(caller, slot, busy, job, change, run, Caller::snapshot_error)
     }
 
+    /// Ends the alert about many changed files.
+    fn changes_ok(
+        &self,
+        caller: &Caller,
+        slot: &Arc<Slot>,
+        ChangesOk { keep }: ChangesOk,
+    ) -> Answer<Job> {
+        let busy = Self::busy_permit(caller, slot)?;
+        let change = Change {
+            action: JobAction::ChangesOk.as_str(),
+            subject: String::new(),
+            values: format!("keep={keep}"),
+        };
+        let run = move |dataset: &dyn AdminDataset| {
+            let ended = dataset.changes_ok(keep)?.ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Unsupported,
+                    "the dataset has no table [dataset.many_changes]",
+                )
+            })?;
+            Ok(JobResult {
+                changed: ended.changed,
+                snapshot: ended.snapshot.as_ref().map(to_api),
+                ..JobResult::default()
+            })
+        };
+        let job = new_job(caller, JobAction::ChangesOk);
+        self.work(
+            caller,
+            slot,
+            busy,
+            job,
+            change,
+            run,
+            |who, name, e| match e.kind() {
+                ErrorKind::Unsupported => {
+                    who.refuse(
+                        StatusCode::CONFLICT,
+                        "not_watched",
+                        format!("nothing counts changed files on dataset {name}, so there is no such alert"),
+                        "To switch it on, add [dataset.many_changes] to the dataset in the server's configuration and restart \
+                         the server.",
+                    )
+                    .1
+                }
+                ErrorKind::Io => {
+                    who.refuse(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "still_open",
+                        format!("the alert is still open: {e}"),
+                        "Look at the disk of the server's own directory (/var/lib/nerofs), then try again.",
+                    )
+                    .1
+                }
+                _ => who.engine_error(name, e).1,
+            },
+        )
+    }
+
     async fn delete_snapshot(
         &self,
         caller: &Caller,
@@ -1962,6 +2027,7 @@ fn run_quota_job(dataset: &dyn AdminDataset, action: JobAction) -> Result<JobRes
         | JobAction::SnapshotDelete
         | JobAction::SnapshotKeep
         | JobAction::SnapshotRecover
+        | JobAction::ChangesOk
         | JobAction::AuditVerify
         | JobAction::Unknown => Err(panicked()),
         JobAction::QuotaCheck => {
@@ -2275,7 +2341,8 @@ fn in_the_way(s: &SnapshotSample, dataset: &str, quiet: bool) -> Option<(&'stati
 
 /// `about`: what is known of `dataset`.
 fn told(code: AlertCode, since: i64, dataset: &str, about: Option<&Facts>) -> nerofs_api::Alert {
-    let (mut message, next_step) = code.explain();
+    let (message, next_step) = code.explain();
+    let mut message = message.to_owned();
     let mut next_step = next_step.to_owned();
     let live = about.and_then(|f| f.live_snapshots).unwrap_or(0);
     match code {
@@ -2284,7 +2351,13 @@ fn told(code: AlertCode, since: i64, dataset: &str, about: Option<&Facts>) -> ne
             // The alert is open, so it was quiet for long.
             let why = schedule.and_then(|s| in_the_way(s, dataset, s.quiet >= SNAPSHOTS_QUIET));
             if let Some((why, step)) = why {
-                (message, next_step) = (why, step);
+                (message, next_step) = (why.to_owned(), step);
+            }
+        }
+        AlertCode::ManyChanges => {
+            let changes = about.and_then(|f| f.many_changes.as_ref());
+            if let Some(told) = changes.and_then(|c| c.explain(dataset)) {
+                (message, next_step) = told;
             }
         }
         AlertCode::KeyCopyFailed => {
@@ -2326,7 +2399,7 @@ fn told(code: AlertCode, since: i64, dataset: &str, about: Option<&Facts>) -> ne
         code: code.as_str().to_owned(),
         severity: code.severity().as_str().to_owned(),
         since,
-        message: message.to_owned(),
+        message,
         next_step,
     }
 }
@@ -2497,6 +2570,7 @@ mod tests {
             snapshots: snapshots.cloned(),
             key_copy: None,
             audit: None,
+            many_changes: None,
             disks: None,
         };
         let stopped = |s: Option<&SnapshotSample>| {
@@ -2561,6 +2635,33 @@ mod tests {
         let about = about(7, Some(true), Some(&sample(None, true)));
         let other = told(AlertCode::BackupLate, 0, "main", Some(&about));
         assert!(!other.next_step.contains("snapshot"));
+
+        // Many changed files: the numbers and the snapshot, if they are known.
+        let general = told(AlertCode::ManyChanges, 5, "main", Some(&about));
+        assert!(general.message.contains("many of its older files"));
+        let incident = crate::IncidentShown {
+            since: 5,
+            deleted: 214,
+            rewritten: 0,
+            replaced: 0,
+            users: vec![1000],
+            snapshot: Ok(("auto-x".into(), true)),
+        };
+        let about = Facts {
+            many_changes: Some(crate::ManyChangesSample {
+                incident: Some(incident),
+                ..crate::ManyChangesSample::default()
+            }),
+            ..about
+        };
+        let known = told(AlertCode::ManyChanges, 5, "main", Some(&about));
+        assert_eq!((&*known.severity, known.since), ("urgent", 5));
+        assert!(known.message.starts_with("214 older files were deleted"));
+        assert!(
+            known.next_step.contains("Snapshot auto-x is kept")
+                && known.next_step.contains("nerofs changes ok main"),
+            "{known:?}"
+        );
     }
 
     #[test]

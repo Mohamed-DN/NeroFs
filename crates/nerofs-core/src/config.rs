@@ -127,6 +127,12 @@ pub const MAX_SCRUB_MIB_PER_SECOND: u32 = 4096;
 pub const MAX_MAINTENANCE_SECS: u32 = 30 * 24 * 3600;
 /// Most snapshots that a `[dataset.snapshots]` table keeps. The library has the same limit.
 pub const MAX_SCHEDULED_SNAPSHOTS: u32 = 200;
+/// Default `files` of `[dataset.many_changes]`.
+pub const DEFAULT_MANY_CHANGES: u32 = 200;
+/// Default `files_a_day` of `[dataset.many_changes]`.
+pub const DEFAULT_MANY_CHANGES_A_DAY: u32 = 1000;
+/// Smallest and largest accepted number of files in `[dataset.many_changes]`.
+pub const MANY_CHANGES_RANGE: std::ops::RangeInclusive<u32> = 10..=1_000_000;
 /// Largest accepted `local_capacity_gib` (1 PiB).
 pub const MAX_LOCAL_CAPACITY_GIB: u64 = 1024 * 1024;
 /// Default `request_timeout_secs` of an `[[s3]]` table.
@@ -504,6 +510,9 @@ pub struct DatasetConfig {
     /// Snapshots by schedule (object mode only; without this table none is taken and none removed).
     #[serde(default)]
     pub snapshots: Option<SnapshotsConfig>,
+    /// The alert when one user deletes or rewrites many old files at once (without this table nothing is counted).
+    #[serde(default)]
+    pub many_changes: Option<ManyChangesConfig>,
 }
 
 /// A `[dataset.scrub]` table: the check of the stored data (`plan/phase-3/WP-3-SCRUB.md`).
@@ -572,6 +581,27 @@ pub struct SnapshotsConfig {
 
 const fn default_expire() -> bool {
     true
+}
+
+/// `[dataset.many_changes]`: how many old files one user may delete or rewrite before the owner is told
+/// (`plan/phase-3/WP-3-BRAKE.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct ManyChangesConfig {
+    /// In ten minutes (default 200).
+    pub files: u32,
+    /// In 24 hours (default 1000).
+    pub files_a_day: u32,
+}
+
+impl Default for ManyChangesConfig {
+    fn default() -> Self {
+        Self {
+            files: DEFAULT_MANY_CHANGES,
+            files_a_day: DEFAULT_MANY_CHANGES_A_DAY,
+        }
+    }
 }
 
 /// How a dataset stores file data.
@@ -1193,6 +1223,7 @@ impl Config {
         validate_s3(&self.s3, &self.datasets)?;
         validate_storage_options(self)?;
         validate_scrub(self)?;
+        validate_many_changes(&self.datasets)?;
         validate_exports(&self.exports, &self.zones, &self.datasets)?;
         validate_spaces(self)?;
         validate_audit(self)?;
@@ -1746,6 +1777,35 @@ fn validate_scrub(config: &Config) -> Result<(), ConfigError> {
             if !(min..=max).contains(&value) {
                 return fail(format!("{key} must be {min} to {max}"));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Rules of `[dataset.many_changes]`.
+fn validate_many_changes(datasets: &[DatasetConfig]) -> Result<(), ConfigError> {
+    for d in datasets {
+        let Some(m) = &d.many_changes else { continue };
+        let fail = |why: String| {
+            Err(ConfigError::new(format!(
+                "dataset \"{}\" [dataset.many_changes]: {why}",
+                d.name
+            )))
+        };
+        for (key, value) in [("files", m.files), ("files_a_day", m.files_a_day)] {
+            if !MANY_CHANGES_RANGE.contains(&value) {
+                return fail(format!(
+                    "{key} must be {} to {}. To count nothing, remove the table",
+                    MANY_CHANGES_RANGE.start(),
+                    MANY_CHANGES_RANGE.end()
+                ));
+            }
+        }
+        if m.files_a_day < m.files {
+            return fail(format!(
+                "files_a_day is {} and must not be below files, which is {}",
+                m.files_a_day, m.files
+            ));
         }
     }
     Ok(())
@@ -3297,6 +3357,35 @@ cidrs = [\"{cidr}\"]
         ] {
             let e = Config::from_toml_str(&storage_config(&extra)).unwrap_err();
             assert!(e.message().contains(want), "{extra:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn many_changes_are_counted_only_with_the_table_and_its_numbers_have_limits() {
+        let none = Config::from_toml_str(&storage_config("")).unwrap();
+        assert_eq!(none.datasets[0].many_changes, None);
+        // For plain files too: there it only tells.
+        let with = |keys: &str| {
+            Config::from_toml_str(&storage_config(&format!(
+                "[dataset.many_changes]\n{keys}\n"
+            )))
+        };
+        let read = |keys: &str| {
+            let m = with(keys).unwrap().datasets[0].many_changes.unwrap();
+            (m.files, m.files_a_day)
+        };
+        assert_eq!(read(""), (200, 1000));
+        assert_eq!(read("files = 10\nfiles_a_day = 10"), (10, 10));
+        assert_eq!(read("files_a_day = 1000000"), (200, 1_000_000));
+        for (keys, want) in [
+            ("files = 9", "files must be 10 to 1000000"),
+            ("files_a_day = 1000001", "files_a_day must be 10 to 1000000"),
+            ("files = 1001", "files_a_day is 1000 and must not be below"),
+            ("files = -1", "invalid value"),
+            ("file = 200", "unknown field"),
+        ] {
+            let e = with(keys).unwrap_err();
+            assert!(e.message().contains(want), "{keys}: {e}");
         }
     }
 
