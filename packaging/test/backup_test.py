@@ -687,9 +687,9 @@ class BackupTest(unittest.TestCase):
         text = text.replace("[[dataset]]", '[[dataset]]\nmode = "object"\nlocal_capacity_gib = 5\nkey_holder = "disk"')
         self.config.write_text(f'{text}[[key_holder]]\nname = "disk"\n{table}')
 
-    def answer(self, root_key_checked=None, keys=None, fails="nothing"):
+    def answer(self, root_key_checked=None, keys=None, fails="nothing", **more):
         """The server notes how it was called and with which configuration; `fails` is what it refuses."""
-        report = json.dumps({"keys": keys or self.NEEDED, "root_key_checked": root_key_checked})
+        report = json.dumps({"keys": keys or self.NEEDED, "root_key_checked": root_key_checked} | more)
         self.server.write_text(
             f'#!/bin/sh\n[ "$1" = key-copy ] || exit 0\n'
             f'{{ echo "== $*"; cat "$4"; }} >> {self.said}\n'
@@ -750,9 +750,10 @@ class BackupTest(unittest.TestCase):
         self.calls()
 
         shutil.rmtree(self.work / "restored")
-        self.answer()
+        self.answer(passed_over=["newer.nfkc: it is cut off"])
         result = self.put_back(backup, "--original-is-gone")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("may be newer does not open and was not used: newer.nfkc: it is cut off", result.stdout + result.stderr)
         self.assertIn(f"nerofs-server key-copy prepare --config {self.config} --take-over", result.stdout)
         self.assertEqual([c[0] for c in self.calls()], [[
             "key-copy", "restore", "--config", str(self.config), "--dataset", "main", "--from", str(self.place)

@@ -534,7 +534,11 @@ def key_copy(server, config, owner, *arguments):
         raise Failure(lines[-1].removeprefix("nerofs-server: "))
     try:
         report = json.loads(answer)
-        if valid_keys(report["keys"]) and type(report["root_key_checked"]) in (int, type(None)):
+        passed_over = report.get("passed_over", [])
+        if (
+            valid_keys(report["keys"]) and type(report["root_key_checked"]) in (int, type(None))
+            and isinstance(passed_over, list) and all(isinstance(file, str) for file in passed_over)
+        ):
             return report
     except (ValueError, KeyError, TypeError, RecursionError):
         pass
@@ -1412,9 +1416,10 @@ def by_hand(args, action):
 def restore_keys(server, config, owner, dataset, place):
     """Gives an unpacked dataset its keys and opens it once. Returns when the root key was last tried."""
     say(f"looking for the keys of dataset \"{dataset['name']}\" in {place}")
-    return key_copy(server, config, owner, "restore", "--dataset", dataset["name"], "--from", str(place))[
-        "root_key_checked"
-    ]
+    report = key_copy(server, config, owner, "restore", "--dataset", dataset["name"], "--from", str(place))
+    for file in report.get("passed_over", []):
+        say(f"warning: a key copy that may be newer does not open and was not used: {file}")
+    return report["root_key_checked"]
 
 
 def restore(args):
