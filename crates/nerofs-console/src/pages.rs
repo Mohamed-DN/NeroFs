@@ -76,7 +76,7 @@ impl Files<'_> {
         );
         let more = info(w, "bin", title, how);
         let kept = html! { p.lead { (days) " " @if days == 1 { (w.t("giorno", "day")) } @else { (w.t("giorni", "days")) } (w.t(", con il tuo nome al posto di NOME:", ", with your name in place of NAME:")) } };
-        let address = html! { p { code { "smb://" (host) "/" (w.t("NOME", "NAME")) "-deleted" } } };
+        let address = html! { p { code { (words(&format!("smb://{host}/{}-deleted", w.t("NOME", "NAME")))) } } };
         Some(if folded {
             html! { details { summary { (title) } section { (beside(kept, more)) (address) } } }
         } else {
@@ -115,9 +115,11 @@ pub(crate) fn leading(
                 link rel="stylesheet" href="/assets/console.css";
                 script src="/assets/console.js" defer {}
             }
-            body class=(class) data-live[matches!(class, "today" | "space" | "shares" | "copies" | "own" | "silent")] {
-                (body)
+            body class=(class) data-live[matches!(class, "today" | "space" | "shares" | "copies" | "own" | "silent")]
+                data-copy-word=(w.t("Copia", "Copy")) data-copied-word=(w.t("Copiato", "Copied")) {
+                // First, so that it pushes the page down instead of covering its top.
                 p #stale role="status" hidden { (w.t("La console non risponde: quello che vedi può essere vecchio.", "The console does not answer: what you see may be old.")) }
+                (body)
             }
         }
     }
@@ -944,11 +946,29 @@ pub fn today(w: &Words, me: &Me, v: &View) -> Html {
     )
 }
 
+/// What is typed, broken between words and not inside them: a word with a hyphen or a slash in it moves to the
+/// next line whole, and only one that is longer than the line is broken, a path or a list after its `/` or `,`.
+pub(crate) fn words(text: &str) -> Html {
+    const AFTER: [char; 3] = ['/', '\\', ','];
+    html! { @for chunk in text.split_inclusive([' ', '\n']) {
+        @let word = chunk.trim_end_matches([' ', '\n']);
+        @if word.contains('-') || word.contains(AFTER) {
+            span.w { @for (i, part) in word.split_inclusive(AFTER).enumerate() { @if i > 0 { wbr; } (part) } }
+        } @else { (word) }
+        (chunk.get(word.len()..).unwrap_or_default())
+    } }
+}
+
+/// A command to type, which console.js offers to copy. Never for a password or another secret.
+pub(crate) fn command(text: &str) -> Html {
+    html! { code data-copy { (words(text)) } }
+}
+
 /// Commands, folded away: whoever does not use a terminal loses nothing.
 fn terminal(w: &Words, commands: &[(&str, &str)], more: String) -> Html {
     html! { @if !commands.is_empty() {
         details { summary { (w.t("Dal terminale del server", "From the terminal of the server")) }
-            @for (what, command) in commands { p { (what) " " code { (command) } } }
+            @for (what, typed) in commands { p { (what) " " (command(typed)) } }
             @if !more.is_empty() { p { (more) } }
         }
     } }
@@ -1052,7 +1072,7 @@ fn dataset_space(w: &Words, v: &View, d: &Dataset, id: usize, colours: &[u32]) -
             } @else if d.counted && people.is_empty() {
                 p.empty { (w.t("Nessun file", "No files")) }
             } @else if people.is_empty() {
-                p.empty { (w.t("Spazio per persona non contato. Si accende con", "Usage per person not counted. Turn it on with")) " " code { "nerofs quota on " (d.name) } "." }
+                p.empty { (w.t("Spazio per persona non contato. Si accende con", "Usage per person not counted. Turn it on with")) " " (command(&format!("nerofs quota on {}", d.name))) "." }
             } @else {
                 table {
                     thead { tr {
@@ -1175,9 +1195,9 @@ pub fn shares(w: &Words, me: &Me, v: &View) -> Html {
     let title = html! {
         h1 { (w.t("Cartelle", "Shares")) }
     };
-    let head = beside(title, info(w, "shares", w.t("Cartelle", "Shares"), w.t("Solo Linux e Mac (NFS). Con NFS ogni dispositivo dice da solo chi è, tranne quelli riconosciuti da NeroNet. iPhone e Windows passano dal ponte SMB: qui non si vedono.", "Linux and Mac (NFS) only. Over NFS each device says by itself who it is, except those that NeroNet recognises. iPhone and Windows go through the SMB bridge: they do not show here.")));
+    let head = beside(title, info(w, "shares", w.t("Cartelle", "Shares"), w.t("Solo Linux e Mac (NFS). Con NFS ogni dispositivo dice da solo chi è, tranne quelli riconosciuti da NeroNet. iPhone e Windows passano dal ponte SMB: qui non si vedono.", "Linux and Mac (NFS) only. Over NFS each device says by itself who it is, except those that NeroNet recognizes. iPhone and Windows go through the SMB bridge: they do not show here.")));
     let body = html! {
-    @if me.role == Role::Owner { p.doors { a.button.quiet href="/permissions" { (w.t("Permessi", "Permissions")) } " " a.button.quiet href="/record" { (w.t("Registro", "Log")) } } }
+    @if me.role == Role::Owner { p.doors { a.button.quiet href="/permissions" { (w.t("Permessi", "Permissions")) } " " a.button.quiet href="/story" { (w.t("Storia", "History")) } " " a.button.quiet href="/record" { (w.t("Registro", "Log")) } } }
     @for s in &v.shares { (share(w, v, s)) }
     section { ul.arrivals { li.stop {
                        div.from { strong { (w.t("Altri dispositivi, con NFS", "Other devices, over NFS")) } }
@@ -1218,7 +1238,7 @@ fn share(w: &Words, v: &View, s: &Share) -> Html {
 
                             } @else if let Some(people) = &z.people {
                                 strong { @if people.is_empty() { (w.t("Nessuno", "Nobody")) } @else { (people.join(", ")) } }
-                                span { (w.t("riconosciuti da NeroNet", "recognised by NeroNet")) }
+                                span { (w.t("riconosciuti da NeroNet", "recognized by NeroNet")) }
                             } @else {
                                 strong { (w.t("Chiunque sia su questa rete", "Anybody on this network")) }
                                 span { (w.t("senza password", "without a password")) }
@@ -1230,7 +1250,7 @@ fn share(w: &Words, v: &View, s: &Share) -> Html {
             @if let Some(port) = s.from.iter().find_map(|z| z.port) {
                 details.connect {
                     summary { (w.t("Da Linux", "From Linux")) }
-                    p { code { "sudo mount -t nfs -o vers=3,proto=tcp,nolock,port=" (port) ",mountport=" (port) " " (v.server) ":/" (s.name) " /mnt" } }
+                    p { (command(&format!("sudo mount -t nfs -o vers=3,proto=tcp,nolock,port={port},mountport={port} {}:/{} /mnt", v.server, s.name))) }
                 }
             }
             @if s.all_squash {
@@ -1323,7 +1343,7 @@ pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
                 "A backup brings everything back, not a single file, and what came after the backup is not in it. It is done in the terminal of the server.",
             )) }
             ol.steps {
-                li { (w.t("Guarda quali copie ci sono:", "See which backups there are:")) " " code { "sudo nerofs-backup status --in " (w.t("DISCO", "DISK")) } }
+                li { (w.t("Guarda quali copie ci sono:", "See which backups there are:")) " " (command(&format!("sudo nerofs-backup status --in {}", w.t("DISCO", "DISK")))) }
                 li { (w.t("Metti da parte quello che hai adesso, senza cancellarlo.", "Move what you have now aside, without deleting it.")) }
                 li { (w.t("Riporta la copia. I comandi esatti sono nella guida, capitolo 7.", "Restore the backup. The exact commands are in the guide, section 7.")) }
             } }
@@ -1419,7 +1439,7 @@ pub fn people(
         section {
             div.top {
                 h2 { (w.t("Account", "Accounts")) }
-                @if me.role == Role::Owner { a.button href="/people/invite" { (w.t("Invita una persona", "Invite somebody")) } }
+                @if me.role == Role::Owner { a.button href="/people/invite" { (w.t("Invita una persona", "Invite a person")) } }
             }
             ul.accounts {
                 @for a in accounts {
@@ -1429,9 +1449,9 @@ pub fn people(
                             @if let Some(at) = a.last_seen { (value(w.t("Ultimo accesso", "Last sign-in"), &w.moment(at, now))) } @else { (w.t("mai entrato", "never signed in")) }
                         } }
                         div.act {
-                            @if a.sessions > 0 { a href={ "/person?name=" (encoded(&a.name)) } {
+                            @if a.sessions > 0 { a href={ "/person?name=" (encoded(&a.name)) } aria-label={ (a.sessions) " browser: " (a.name) } {
                                 (a.sessions) " " (if a.sessions == 1 { w.t("browser", "browser") } else { w.t("browser", "browsers") })
-                            } } @else { a href={ "/person?name=" (encoded(&a.name)) } { (w.t("Gestisci", "Manage")) } }
+                            } } @else { a href={ "/person?name=" (encoded(&a.name)) } aria-label={ (w.t("Gestisci", "Manage")) ": " (a.name) } { (w.t("Gestisci", "Manage")) } }
                         }
                     }
                 }
@@ -1439,13 +1459,13 @@ pub fn people(
                     li.waiting {
                         div { strong { (i.name) } span { (role(w, i.role)) } }
                         div.ways { span { (if i.again { w.t("nuovo accesso non usato", "new access not used") } else { w.t("invito non usato", "invitation not used") }) } span { (w.t("fino a", "until")) " " (w.moment(i.until, now)) } }
-                        div.act { form method="post" action="/people/cancel" { input type="hidden" name="name" value=(i.name); button type="submit" { (w.t("Annulla", "Cancel")) } } }
+                        div.act { form method="post" action="/people/cancel" { input type="hidden" name="name" value=(i.name); button type="submit" aria-label={ (w.t("Ritira", "Withdraw")) ": " (i.name) } { (w.t("Ritira", "Withdraw")) } } }
                     }
                 }
             }
         }
         @if let Some((name, state)) = shared { section {
-            div.top { h2 { (name) } a.button.quiet href="/people/shared" { (w.t("Gestisci", "Manage")) } }
+            div.top { h2 { (name) } a.button.quiet href="/people/shared" aria-label={ (w.t("Gestisci", "Manage")) ": " (name) } { (w.t("Gestisci", "Manage")) } }
             p { (state) }
         } }
         section {
@@ -1627,7 +1647,7 @@ fn event(w: &Words, e: &Event) -> String {
         ),
         Event::InvitationCancelled(who) => format!(
             "{} {who}",
-            w.t("ha annullato l'invito di", "cancelled the invitation of")
+            w.t("ha ritirato l'invito di", "withdrew the invitation of")
         ),
         Event::Removed(who) => format!("{} {who}", w.t("ha tolto", "removed")),
         Event::SignedOut => w.t("è uscito", "signed out").to_owned(),
@@ -1679,7 +1699,7 @@ pub fn own(w: &Words, me: &Me, v: &View, uid: Option<u32>, files: &Files<'_>) ->
             } }
         } }
     };
-    document(w, w.t("Il tuo spazio", "Your space"), "own", body)
+    document(w, w.t("Spazio", "Space"), "own", body)
 }
 
 /// How somebody opens their files. `address`: `smb://host/share`.
@@ -1690,12 +1710,12 @@ fn open_files(w: &Words, address: &str) -> Html {
         .replace('/', "\\");
     html! { section {
         h2 { (w.t("Indirizzo", "Address")) }
-        p { code { (address) } }
+        p { code { (words(address)) } }
         details { summary { (w.t("Istruzioni", "Instructions")) }
         ul.how {
             li { strong { "iPhone, iPad" } " " (w.t("App File, Sfoglia, i tre puntini in alto, «Connessione al server». Scrivi l'indirizzo qui sopra.", "The app Files, Browse, the three dots at the top, “Connect to Server”. Type the address above.")) }
             li { strong { "Mac" } " " (w.t("Finder, menu Vai, «Connessione al server». Scrivi lo stesso indirizzo.", "Finder, menu Go, “Connect to Server”. Type the same address.")) }
-            li { strong { "Windows" } " " (w.t("Esplora file: nella barra dell'indirizzo scrivi", "File Explorer: in the address bar type")) " " code { (windows) } }
+            li { strong { "Windows" } " " (w.t("Esplora file: nella barra dell'indirizzo scrivi", "File Explorer: in the address bar type")) " " code { (words(&windows)) } }
         }
         p { (w.t("Nome e password sono quelli dei file, non quelli di questa pagina: li dà chi gestisce il server. Fuori casa accendi prima NeroNet.", "The name and password are those for the files, not those of this page: whoever runs the server gives them. Away from home turn NeroNet on first.")) }
     } } }
@@ -1707,7 +1727,7 @@ pub fn silent(w: &Words, me: &Me, server: &str) -> Html {
     let title = w.t("Il server non risponde", "The server does not answer");
     let body = html! {
         p { (w.t("NeroFS è spento, si sta avviando o è bloccato. Questa pagina riprova da sola.", "NeroFS is off, starting or stuck. This page tries again by itself.")) }
-        p { (w.t("Se dura più di qualche minuto, guarda sul server:", "If this lasts more than a few minutes, look on the server:")) " " code { "systemctl status nerofs" } }
+        p { (w.t("Se dura più di qualche minuto, guarda sul server:", "If this lasts more than a few minutes, look on the server:")) " " (command("systemctl status nerofs")) }
     };
     if me.role == Role::Person {
         return crate::forms::message(

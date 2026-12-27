@@ -1562,7 +1562,8 @@ fn writers_do_not_wait_for_a_read_from_the_store() {
             if refuse {
                 assert_eq!(got.unwrap_err().kind(), ErrorKind::Unavailable);
             } else {
-                assert_eq!(got.unwrap(), vec![1; 1024]);
+                // With the cut, which was over before the read was.
+                assert_eq!(got.unwrap(), vec![1; if cut { 0 } else { 1024 }]);
             }
         });
         // Not asked again while writers wait.

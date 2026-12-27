@@ -20,6 +20,8 @@ pub const MAX_AUTH_SYS_GIDS: usize = 16;
 pub const AUTH_NONE: u32 = 0;
 /// Authentication flavour `AUTH_SYS` (`AUTH_UNIX`).
 pub const AUTH_SYS: u32 = 1;
+/// Authentication flavour `AUTH_TLS` (RFC 9289): only asks for TLS, see [`crate::starttls`].
+pub const AUTH_TLS: u32 = 7;
 
 const CALL: u32 = 0;
 const REPLY: u32 = 1;
@@ -36,6 +38,8 @@ pub enum AuthStat {
     BadCred = 1,
     /// `AUTH_BADVERF`: the verifier is unusable.
     BadVerf = 3,
+    /// `AUTH_TOOWEAK`: the call has to come through TLS.
+    TooWeak = 5,
 }
 
 /// `accept_stat` values of an accepted reply that is not `SUCCESS`.
@@ -329,6 +333,18 @@ pub fn reply_success(xid: u32, results: &[u8]) -> Vec<u8> {
     let mut w = reply_header(xid);
     w.u32(MSG_ACCEPTED).u32(AUTH_NONE).u32(0).u32(0);
     w.fixed_opaque(results);
+    w.finish_record().unwrap_or_default()
+}
+
+/// A complete record for the answer to an `AUTH_TLS` probe: the handshake may start (RFC 9289
+/// section 4.1).
+#[must_use]
+pub fn reply_starttls(xid: u32) -> Vec<u8> {
+    let mut w = reply_header(xid);
+    w.u32(MSG_ACCEPTED)
+        .u32(AUTH_NONE)
+        .opaque(b"STARTTLS")
+        .u32(0);
     w.finish_record().unwrap_or_default()
 }
 

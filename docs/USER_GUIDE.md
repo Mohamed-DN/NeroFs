@@ -411,8 +411,8 @@ sudo mount -t nfs -o vers=3,resvport nas.example:/proj /Volumes/nerofs
   zone, that zone is on a listener, and (for a mount) on an export. Everything else is closed
   before a byte is read. Membership never grants access to files: ordinary mode bits are checked
   on every operation.
-- **Nothing is encrypted.** Files, names and user ids cross the network as plain text, and data,
-  metadata and journal are plain text on disk. Use a network you trust and, against a stolen disk,
+- **Nothing is encrypted unless you turn it on.** Files, names and user ids cross the network as plain text without
+  [NFS over TLS](OPERATIONS.md#518-nfs-over-tls), and data, metadata and journal are plain text on disk. Use a network you trust and, against a stolen disk,
   an encrypted file system under the data directories.
 - **`AUTH_SYS` trusts the client.** The server cannot tell a real uid 1000 from a forged one. Any
   host in a trusted zone can read and change any file its claimed uid is allowed to. Make trusted

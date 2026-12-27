@@ -21,6 +21,9 @@ rustix = { version = "1.1.6", features = ["fs", "process"] }
 tracing = "=0.1.44"
 # ADR-0003: Tokio runs the protocol servers. Only the features the connection driver uses.
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "time", "sync", "io-util", "macros"] }
+# RPC over TLS (RFC 9289). Same requirements and provider as nerofs-console.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 
 [dev-dependencies]
 nerofs-core = { path = "../nerofs-core", features = ["test-util"] }

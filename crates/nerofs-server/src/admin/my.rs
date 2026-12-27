@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use hyper::StatusCode;
 use nerofs_api::my::{
     BUSY, MyDay, MyDays, MyJob, MyRecover, MyShare, MyShares, MyVersion, MyVersions, NO_VERSIONS,
-    NOT_THERE, TOO_MANY,
+    NOT_THERE, TOO_MANY, TOO_OFTEN,
 };
 use nerofs_api::{
     ApiError, Bytes, FolderEntry, FolderPage, JobAction, JobResult, JobState, RecoveredPath, path,
@@ -32,7 +32,10 @@ use nerofs_vfs::vfs::{Person, RecoverRequest};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::recover::{Question, kind, label, names};
-use super::{Answer, Caller, Change, Refusal, Slot, State, audited, new_job, snapshot_id};
+use super::{
+    Answer, Caller, Change, EndsWithCaller, READ_TURN, Refusal, SEARCH_TIME, Slot, State, audited,
+    new_job, snapshot_id,
+};
 use crate::datasets::AdminDataset;
 use crate::spaces::FILES;
 
@@ -47,6 +50,8 @@ const TURN_TIME: Duration = Duration::from_secs(3600);
 const BIN_TURNS: usize = 60;
 /// Searches of one share in a minute.
 const FIND_TURNS: usize = 20;
+/// Questions of one share for the story of a folder in a minute. A page asks two for each day that somebody opens.
+const STORY_TURNS: usize = 60;
 /// Jobs that are remembered for each share.
 const KEPT: usize = 16;
 
@@ -83,6 +88,8 @@ pub(super) struct My {
     /// When each share moved something out of the bin.
     bin_turns: Turns,
     find_turns: Turns,
+    /// When each share asked for the story of a folder.
+    story_turns: Turns,
     /// One search at a time for each share, and few for all, so that the other questions always get their answer.
     searching: Mutex<HashMap<String, Arc<Semaphore>>>,
     searches: Arc<Semaphore>,
@@ -117,6 +124,7 @@ impl My {
             day_turns: Mutex::default(),
             bin_turns: Mutex::default(),
             find_turns: Mutex::default(),
+            story_turns: Mutex::default(),
             searching: Mutex::default(),
             searches: Arc::new(Semaphore::new(SEARCHES)),
             jobs: Mutex::default(),
@@ -290,7 +298,59 @@ fn random_id() -> Result<String> {
     ))
 }
 
+fn too_often(caller: &Caller, wait: Duration) -> Refusal {
+    let seconds = wait.as_secs() + 1;
+    caller.refuse(
+        StatusCode::TOO_MANY_REQUESTS,
+        TOO_OFTEN,
+        "too many searches in a short time",
+        format!("Try again in {seconds} seconds."),
+    )
+}
+
 impl State {
+    /// Work that looks at much, for one person who waits for it: one at a time for each share, few in the server, and
+    /// so many of `turns` in a minute. `f` can ask whether it is time to stop.
+    async fn search_mine<T: Send + 'static>(
+        self: &Arc<Self>,
+        caller: &Caller,
+        share: &str,
+        turns: impl FnOnce(&My) -> (&Turns, usize),
+        f: impl FnOnce(&Mine, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
+    ) -> Answer<T> {
+        let mine = self.mine(caller, share)?;
+        let my = self.my(caller)?;
+        let own = my.search_of(&mine.share).try_acquire_owned();
+        let own = own.map_err(|_| busy(caller))?;
+        let (turns, most) = turns(my);
+        let few = (most, Duration::from_secs(60));
+        spend(turns, &mine.share, few, Instant::now()).map_err(|wait| too_often(caller, wait))?;
+        let turn = tokio::time::timeout(READ_TURN, Arc::clone(&my.searches).acquire_owned()).await;
+        let Ok(Ok(turn)) = turn else {
+            return Err(busy(caller));
+        };
+        let permit = self.work_permit(caller)?;
+        let state = Arc::clone(self);
+        let (_waits, is_gone) = EndsWithCaller::new();
+        let done = tokio::task::spawn_blocking(move || {
+            let _held = (own, turn, permit);
+            let end = Instant::now() + SEARCH_TIME;
+            let stop = || {
+                Instant::now() >= end
+                    || is_gone.load(Ordering::SeqCst)
+                    || state.stopping.load(Ordering::SeqCst)
+            };
+            f(&mine, &stop)
+        });
+        super::flatten(done.await.ok()).map_err(|e| {
+            let (status, error) = explain(caller, &e);
+            if status.is_server_error() {
+                tracing::warn!(request_id = %caller.request_id, error = %e, "search in old versions");
+            }
+            (status, error)
+        })
+    }
+
     fn my(&self, caller: &Caller) -> Answer<&My> {
         self.my.get().ok_or_else(|| caller.stopping())
     }
@@ -547,6 +607,7 @@ impl State {
 }
 
 mod find;
+mod story;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a failure is a failed test")]
@@ -646,7 +707,13 @@ pub(super) mod tests {
         job
     }
 
-    pub(super) fn write(ds: &dyn Dataset, dir: InodeId, name: &str, uid: u32, text: &str) {
+    pub(in crate::admin) fn write(
+        ds: &dyn Dataset,
+        dir: InodeId,
+        name: &str,
+        uid: u32,
+        text: &str,
+    ) {
         let root = Principal::root();
         let f = ds.create(&root, dir, name.as_bytes(), 0o600).unwrap().ino;
         ds.write(
@@ -671,7 +738,7 @@ pub(super) mod tests {
             .unwrap();
     }
 
-    pub(super) fn find(ds: &dyn Dataset, path: &str) -> InodeId {
+    pub(in crate::admin) fn find(ds: &dyn Dataset, path: &str) -> InodeId {
         path.split('/').fold(InodeId::ROOT, |dir, name| {
             ds.lookup(&Principal::root(), dir, name.as_bytes())
                 .unwrap()
@@ -679,7 +746,7 @@ pub(super) mod tests {
         })
     }
 
-    pub(super) const OBJECT: &str =
+    pub(in crate::admin) const OBJECT: &str =
         "mode = \"object\"\nlocal_capacity_gib = 1\nencryption = false\n";
     pub(super) const SPACE: &str = "space-1900000000";
 

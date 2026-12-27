@@ -351,7 +351,7 @@ impl AlertCode {
             Self::ManyChanges => (
                 "one user deleted or rewrote many of its older files at once",
                 "If nobody means to, stop that device or its share first. sudo nerofs status says more once the dataset is \
-                 open; docs/OPERATIONS.md, section 5.18, says how to bring files back",
+                 open; docs/OPERATIONS.md, section 5.19, says how to bring files back",
             ),
             // The reason is in `AuditSample`.
             Self::AuditBroken => (

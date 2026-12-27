@@ -895,10 +895,12 @@ where
                 crypto.bar_all();
                 self.inner.fail(FailureCause::Precondition, e);
             })?;
+            self.inner.stories.clear();
             job
         };
         // Every operation holds the overlay while it uses a key. One that found a domain still open
-        // is over once this lock was free.
+        // is over once this lock was free. Only a read of file bytes asks the data store without it, and
+        // takes it again to look for the seal before it gives anything out.
         drop(
             self.inner
                 .overlay

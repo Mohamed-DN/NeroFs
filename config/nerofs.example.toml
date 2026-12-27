@@ -142,7 +142,7 @@ socket = "/run/nerofs/admin.sock"
 # expire = true                         # default; false = take new ones, remove none
 #
 # [dataset.many_changes]                # recommended: an alert when one user deletes or rewrites many files at once
-#                                       # (docs/OPERATIONS.md section 5.18); nobody is blocked; without it nothing is counted
+#                                       # (docs/OPERATIONS.md section 5.19); nobody is blocked; without it nothing is counted
 # files = 200                           # default: files older than an hour, of one user in ten minutes
 # files_a_day = 1000                    # default: the same in 24 hours
 #

@@ -430,6 +430,31 @@ pub struct ListenerConfig {
     /// any other protocol). The endpoint is unencrypted and unauthenticated.
     #[serde(default)]
     pub allow_remote: bool,
+    /// Offers or requires NFS over TLS (RFC 9289); only for the `nfs` protocol. Without it everything
+    /// goes in clear text.
+    #[serde(default)]
+    pub tls: Option<ListenerTls>,
+}
+
+/// The `tls` table of a listener.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ListenerTls {
+    /// The server's certificate, followed by those between it and its CA (PEM).
+    pub cert_file: PathBuf,
+    /// Its private key (PEM), a secret file.
+    pub key_file: PathBuf,
+    /// Refuse every NFS call in clear text (default `true`). `false` serves both kinds.
+    #[serde(default = "default_tls_required")]
+    pub required: bool,
+    /// Only clients with a certificate of one of these CAs (PEM). Without it clients show none.
+    #[serde(default)]
+    pub client_ca_file: Option<PathBuf>,
+}
+
+const fn default_tls_required() -> bool {
+    true
 }
 
 const fn default_max_connections() -> u32 {
@@ -1217,7 +1242,7 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_admin(self.admin.as_ref())?;
         validate_zones(&self.zones)?;
-        validate_listeners(&self.listeners, &self.zones)?;
+        validate_listeners(&self.listeners, &self.zones, &self.datasets)?;
         validate_datasets(&self.datasets)?;
         validate_key_holders(&self.key_holders, &self.datasets)?;
         validate_s3(&self.s3, &self.datasets)?;
@@ -1398,6 +1423,7 @@ fn validate_zones(zones: &[ZoneConfig]) -> Result<(), ConfigError> {
 fn validate_listeners(
     listeners: &[ListenerConfig],
     zones: &[ZoneConfig],
+    datasets: &[DatasetConfig],
 ) -> Result<(), ConfigError> {
     check_count("listener", listeners.len(), MAX_LISTENERS)?;
     let mut names = BTreeSet::new();
@@ -1438,6 +1464,7 @@ fn validate_listeners(
             }
         }
         check_metrics_address(l)?;
+        check_listener_tls(l, datasets)?;
         if l.max_connections == 0 || l.max_connections_per_peer == 0 {
             return Err(ConfigError::new(format!(
                 "listener \"{}\": max_connections and max_connections_per_peer must be at least 1",
@@ -1599,6 +1626,29 @@ fn check_secret_path(
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+fn check_listener_tls(l: &ListenerConfig, datasets: &[DatasetConfig]) -> Result<(), ConfigError> {
+    let Some(tls) = &l.tls else {
+        return Ok(());
+    };
+    let owner = format!("listener \"{}\"", l.name);
+    if l.protocol != Protocol::Nfs {
+        return Err(ConfigError::new(format!(
+            "{owner}: tls is only for the nfs protocol"
+        )));
+    }
+    if tls.client_ca_file.is_some() && !tls.required {
+        return Err(ConfigError::new(format!(
+            "{owner}: client_ca_file needs required = true: otherwise a client without a certificate just leaves TLS out"
+        )));
+    }
+    check_secret_path(&owner, "tls.cert_file", &tls.cert_file, datasets)?;
+    check_secret_path(&owner, "tls.key_file", &tls.key_file, datasets)?;
+    if let Some(ca) = &tls.client_ca_file {
+        check_secret_path(&owner, "tls.client_ca_file", ca, datasets)?;
     }
     Ok(())
 }
@@ -2697,6 +2747,30 @@ data_dir = \"/srv/nerofs/data/main\"
             (100, 4, 10)
         );
         assert_eq!(c.datasets[0].name, "main");
+    }
+
+    #[test]
+    fn listener_tls_is_for_nfs_and_requires_tls_unless_told_otherwise() {
+        let listener = |protocol: &str, tls: &str| {
+            format!(
+                "{TRUSTED_ZONE}[[listener]]\nname = \"a\"\nprotocol = \"{protocol}\"\naddress = \"::1\"\nport = 0\nzones = [\"lan\"]\n\
+                 [listener.tls]\ncert_file = \"/etc/c.pem\"\nkey_file = \"/etc/k.pem\"\n{tls}"
+            )
+        };
+        let ca = "client_ca_file = \"/etc/ca.pem\"\n";
+        let c = Config::from_toml_str(&v2(&listener("nfs", ca))).unwrap();
+        let tls = c.listeners[0].tls.as_ref().unwrap();
+        assert!(tls.required && tls.client_ca_file.is_some());
+        let e = refused(&listener("nfs", &format!("required = false\n{ca}")));
+        assert!(e.contains("client_ca_file needs required = true"), "{e}");
+        Config::from_toml_str(&v2(&listener("nfs", "required = false\n"))).unwrap();
+        for protocol in ["rpcbind", "metrics"] {
+            let e = refused(&listener(protocol, ""));
+            assert!(e.contains("tls is only for the nfs protocol"), "{e}");
+        }
+        let e = refused(&listener("nfs", "client_ca_file = \"ca.pem\"\n"));
+        assert!(e.contains("absolute path"), "{e}");
+        assert!(refused(&listener("nfs", "verify = false\n")).contains("unknown field"));
     }
 
     #[test]

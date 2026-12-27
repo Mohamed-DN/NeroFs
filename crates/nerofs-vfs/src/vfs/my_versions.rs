@@ -74,6 +74,10 @@ impl Person {
     pub(super) fn who(&self) -> &Principal {
         &self.who
     }
+
+    pub(super) fn share(&self) -> &[Vec<u8>] {
+        &self.share
+    }
 }
 
 /// Names with what they name, and the cookie for more; none at the end.

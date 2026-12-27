@@ -499,7 +499,8 @@ sed -e 's,^listen = .*,listen = "127.0.0.1:9443",' -e 's/^hosts = .*/hosts = ["l
     -e 's,^networks = .*,networks = ["127.0.0.0/8"],' /usr/share/doc/nerofs/console.example.toml > /etc/nerofs/console.toml
 systemctl enable --now nerofs-console
 page() { curl -ksS --retry 20 --retry-connrefused --retry-delay 1 "$@"; }
-grep -q 'nerofs-console invite --role owner' <<< "$(page https://localhost:9443/sign-in)" || die "the page does not say how to let the first owner in"
+# As it is read, without the tags between the words.
+grep -q 'nerofs-console invite --role owner' <<< "$(page https://localhost:9443/sign-in | sed 's/<[^>]*>//g')" || die "the page does not say how to let the first owner in"
 [[ "$(page -o /dev/null -w '%{http_code}' https://localhost:9443/)" == 303 ]] || die "the first page is open without a sign-in"
 [[ "$(page -o /dev/null -w '%{http_code}' -H 'Host: evil.example' https://localhost:9443/sign-in)" == 421 ]] || die "a foreign name is answered"
 invitation="$(runuser -u nerofs-console -- nerofs-console invite --role owner --name Ada | head -n 1)"

@@ -520,7 +520,7 @@ impl ManyChangesSample {
             message,
             format!(
                 "If this was meant: {end}. If not, first stop the device or program that does it, or its share. {kept} More: \
-                 docs/OPERATIONS.md, section 5.18"
+                 docs/OPERATIONS.md, section 5.19"
             ),
         ))
     }

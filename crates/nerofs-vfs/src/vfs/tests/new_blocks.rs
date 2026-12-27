@@ -211,7 +211,7 @@ fn only_writes_to_new_blocks_are_padded() {
     let logged = |step: Step| {
         run(&v, f, &mut vec![0; 20_000], step, 7);
         let ov = v.overlay_read().unwrap();
-        let (_, last) = ov.data_of(f).unwrap().back().unwrap();
+        let last = ov.data_of(f).unwrap().newest().unwrap();
         match last.inner() {
             Record::Write(w) => (w.offset, w.data.len()),
             other => panic!("{other:?}"),

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 // Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 
-//! Many old files are deleted or rewritten at once (docs/OPERATIONS.md, section 5.18).
+//! Many old files are deleted or rewritten at once (docs/OPERATIONS.md, section 5.19).
 //!
 //! A file must be an hour old to count. So the tests make the files with a clock of their own, while
 //! the server is stopped.

@@ -711,6 +711,13 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   users and addresses have shares of the room. In an encrypted dataset names are sealed and go with a secure erase. Five new alerts (`audit-...`). `docs/OPERATIONS.md`, section 5.17.
 - 2026-12-26 — Fix (`nerofs`): a line break in the name of a file could begin a line of its own in `snapshot files` and `snapshot versions`. It is now shown as `\u{a}`.
 - 2026-12-26 — Fix (`nerofs-server`): bringing a file back from a snapshot of an encrypted dataset wrote its path into the system log, where a secure erase does not reach it. The path is now left out there.
+- 2026-12-27 — Fix (`nerofs-console`): accepting other keys of the shared sign-in now ends the sessions that came in from there before; password sessions stay. A `login.json` that cannot be read no
+  longer keeps the console from starting: the shared sign-in is off, owners come in with their password and read why. The log says "turned on" or "turned off" only after it was done.
+- 2026-12-27 — Web console (`nerofs-console`): the story of a folder. A calendar of six weeks shows how much was deleted, changed, moved and added on each day; a day shows what is different today, and a
+  person brings back their own files from there. Owners see it for every folder after password and code. It needs a server that counts; with an older one the days stay as they were.
+- 2026-12-27 — Web console (`nerofs-console`): after signing in the page that was asked for opens, also through the shared sign-in and with an invitation; only pages of the console count. The
+  language can be chosen, on one's own page and on the sign-in page. A theme is saved when it is pressed. The sign-in page says when a session is over. Words as in NeroNet and NeroID: an open
+  invitation is withdrawn, an account is blocked, "My access", "Page not found".
 - 2026-12-26 — **Fixed** (keys): a disk for the key copies that hangs no longer holds up NeroFS. A process of its own writes the copies, so a
   restart waits 5 seconds at most and not 8 minutes, and `KillMode=process` in the unit leaves that process behind. If you followed section 6.2 of
   `docs/OPERATIONS.md` before, change `ReadWritePaths=` in your drop-in to the place where the disk is **mounted** (`-/mnt/keys`, not
@@ -731,13 +738,21 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   and notes nothing, because an older root key would open an older copy too.
 - 2026-12-27 — **Many files deleted or rewritten at once** (off until a dataset has `[dataset.many_changes]`): when one user changes 200 files older than an hour in ten minutes, or 1000 in a day, the urgent
   alert `many-changes` opens and the newest snapshot from before is kept, and a second one if many files went fast after a few went slowly. Nobody is blocked. `nerofs changes ok DATASET [--keep]` (`POST /v1/datasets/{name}/changes-ok`) says that it was meant. A dataset in native mode
-  only gets the alert. New metric `nerofs_dataset_old_files_changed_total`. An older `nerofs-backup` refuses a configuration with this table, so upgrade the whole package. `docs/OPERATIONS.md`, section 5.18.
+  only gets the alert. New metric `nerofs_dataset_old_files_changed_total`. An older `nerofs-backup` refuses a configuration with this table, so upgrade the whole package. `docs/OPERATIONS.md`, section 5.19.
 - 2026-12-26 — NFS on a small machine: the two memory bounds, for large requests and for replies that wait, are an eighth of the memory each where the server may use less than 2 GiB
   (at least 16 MiB). A limit of the control group, such as `MemoryMax=` of systemd, counts. With 2 GiB or more nothing changes: 256 MiB each.
+- 2026-12-27 — The story of a folder (`nerofs-server`, `nerofs-vfs`, `nerofs-api`; `plan/phase-3/WP-3-STORY.md`), Experimental: how many files below it are new, changed, moved
+  and gone from one snapshot to the next, and which ones between a snapshot and today. For a person through `versions_socket`, with their rights then and today;
+  for owners through the `[audit]` socket, where each question is recorded. A renamed file is one move, a file saved by replacing it is one change, and a whole folder that is gone is one line. The page is the one of the web console above.
 - 2026-12-26 — **Fixed** (`nerofs-spaces`): after an older copy of the server came back, a new space could get a number that NeroNet knows as another space. NeroNet then showed it as not
   made while it stayed open here. It is now closed again and the reason is told. A certificate that this machine does not trust is said in plain words. The guide has the steps for spaces after
   a restore of NeroFS or of NeroNet, and the port of the bridge for spaces.
 - 2026-12-26 — **Fixed** (`nerofs-spaces`, `nerofs-server`): an order for a new space takes only a space that it made itself, also when it is tried again. An order that finds the server busy
   stays and comes again. A change to a space does not wait for a person who brings back old files, and closing a space ends the recovery that runs in it.
+- 2026-12-27 — **Security** (NFS): NFS over TLS 1.3 (RFC 9289), off until a listener has a `[listener.tls]` table with a certificate. By default such a listener then answers no NFS
+  call in clear text; with `client_ca_file` only computers with a certificate of that CA get at files. A renewed certificate needs no restart. Users are still what the client claims.
+  Tried in the lab with the client of Linux. `docs/OPERATIONS.md`, section 5.18.
 - 2026-12-27 — **Fixed** (`nerofs-server`): people can bring back their old versions right after a restart. Until now nobody could for an hour, also after a power cut or
   the nightly backup. Each share now has 60 an hour and not 6. A copy for a person never takes the last hundredth of the room for files (4 GiB at most).
+- 2026-12-27 — **Changed** (`nerofs-spaces`): a space that is ordered as 20 GB gets 20,000,000,000 bytes, as on the box of a disk and as the web console shows it. Before, it got 20 GiB. Spaces that exist
+  keep their limit.

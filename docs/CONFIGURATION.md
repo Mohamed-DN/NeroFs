@@ -139,6 +139,22 @@ count against the limits, so a denied peer never uses a slot. The three limits a
 (`(tune)`, `MINI-BETA.md` T-L6). The idle timeout stops silent connections and peers that stop reading (reads and writes are both timed until the protocol marks the connection authenticated; the protocol must keep its own write deadline afterwards); a client that sends one
 byte per interval is bounded by the protocol parser's own request limits (MB-2).
 
+### NFS over TLS: `[listener.tls]`
+
+Only for `protocol = "nfs"`, written directly under its `[[listener]]`. Without it NFS goes in clear text. Steps and what clients need:
+[OPERATIONS.md](OPERATIONS.md), section 5.18.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `cert_file` | absolute path | required | The server's certificate, then those between it and its CA (PEM). Only root or the server's user may write to it |
+| `key_file` | absolute path | required | Its private key (PEM): a secret file, `root:nerofs` with mode `0640` or the server's user with `0600`, no symlink |
+| `required` | boolean | `true` | Refuse every NFS call in clear text (`AUTH_TOOWEAK`). Mounting itself (the MOUNT protocol) stays possible in clear text, because Linux clients do it that way. `false` serves both kinds |
+| `client_ca_file` | absolute path | none | Only clients with a certificate of one of these CAs (PEM) get at files. Needs `required = true` |
+
+TLS 1.3 only (RFC 9289), on the same port. `check` and the start refuse files that are missing, open to others or do not belong together. Changed
+files are taken over within half a minute by new connections; if they cannot be used, the log says so and the old ones stay. Open connections go on with
+what they began with, also after a CA was taken out of `client_ca_file`: restart the server to end them.
+
 ### Health and metrics: `protocol = "metrics"`
 
 Off unless a listener names it. One more `[[listener]]` key applies to it:
@@ -247,7 +263,7 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 | `check-late` | The stored data was not checked completely for twice the set interval ([`[dataset.scrub]`](#datasetscrub-optional-one-in-each-dataset)). On the first day after a start or a sleep of the machine only if it is 30 days later than that. Not while the check is off |
 | `damage-repaired` | A notice, for 30 days: something was damaged, and the server repaired it |
 | `store-unreachable` | The S3 store has not answered for an hour, or refuses uploads or reads (keys, bucket, certificate). Known from the requests that are made anyway: the server asks nothing extra, which could cost money. It ends with the next request that works, or when nothing needed the store for a day. The log line `failed; will retry` has the reason |
-| `many-changes` | One user deleted, overwrote or replaced many older files in a short time ([`[dataset.many_changes]`](#many-changes)): a program that encrypts files, a mistake, or a big clean-up. `sudo nerofs status` says how many, which user number and which snapshots are kept. Nobody is blocked. It ends only with `sudo nerofs changes ok DATASET` ([what to do](OPERATIONS.md), section 5.18) |
+| `many-changes` | One user deleted, overwrote or replaced many older files in a short time ([`[dataset.many_changes]`](#many-changes)): a program that encrypts files, a mistake, or a big clean-up. `sudo nerofs status` says how many, which user number and which snapshots are kept. Nobody is blocked. It ends only with `sudo nerofs changes ok DATASET` ([what to do](OPERATIONS.md), section 5.19) |
 
 The backup codes need the note that the backup units of the package write to `/var/lib/nerofs-backup/status.json`. The unit of the server names that
 file in the environment variable `NEROFS_BACKUP_NOTE`. Without the variable these codes do not exist. `disk-worn` needs the note of `nerofs-disks` in the same way, with `NEROFS_DISK_NOTE`.
@@ -375,7 +391,7 @@ files_a_day = 1000   # of one user in 24 hours; not below `files`, at most 1,000
 ```
 
 - Both numbers have these defaults, so the first line alone is enough. Another key is refused.
-- At one of the numbers the alert `many-changes` opens, and a snapshot from before the first of these changes is kept (`OPERATIONS.md` 5.18 says which).
+- At one of the numbers the alert `many-changes` opens, and a snapshot from before the first of these changes is kept (`OPERATIONS.md` 5.19 says which).
 - Lower numbers notice more, and also ring for a normal clean-up. They are a choice, and were not measured in real homes.
 - What is open is kept in the server's own directory (`/var/lib/nerofs/state/many-changes-ID.json`), so a restart does not end it. Counting begins anew at each start.
 - If you take the table away, the alert goes, but its snapshots stay kept until `sudo nerofs snapshot release`.
@@ -732,5 +748,5 @@ example is `config/console.example.toml`.
 | `state_dir` | absolute path | `/var/lib/nerofs-console` | Accounts, the log, the certificate and 400 days of history. It must belong to the user that runs the page, mode 0700 |
 | `certificate`, `key` | paths to PEM files | none | A certificate that browsers trust already. Without them the page makes its own |
 | `time_zone` | name such as `Europe/Rome` | that of the system | The clock of the page |
-| `language` | `"en"` or `"it"` | `"en"` | For a browser that asks for neither |
+| `language` | `"en"` or `"it"` | `"en"` | For a browser that asks for neither, until somebody chooses one in the page |
 | `[names]` | uid = name | none | Names of the people; without one the page shows the number |

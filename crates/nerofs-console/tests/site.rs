@@ -772,7 +772,9 @@ async fn without_the_server_people_still_come_in_and_nothing_old_is_shown() {
     let h = Home::new(false);
     let first = h.get("/sign-in", "").await.body;
     assert!(
-        first.contains("nerofs-console invite --role owner"),
+        first.contains(
+            "<span class=\"w\">nerofs-console</span> invite <span class=\"w\">--role</span> owner"
+        ),
         "{first}"
     );
     let ada = h.owner().await;
@@ -780,7 +782,7 @@ async fn without_the_server_people_still_come_in_and_nothing_old_is_shown() {
         !h.get("/sign-in", "")
             .await
             .body
-            .contains("invite --role owner")
+            .contains("invite <span class=\"w\">--role</span> owner")
     );
     let page = h.get("/", &ada).await;
     assert!(
@@ -930,6 +932,7 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
         "/join",
         "/record/open",
         "/permissions/open",
+        "/story/open",
     ] {
         let got = ask("POST", path, &ada, &good, bob).await;
         assert!(
@@ -937,7 +940,13 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
             "{path}"
         );
     }
-    for path in ["/people/invite", "/welcome", "/record", "/permissions"] {
+    for path in [
+        "/people/invite",
+        "/welcome",
+        "/record",
+        "/permissions",
+        "/story",
+    ] {
         assert_eq!(
             ask("GET", path, &ada, &good, "").await.status,
             403,
@@ -973,14 +982,19 @@ async fn the_public_door_knows_who_visits_and_gives_nobody_new_rights() {
 #[tokio::test(flavor = "multi_thread")]
 async fn from_the_internet_nobody_learns_that_there_is_no_owner_yet() {
     let h = Home::new(true);
-    assert!(h.get("/sign-in", "").await.body.contains("--role owner"));
+    assert!(
+        h.get("/sign-in", "")
+            .await
+            .body
+            .contains("<span class=\"w\">--role</span> owner")
+    );
     let r = Request::get("/sign-in").header("host", NAME);
     let r = r.header("cf-connecting-ip", "203.0.113.7");
     let r = r.header("cf-access-jwt-assertion", "x");
     let got = h
         .arrive(Arrival::Public, r.body(Full::default()).unwrap())
         .await;
-    assert!(got.status == 200 && !got.body.contains("--role owner"));
+    assert!(got.status == 200 && !got.body.contains("<span class=\"w\">--role</span> owner"));
     // Nor how the machine is called.
     let name = "p class=\"name\"";
     assert!(!got.body.contains(name) && h.get("/sign-in", "").await.body.contains(name));
@@ -1081,6 +1095,11 @@ fn past_answer(address: &str) -> (u16, String) {
             file("..", "folder"),
             file("a%2Fb", "file"),
         ),
+        "GET /v1/my/space-1/story?path=/" => return error(429, "too_many_searches", "Too many."),
+        "GET /v1/my/space-1/story?path=/citt%C3%A0" => r#"{"moments":[{"id":"3","taken_at":1700000000,"since":null},{"id":"4","taken_at":1700003600,"since":{"new":0,"changed":1,"moved":0,"gone":30}}],"today":{"new":0,"changed":0,"moved":0,"gone":0},"there_today":true}"#.to_owned(),
+        "GET /v1/my/space-1/story?path=/odd" => r#"{"moments":[{"id":"3/../4","taken_at":1700000000,"since":null}],"today":null,"there_today":true}"#.to_owned(),
+        "GET /v1/my/space-1/days/3/changes?path=/citt%C3%A0&limit=100" => r#"{"total":{"new":0,"changed":0,"moved":0,"gone":30},"differences":[{"change":"gone","kind":"file","inode":null,"then":{"path":"/citt%C3%A0/%FF.txt","size":"1500","changed_at":1690000000},"now":null,"files":null},{"change":"gone","kind":"file","inode":null,"then":{"path":"/../etc","size":"1","changed_at":1},"now":null,"files":null},{"change":"burnt","kind":"file","inode":null,"then":null,"now":null,"files":null}],"next":null,"partial":false}"#.to_owned(),
+        "GET /v1/my/space-1/days/3/changes?path=/citt%C3%A0&limit=100&change=gone&after=100" => r#"{"total":{"new":0,"changed":0,"moved":0,"gone":30},"differences":[],"next":null,"partial":false}"#.to_owned(),
         "GET /v1/my/space-1/versions?path=/citt%C3%A0/%FF.txt" => r#"{"versions":[{"kind":"file","size":"2000","changed_at":1690000500,"newest":{"id":"4","taken_at":1700003600},"oldest":{"id":"4","taken_at":1700003600},"current":true},{"kind":"file","size":"1500","changed_at":1690000000,"newest":{"id":"3","taken_at":1700000000},"oldest":{"id":"3","taken_at":1700000000},"current":false}]}"#.to_owned(),
         "GET /v1/my/space-1/find?limit=10" => r#"{"found":[{"id":"bin:7:2:/a/x.txt","path":"/a/x.txt","kind":"file","size":"1500","files":null,"from":"bin","gone_at":1690000000,"there_today":true},{"id":"day:3:/b","path":"/b","kind":"folder","size":"0","files":null,"from":"day","gone_at":1700000000,"there_today":false}],"next":"10","partial":false,"nameless":2}"#.to_owned(),
         "GET /v1/my/space-1/find?limit=50&after=10" => r#"{"found":[],"next":null,"partial":false,"nameless":0}"#.to_owned(),
@@ -1131,6 +1150,100 @@ fn answers(h: &Home, socket: &str, answer: fn(&str) -> (u16, String)) -> Asked {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_person_reads_the_story_of_a_folder() {
+    let h = Home::with(true, true);
+    let asked = past_server(&h);
+    let anna = h.invited("Anna", Role::Person, Some(1000)).await;
+    let marco = h.invited("Marco", Role::Person, Some(1001)).await;
+    let page = "/past/story?share=space-1&path=%2Fcitt%25C3%25A0";
+    let whole = h.get(page, &anna).await;
+    assert_eq!(whole.status, 200, "{}", whole.body);
+    assert!(!whole.body.contains("<h2>Changes</h2>"));
+
+    let day = h.get(&format!("{page}&day=3"), &anna).await.body;
+    assert!(day.contains("<h2>Changes</h2>"), "{day}");
+    // Only the row that makes sense, and that others were left out is said.
+    assert_eq!(day.matches("action=\"/past/recover\"").count(), 1);
+    assert!(day.contains("name=\"day\" value=\"3\""));
+    assert!(day.contains("value=\"/citt%C3%A0/%FF.txt\"") && !day.contains("etc"));
+    assert!(day.contains("may be higher"));
+    let next = h
+        .get(&format!("{page}&day=3&change=gone&after=100"), &anna)
+        .await;
+    assert!(next.body.contains("No files"), "{}", next.body);
+
+    // A moment that is not kept any more, and another person.
+    let lost = h.get(&format!("{page}&day=9"), &anna).await.body;
+    assert!(lost.contains("no longer kept") && lost.contains("class=\"month\""));
+    // Without the differences, the calendar and the way to the old folder are still there.
+    let untold = h.get(&format!("{page}&day=4"), &anna).await;
+    assert_eq!(untold.status, 200);
+    let (body, way) = (
+        untold.body,
+        "/past/folder?share=space%2D1&amp;day=4&amp;path=",
+    );
+    assert!(body.contains("did not count") && body.contains("class=\"month\""));
+    assert!(body.contains(way), "{body}");
+    let before = asked.lock().unwrap().len();
+    assert_eq!(h.get(page, &marco).await.status, 404);
+    let ada = h.owner().await;
+    assert_eq!(h.get(page, &ada).await.status, 404);
+    let after = asked.lock().unwrap().split_off(before);
+    assert!(!after.iter().any(|l| l.contains("/story")), "{after:?}");
+    // A server that sends a number which is none is not believed.
+    let odd = h.get("/past/story?share=space-1&path=%2Fodd", &anna).await;
+    assert!(odd.status != 200 && !odd.body.contains("3/../4"));
+}
+
+fn story_answer(address: &str) -> (u16, String) {
+    let text = match address {
+        "GET /v1/audit" => r#"{"datasets":[{"name":"main disk","opened":false,"strict":false,"keep_days":90}]}"#,
+        "GET /v1/datasets/main%20disk/story?path=/Foto&by=Ada" => r#"{"moments":[{"id":"3","taken_at":1700000000,"since":null}],"today":{"new":0,"changed":0,"moved":1,"gone":0},"there_today":true}"#,
+        "GET /v1/datasets/main%20disk/snapshots/3/changes?path=/Foto&limit=100&by=Ada" => r#"{"total":{"new":0,"changed":0,"moved":1,"gone":0},"differences":[{"change":"moved","kind":"file","inode":"77","then":{"path":"/Foto/a","size":"1","changed_at":1},"now":{"path":"/Foto/%3Cb%3E%E2%80%AEx","size":"1","changed_at":1},"files":null}],"next":null,"partial":false}"#,
+        _ => return (404, r#"{"error":{"code":"no_such_path","message":"nothing","next_step":"","request_id":"r"}}"#.to_owned()),
+    };
+    (200, text.to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_reads_a_story_only_after_password_and_code() {
+    let h = Home::with(true, true);
+    let asked = answers(&h, "audit.sock", story_answer);
+    let vera = h.invited("Vera", Role::Viewer, None).await;
+    let anna = h.invited("Anna", Role::Person, Some(1000)).await;
+    let ada = h.owner().await;
+    assert!(
+        h.get("/shares", &ada)
+            .await
+            .body
+            .contains("href=\"/story\"")
+    );
+    assert!(!h.get("/shares", &vera).await.body.contains("/story"));
+    for other in [&vera, &anna] {
+        assert_eq!(h.get("/story", other).await.status, 403);
+        let got = h.post("/story/open", other, "password=x&code=0").await;
+        assert_eq!(got.status, 403);
+    }
+    let to = "/story?at=%2FFoto&dataset=main%20disk&day=3";
+    let got = h.get(to, &ada).await;
+    assert!(got.body.contains("action=\"/story/open\""), "{}", got.body);
+    assert!(got.body.contains("name=\"day\" value=\"3\""));
+    let wrong = "password=wrong&code=000000";
+    assert_eq!(h.post("/story/open", &ada, wrong).await.status, 403);
+    assert!(asked.lock().unwrap().is_empty(), "nobody was let in yet");
+
+    let form = format!("at=%2FFoto&dataset=main%20disk&day=3&{}", h.proof(0));
+    let got = h.post("/story/open", &ada, &form).await;
+    assert_eq!((got.status, got.location.as_str()), (303, to));
+    let text = h.get(to, &ada).await.body;
+    assert!(text.contains("&lt;b&gt;\u{fffd}x"), "{text}");
+    assert!(!text.contains('\u{202e}') && !text.contains("<b>"));
+    assert!(text.contains("href=\"/record?") && !text.contains("/past/recover"));
+    let got = h.get("/story?path=nowhere", &ada).await;
+    assert!(got.status == 404 && got.body.contains("There is nothing here."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_person_brings_an_old_version_back() {
     let h = Home::with(true, true);
     let asked = past_server(&h);
@@ -1139,13 +1252,11 @@ async fn a_person_brings_an_old_version_back() {
 
     let days = h.get("/past", &anna).await;
     assert_eq!(days.status, 200);
-    let newest = "/past/folder?share=space%2D1&amp;day=4&amp;path=%2F";
-    let older = "/past/folder?share=space%2D1&amp;day=3&amp;path=%2F";
-    let (a, b) = (
-        days.body.find(newest).unwrap(),
-        days.body.find(older).unwrap(),
-    );
-    assert!(a < b, "the newest comes first");
+    // The server did not count today: the days are there all the same, and say so.
+    for day in [3, 4] {
+        let link = format!("/past/story?share=space%2D1&amp;path=%2F&amp;day={day}");
+        assert!(days.body.contains(&link), "{}", days.body);
+    }
     assert!(!days.body.contains("space-2"), "{}", days.body);
 
     let top = h
@@ -1324,7 +1435,7 @@ async fn nobody_reaches_the_old_versions_of_somebody_else() {
             404
         );
     }
-    assert_eq!(h.get("/past", "").await.location, "/sign-in");
+    assert_eq!(h.get("/past", "").await.location, "/sign-in?to=%2Fpast");
     assert!(asked.lock().unwrap().is_empty(), "the server was asked");
 
     let days = h.get("/past", &marco).await;
@@ -1728,4 +1839,310 @@ async fn without_its_door_the_page_of_permissions_says_how_to_open_it() {
     let ada = h.owner().await;
     let got = h.get("/permissions", &ada).await;
     assert!(got.body.contains("[audit]") && got.body.contains("Tell the people"));
+}
+
+/// What follows the name of an attribute on a page, up to the quote.
+fn after<'a>(page: &'a str, what: &str) -> &'a str {
+    assert!(page.contains(what), "{what} is not in {page}");
+    let rest = page.split(what).nth(1).unwrap();
+    rest.split('"').next().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_signing_in_the_page_that_was_asked_for_opens() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    // An address of ours, and how it stands on the way.
+    for (asked, on_the_way, then) in [
+        ("/space", "/sign-in?to=%2Fspace", "/space"),
+        // The script loads an open page again; that is the page itself.
+        ("/copies?look", "/sign-in?to=%2Fcopies", "/copies"),
+        (
+            "/person?name=Vera+%26+%C3%A8&evil=1",
+            "/sign-in?to=%2Fperson%3Fname%3DVera%2520%2526%2520%25C3%25A8",
+            "/person?name=Vera%20%26%20%C3%A8",
+        ),
+        ("/", "/sign-in", "/"),
+        ("/nothing", "/sign-in", "/"),
+        ("/oidc/start", "/sign-in", "/"),
+        ("/sign-in?to=%2F%2Fevil.example", "", "/"),
+    ] {
+        let mut door = on_the_way.to_owned();
+        if door.is_empty() {
+            asked.clone_into(&mut door);
+        } else {
+            let got = h.get(asked, "").await;
+            assert_eq!((got.status, got.location.as_str()), (303, on_the_way));
+        }
+        let page = h.get(&door, "").await;
+        assert_eq!(page.status, 200, "{}", page.body);
+        // A page that somebody asked for is not lost by a mistake.
+        let to = after(&page.body, "name=\"to\" value=\"").replace("&amp;", "&");
+        assert_eq!(to, then);
+    }
+    let to = "%2Fperson%3Fname%3DAda";
+    let wrong = format!("name=Ada&password=wrong&code=000000&to={to}");
+    let got = h.post("/sign-in", "", &wrong).await;
+    assert_eq!(got.status, 403);
+    assert_eq!(after(&got.body, "name=\"to\" value=\""), "/person?name=Ada");
+    let form = format!("name=Ada&{}&to={to}", h.proof(0));
+    let got = h.post("/sign-in", "", &form).await;
+    assert_eq!(
+        (got.status, got.location.as_str()),
+        (303, "/person?name=Ada")
+    );
+    assert_eq!(h.get(&got.location, &token(&got)).await.status, 200);
+    // Whoever may not see it is not shown it: this decides nothing about rights.
+    let vera = h.invited("Vera", Role::Viewer, None).await;
+    assert_eq!(h.get(&got.location, &vera).await.status, 403);
+    let kept = std::fs::read_to_string(h.dir.path().join("log.jsonl")).unwrap();
+    assert!(!kept.contains("/person") && !kept.contains("%2F"));
+    assert_eq!(h.get("/", &ada).await.status, 200);
+}
+
+/// Somebody sends a link to our own sign-in page that should lead elsewhere afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_never_leads_away_from_the_console() {
+    let h = Home::new(true);
+    let long = format!("/person?name={}", "a".repeat(2000));
+    h.owner().await;
+    let mut n = 0;
+    for bad in [
+        "//evil.example",
+        "///evil.example",
+        "/\\evil.example",
+        "\\\\evil.example",
+        "https://evil.example/",
+        "https:evil.example",
+        "javascript:alert(1)",
+        "evil.example",
+        "",
+        "/space/../../evil",
+        "/space#x",
+        "/space\r\nSet-Cookie: a=b",
+        "/person?name=a\r\nSet-Cookie: a=b",
+        "/person?name=%0d%0aSet-Cookie:a",
+        "/person?name=%00",
+        "/person?name=a&name=b",
+        "/person?name=%ff",
+        "/person?name",
+        "/\t/evil.example",
+        " //evil.example",
+        "/%2Fevil.example",
+        "/@evil.example",
+        "/sign-out",
+        "/me/sessions",
+        "/pulse",
+        "/oidc/callback?state=a&code=b",
+        "/assets/console.js",
+        &long,
+    ] {
+        let sent: String = bad.bytes().map(|b| format!("%{b:02X}")).collect();
+        let page = h.get(&format!("/sign-in?to={sent}"), "").await;
+        assert_eq!(page.status, 200, "{bad:?}");
+        assert_eq!(after(&page.body, "name=\"to\" value=\""), "/", "{bad:?}");
+        assert!(!page.body.contains("evil"), "{bad:?}");
+        let page = h.get(&format!("/welcome?to={sent}"), "").await;
+        assert_eq!(after(&page.body, "name=\"to\" value=\""), "/", "{bad:?}");
+        // The form says so too, and it is a form that somebody else could have filled in.
+        let form = format!("language=en&to={sent}");
+        let got = h.post("/sign-in/language", "", &form).await;
+        assert_eq!(got.location, "/sign-in", "{bad:?}");
+        assert_eq!(got.headers.get_all("set-cookie").iter().count(), 1);
+        if n < 2 {
+            let got = h
+                .post(
+                    "/sign-in",
+                    "",
+                    &format!("name=Ada&{}&to={sent}", h.proof(n)),
+                )
+                .await;
+            assert_eq!((got.status, got.location.as_str()), (303, "/"), "{bad:?}");
+            n += 1;
+        }
+    }
+    // What stays of a query is written again, so nothing in it can be more than a value.
+    let sent = "%2Fperson%3Fname%3D%2F%2Fevil.example%2F%5C%23%3Cb%3E%22";
+    let page = h.get(&format!("/sign-in?to={sent}"), "").await;
+    assert_eq!(
+        after(&page.body, "name=\"to\" value=\""),
+        "/person?name=%2F%2Fevil%2Eexample%2F%5C%23%3Cb%3E%22"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invitation_leads_to_the_page_that_was_asked_for_too() {
+    let h = Home::new(true);
+    let page = h.get("/sign-in?to=%2Fcopies", "").await.body;
+    assert!(page.contains("href=\"/welcome?to=%2Fcopies\""), "{page}");
+    let page = h.get("/welcome?to=%2Fcopies", "").await.body;
+    assert_eq!(after(&page, "name=\"to\" value=\""), "/copies");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (code, i) = invitation("Vera", Role::Viewer, None, i64::try_from(now).unwrap()).unwrap();
+    leave_invitation(h.dir.path(), &i).unwrap();
+    let got = h.post("/welcome", "", "invitation=x&to=%2Fcopies").await;
+    assert_eq!(after(&got.body, "name=\"to\" value=\""), "/copies");
+    let form = format!("invitation={code}&to=%2Fcopies");
+    let page = h.post("/welcome", "", &form).await.body;
+    assert_eq!(after(&page, "name=\"to\" value=\""), "/copies");
+    let key = page
+        .split("Type this key into the app:")
+        .nth(1)
+        .and_then(|p| p.split("<code>").nth(1)?.split('<').next());
+    let wrong = format!("invitation={code}&password={PASSWORD}&code=000000&to=%2Fcopies");
+    let got = h.post("/join", "", &wrong).await;
+    assert_eq!(after(&got.body, "name=\"to\" value=\""), "/copies");
+    let six = app(key.unwrap(), 0);
+    let form = format!("invitation={code}&password={PASSWORD}&code={six}&to=%2Fcopies");
+    let got = h.post("/join", "", &form).await;
+    assert_eq!((got.status, got.location.as_str()), (303, "/copies"));
+}
+
+/// The names of files in an address reach neither the log nor the door behind which they stand.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_keeps_its_own_door_after_the_sign_in() {
+    let h = Home::with(true, true);
+    let asked = answers(&h, "audit.sock", audit_answer);
+    h.owner().await;
+    let got = h
+        .get("/record?name=Foto%2Fcitt%C3%A0&days=30&what=x", "")
+        .await;
+    let page = h.get(&got.location, "").await.body;
+    let to = after(&page, "name=\"to\" value=\"").replace("&amp;", "&");
+    assert_eq!(to, "/record?what=deleted&days=30&name=Foto%2Fcitt%C3%A0");
+    let sent: String = to.bytes().map(|b| format!("%{b:02X}")).collect();
+    let form = format!("name=Ada&{}&to={sent}", h.proof(0));
+    let got = h.post("/sign-in", "", &form).await;
+    assert_eq!(got.location, to);
+    let page = h.get(&to, &token(&got)).await.body;
+    assert!(page.contains("action=\"/record/open\""), "{page}");
+    assert!(asked.lock().unwrap().is_empty(), "nobody was let in yet");
+    let kept = std::fs::read_to_string(h.dir.path().join("log.jsonl")).unwrap();
+    assert!(!kept.contains("Foto"));
+    let got = h.get("/permissions?path=/Foto//../a%20b", "").await;
+    let page = h.get(&got.location, "").await.body;
+    assert_eq!(
+        after(&page, "name=\"to\" value=\""),
+        "/permissions?at=%2FFoto%2Fa%2520b"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_language_of_the_browser_counts_until_one_is_chosen() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let ask = async |path: &str, browser: &str, cookies: String| {
+        let r = Request::get(path)
+            .header("host", HOST)
+            .header("accept-language", browser)
+            .header("cookie", cookies);
+        h.send(r.body(Full::default()).unwrap()).await.body
+    };
+    let chosen = |c: &str| format!("__Host-nerofs={ada}; __Host-nerofs-language={c}");
+    let pressed = |page: &str, code: &str| {
+        page.contains(&format!(
+            "value=\"{code}\" lang=\"{code}\" aria-pressed=\"true\""
+        ))
+    };
+    for path in ["/me", "/sign-in"] {
+        for (browser, cookie, want, other) in [
+            ("it", "", "it", "en"),
+            ("en-GB,it;q=0.5", "", "en", "it"),
+            ("it", "en", "en", "it"),
+            ("en", "it", "it", "en"),
+            ("it", "\"><b>", "it", "en"),
+            ("it", "EN", "it", "en"),
+        ] {
+            let page = ask(path, browser, chosen(cookie)).await;
+            assert!(page.contains(&format!("<html lang=\"{want}\"")), "{page}");
+            assert!(pressed(&page, want) && !pressed(&page, other), "{page}");
+        }
+    }
+    // On one's own page, and before anybody is known.
+    for (path, token, back) in [
+        ("/me/language", ada.as_str(), "/me#look"),
+        ("/sign-in/language", "", "/sign-in?to=%2Fspace"),
+    ] {
+        for (sent, kept) in [("it", Some("it")), ("en", Some("en")), ("%22x%0D%0A", None)] {
+            let form = format!("language={sent}&to=%2Fspace");
+            let got = h.post(path, token, &form).await;
+            assert_eq!((got.status, got.location.as_str()), (303, back));
+            let want = kept.map(|k| {
+                format!("__Host-nerofs-language={k}; Max-Age=31536000; Path=/; Secure; HttpOnly; SameSite=Strict")
+            });
+            assert_eq!(got.cookie, want);
+        }
+    }
+    let got = h.post("/me/language", "nobody", "language=it").await;
+    assert_eq!(got.location, "/sign-in");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_theme_is_saved_by_its_own_button() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let page = h.get("/me", &ada).await.body;
+    let form = page.split("action=\"/me/colours\"").nth(1).unwrap();
+    let form = form.split("</form>").next().unwrap();
+    assert!(!form.contains("<input") && !form.contains("Save"), "{form}");
+    assert_eq!(
+        form.matches("<button type=\"submit\" name=\"theme\"")
+            .count(),
+        3
+    );
+    assert_eq!(form.matches("aria-pressed=\"true\"").count(), 1);
+    assert!(form.contains("value=\"device\" aria-pressed=\"true\""));
+    let dark = format!("{ada}; __Host-nerofs-theme=dark");
+    let page = h.get("/me", &dark).await.body;
+    assert!(page.contains("value=\"dark\" aria-pressed=\"true\""));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_is_over_is_said_once_and_only_to_whoever_had_one() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let over = "Session over. Sign in again.";
+    // A first visit, and a session that goes on.
+    for token in ["", &ada] {
+        assert!(!h.get("/sign-in", token).await.body.contains(over));
+    }
+    let r = Request::get("/sign-in").header("host", HOST);
+    let got = h.send(r.body(Full::default()).unwrap()).await;
+    assert!(!got.body.contains(over));
+    // Whoever signs out has no cookie any more; their other browser has one that is worth nothing.
+    let got = h.post("/me/sessions", &ada, "").await;
+    assert!(got.cookie.unwrap().starts_with("__Host-nerofs=; Max-Age=0"));
+    let got = h.get("/space", &ada).await;
+    let page = h.get(&got.location, &ada).await.body;
+    assert_eq!(page.matches(over).count(), 1, "{page}");
+    // What went wrong now matters more.
+    let got = h
+        .post("/sign-in", &ada, "name=Ada&password=wrong&code=1")
+        .await;
+    assert!(!got.body.contains(over) && got.body.contains("role=\"alert\""));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invitation_is_withdrawn_and_pages_say_what_they_are() {
+    let h = Home::new(true);
+    let ada = h.owner().await;
+    let form = format!("name=Bob&role=viewer&uid=&{}", h.proof(0));
+    assert_eq!(h.post("/people/invite", &ada, &form).await.status, 200);
+    let page = h.get("/people", &ada).await.body;
+    assert!(page.contains("aria-label=\"Withdraw: Bob\">Withdraw<"));
+    h.post("/people/cancel", &ada, "name=Bob").await;
+    let page = h.get("/people", &ada).await.body;
+    assert!(page.contains("withdrew the invitation of Bob"), "{page}");
+    assert!(!page.to_lowercase().contains("cancel"));
+
+    let page = h.get("/me", &ada).await.body;
+    assert!(page.contains("<title>My access · NeroFS</title>"));
+    assert!(page.contains("<h1>My access</h1>"));
+    assert!(page.contains("aria-current=\"page\">Ada</a>") && page.contains("<dd>Ada</dd>"));
+    let got = h.get("/nothing", &ada).await;
+    assert_eq!(got.status, 404);
+    assert!(got.body.contains("<h1>Page not found</h1>"));
 }

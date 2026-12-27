@@ -219,6 +219,12 @@ impl Connection {
         fingerprint(&serde_json::to_vec(self).unwrap_or_default())
     }
 
+    /// Whether exactly these are its keys, in any order.
+    #[must_use]
+    pub fn has_keys(&self, keys: &[Key]) -> bool {
+        self.keys.len() == keys.len() && self.keys.iter().all(|k| keys.contains(k))
+    }
+
     /// Checks an `id_token` for the attempt with this `nonce`.
     ///
     /// # Errors

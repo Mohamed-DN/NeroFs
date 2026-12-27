@@ -16,8 +16,9 @@
 //! One dedicated applier thread per dataset is the only caller of `MetadataEngine::write()` and
 //! of data-plane mutations; it is never a storage-pool worker. Lock order: mutation lock, then
 //! overlay; the applier takes its own state, then the engine writer, the data store and the
-//! overlay write lock; readers take the overlay read lock, then an engine snapshot, then host
-//! bytes. No thread waits for another while holding a lock that the other needs.
+//! overlay write lock; readers take the overlay read lock, then an engine snapshot. Reads of file bytes
+//! give both back before they ask the data store, so that nobody waits for its disk (`read_visible`).
+//! No thread waits for another while holding a lock that the other needs.
 //!
 //! With the applier thread, [`Vfs::checkpoint`] and [`Vfs::close`] hand the work to that thread
 //! and wait for it, so data-plane mutations and syncs never run on a caller's thread. No public
@@ -48,6 +49,7 @@ mod erase;
 mod erase_keys;
 mod event_names;
 mod ext;
+mod file_ops;
 mod find;
 mod gc;
 mod my_versions;
@@ -64,6 +66,7 @@ mod restore;
 mod schedule;
 pub mod scrub;
 mod snapshot;
+mod story;
 #[cfg(test)]
 mod tests;
 
@@ -117,6 +120,9 @@ pub use schedule::{
     CLOCK_SLACK, Expired, Expiry, MAX_SCHEDULED_SNAPSHOTS, ScheduleReport, SnapshotSchedule, Taken,
 };
 pub use snapshot::{MAX_LIVE_SNAPSHOTS, SnapshotSpaceReport, SnapshotVerifyReport, SnapshotView};
+pub use story::{
+    FolderChange, FolderChanges, FolderCompared, FolderDifference, FolderSide, FolderStory,
+};
 
 use crate::crypto::DatasetCrypto;
 use crate::data::{DataSpace, DataStore};
@@ -678,6 +684,8 @@ struct Inner<E, D: JournalDir, S> {
     no_good_read: AtomicBool,
     /// One run of a snapshot schedule at a time. Taken before every other lock.
     schedule_lock: Mutex<schedule::Paces>,
+    /// What changed in folders between two snapshots, as told before.
+    stories: story::Stories,
     /// Held by the one recovery of a file or folder that may run.
     recover_lock: Mutex<()>,
     /// The snapshot it reads, or 0. The schedule does not remove that one.

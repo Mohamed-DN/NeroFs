@@ -435,7 +435,7 @@ impl Home {
             dir,
         )
         .unwrap();
-        let login = Iam::open(config.login.clone().unwrap(), dir, pace).unwrap();
+        let login = Iam::open(config.login.clone().unwrap(), dir, pace);
         Site::new(config, Door::open(dir).unwrap(), source).with_login(login)
     }
 
@@ -834,7 +834,10 @@ async fn an_account_is_connected_only_by_whoever_is_signed_in_to_it() {
     let form = format!("name=Vera&role=owner&uid=&{}", proof(&ada, 1));
     let r = h.post(&mut ada, "/people/role", &form).await;
     assert_eq!(r.status, 303, "{}", r.body);
-    assert_eq!(h.get(&mut again, "/people").await.location, "/sign-in");
+    assert_eq!(
+        h.get(&mut again, "/people").await.location,
+        "/sign-in?to=%2Fpeople"
+    );
     // What this session held is given back, as before what connecting needed.
     let returned = || h.iam.theirs.lock().unwrap().given_back.len();
     for _ in 0..100 {
@@ -883,7 +886,7 @@ async fn a_new_access_closes_the_way_through_the_shared_sign_in_too() {
     assert_eq!(r.status, 200, "{}", r.body);
     let code = r.body.split("class=\"big\">").nth(1).unwrap();
     let code = code.split('<').next().unwrap().to_owned();
-    assert_eq!(h.get(&mut phone, "/me").await.location, "/sign-in");
+    assert_eq!(h.get(&mut phone, "/me").await.location, "/sign-in?to=%2Fme");
     let r = h.get(&mut late, &back).await;
     assert_eq!(r.status, 403, "{}", r.body);
     let r = h.through(&mut phone).await;
@@ -961,7 +964,7 @@ async fn signing_out_everywhere_ends_it_there_too() {
     assert_eq!(h.iam.theirs.lock().unwrap().refresh.len(), 2);
     let r = h.post(&mut b, "/me/sessions", "").await;
     assert_eq!(r.location, "/sign-in");
-    assert_eq!(h.get(&mut c, "/me").await.location, "/sign-in");
+    assert_eq!(h.get(&mut c, "/me").await.location, "/sign-in?to=%2Fme");
     for _ in 0..100 {
         if h.iam.theirs.lock().unwrap().refresh.is_empty() {
             break;
@@ -1045,7 +1048,7 @@ async fn an_owner_needs_the_code_of_the_app_too_and_nothing_there_changes_that()
     let form = format!("name=Bea&role=viewer&uid=&{}", proof(&ada, 1));
     let r = h.post(&mut ada, "/people/role", &form).await;
     assert_eq!(r.status, 303, "{}", r.body);
-    assert_eq!(h.get(&mut bea, "/me").await.location, "/sign-in");
+    assert_eq!(h.get(&mut bea, "/me").await.location, "/sign-in?to=%2Fme");
     assert_eq!(h.get(&mut b, "/me").await.status, 200);
     assert_eq!(h.get(&mut b, "/people").await.status, 403);
 }
@@ -1063,7 +1066,7 @@ async fn whoever_loses_the_group_is_out_at_the_next_question() {
     assert_eq!(h.get(&mut b, "/space").await.status, 403);
     h.iam.is("s-1", "carl", &["nero_owners"]);
     let r = h.get(&mut b, "/me").await;
-    assert_eq!((r.status, r.location.as_str()), (303, "/sign-in"));
+    assert_eq!((r.status, r.location.as_str()), (303, "/sign-in?to=%2Fme"));
     assert!(h.log().contains("shared_ended"));
     // The token that came with that answer is given back too.
     given_back(&h, 1).await;
@@ -1165,7 +1168,7 @@ async fn disconnecting_gives_the_tokens_back() {
     let form = proof(&vera, 1);
     let r = h.post(&mut vera, "/me/disconnect", &form).await;
     assert_eq!(r.status, 303, "{}", r.body);
-    assert_eq!(h.get(&mut b, "/me").await.location, "/sign-in");
+    assert_eq!(h.get(&mut b, "/me").await.location, "/sign-in?to=%2Fme");
     assert_eq!(h.get(&mut vera, "/me").await.status, 200, "her own goes on");
     given_back(&h, 2).await;
 }
@@ -1232,4 +1235,240 @@ async fn the_door_to_the_internet_and_other_names_have_none_of_it() {
     assert_eq!(r.location, format!("https://{HOST}/oidc/start"));
     assert!(b.attempt.is_empty());
     assert_eq!(h.iam.asked.load(Ordering::SeqCst), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_keys_end_what_began_with_the_old_ones() {
+    let h = Home::new(CALM).await;
+    let mut ada = h.on(false).await;
+    let mut bea = h.local("Bea", Role::Owner, None).await;
+    let mut vera = h.local("Vera", Role::Viewer, None).await;
+    h.iam.is("s-1", "carl", &[VIEWER]);
+    let mut carl = Browser::default();
+    h.through(&mut carl).await;
+    // Another choice about passwords with the same keys is no reason to sign anybody out.
+    let r = h.turn_on(&mut bea, 0, true).await;
+    assert_eq!(r.status, 303, "{}", r.body);
+    assert_eq!(h.get(&mut carl, "/me").await.status, 200);
+
+    h.iam.theirs.lock().unwrap().key = pair();
+    let page = h.post(&mut ada, "/people/shared/look", "").await.body;
+    assert!(page.contains("has to sign in again"), "{page}");
+    let r = h.turn_on(&mut ada, 1, true).await;
+    assert_eq!(r.status, 303, "{}", r.body);
+    assert_eq!(h.get(&mut carl, "/me").await.location, "/sign-in?to=%2Fme");
+    given_back(&h, 1).await;
+    // Whoever came in with a password goes on, first of all the owner who did it.
+    for b in [&mut ada, &mut bea, &mut vera] {
+        assert_eq!(h.get(b, "/me").await.status, 200);
+    }
+    h.through(&mut carl).await;
+    assert_eq!(h.get(&mut carl, "/me").await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_file_turns_it_off_and_opens_nothing() {
+    for damage in ["", "{\"issuer\":\"https", "null"] {
+        let h = Home::new(CALM).await;
+        let ada = h.on(false).await;
+        let mut vera = h.local("Vera", Role::Viewer, None).await;
+        h.iam.is("s-vera", "vera", &[VIEWER]);
+        let form = proof(&vera, 0);
+        let r = h.post(&mut vera, "/me/connect", &form).await;
+        let to = r.body.split("content=\"0;url=").nth(1).unwrap();
+        let to = to.split('"').next().unwrap().replace("&amp;", "&");
+        let back = h.iam.signs_in(&to);
+        assert_eq!(h.get(&mut vera, &back).await.status, 200);
+
+        let file = h.dir.path().join("login.json");
+        std::fs::write(&file, damage).unwrap();
+        let h = h.restarted("nerofs");
+        let mut nobody = Browser::default();
+        let page = h.get(&mut nobody, "/sign-in").await;
+        assert!(!page.body.contains("/oidc/start"), "{}", page.body);
+        // An owner comes in and reads what is wrong.
+        let mut b = Browser::default();
+        let form = format!("name=Ada&{}", proof(&ada, 1));
+        let r = h.post(&mut b, "/sign-in", &form).await;
+        assert_eq!(r.status, 303, "{}", r.body);
+        for path in ["/people", "/people/shared"] {
+            let page = h.get(&mut b, path).await.body;
+            assert!(page.contains("login.json"), "{page}");
+        }
+        // Whoever has to come in there still has to, and reads whom to ask.
+        let form = format!("name=Vera&{}", proof(&vera, 1));
+        let r = h.post(&mut Browser::default(), "/sign-in", &form).await;
+        assert!(
+            r.status == 403 && r.body.contains("Ask an owner"),
+            "{}",
+            r.body
+        );
+        h.post(&mut b, "/people/shared/look", "").await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), damage);
+
+        // Only what an owner does ends it.
+        let mut bea = h.local("Bea", Role::Owner, None).await;
+        let r = h.turn_on(&mut bea, 0, false).await;
+        assert_eq!(r.status, 303, "{}", r.body);
+        let page = h.get(&mut bea, "/people/shared").await.body;
+        assert!(!page.contains("login.json"), "{page}");
+        h.through(&mut vera).await;
+        assert_eq!(h.get(&mut vera, "/me").await.status, 200);
+        let form = proof(&bea, 1);
+        let r = h.post(&mut bea, "/people/shared/off", &form).await;
+        assert_eq!(r.status, 303);
+        assert!(!file.exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_says_that_it_was_turned_on_or_off_only_when_it_was() {
+    let h = Home::new(CALM).await;
+    let mut ada = h.local("Ada", Role::Owner, None).await;
+    let new = h.dir.path().join("login.new");
+    std::fs::create_dir(&new).unwrap();
+    let r = h.turn_on(&mut ada, 0, false).await;
+    assert_eq!(r.status, 500);
+    assert!(!h.log().contains("shared_on"), "{}", h.log());
+    std::fs::remove_dir(&new).unwrap();
+    let r = h.turn_on(&mut ada, 1, false).await;
+    assert_eq!(r.status, 303, "{}", r.body);
+    assert!(h.log().contains("shared_on"));
+
+    let mut bea = h.local("Bea", Role::Owner, None).await;
+    let file = h.dir.path().join("login.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let form = proof(&bea, 0);
+    let r = h.post(&mut bea, "/people/shared/off", &form).await;
+    assert_eq!(r.status, 500);
+    assert!(!h.log().contains("shared_off"), "{}", h.log());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_sees_that_the_log_did_not_take_what_was_done() {
+    let h = Home::new(CALM).await;
+    let mut ada = h.on(false).await;
+    h.iam.is("s-1", "carl", &[VIEWER]);
+    let mut carl = Browser::default();
+    h.through(&mut carl).await;
+    // Room for the entry about password and code, and for no other one.
+    std::fs::create_dir(h.dir.path().join("log.old.jsonl")).unwrap();
+    let log = std::fs::File::options()
+        .append(true)
+        .open(h.dir.path().join("log.jsonl"));
+    log.unwrap().set_len(8 * 1024 * 1024).unwrap();
+    let form = proof(&ada, 1);
+    let r = h.post(&mut ada, "/people/shared/off", &form).await;
+    assert_eq!(r.status, 500);
+    assert!(
+        r.body.contains("It is done, but it is not in the log"),
+        "{}",
+        r.body
+    );
+    // It was done, whole.
+    assert!(!h.dir.path().join("login.json").exists());
+    assert_eq!(h.get(&mut carl, "/me").await.location, "/sign-in?to=%2Fme");
+    let page = h.get(&mut Browser::default(), "/sign-in").await.body;
+    assert!(!page.contains("/oidc/start"));
+}
+
+/// The page that somebody asked for stays here while they are away: it may name a file.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_comes_back_opens_the_page_that_was_asked_for_and_nobody_there_hears_of_it() {
+    let h = Home::new(CALM).await;
+    let _ada = h.on(false).await;
+    h.iam.is("s-1", "carl", &[VIEWER]);
+    let mut b = Browser::default();
+    let asked = "/record?what=deleted&amp;days=7&amp;name=Tax";
+    let start = async |b: &mut Browser| {
+        let r = h.get(b, "/record?name=Tax").await;
+        let page = h.get(b, &r.location).await.body;
+        let to = page.split("href=\"/oidc/start?to=").nth(1).unwrap();
+        let to = to.split('"').next().unwrap();
+        let out = h.get(b, &format!("/oidc/start?to={to}")).await;
+        assert!(out.location.starts_with("https://"), "{}", out.location);
+        assert!(!out.location.contains("Tax") && !out.location.contains("record"));
+        assert!(!b.attempt.contains("Tax"));
+        h.iam.signs_in(&out.location)
+    };
+    let back = start(&mut b).await;
+    assert!(!back.contains("Tax"));
+    let r = h.get(&mut b, &back).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        r.body.contains(&format!("content=\"0;url={asked}\"")),
+        "{}",
+        r.body
+    );
+    assert!(!h.log().contains("Tax"));
+
+    // It is still there after a no.
+    h.iam.is("s-2", "eve", &[]);
+    let mut b = Browser::default();
+    let back = start(&mut b).await;
+    let r = h.get(&mut b, &back).await;
+    assert_eq!(r.status, 403);
+    assert!(
+        r.body.contains(&format!("name=\"to\" value=\"{asked}\"")),
+        "{}",
+        r.body
+    );
+
+    // Nothing leads elsewhere, also from here.
+    h.iam.is("s-1", "carl", &[VIEWER]);
+    for bad in [
+        "%2F%2Fevil.example",
+        "https%3A%2F%2Fevil.example",
+        "%2F%5Cevil.example",
+    ] {
+        let mut b = Browser::default();
+        let out = h.get(&mut b, &format!("/oidc/start?to={bad}")).await;
+        let back = h.iam.signs_in(&out.location);
+        let r = h.get(&mut b, &back).await;
+        assert!(r.body.contains("content=\"0;url=/\""), "{bad} {}", r.body);
+    }
+    // From another name of ours the way goes on at the right one, with what was asked.
+    let home = Arrival::Home("127.0.0.1".parse::<IpAddr>().unwrap());
+    let r = h
+        .send(
+            &mut Browser::default(),
+            home,
+            "127.0.0.1",
+            "/oidc/start?to=%2Fspace",
+            None,
+        )
+        .await;
+    assert_eq!(r.location, format!("https://{HOST}/oidc/start?to=%2Fspace"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_who_types_the_code_comes_to_the_page_that_was_asked_for() {
+    let h = Home::new(CALM).await;
+    let _ada = h.on(false).await;
+    let mut bea = h.local("Bea", Role::Owner, None).await;
+    h.iam.is("s-bea", "bea", &[VIEWER]);
+    let form = proof(&bea, 0);
+    let r = h.post(&mut bea, "/me/connect", &form).await;
+    let to = r.body.split("content=\"0;url=").nth(1).unwrap();
+    let to = to.split('"').next().unwrap().replace("&amp;", "&");
+    let back = h.iam.signs_in(&to);
+    assert_eq!(h.get(&mut bea, &back).await.status, 200);
+
+    let mut b = Browser::default();
+    let out = h.get(&mut b, "/oidc/start?to=%2Fpeople").await;
+    let back = h.iam.signs_in(&out.location);
+    let r = h.get(&mut b, &back).await;
+    assert!(
+        r.body.contains("href=\"/sign-in?to=%2Fpeople\""),
+        "{}",
+        r.body
+    );
+    let r = h.post(&mut b, "/oidc/code", "code=000000").await;
+    assert_eq!(r.status, 403);
+    // The form cannot change it.
+    let form = format!("code={}&to=%2Fspace", app(&bea.key, 1));
+    let r = h.post(&mut b, "/oidc/code", &form).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("content=\"0;url=/people\""), "{}", r.body);
 }
