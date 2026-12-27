@@ -724,9 +724,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   memory, so they cannot crowd out a change; until now a flood of them could, without `strict`, and the change was then only counted.
 - 2026-12-27 — A key copy that may be newer than the one in use and does not open is no longer passed over in silence: `key-copy restore` and `nerofs-backup restore` name the file, and `key-copy check` fails
   and notes nothing, because an older root key would open an older copy too.
-- 2026-12-26 — **Fixed** (keys): a disk for the key copies that hangs no longer holds up NeroFS. A process of its own writes the copies, so a
-  restart waits 5 seconds at most and not 8 minutes, and `KillMode=process` in the unit leaves that process behind. If you followed section 6.2 of
-  `docs/OPERATIONS.md` before, change `ReadWritePaths=` in your drop-in to the place where the disk is **mounted** (`-/mnt/keys`, not
-  `-/mnt/keys/nerofs`): with the old line systemd itself waits for a disk that hangs, and NeroFS does not start.
 - 2026-12-26 — NFS on a small machine: the two memory bounds, for large requests and for replies that wait, are an eighth of the memory each where the server may use less than 2 GiB
   (at least 16 MiB). A limit of the control group, such as `MemoryMax=` of systemd, counts. With 2 GiB or more nothing changes: 256 MiB each.
