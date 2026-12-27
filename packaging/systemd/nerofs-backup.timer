@@ -3,7 +3,7 @@
 # Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 #
 [Unit]
-Description=NeroFS backup every night; the share is unavailable during the copy
+Description=NeroFS backup every night; the share is unavailable during the copy unless it is a live one
 Documentation=https://github.com/Mohamed-DN/NeroFs/blob/main/docs/OPERATIONS.md
 
 [Timer]

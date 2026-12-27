@@ -12,12 +12,14 @@ After=nerofs.service remote-fs.target
 
 [Service]
 Type=oneshot
-# A disk that hangs must not keep the share down for ever. Raise it in a drop-in for very large datasets.
+# A disk that hangs must not keep the share down, or the backup open, for ever. Raise it in a drop-in for very large datasets.
 TimeoutStartSec=12h
 RuntimeDirectory=nerofs-backup
 StateDirectory=nerofs-backup
+# Empty unless backup.env says --live: then nothing is stopped, whatever --service names.
+Environment=NEROFS_BACKUP_LIVE=
 EnvironmentFile=/etc/nerofs/backup.env
-ExecStart=/usr/sbin/nerofs-backup create --to ${NEROFS_BACKUP_DIR} --service nerofs.service --other-disk --drill --workdir ${NEROFS_BACKUP_WORKDIR}
+ExecStart=/usr/sbin/nerofs-backup create --to ${NEROFS_BACKUP_DIR} --service nerofs.service --other-disk --drill --workdir ${NEROFS_BACKUP_WORKDIR} $NEROFS_BACKUP_LIVE
 # Only when the tool was killed before it could start the server again.
 ExecStopPost=/bin/sh -c 'if [ -e /run/nerofs-backup/stopped ]; then systemctl reset-failed nerofs.service; systemctl start --no-block nerofs.service; fi'
 # Whatever came out of it, the server hears it now and not only at the next check. A server that was
