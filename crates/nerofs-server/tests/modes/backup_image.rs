@@ -307,6 +307,50 @@ fn an_image_is_whole_or_says_what_it_lacks() {
     s.term();
 }
 
+/// A dataset with everything on one small disk, and an image that holds what was deleted: it goes, and nobody who writes
+/// is refused before.
+#[test]
+#[ignore = "needs root, to mount a small file system"]
+fn on_a_full_disk_the_image_goes_before_a_write_is_refused() {
+    let lab = Lab::new();
+    let disk = SmallDisk::mount(lab.path("small"), "400m");
+    let gc = "gc_interval_secs = 1\ngc_grace_secs = 0\n";
+    let config = lab.config("", &[OBJECT, PLAIN, gc].concat(), ADMIN);
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    for (key, d) in [
+        ("journal_dir", "j"),
+        ("metadata_dir", "m"),
+        ("data_dir", "d"),
+    ] {
+        let line = |at: &Path| format!("{key} = \"{}/{d}\"", at.display());
+        let (from, to) = (line(lab.dir.path()), line(&disk.0));
+        assert!(text.contains(&from), "{text}");
+        text = text.replace(&from, &to);
+    }
+    std::fs::write(&config, text).unwrap();
+    let s = lab.start(&config);
+    let mut c = s.client();
+    let old = c.create("old");
+    c.write(&old, 0, &noise(1, 120 * MIB), true);
+    let image = make(&lab);
+    c.remove("old");
+    let new = c.create("new");
+    let there = || Path::new(self::text(&image, "data_dir")).exists();
+    let (mut n, mut after) = (0_u64, 0);
+    // Some more when it has gone, which its room allows.
+    while after < 20 {
+        let status = c.try_write(&new, n << 20, &noise(100 + n, MIB), true);
+        assert_eq!(status, OK, "after {n} MiB, the image is there: {}", there());
+        n += 1;
+        after += u64::from(!there());
+        assert!(n < 400, "the image was never in the way");
+    }
+    assert!(n > 100, "it went after {n} MiB");
+    assert!(s.output().contains("backup image removed"));
+    drop(c);
+    s.term();
+}
+
 /// The files that a client was told about. What it was doing when the server went is in neither.
 #[derive(Default)]
 struct Told {

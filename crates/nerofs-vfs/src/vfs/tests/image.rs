@@ -1061,6 +1061,193 @@ fn a_damaged_pack_keeps_nobody_from_an_image() {
     assert_eq!(old.read(&root(), ino, 0, 9_000).unwrap(), [b'l'; 9_000]);
 }
 
+/// The allowance of a damaged pack is not for what people still read from the remote store.
+#[test]
+fn a_damaged_pack_does_not_excuse_what_is_only_remote() {
+    let mut s = ObjStack::new(16 << 20, ChunkPolicy::TestSmallFastCdc);
+    s.remote = Some(SimRemote::new());
+    let crypto = make_crypto(11);
+    let options = VfsOptions {
+        crypto: Some(Arc::clone(&crypto)),
+        ..manual_options()
+    };
+    let (v, _) = s.open_with(options.clone()).unwrap();
+    let packs = three_packs(&v, &s);
+    v.drain_remote().unwrap();
+    v.close().unwrap();
+    s.pack_backend.delete_pack_raw(packs[2]).unwrap();
+    let len = usize::try_from(s.pack_backend.pack_len(packs[0]).unwrap()).unwrap();
+    let flip = RawDamage::BitFlip {
+        offset: len - 5,
+        mask: 4,
+    };
+    s.pack_backend.inject(packs[0], &flip).unwrap();
+    let tier = LocalTier::open_degraded(s.pack_backend.clone(), DATASET, 16 << 20, 64 << 10);
+    let policy = ChunkPolicy::TestSmallFastCdc;
+    let bridge = RemoteBridge::new(
+        Arc::new(s.remote.clone().unwrap()),
+        dyn_clock(&s.clock),
+        RemoteTierConfig::default(),
+    );
+    let data = ObjectData::new(tier.unwrap(), DATASET, Some(crypto), policy, 1 << 30);
+    let data = Arc::new(data.with_remote(Arc::new(bridge)));
+    let v = s.open_on(data, options).unwrap();
+    let file = v.lookup(&root(), ROOT, b"two").unwrap().ino;
+    assert_eq!(v.read(&root(), file, 0, 9_000).unwrap(), [b'w'; 9_000]);
+    let to = Place::new();
+    let e = make(&v, &to, &|| Ok(())).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+    assert!(e.message().contains("only in the S3 store"), "{e}");
+}
+
+/// Nobody saves another copy of the keys between the one that an image needs and the look at it.
+#[test]
+fn nothing_comes_between_a_key_copy_and_its_print() {
+    let t = Setup::new(0x14A_6E07);
+    let v = t.open();
+    let (sender, other) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let early = v.renew_key_copy_and(|| {
+            scope.spawn(|| sender.send(v.renew_key_copy()));
+            other.recv_timeout(Duration::from_millis(200)).is_ok()
+        });
+        assert!(!early.unwrap());
+        other
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap()
+            .unwrap();
+    });
+}
+
+/// How long a collection waits for the check of a large dataset. Run it with `--release --ignored --nocapture`.
+#[test]
+#[ignore = "takes minutes, and measures"]
+fn the_check_of_many_files_takes() {
+    let home = Place::new();
+    let options = VfsOptions {
+        crypto: Some(make_crypto(12)),
+        checkpoint_bytes: 16 << 20,
+        ..manual_options()
+    };
+    let packs = FsPackBackend::open(home.at("packs")).unwrap();
+    let tier = LocalTier::open(packs, DATASET, 8 << 30, 16 << 20).unwrap();
+    let policy = ChunkPolicy::TestSmallFastCdc;
+    let data = ObjectData::new(tier, DATASET, options.crypto.clone(), policy, 1 << 30);
+    let v = Vfs::open(
+        Arc::new(redb_engine::open(&home.at("metadata")).unwrap()),
+        FsDir::new(home.at("journal")).unwrap(),
+        Arc::new(data),
+        DATASET,
+        Arc::new(SystemClock::new()),
+        options,
+    )
+    .unwrap();
+    let mut body = [0; 8 << 10];
+    for n in 0..200_000_u64 {
+        SeededRng::new(n).fill_bytes(&mut body).unwrap();
+        let name = n.to_string();
+        let f = v.create(&root(), ROOT, name.as_bytes(), 0o600).unwrap().ino;
+        v.write(&root(), f, 0, &body, Durability::Volatile).unwrap();
+        if n % 5_000 == 4_999 {
+            v.checkpoint().unwrap();
+        }
+    }
+    let (rows, _) = v.read_quiesced().unwrap();
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        v.check_chunks(&rows, &|| Ok(())).unwrap();
+        println!("200,000 files: {:?}", started.elapsed());
+    }
+}
+
+/// A small file system, or `None` without the right to mount one.
+struct SmallDisk(Place);
+
+impl SmallDisk {
+    fn new(size: &str) -> Option<Self> {
+        let disk = Self(Place {
+            root: tempfile::tempdir().unwrap(),
+        });
+        let mounted = std::process::Command::new("mount")
+            .args(["-t", "tmpfs", "-o", &format!("size={size}"), "nerofs-test"])
+            .arg(disk.0.root.path())
+            .output();
+        if !mounted.is_ok_and(|o| o.status.success()) {
+            eprintln!("SKIPPED: this needs root, to mount a small file system");
+            return None;
+        }
+        Some(disk)
+    }
+}
+
+impl Drop for SmallDisk {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("umount")
+            .arg(self.0.root.path())
+            .status();
+    }
+}
+
+/// What an image holds is given up before a write is refused, and what is acknowledged counts for the room that an
+/// image must leave.
+#[test]
+fn an_image_goes_before_a_write_is_refused() {
+    let Some(disk) = SmallDisk::new("64m") else {
+        return;
+    };
+    let home = &disk.0;
+    for name in ["metadata", "journal", "packs", "image"] {
+        std::fs::create_dir(home.at(name)).unwrap();
+    }
+    let v = home.try_open(manual_options(), None).unwrap();
+    let idle = v.room_beside_image().unwrap();
+    // A sixteenth of the disk would be 4 MiB, but a collection needs room for a pack.
+    assert_eq!(idle, 8 << 20);
+    let write = |file: InodeId, n: u64| {
+        let mut body = vec![0; 1 << 20];
+        SeededRng::new(file.get() * 100 + n).fill_bytes(&mut body)?;
+        v.write(&root(), file, n << 20, &body, Durability::LocalDurable)
+    };
+    let old = v.create(&root(), ROOT, b"old", 0o600).unwrap().ino;
+    write(old, 0).unwrap();
+    let waiting = v.room_beside_image().unwrap() - idle;
+    assert!(waiting >= 2 << 20, "{waiting} for 1 MiB");
+    for n in 1..16 {
+        write(old, n).unwrap();
+    }
+    v.checkpoint().unwrap();
+    v.inner
+        .data
+        .link_local_packs(&home.at("image"), &|| Ok(()))
+        .unwrap();
+    v.unlink(&root(), ROOT, b"old").unwrap();
+    v.checkpoint().unwrap();
+    v.run_gc(&gc_now()).unwrap();
+
+    let (image, asked) = (home.at("image"), Arc::new(AtomicU64::new(0)));
+    let theirs = Arc::clone(&asked);
+    v.set_relief(Box::new(move || {
+        theirs.fetch_add(1, Ordering::SeqCst);
+        let packs: Vec<_> = std::fs::read_dir(&image).unwrap().flatten().collect();
+        packs
+            .iter()
+            .for_each(|p| std::fs::remove_file(p.path()).unwrap());
+        !packs.is_empty()
+    }));
+    let new = v.create(&root(), ROOT, b"new", 0o600).unwrap().ino;
+    let mut written = 0;
+    while asked.load(Ordering::SeqCst) == 0 {
+        write(new, written).unwrap();
+        written += 1;
+        assert!(written < 64, "the image was never in the way");
+    }
+    // Its room takes some more, and then a refusal harms nothing.
+    write(new, written).unwrap();
+    let refused = (written + 1..64).find_map(|n| write(new, n).err()).unwrap();
+    assert_eq!(refused.kind(), ErrorKind::NoSpace);
+    assert!(v.failures().is_empty());
+}
+
 /// What nobody can read any more need not be there: an erase that is under way does not stop images.
 #[test]
 fn erased_data_that_is_gone_keeps_nobody_from_an_image() {
@@ -1088,15 +1275,6 @@ fn erased_data_that_is_gone_keeps_nobody_from_an_image() {
 /// Whichever file of an image a full disk meets first: the error says so, and the dataset goes on.
 #[test]
 fn a_full_disk_ends_only_the_image() {
-    use std::process::Command;
-
-    struct SmallDisk(Place);
-    impl Drop for SmallDisk {
-        fn drop(&mut self) {
-            let _ = Command::new("umount").arg(self.0.root.path()).status();
-        }
-    }
-
     let s = ObjStack::new(16 << 20, ChunkPolicy::TestSmallFastCdc);
     let v = s.open_with(manual_options()).unwrap().0;
     let f = put_file(&v, ROOT, b"f", &[1; 9_000]);
@@ -1106,18 +1284,10 @@ fn a_full_disk_ends_only_the_image() {
     // In pages: from no room at all, also for the first file, to enough. Then none for the journal alone.
     let rooms = (0..64).step_by(3).chain((64..1024).step_by(64));
     for (room, journal_alone) in rooms.chain([4096]).map(|r| (r, false)).chain([(0, true)]) {
-        let disk = SmallDisk(Place {
-            root: tempfile::tempdir().unwrap(),
-        });
-        let at = |name: &str| disk.0.at(name);
-        let mounted = Command::new("mount")
-            .args(["-t", "tmpfs", "-o", "size=32m", "nerofs-test"])
-            .arg(disk.0.root.path())
-            .output();
-        if !mounted.is_ok_and(|o| o.status.success()) {
-            eprintln!("SKIPPED: this needs root, to mount a small file system");
+        let Some(disk) = SmallDisk::new("32m") else {
             return;
-        }
+        };
+        let at = |name: &str| disk.0.at(name);
         for name in ["metadata", "journal"] {
             std::fs::create_dir(at(name)).unwrap();
         }

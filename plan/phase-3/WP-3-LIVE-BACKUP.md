@@ -41,11 +41,14 @@ them; the image looks at no content itself.
 journal looks like. The image therefore says itself where it goes on. Nothing in the way a dataset is opened is relaxed.
 
 **Its room.** The metadata copy needs room on the metadata disk, and a full metadata disk stops a dataset. So the server asks first whether the
-file fits twice beside the reserve, and gives up in the middle when the room gets short. What is deleted while an image exists gives its room
+file fits twice beside the reserve, and gives up in the middle when the room gets short. Beside the reserve, on both disks, stays what is promised to
+writes that were answered, twice as admission counts it, and the room that writes leave to collections. What is deleted while an image exists gives its room
 back only with the image.
 
 **Its end.** The tool releases it. Otherwise: a new image of the dataset takes the place of the old one, a start of the server removes
-all, and so does maintenance after 24 hours, or at once when the data or metadata disk is short of room. The files of people come before a backup.
+all, and so does a thread of its own after 24 hours, or when the data or metadata disk is short of room: it looks every second, and its limit lies one
+reserve above the one at which writes are refused. A write that would be refused all the same removes the image first and is tried again. What cannot be
+removed is tried again each minute; nothing is removed where something is mounted. The files of people come before a backup.
 The tool then finds a file missing, and that backup fails and says so.
 
 ## 3. The keys

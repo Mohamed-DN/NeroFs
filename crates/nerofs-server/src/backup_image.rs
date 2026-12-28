@@ -30,6 +30,8 @@ pub(crate) const METADATA_BASE: &str = "backup-image";
 pub(crate) const DATA_BASE: &str = ".backup-image";
 /// After so long nobody is still reading one.
 const KEEP: Duration = Duration::from_secs(24 * 3600);
+/// So long after a removal that failed it is tried again.
+const RETRY: Duration = Duration::from_secs(60);
 /// The small files have one line or two.
 const MAX_SMALL: u64 = 4096;
 
@@ -56,10 +58,12 @@ fn host_room(dir: &Path) -> Result<HostRoom> {
     })
 }
 
-/// Less than this free and no image stays: a little more than the reserve, so that it goes before people are
-/// refused.
-fn floor(room: &HostRoom) -> u64 {
-    room.reserve_bytes() + room.reserve_bytes() / 4
+/// Less than this free and no image stays. Writes are refused when less than the reserve and `beside`
+/// ([`nerofs_vfs::Vfs::room_beside_image`]) are left, and an image goes one reserve before that.
+fn floor(room: &HostRoom, beside: u64) -> u64 {
+    room.reserve_bytes()
+        .saturating_mul(2)
+        .saturating_add(beside)
 }
 
 #[derive(Debug, Default)]
@@ -68,6 +72,8 @@ struct State {
     making: Option<String>,
     /// The finished one, and since when.
     made: Option<(String, Instant)>,
+    /// Something could not be removed: when to try again.
+    left: Option<Instant>,
 }
 
 /// The images of one dataset. There is at most one.
@@ -79,6 +85,7 @@ pub(crate) struct Images {
     state: Mutex<State>,
     look: Look,
     keep: Duration,
+    retry: Duration,
 }
 
 /// What [`Images::release`] found.
@@ -147,7 +154,10 @@ fn remove_in(base: &Path, id: &str) -> Result<()> {
     let path = base.join(id);
     let gone = match std::fs::symlink_metadata(&path) {
         // It follows no link, also not one that takes the place of a directory meanwhile.
-        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&path),
+        Ok(m) if m.is_dir() => {
+            same_mount(base, &path)?;
+            std::fs::remove_dir_all(&path)
+        }
         Ok(_) => std::fs::remove_file(&path),
         Err(e) => Err(e),
     };
@@ -158,6 +168,50 @@ fn remove_in(base: &Path, id: &str) -> Result<()> {
     }
     sync_directory(base)?;
     remove_base(base)
+}
+
+/// What tells mounts apart: the device, and where the system knows it the number of the mount, because a directory
+/// of the same disk can be mounted too.
+fn mount_of(path: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let device = std::fs::symlink_metadata(path).map_err(|e| io("cannot inspect", path, e))?;
+    #[cfg(target_os = "linux")]
+    let mount = {
+        use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+        let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT;
+        statx(CWD, path, flags, StatxFlags::MNT_ID)
+            .ok()
+            .filter(|s| s.stx_mask & StatxFlags::MNT_ID.bits() != 0)
+            .map_or(0, |s| s.stx_mnt_id)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mount = 0;
+    Ok((device.dev(), mount))
+}
+
+/// Refuses `dir` if something is mounted in it: that is not ours to remove.
+fn same_mount(base: &Path, dir: &Path) -> Result<()> {
+    let own = mount_of(base)?;
+    let mut todo = vec![dir.to_owned()];
+    while let Some(dir) = todo.pop() {
+        if mount_of(&dir)? != own {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                format!(
+                    "something is mounted on {}: unmount it, NeroFS removes nothing there",
+                    dir.display()
+                ),
+            ));
+        }
+        for entry in std::fs::read_dir(&dir).map_err(|e| io("cannot list", &dir, e))? {
+            let entry = entry.map_err(|e| io("cannot list", &dir, e))?;
+            // A link is none.
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                todo.push(entry.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Removes `base` if there is nothing in it.
@@ -209,6 +263,7 @@ impl Images {
             state: Mutex::default(),
             look: host_room,
             keep: KEEP,
+            retry: RETRY,
         }
     }
 
@@ -262,16 +317,26 @@ impl Images {
         remove_in(&metadata, id).and(first)
     }
 
+    /// Removes every image, none of which is being made. What fails is tried again by [`Self::tend`].
     fn clear_locked(&self, state: &mut State) -> Result<()> {
+        state.made = None;
+        self.clear_but(None)
+            .inspect_err(|_| state.left = Some(Instant::now() + self.retry))?;
+        state.left = None;
+        Ok(())
+    }
+
+    fn clear_but(&self, kept: Option<&str>) -> Result<()> {
         for id in self.on_disk()? {
-            self.remove(&id)?;
-            tracing::info!(dataset = %self.dataset, id, "backup image removed");
+            if Some(id.as_str()) != kept {
+                self.remove(&id)?;
+                tracing::info!(dataset = %self.dataset, id, "backup image removed");
+            }
         }
         // A cut may have left them empty.
         for base in self.bases() {
             remove_base(&base)?;
         }
-        state.made = None;
         Ok(())
     }
 
@@ -325,8 +390,10 @@ impl Images {
         let mut state = self.state();
         let there = self.on_disk()?;
         if there.contains(id) && state.making.as_deref() != Some(id) {
-            self.remove(id)?;
+            // Nobody reads it any more, also if it cannot be removed.
             state.made.take_if(|(made, _)| made == id);
+            self.remove(id)
+                .inspect_err(|_| state.left = Some(Instant::now() + self.retry))?;
             tracing::info!(dataset = %self.dataset, id, "backup image released");
             return Ok(Released::Removed);
         }
@@ -338,12 +405,13 @@ impl Images {
     }
 
     /// Why the finished image should go now, if there is one and it should.
-    fn why_it_goes(&self, state: &State) -> Option<&'static str> {
+    fn why_it_goes(&self, state: &State, beside: &dyn Fn() -> u64) -> Option<&'static str> {
         let (_, since) = state.made.as_ref()?;
         if since.elapsed() >= self.keep {
             return Some("it is 24 hours old");
         }
-        let short = |dir: &Path| (self.look)(dir).is_ok_and(|r| r.avail_bytes < floor(&r));
+        let beside = beside();
+        let short = |dir: &Path| (self.look)(dir).is_ok_and(|r| r.avail_bytes < floor(&r, beside));
         if short(&self.metadata_dir) {
             Some("the metadata disk is short of room")
         } else if short(&self.data_dir) {
@@ -353,66 +421,88 @@ impl Images {
         }
     }
 
-    /// Whether [`Self::tend`] would remove something.
-    pub(crate) fn due(&self) -> bool {
-        self.why_it_goes(&self.state()).is_some()
-    }
-
-    /// Removes the image if it is old, or a disk is short of room. What fails is tried again next time.
-    pub(crate) fn tend(&self) {
+    /// Removes the image if it is old, or a disk is short of room, and what could not be removed before. `beside` is
+    /// as for [`floor`], and is only asked if there is an image.
+    pub(crate) fn tend(&self, beside: &dyn Fn() -> u64) {
         let mut state = self.state();
-        let Some(why) = self.why_it_goes(&state) else {
-            return;
-        };
-        let Some((id, _)) = state.made.clone() else {
-            return;
-        };
-        match self.remove(&id) {
-            Ok(()) => {
-                state.made = None;
-                tracing::warn!(dataset = %self.dataset, id, why, "backup image removed; a backup that reads it fails");
-            }
-            Err(e) => {
-                tracing::warn!(dataset = %self.dataset, id, why, error = %e, "cannot remove the backup image");
+        if let Some(why) = self.why_it_goes(&state, beside) {
+            self.give_up(&mut state, why);
+        }
+        if state.making.is_none() && state.left.is_some_and(|at| at <= Instant::now()) {
+            let kept = state.made.as_ref().map(|(id, _)| id.as_str());
+            match self.clear_but(kept) {
+                Ok(()) => state.left = None,
+                Err(e) => {
+                    tracing::warn!(dataset = %self.dataset, error = %e, "cannot remove an old backup image yet");
+                    state.left = Some(Instant::now() + self.retry);
+                }
             }
         }
     }
 
+    /// Removes the finished image, if there is one, because a write would be refused otherwise. Whether something
+    /// was removed.
+    pub(crate) fn make_room(&self) -> bool {
+        self.give_up(&mut self.state(), "a write needs its room")
+    }
+
+    fn give_up(&self, state: &mut State, why: &str) -> bool {
+        let Some((id, _)) = state.made.take() else {
+            return false;
+        };
+        let removed = self.remove(&id);
+        match &removed {
+            Ok(()) => {
+                tracing::warn!(dataset = %self.dataset, id, why, "backup image removed; a backup that reads it fails");
+            }
+            Err(e) => {
+                tracing::warn!(dataset = %self.dataset, id, why, error = %e, "cannot remove the backup image");
+                state.left = Some(Instant::now() + self.retry);
+            }
+        }
+        removed.is_ok()
+    }
+
     /// Before an image: the metadata disk takes the file twice beside the reserve, and the data disk is not
-    /// short.
-    pub(crate) fn room_to_begin(&self) -> Result<()> {
+    /// short. `beside` is as for [`floor`].
+    pub(crate) fn room_to_begin(&self, beside: u64) -> Result<()> {
         let file = self.metadata_dir.join(redb_engine::FILE_NAME);
         let size = std::fs::metadata(&file)
             .map_err(|e| io("cannot inspect", &file, e))?
             .len();
         let room = (self.look)(&self.metadata_dir)?;
-        let wanted = floor(&room).max(room.reserve_bytes().saturating_add(size.saturating_mul(2)));
+        // When it is there, the limit for an image that stays still holds.
+        let wanted = floor(&room, beside).saturating_add(size).max(
+            room.reserve_bytes()
+                .saturating_add(beside)
+                .saturating_add(size.saturating_mul(2)),
+        );
         if room.avail_bytes < wanted {
             return Err(Error::new(
                 ErrorKind::NoSpace,
                 format!(
                     "the metadata disk has too little room for a backup image: {} bytes are free and {wanted} are \
-                     needed (twice metadata.redb beside the reserve), so {} are missing",
+                     needed (for metadata.redb once more, beside the reserve and the room for writes), so {} are missing",
                     room.avail_bytes,
                     wanted - room.avail_bytes
                 ),
             ));
         }
-        self.room_left()
+        self.room_left(beside)
     }
 
     /// While an image is made.
-    pub(crate) fn room_left(&self) -> Result<()> {
+    pub(crate) fn room_left(&self, beside: u64) -> Result<()> {
         for (what, dir) in [("metadata", &self.metadata_dir), ("data", &self.data_dir)] {
             let room = (self.look)(dir)?;
-            if room.avail_bytes < floor(&room) {
+            let floor = floor(&room, beside);
+            if room.avail_bytes < floor {
                 return Err(Error::new(
                     ErrorKind::NoSpace,
                     format!(
-                        "the {what} disk is short of room: {} bytes are free and {} must stay free, so {} are missing",
+                        "the {what} disk is short of room: {} bytes are free and {floor} must stay free, so {} are missing",
                         room.avail_bytes,
-                        floor(&room),
-                        floor(&room) - room.avail_bytes
+                        floor - room.avail_bytes
                     ),
                 ));
             }
@@ -469,8 +559,9 @@ impl Drop for Making<'_> {
         if let Err(e) = self.images.remove(&self.id) {
             tracing::warn!(
                 dataset = %self.images.dataset, id = %self.id, error = %e,
-                "cannot remove the unfinished backup image; the next start does"
+                "cannot remove the unfinished backup image yet"
             );
+            state.left = Some(Instant::now() + self.images.retry);
         }
         state.making = None;
     }
@@ -499,17 +590,17 @@ mod tests {
         })
     }
 
-    /// Of 1 TiB the reserve is 64 MiB, so the floor is 80 MiB.
+    /// Of 1 TiB the reserve is 64 MiB, so an image goes below 128 MiB.
     fn tight(dir: &Path) -> Result<HostRoom> {
         Ok(HostRoom {
-            avail_bytes: 79 << 20,
+            avail_bytes: 127 << 20,
             ..plenty(dir)?
         })
     }
 
     fn some(dir: &Path) -> Result<HostRoom> {
         Ok(HostRoom {
-            avail_bytes: 100 << 20,
+            avail_bytes: 147 << 20,
             ..plenty(dir)?
         })
     }
@@ -531,6 +622,7 @@ mod tests {
                 state: Mutex::default(),
                 look: plenty,
                 keep: KEEP,
+                retry: Duration::ZERO,
             };
             Self { root, images }
         }
@@ -587,7 +679,7 @@ mod tests {
         let making = lab.images.begin().unwrap();
         lab.images.begin().unwrap_err();
         assert_eq!(lab.images.release(&making.id).unwrap(), Released::Gone);
-        lab.images.tend();
+        lab.images.tend(&|| 0);
         assert!(making.dirs.data.exists());
         drop(making);
         assert!(!lab.at("m/backup-image").exists() && !lab.at("d/.backup-image").exists());
@@ -644,18 +736,34 @@ mod tests {
         let mut lab = Lab::new();
         let (_, dirs) = lab.made();
         lab.images.look = some;
-        lab.images.tend();
-        assert!(dirs.data.exists() && !lab.images.due());
+        lab.images.tend(&|| 0);
+        assert!(dirs.data.exists());
+        // Room for what was acknowledged and for collections counts too.
+        lab.images.tend(&|| 20 << 20);
+        assert!(!dirs.data.exists());
+        lab.images.look = plenty;
+        let (_, dirs) = lab.made();
         lab.images.look = tight;
-        assert!(lab.images.due());
-        lab.images.tend();
-        assert!(!dirs.data.exists() && !lab.images.due());
+        lab.images.tend(&|| 0);
+        assert!(!dirs.data.exists());
 
         lab.images.look = plenty;
         let (_, dirs) = lab.made();
         lab.images.keep = Duration::ZERO;
-        lab.images.tend();
+        lab.images.tend(&|| 0);
         assert!(!dirs.data.exists());
+    }
+
+    #[test]
+    fn it_goes_when_a_write_needs_its_room() {
+        let lab = Lab::new();
+        assert!(!lab.images.make_room());
+        let (_, dirs) = lab.made();
+        assert!(lab.images.make_room() && !dirs.data.exists());
+        assert!(!lab.images.make_room());
+        // One that is being made ends by itself.
+        let making = lab.images.begin().unwrap();
+        assert!(!lab.images.make_room() && making.dirs.data.exists());
     }
 
     #[test]
@@ -665,18 +773,94 @@ mod tests {
             .unwrap()
             .set_len(20 << 20)
             .unwrap();
-        lab.images.room_to_begin().unwrap();
-        // 64 MiB of reserve and twice 20 MiB are 104 MiB.
+        lab.images.room_to_begin(0).unwrap();
+        // Twice the reserve of 64 MiB and 20 MiB are 148 MiB.
         lab.images.look = some;
-        let e = lab.images.room_to_begin().unwrap_err();
+        let e = lab.images.room_to_begin(0).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::NoSpace);
-        assert!(e.message().contains("4194304 are missing"), "{e}");
-        lab.images.room_left().unwrap();
+        assert!(e.message().contains("1048576 are missing"), "{e}");
+        lab.images.room_left(0).unwrap();
+        lab.images.room_left(19 << 20).unwrap();
+        let refused = |lab: &Lab, beside| lab.images.room_left(beside).map_err(|e| e.kind());
+        assert_eq!(refused(&lab, 20 << 20), Err(ErrorKind::NoSpace));
         lab.images.look = tight;
-        assert_eq!(
-            lab.images.room_left().unwrap_err().kind(),
-            ErrorKind::NoSpace
-        );
+        assert_eq!(refused(&lab, 0), Err(ErrorKind::NoSpace));
+    }
+
+    /// Mounts on `at` for as long as it lives.
+    struct Mounted(PathBuf);
+
+    impl Mounted {
+        /// `None` without the right to do so.
+        fn on(at: &Path, how: &[&str]) -> Option<Self> {
+            let mut mount = std::process::Command::new("mount");
+            let done = mount.args(how).arg(at).output().unwrap();
+            if !done.status.success() {
+                eprintln!("SKIPPED: this needs root, to mount something");
+            }
+            done.status.success().then(|| Self(at.to_owned()))
+        }
+    }
+
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("umount").arg(&self.0).status();
+        }
+    }
+
+    /// Another disk, or another directory of the same one. Its files stay, and once it is gone the rest goes without
+    /// another image or start.
+    #[test]
+    fn what_is_mounted_in_an_image_stays() {
+        for bind in [false, true] {
+            let lab = Lab::new();
+            let (id, dirs) = lab.made();
+            let live = lab.at("live");
+            make_dir(&live).unwrap();
+            let inner = dirs.data.join("inner");
+            make_dir(&inner).unwrap();
+            let live_name = live.display().to_string();
+            let how: &[&str] = if bind {
+                &["--bind", &live_name]
+            } else {
+                &["-t", "tmpfs", "nerofs-test"]
+            };
+            let Some(mounted) = Mounted::on(&inner, how) else {
+                return;
+            };
+            std::fs::write(inner.join("kept"), b"x").unwrap();
+            let e = lab.images.release(&id).unwrap_err();
+            assert!(e.message().contains("mounted"), "{e}");
+            lab.images.tend(&|| 0);
+            lab.images.clear().unwrap_err();
+            lab.images.begin().unwrap_err();
+            assert_eq!(std::fs::read(inner.join("kept")).unwrap(), b"x");
+            assert!(dirs.data.join("0000000000000001.nfpk").exists());
+            drop(mounted);
+            lab.images.tend(&|| 0);
+            assert!(!lab.at("m/backup-image").exists() && !lab.at("d/.backup-image").exists());
+            assert_eq!(live.join("kept").exists(), bind);
+        }
+    }
+
+    /// Whoever could not remove an unfinished one is not the last to try, and a finished one stays meanwhile.
+    #[test]
+    fn a_removal_that_failed_is_tried_again() {
+        let lab = Lab::new();
+        let making = lab.images.begin().unwrap();
+        let inner = making.dirs.data.join("inner");
+        make_dir(&inner).unwrap();
+        let Some(mounted) = Mounted::on(&inner, &["-t", "tmpfs", "nerofs-test"]) else {
+            return;
+        };
+        let left = making.dirs.data.clone();
+        drop(making);
+        assert!(left.exists());
+        lab.images.tend(&|| 0);
+        assert!(left.exists());
+        drop(mounted);
+        lab.images.tend(&|| 0);
+        assert!(!left.exists());
     }
 
     #[test]

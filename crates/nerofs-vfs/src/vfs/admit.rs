@@ -643,11 +643,7 @@ where
         // A checkpoint that fails for lack of space would stop the dataset, so on a file system
         // that others have filled to the last bytes the refusal comes without one.
         if !admitted && (refusable || overdrawn) && !budget.room.exhausted() {
-            self.settle(budget.room.reserve())?;
-            budget.unsettled = Need::default();
-            budget.overdraft = 0;
-            budget.start_counting();
-            budget.room = self.room(&budget, Need::default())?;
+            self.settle_anew(&mut budget)?;
             // A change that waited may have made the copy already.
             copies = self.copies(record, kvs, &mut budget)?;
             need = plain.with_copies(&copies);
@@ -659,6 +655,12 @@ where
         }
         if !admitted && refusable && budget.room.lacks_metadata(must_fit(need).and(spare)) {
             self.look_inside(&mut budget, now)?;
+            admitted = budget.room.take_leaving(need, spare);
+            if !admitted && removes {
+                refusable = !budget.room.take(must_fit(need));
+            }
+        }
+        if !admitted && refusable && self.relieve(&mut budget, must_fit(need).and(spare))? {
             admitted = budget.room.take_leaving(need, spare);
             if !admitted && removes {
                 refusable = !budget.room.take(must_fit(need));
@@ -690,20 +692,56 @@ where
     ///
     /// `NoSpace`.
     pub(super) fn require_checkpoint_room(&self) -> Result<()> {
-        if !self.inner.options.space_admission {
+        if !self.inner.options.space_admission
+            || !self.is_exhausted()?
+            || (self.ask_relief() && !self.is_exhausted()?)
+        {
             return Ok(());
         }
+        Err(Error::new(
+            ErrorKind::NoSpace,
+            "a file system of the dataset is full to the last bytes",
+        ))
+    }
+
+    fn is_exhausted(&self) -> Result<bool> {
         let rooms = [
             self.inner.data.host_room()?,
             self.inner.journal.with_journal(|j| j.host_room())?,
             self.inner.engine.host_room()?,
         ];
-        if rooms.into_iter().flatten().any(exhausted) {
-            return Err(Error::new(
-                ErrorKind::NoSpace,
-                "a file system of the dataset is full to the last bytes",
-            ));
+        Ok(rooms.into_iter().flatten().any(exhausted))
+    }
+
+    /// It removes files, which may take long.
+    fn ask_relief(&self) -> bool {
+        self.inner.changing.unwatched(|| self.inner.relief.ask())
+    }
+
+    /// If `need` lacks room on a disk, frees what the dataset can do without. Whether there was any.
+    fn relieve(&self, budget: &mut SpaceBudget, need: Need) -> Result<bool> {
+        let disks = Room {
+            data: u64::MAX,
+            ..budget.room
+        };
+        if disks.minus(need).is_some() || !self.ask_relief() {
+            return Ok(false);
         }
+        budget.room = self.room(budget, budget.unsettled)?;
+        // Without room for a checkpoint there were only estimates before.
+        if budget.room.minus(need).is_none() && !budget.room.exhausted() {
+            self.settle_anew(budget)?;
+        }
+        Ok(true)
+    }
+
+    /// Settles, and asks the stores for the exact figures.
+    fn settle_anew(&self, budget: &mut SpaceBudget) -> Result<()> {
+        self.settle(budget.room.reserve())?;
+        budget.unsettled = Need::default();
+        budget.overdraft = 0;
+        budget.start_counting();
+        budget.room = self.room(budget, Need::default())?;
         Ok(())
     }
 
@@ -752,13 +790,13 @@ where
         budget.room = self.room(&budget, budget.unsettled)?;
         if self.inner.options.space_admission && !budget.room.take(need) {
             if !budget.room.exhausted() {
-                self.settle(budget.room.reserve())?;
-                budget.unsettled = Need::default();
-                budget.overdraft = 0;
-                budget.start_counting();
-                budget.room = self.room(&budget, Need::default())?;
+                self.settle_anew(&mut budget)?;
             }
-            if !budget.room.take(need) {
+            let mut fits = budget.room.take(need);
+            if !fits && self.relieve(&mut budget, need)? {
+                fits = budget.room.take(need);
+            }
+            if !fits {
                 return Err(Error::new(
                     ErrorKind::NoSpace,
                     "the host file system has no room for a copy of a pack",

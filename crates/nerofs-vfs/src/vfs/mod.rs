@@ -101,7 +101,7 @@ pub use ext::{
     MAX_XATTR_COUNT_PER_INODE, PreallocPolicy, SetXattrFlags, SpecialFileKind, XattrBridge,
 };
 pub use find::{Found, FoundIn, FoundList, InBin};
-pub use image::{ImageDirs, ImageMade};
+pub use image::{ImageDirs, ImageMade, Relief};
 pub use my_versions::{Person, Shown};
 pub use nerofs_metadata::acl::{
     Ace, AceFlags, AceMask, AceType, AceWho, Acl, AclFidelity, AclFlags, AclRefusalReason,
@@ -699,6 +699,7 @@ struct Inner<E, D: JournalDir, S> {
     /// Serializes concurrent `Vfs::drain_remote` and `Vfs::run_gc` calls so `W` advances
     /// monotonically and GC never races drain. Nor does an image, whose links need every pack to stay.
     drain_lock: TurnLock,
+    relief: image::ReliefSlot,
     /// Serializes the steps of erase jobs (`WP-2.5d`); taken before the mutation lock.
     erase_lock: Mutex<erase_keys::HolderRetry>,
     /// In-memory monotonic grace-period tracker (`T-O6`, `WP-2.2b`). Resets conservatively on

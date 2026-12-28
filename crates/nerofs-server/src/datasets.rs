@@ -974,6 +974,8 @@ impl OpenDataset {
             )?;
             (key_copy, store) = (opened.key_copy, opened.store);
             let vfs = opened.vfs;
+            let theirs = Arc::clone(&images);
+            vfs.set_relief(Box::new(move || theirs.make_room()));
             if background {
                 let secs = |n: u32| Duration::from_secs(u64::from(n));
                 maintenance = Some(Maintenance::start(
@@ -1816,12 +1818,12 @@ impl<S: DataStore + 'static> VfsAdmin<S> {
         // Before the old image goes.
         let shown = self.key_copies()?;
         let making = self.images.begin()?;
-        self.images.room_to_begin()?;
+        self.images.room_to_begin(vfs.room_beside_image()?)?;
         let go_on = || {
             if stop() {
                 return Err(Error::new(ErrorKind::Unavailable, "the server is stopping"));
             }
-            self.images.room_left()
+            self.images.room_left(vfs.room_beside_image()?)
         };
         let taken = SystemClock::new().now().secs();
         let dirs = ImageDirs {
@@ -1837,15 +1839,14 @@ impl<S: DataStore + 'static> VfsAdmin<S> {
             None => (None, None),
             Some(shown) => {
                 // As `key-copy save` says it, and not as a fault of the dataset.
-                vfs.renew_key_copy()
+                let found =
+                    vfs.renew_key_copy_and(|| (shown.saved(), shown.get().root_key_checked));
+                let (keys, checked) = found
                     .map_err(|e| Error::new(ErrorKind::InvalidArgument, e.message().to_owned()))?;
-                let keys = shown.saved().ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::Corrupt,
-                        "the saved copy of the keys has no print",
-                    )
+                let keys = keys.ok_or_else(|| {
+                    Error::new(ErrorKind::Io, "the copy of the keys has no print")
                 })?;
-                (Some(keys.into_api()), Some(shown.get().root_key_checked))
+                (Some(keys.into_api()), Some(checked))
             }
         };
         go_on()?;

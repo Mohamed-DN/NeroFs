@@ -5,7 +5,9 @@
 //! Images of a running dataset for a backup (`plan/phase-3/WP-3-LIVE-BACKUP.md`).
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use nerofs_core::id::{ChunkAddress, InodeId, Lsn};
 use nerofs_core::{Error, ErrorKind, Result};
@@ -47,12 +49,31 @@ pub struct ImageMade {
     pub damaged_files: u64,
 }
 
+/// See [`Vfs::set_relief`].
+pub type Relief = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// The one that was set, if any.
+#[derive(Default)]
+pub(super) struct ReliefSlot(OnceLock<Relief>);
+
+impl fmt::Debug for ReliefSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ReliefSlot")
+    }
+}
+
+impl ReliefSlot {
+    pub(super) fn ask(&self) -> bool {
+        self.0.get().is_some_and(|relief| relief())
+    }
+}
+
 /// Manifests between two questions whether to go on.
 const MANIFESTS_AT_ONCE: usize = 512;
 
 /// What nobody can read in an image, because it is damaged in the dataset too.
 #[derive(Debug, Default)]
-struct Damage {
+pub(super) struct Damage {
     chunks: BTreeSet<ChunkAddress>,
     /// Bytes of files in chunks that no pack is known to have.
     lost_bytes: u64,
@@ -133,7 +154,11 @@ where
     /// A chunk that is in no pack may be in one that is damaged so that nobody knows what it has. Then there
     /// is an image all the same, because a backup with a damaged file is better than none: up to as much as
     /// such packs can have had.
-    fn check_chunks(&self, rows: &E::Read<'_>, go_on: &dyn Fn() -> Result<()>) -> Result<Damage> {
+    pub(super) fn check_chunks(
+        &self,
+        rows: &E::Read<'_>,
+        go_on: &dyn Fn() -> Result<()>,
+    ) -> Result<Damage> {
         let data = &self.inner.data;
         let (room, mut damage, mut seen) = (data.room_of_damaged_packs()?, Damage::default(), 0);
         let mut look = |ino: InodeId, manifest: Result<&[u8]>| -> Result<()> {
@@ -149,6 +174,10 @@ where
                 chunks => chunks?,
             };
             for chunk in chunks {
+                // People still read it, so no damage excuses an image without it.
+                if chunk.place == ChunkPlace::Remote {
+                    return Err(not_at_hand(ino, &chunk));
+                }
                 if !damage.chunks.insert(chunk.address) || chunk.place == ChunkPlace::Damaged {
                     continue;
                 }
@@ -171,11 +200,34 @@ where
         Ok(damage)
     }
 
+    /// What must stay free on every disk of the dataset beside the reserve, so that an image neither takes the room
+    /// of what was acknowledged already nor has a write refused.
+    ///
+    /// # Errors
+    ///
+    /// Those of asking the disks.
+    pub fn room_beside_image(&self) -> Result<u64> {
+        let kept = self.inner.options.min_free_bytes;
+        let promised = self.inner.promised_bytes().saturating_sub(kept);
+        // As admission counts it: a checkpoint that is cut short is written once more.
+        Ok(promised
+            .saturating_mul(2)
+            .saturating_add(kept)
+            .saturating_add(self.inner.data.unwritten_bytes()?)
+            .saturating_add(self.inner.data.collection_room()?))
+    }
+
+    /// Before a change is refused because a disk is full, `relief` is asked to free what the dataset can do without.
+    /// It answers whether it did. It must not use the dataset. Only the first call counts.
+    pub fn set_relief(&self, relief: Relief) {
+        let _ = self.inner.relief.0.set(relief);
+    }
+
     /// A read of the metadata in which nothing waits for the journal, and its last change.
     ///
     /// Deleted snapshots and erased domains may still have rows in it, as after a crash: the start of the
     /// image goes on with them, and removes files that were open without a name.
-    fn read_quiesced(&self) -> Result<(E::Read<'_>, Lsn)> {
+    pub(super) fn read_quiesced(&self) -> Result<(E::Read<'_>, Lsn)> {
         let _writers_wait = self.quiesce()?;
         let rows = self.inner.snapshot()?;
         let lsn = self.last_lsn();

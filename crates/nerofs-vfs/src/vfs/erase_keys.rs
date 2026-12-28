@@ -444,7 +444,18 @@ where
     ///
     /// `Unsupported` as for [`Self::advance_erases`]; errors while saving.
     pub fn renew_key_copy(&self) -> Result<()> {
-        self.domain_keys()?.1.lock_for_change()?.renew_copy()
+        self.renew_key_copy_and(|| ())
+    }
+
+    /// As [`Self::renew_key_copy`], and then what `look` finds before anybody else can save one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::renew_key_copy`].
+    pub fn renew_key_copy_and<T>(&self, look: impl FnOnce() -> T) -> Result<T> {
+        let mut store = self.domain_keys()?.1.lock_for_change()?;
+        store.renew_copy()?;
+        Ok(look())
     }
 
     /// Whether a copy of the key store was saved since the server started and since it last changed.

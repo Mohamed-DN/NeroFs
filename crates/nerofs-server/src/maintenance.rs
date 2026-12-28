@@ -51,6 +51,18 @@ pub(crate) struct Schedule {
     pub(crate) images: Arc<Images>,
 }
 
+/// How often it is looked whether an image has to go.
+const IMAGE_TICK: Duration = Duration::from_secs(1);
+
+/// Looks after the backup images, beside collections and uploads that last long, and also when the dataset has
+/// failed: a full disk may be why.
+fn tend_images(vfs: &ObjectVfs, images: &Images, signal: &Signal) {
+    while !signal.pause(IMAGE_TICK) {
+        // Without an answer of the disks only the reserve counts.
+        images.tend(&|| vfs.room_beside_image().unwrap_or(0));
+    }
+}
+
 /// How often the copy of the keys is opened again.
 const KEY_COPY_LOOK: Duration = Duration::from_secs(86_400);
 /// After a failure it is tried again so soon, then after twice as long each time, up to [`KEY_COPY_LOOK`].
@@ -141,7 +153,8 @@ pub(crate) struct Maintenance {
     stopping: Arc<AtomicBool>,
     snapshots: Option<Shown>,
     collects: bool,
-    thread: Option<JoinHandle<()>>,
+    /// The work, and what looks after the images.
+    threads: Vec<JoinHandle<()>>,
 }
 
 /// One repeated task: when it is due, and how its failures are reported.
@@ -220,22 +233,35 @@ impl Maintenance {
         let signal = Arc::new(Signal::default());
         let snapshots = schedule.snapshots.as_ref().map(Snapshots::shown);
         let collects = schedule.gc.is_some();
-        let (name, theirs) = (dataset.to_owned(), Arc::clone(&signal));
-        let thread = std::thread::Builder::new()
-            .name("nerofs-maint".to_owned())
-            .spawn(move || {
-                run(&name, &vfs, schedule, &theirs);
-            })
-            .map_err(|e| {
-                Error::new(ErrorKind::Io, "cannot start the maintenance thread").with_source(e)
-            })?;
-        Ok(Self {
+        // Ends what was started if the second one cannot be.
+        let mut started = Self {
             signal,
             stopping,
             snapshots,
             collects,
-            thread: Some(thread),
-        })
+            threads: Vec::new(),
+        };
+        let theirs = Arc::clone(&started.signal);
+        let (images, looked_at) = (Arc::clone(&schedule.images), Arc::clone(&vfs));
+        started.spawn("nerofs-image", move || {
+            tend_images(&looked_at, &images, &theirs);
+        })?;
+        let (name, theirs) = (dataset.to_owned(), Arc::clone(&started.signal));
+        started.spawn("nerofs-maint", move || {
+            run(&name, &vfs, schedule, &theirs);
+        })?;
+        Ok(started)
+    }
+
+    fn spawn(&mut self, name: &str, work: impl FnOnce() + Send + 'static) -> Result<()> {
+        let thread = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(work)
+            .map_err(|e| {
+                Error::new(ErrorKind::Io, "cannot start the maintenance thread").with_source(e)
+            })?;
+        self.threads.push(thread);
+        Ok(())
     }
 
     /// Whether unused data is collected at all.
@@ -266,10 +292,10 @@ impl Maintenance {
 
     fn join(&mut self) {
         self.request_stop();
-        if let Some(t) = self.thread.take()
-            && t.join().is_err()
-        {
-            tracing::error!("the maintenance thread panicked");
+        for t in self.threads.drain(..) {
+            if t.join().is_err() {
+                tracing::error!("the maintenance thread panicked");
+            }
         }
     }
 }
@@ -406,14 +432,9 @@ fn run(dataset: &str, vfs: &ObjectVfs, mut schedule: Schedule, signal: &Signal) 
         if signal.pause(wait) {
             return;
         }
-        schedule.images.tend();
         if !vfs.failures().is_empty() {
             // Read-only until it is reopened; the VFS has already logged why.
             tracing::error!(dataset, "the dataset has failed; background work stops");
-            // A full disk may be why, and an image still has to go then.
-            while !signal.pause(SPACE_TICK) {
-                schedule.images.tend();
-            }
             return;
         }
         if let Some((t, s)) = &mut snapshots
@@ -443,8 +464,7 @@ fn run(dataset: &str, vfs: &ObjectVfs, mut schedule: Schedule, signal: &Signal) 
                     let wanted = snapshots.as_ref().is_some_and(|(t, s)| {
                         t.due <= Instant::now() && s.overdue(SNAPSHOT_PATIENCE)
                     }) || gc.as_ref().is_some_and(|gc| gc_wanted(gc, last_gc))
-                        || key_copy.as_ref().is_some_and(|t| t.wanted(vfs))
-                        || schedule.images.due();
+                        || key_copy.as_ref().is_some_and(|t| t.wanted(vfs));
                     interrupted.set(wanted);
                     wanted
                 };
