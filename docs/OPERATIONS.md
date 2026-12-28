@@ -1071,7 +1071,7 @@ user must be able to write in the directory above, unless only root can. A drill
 A drill that passes is noted in the backup. `create --drill` runs it at once, after the service has started again.
 `nerofs-backup status --in /mnt/backup` lists the backups and fails when the newest one, or the newest one that passed its
 drill, is more than 26 hours old (`--max-age HOURS` changes that). It also fails when the newest one has a file that an earlier check found
-damaged, or lacks a dataset that no other proven backup of that age has. It reads notes and the sizes of the files, not their
+damaged, or lacks a dataset. (One in native mode may be missing in a live backup while another proven one of that age has it, see 6.4.) It reads notes and the sizes of the files, not their
 contents: run `drill` again now and then, because a disk can damage a backup later.
 
 ### 6.1 Every night
