@@ -1428,6 +1428,28 @@ class LiveBackupTest(unittest.TestCase):
                 self.refused(self.tool("verify", "--from", second), "does not match its checksum")
                 self.assertEqual(self.tool("verify", "--from", third).returncode, 0)
 
+    def test_a_note_of_damage_never_goes_to_a_file_that_was_exchanged(self):
+        module = load_tool()
+        backup = self.backups / "nerofs-20260101T000000Z"
+        (backup / "main.data").mkdir(parents=True)
+        path = backup / "main.data" / f"{1:016x}.nfpk"
+        path.write_bytes(b"damaged")
+        path.chmod(0o666)
+        other = self.backups / "other"
+        other.write_bytes(b"of somebody else")
+        other.chmod(0o600)
+        opened = os.open
+
+        def exchange(file, *how, **more):
+            if Path(file) == path and other.exists():
+                os.replace(other, path)
+            return opened(file, *how, **more)
+
+        with unittest.mock.patch.object(module.os, "open", exchange):
+            _, problem = module.mark_damaged(backup, path.relative_to(backup))
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(problem, "another file is in its place now")
+
     def test_a_part_is_read_again_the_longest_unread_first(self):
         first = self.live()
         future = int(time.time()) + 10 ** 8

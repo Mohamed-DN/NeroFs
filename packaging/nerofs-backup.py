@@ -1405,10 +1405,15 @@ def mark_damaged(source, relative):
         if stat.S_ISREG(status.st_mode):
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
             try:
-                os.fchmod(fd, stat.S_IMODE(status.st_mode) | DAMAGED)
-                os.fsync(fd)
-                if not os.fstat(fd).st_mode & DAMAGED:
-                    problem = "the file system keeps no such note"
+                # Whoever owns the directory can exchange the file meanwhile.
+                now = os.fstat(fd)
+                if (now.st_dev, now.st_ino) != inode or not stat.S_ISREG(now.st_mode):
+                    problem = "another file is in its place now"
+                else:
+                    os.fchmod(fd, stat.S_IMODE(now.st_mode) | DAMAGED)
+                    os.fsync(fd)
+                    if not os.fstat(fd).st_mode & DAMAGED:
+                        problem = "the file system keeps no such note"
             finally:
                 os.close(fd)
     except FileNotFoundError:
