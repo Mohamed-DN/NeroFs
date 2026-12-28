@@ -500,7 +500,7 @@ class BackupTest(unittest.TestCase):
         cases = [
             put("datasets", []), put("datasets", {}), put("datasets", None), put("datasets", {"main": []}),
             put("datasets", {"main": {}}), put("datasets", {"main": {p: None for p in PARTS}}),
-            put("config_sha256", 7), put("config_sha256", "zz"), put("left_out", "main"), put("left_out", [1]),
+            put("config_sha256", 7), put("config_sha256", "zz"), put("left_out", "main"), put("left_out", [1]), put("saved_with_a_stop", "main"),
             put("created", 5), put("created", "yesterday"),
             lambda m: m.pop("config_sha256"), lambda m: m.pop("created"),
             lambda m: m["datasets"]["main"].update(data=part | {"bytes": "1"}),
@@ -564,6 +564,19 @@ class BackupTest(unittest.TestCase):
         future.rename(self.work / "future")
         backup.rename(self.work / "gone")
         self.assertEqual(check(1), (None, {}))
+
+    def test_a_dataset_that_could_not_be_saved_is_told_at_once(self):
+        """Also while an older backup still has it: something is wrong with it today."""
+        self.make_dataset("extra")
+        self.write_config("main", "extra")
+        whole = self.create()
+        self.assertEqual(self.drill(whole).returncode, 0)
+        shutil.rmtree(self.directory("extra", "metadata"))
+        self.refused(self.tool("create", "--to", self.work / "backups", "--config", self.config), "extra")
+        note = self.work / "note.json"
+        result = self.tool("status", "--in", self.work / "backups", "--note", note, "--owner", "nobody")
+        self.refused(result, "does not hold extra")
+        self.assertEqual(json.loads(note.read_text())["left_out"], ["extra"])
 
     def test_a_dataset_name_cannot_leave_the_backup(self):
         for name in ("../../escaped", "a/b", "..", "", "Main", "a b", 7, ["main"]):

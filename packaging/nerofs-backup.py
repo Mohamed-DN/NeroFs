@@ -2137,6 +2137,7 @@ def save_live(args, datasets, partial, owner, manifest, left_out, earlier, resum
     if not manifest["datasets"]:
         raise Failure("; ".join([*left_out.values(), *problems]))
     manifest["left_out"] = sorted(left_out)
+    manifest["saved_with_a_stop"] = sorted(args.saved_with_a_stop)
     if "orders" in manifest:
         with contextlib.suppress(Failure, ValueError, KeyError, TypeError, RecursionError):
             then = json.loads((partial / ORDERS_COPY).read_bytes())["spaces"]
@@ -2383,8 +2384,9 @@ def read_manifest(source, noted=None):
     except (TypeError, ValueError):
         need(False, "\"created\"")
     need(is_checksum(manifest.get("config_sha256")), "\"config_sha256\"")
-    left_out = manifest.get("left_out", [])
-    need(isinstance(left_out, list) and all(isinstance(name, str) for name in left_out), "\"left_out\"")
+    for names in ("left_out", "saved_with_a_stop"):
+        value = manifest.get(names, [])
+        need(isinstance(value, list) and all(isinstance(name, str) for name in value), f"\"{names}\"")
     if "orders" in manifest:
         entry = manifest["orders"]
         need(
@@ -2432,8 +2434,11 @@ def proven(backup):
         return None
 
 
-def write_note(args, now, backups, covered=frozenset()):
-    """Tells the server what the check found: times and names of datasets, for its alerts."""
+def write_note(args, now, backups, saved=None):
+    """Tells the server what the check found: times and names of datasets, for its alerts.
+
+    `saved`: for each backup, what it leaves out and another one has.
+    """
     datasets = {}
     # One with a date in the future would hide every later one.
     backups = [b for b in backups if b[0] <= now + datetime.timedelta(minutes=5)]
@@ -2455,7 +2460,7 @@ def write_note(args, now, backups, covered=frozenset()):
         # The server takes no more than ten years.
         "max_age": int(min(args.max_age, 10 * 365 * 24) * 3600),
         # Without any backup in sight nobody knows.
-        "left_out": [name for name in newest[4] if name not in covered] if newest else None,
+        "left_out": [name for name in newest[4] if name not in saved[newest[2]]] if newest else None,
         "datasets": datasets,
     }
     owner = owner_ids(args.owner)
@@ -2470,6 +2475,7 @@ def status(args):
     now = datetime.datetime.now(datetime.UTC)
     # (when it was made, when it passed its drill, where it is, the datasets it holds, those it does not)
     backups = []
+    with_a_stop = {}
     problems = [
         f"{file} is damaged, which cannot be noted on the backup disk: is that read-only?"
         for file, _ in note_what_waits(args.directory)
@@ -2494,6 +2500,7 @@ def status(args):
             if found := damaged_files(path):
                 rotten[path] = found
                 say(f"{path.name}: {len(found)} file(s) are damaged on the backup disk: {', '.join(found[:5])}")
+            with_a_stop[path] = manifest.get("saved_with_a_stop", [])
             backups.append((
                 read_time(manifest["created"]), proven(path), path, list(manifest["datasets"]),
                 manifest.get("left_out", []),
@@ -2503,11 +2510,13 @@ def status(args):
         except (OSError, ValueError) as e:
             problems.append(f"{path}: not a complete backup: {e}")
     limit = datetime.timedelta(hours=args.max_age)
-    # What the newest one leaves out counts as saved if another one that is young enough and passed its drill has it.
+    # A dataset that is not in live backups on purpose counts as saved if another backup that is young enough and
+    # passed its drill has it. One that could not be saved never does: something is wrong with it today.
     held = {
         name for made, passed, _, holds, _ in backups
         if passed and abs(now - made) <= limit for name in holds
     }
+    saved = {path: held.intersection(names) for path, names in with_a_stop.items()}
     newest = max((b[0] for b in backups), default=None)
     newest_proven = max((b[0] for b in backups if b[1] is not None), default=None)
     if args.metrics is not None:
@@ -2524,7 +2533,7 @@ def status(args):
             ]
         write_file(args.metrics, "\n".join(lines) + "\n", 0o644)
     if args.note is not None:
-        write_note(args, now, backups, held)
+        write_note(args, now, backups, saved)
     for _, passed, path, _, left_out in backups:
         result = f"passed its drill on {passed:%Y-%m-%d %H:%M} UTC" if passed else "never passed a drill"
         say(f"{path.name}: {result}" + (f"; WITHOUT {', '.join(left_out)}" if left_out else ""))
@@ -2539,11 +2548,8 @@ def status(args):
             age = int((now - moment).total_seconds() // 3600)
             problems.append(f"the newest {what} is {age} hours old, more than {args.max_age:g}")
     for made, _, path, _, left_out in backups:
-        if made == newest and (missing := [name for name in left_out if name not in held]):
-            problems.append(
-                f"{path.name} does not hold {', '.join(missing)}, and no other backup of the last {args.max_age:g} hours that "
-                "passed its drill does: keep an older one that has it"
-            )
+        if made == newest and (missing := [name for name in left_out if name not in saved[path]]):
+            problems.append(f"{path.name} does not hold {', '.join(missing)}: keep an older one that does")
         if made == newest and path in rotten:
             problems.append(f"{path.name} has damaged files: make a new backup now, and check the backup disk")
     if problems:
