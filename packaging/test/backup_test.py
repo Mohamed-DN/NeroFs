@@ -274,7 +274,7 @@ class BackupTest(unittest.TestCase):
         tool = load_tool()
         before = resource.getrlimit(resource.RLIMIT_AS)
         backup = self.create()
-        tool.disk_size = lambda member: len(bytearray(tool.MEMORY))
+        tool.disk_size = lambda member: len(bytearray(tool.MEMORY + (64 << 20)))
         with self.assertRaisesRegex(tool.Failure, "of memory"):
             tool.verify(backup)
         self.assertEqual(resource.getrlimit(resource.RLIMIT_AS), before)
@@ -1155,8 +1155,10 @@ with open(work / "checked", "a") as f:
 damaged = []
 for name in names:
     content = Path(sys.argv[3], name).read_bytes()
-    if hashlib.sha256(content[86:-64]).digest() != content[-32:]:
-        damaged.append({"name": name, "reason": "a chunk is damaged"})
+    if content[:4] != b"NFPK" or content[-64:-60] != b"NKPF":
+        damaged.append({"name": name, "reason": "pack magic is not NFPK"})
+    elif hashlib.sha256(content[86:-64]).digest() != content[-32:]:
+        damaged.append({"name": name, "reason": "chunk envelope BLAKE3 digest does not match"})
 print(json.dumps({"checked": len(names), "damaged": damaged}))
 """
 
@@ -1799,7 +1801,7 @@ class LiveBackupTest(unittest.TestCase):
             backup = self.live("--drill", "--owner", "nobody", "--workdir", self.work, code=1)
             # Again and again, but only that one.
             self.assertEqual(self.checked(), [4])
-            self.assertEqual(self.listed(backup)[name]["damaged"], "a chunk is damaged")
+            self.assertEqual(self.listed(backup)[name]["damaged"], "chunk envelope BLAKE3 digest does not match")
             self.assertEqual(json.loads((backup / "manifest.json").read_text())["datasets"]["main"]["damaged"], [name])
             for said in (f"DAMAGED ON THE SERVER: {name}", "Next: keep your older backups", "nerofs scrub start main"):
                 self.assertIn(said, self.said)
@@ -2015,5 +2017,406 @@ class LiveBackupTest(unittest.TestCase):
         self.assertIn("no NeroFS server answers", self.said)
 
 
+    # ---- damage on the backup disk ---------------------------------------------------------------
+
+    def proofs(self, *backups):
+        return [(b / "drill-passed.json").exists() for b in backups]
+
+    def test_damage_that_a_check_found_is_in_no_later_backup(self):
+        for number in range(4, 40):
+            self.pack(number, f"content {number} ".encode() * 1000)
+        proved = ("--drill", "--owner", "nobody", "--workdir", self.work)
+        for command in ("verify", "drill"):
+            with self.subTest(command):
+                shutil.rmtree(self.backups)
+                self.backups.mkdir(mode=0o700)
+                first, second = self.live(*proved), self.live(*proved)
+                other = self.live(*proved)
+                shutil.copytree(other, self.work / "other")
+                shutil.rmtree(other)
+                # Nothing is shared with this one.
+                (self.work / "other").rename(other)
+                # Two of them, which are not due to be read again, and one with a changed length.
+                self.flip(self.stored(second, 38))
+                self.flip(self.stored(second, 39))
+                with open(self.stored(second, 37), "ab") as f:
+                    f.write(b"x")
+                self.assertEqual(self.proofs(first, second, other), [True] * 3)
+                more = ("--owner", "nobody", "--server", self.server, "--workdir", self.work) if command == "drill" else ()
+                result = self.tool(command, "--from", second, *more)
+                self.refused(result, "is not the file that was saved")
+                self.stored(second, 37).unlink()
+                shutil.copyfile(self.directory("main", "data") / f"{37:016x}.nfpk", self.stored(second, 37))
+                result = self.tool(command, "--from", second, *more)
+                self.refused(result, f"{39:016x}.nfpk does not match its checksum")
+                self.assertIn(f"{38:016x}.nfpk", result.stderr)
+                self.assertIn(first.name, result.stdout)
+                self.assertNotIn(other.name, result.stdout)
+                self.assertEqual(self.proofs(first, second, other), [False, False, True])
+                shutil.rmtree(other)
+                result = self.tool("status", "--in", self.backups, "--max-age", 10 ** 5)
+                self.refused(result, "has damaged files: make a new backup now")
+                # The very next one is whole and passes, and takes over all the rest.
+                third = self.live(*proved)
+                self.assertEqual(self.proofs(third), [True])
+                self.assertNotEqual(self.stored(third, 38).stat().st_ino, self.stored(second, 38).stat().st_ino)
+                self.assertEqual(self.stored(third, 5).stat().st_ino, self.stored(second, 5).stat().st_ino)
+                # It has the file with the other length, which stays an error for as long as it is there.
+                shutil.rmtree(first)
+                result = self.tool("status", "--in", self.backups, "--max-age", 10 ** 5)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_damage_that_cannot_be_noted_beside_the_backup_waits(self):
+        self.live("--drill", "--owner", "nobody", "--workdir", self.work)
+        first = next(self.backups.iterdir())
+        self.flip(self.stored(first, 3))
+        state = self.work / "state"
+
+        def child(action, read_only):
+            """Calls something of the tool, on a backup disk that is read-only or not."""
+            def patch(tool):
+                tool.STATE = state
+                if read_only:
+                    def no(*a, **k):
+                        raise OSError(errno.EROFS, os.strerror(errno.EROFS))
+                    real = os.fchmod
+
+                    def fchmod(fd, mode):
+                        return (no if os.readlink(f"/proc/self/fd/{fd}").startswith(str(self.backups)) else real)(fd, mode)
+
+                    tool.os.fchmod = fchmod
+                    tool.lose_proof = no
+                if action is not None:
+                    tool.create = lambda args: action(tool)
+            code = self.patched(patch)
+            return code
+
+        self.assertEqual(child(lambda tool: tool.verify(first), True), 1)
+        self.assertIn("could not be noted on the backup disk (Read-only file system)", self.said)
+        self.assertEqual(len(json.loads((state / "damage-not-noted.json").read_text())), 1)
+
+        def status(tool):
+            tool.status(unittest.mock.Mock(directory=self.backups, max_age=10 ** 5, metrics=None, note=None))
+
+        self.assertEqual(child(status, True), 1)
+        self.assertIn("cannot be noted on the backup disk: is that read-only?", self.said)
+        # The disk is not there at all: that settles nothing.
+        self.backups.rename(self.work / "away")
+        self.backups.mkdir(mode=0o700)
+        self.assertEqual(child(status, False), 1)
+        self.assertTrue((state / "damage-not-noted.json").exists())
+        self.backups.rmdir()
+        (self.work / "away").rename(self.backups)
+        # The next backup notes it first, and takes over only the rest.
+        self.set_read_times(first, 1, 2, 3)
+        self.assertEqual(child(None, False), 0, self.said)
+        [second] = set(self.backups.iterdir()) - {first}
+        self.assertFalse((state / "damage-not-noted.json").exists())
+        self.assertEqual(self.proofs(first), [False])
+        self.assertEqual(self.tool("verify", "--from", second).returncode, 0)
+
+    # ---- a disk of the server that does not give something back ----------------------------------
+
+    def unreadable(self, number, *places, opening=False):
+        """A patch: these ranges of a pack of the image cannot be read, or it cannot be opened."""
+        name = f"{number:016x}.nfpk"
+
+        def patch(tool):
+            error = OSError(errno.EIO, os.strerror(errno.EIO))
+            pread, read, real_open = os.pread, os.read, os.open
+
+            def bad(fd, at, size):
+                path = os.readlink(f"/proc/self/fd/{fd}")
+                if not (path.endswith(name) and "backup-image" in path):
+                    return False
+                at = os.lseek(fd, 0, os.SEEK_CUR) if at is None else at
+                return any(at < b and a < at + size for a, b in places)
+
+            def pread_(fd, size, at):
+                if bad(fd, at, size):
+                    raise error
+                return pread(fd, size, at)
+
+            def read_(fd, size):
+                if bad(fd, None, size):
+                    raise error
+                return read(fd, size)
+
+            def open_(path, *a, **k):
+                if opening and os.fsdecode(path) == name and os.path.realpath(f"/proc/self/fd/{k['dir_fd']}").count("backup-image"):
+                    raise error
+                return real_open(path, *a, **k)
+
+            tool.os.pread, tool.os.read, tool.os.open = pread_, read_, open_
+
+        return patch
+
+    def test_an_unreadable_sector_costs_one_pack_and_not_the_backup(self):
+        more = ("--workdir", self.work, "--owner", "nobody")
+        first = self.live(*more)
+        pack = self.pack(4, bytes(range(256)) * 200)
+        content = pack.read_bytes()
+        name = pack.name
+        # In the middle: the rest of it is kept, and a dataset opens with it.
+        self.assertEqual(self.patched(self.unreadable(4, (9000, 9001)), *more), 1, self.said)
+        [second] = set(self.backups.glob("nerofs-*")) - {first}
+        self.assertEqual(self.stored(second, 4).read_bytes(), content[:8192] + bytes(4096) + content[12288:])
+        self.assertIn("damaged", self.listed(second)[name])
+        self.assertEqual(json.loads((second / "manifest.json").read_text())["datasets"]["main"]["damaged"], [name])
+        self.assertIn(f"DAMAGED ON THE SERVER: {name}", self.said)
+        self.assertEqual(self.tool("verify", "--from", second).returncode, 0)
+        shutil.rmtree(second)
+        # At an end, or not to be opened at all: no dataset opens with it, so it is left out.
+        for patch in (self.unreadable(4, (0, 10)), self.unreadable(4, (len(content) - 1, len(content))),
+                      self.unreadable(4, opening=True)):
+            self.assertEqual(self.patched(patch, *more), 1, self.said)
+            [second] = set(self.backups.glob("nerofs-*")) - {first}
+            self.assertFalse(self.stored(second, 4).exists())
+            self.assertNotIn(name, self.listed(second))
+            self.assertEqual(json.loads((second / "manifest.json").read_text())["datasets"]["main"]["damaged"], [name])
+            self.assertEqual(self.tool("verify", "--from", second).returncode, 0)
+            result = self.restore(second)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            shutil.rmtree(self.work / "restored")
+            self.write_config("main", extra=self.OBJECT)
+            shutil.rmtree(second)
+        # An older backup has it whole: also when an end of it is gone on the server.
+        whole = self.live(*more)
+        pack.unlink()
+        between = self.live(*more)
+        self.pack(4, bytes(range(256)) * 200)
+        for place in ((9000, 9001), (0, 10), (len(content) - 1, len(content))):
+            self.assertEqual(self.patched(self.unreadable(4, place), *more), 0, self.said)
+            [new] = set(self.backups.glob("nerofs-*")) - {first, whole, between}
+            self.assertEqual(self.stored(new, 4).read_bytes(), content)
+            self.assertIn(f"{whole.name} has it whole", self.said)
+            shutil.rmtree(new)
+        # Another pack that once had the number is no help.
+        self.pack(4, os.urandom(256 * 200))
+        self.assertEqual(self.patched(self.unreadable(4, (0, 10)), *more), 1, self.said)
+
+    def test_half_a_copy_of_an_older_pack_does_not_stay(self):
+        more = ("--workdir", self.work, "--owner", "nobody")
+        first = self.live(*more)
+        pack = self.directory("main", "data") / f"{1:016x}.nfpk"
+        pack.unlink()
+        second = self.live(*more)
+        self.flip(self.pack(1, b"content 1 " * 1000))
+
+        def patch(tool):
+            real = tool.copy_pack
+
+            def copy(source, size, directory, name):
+                if ".partial" in os.readlink(f"/proc/self/fd/{directory}") and (
+                    str(first) in os.readlink(f"/proc/self/fd/{source}")
+                ):
+                    with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=directory), "wb") as f:
+                        f.write(b"half")
+                    raise OSError(errno.EIO, "no")
+                return real(source, size, directory, name)
+
+            tool.copy_pack = copy
+            tool.try_link = lambda *a: False
+
+        self.assertEqual(self.patched(patch, *more), 1)
+        [new] = set(self.backups.glob("nerofs-*")) - {first, second}
+        self.assertEqual(self.stored(new, 1).read_bytes(), pack.read_bytes())
+        self.assertIn("damaged", self.listed(new)[pack.name])
+        self.assertEqual(self.tool("verify", "--from", new).returncode, 0)
+
+    def test_a_disk_that_gives_nothing_back_is_no_backup(self):
+        def patch(tool):
+            tool.MOST_BAD_PACKS = 2
+
+            def copy(source, size, directory, name):
+                if name.endswith(".nfpk"):
+                    with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=directory)):
+                        raise tool.SourceError(errno.EIO, "no")
+                return real(source, size, directory, name)
+
+            real, tool.copy_pack = tool.copy_pack, copy
+
+        self.assertEqual(self.patched(patch, "--workdir", self.work), 1)
+        self.assertIn("does not give back 3 packs", self.said)
+        self.assertEqual(list(self.backups.glob("nerofs-*")), [])
+
+    def test_a_full_backup_disk_is_not_a_damaged_pack(self):
+        def patch(tool):
+            real = os.fsync
+
+            def fsync(fd):
+                if os.readlink(f"/proc/self/fd/{fd}").endswith(f"{2:016x}.nfpk"):
+                    raise OSError(errno.EIO, "the backup disk")
+                return real(fd)
+
+            tool.os.fsync = fsync
+
+        self.assertEqual(self.patched(patch), 1)
+        self.assertNotIn("DAMAGED", self.said)
+        self.assertEqual(list(self.backups.glob("nerofs-*")), [])
+
+    def test_a_copy_that_was_not_checked_is_not_believed(self):
+        pack = self.directory("main", "data") / f"{1:016x}.nfpk"
+        good = pack.read_bytes()
+        # The disk of the server gave a wrong byte once, and the check did not run, or not yet.
+        self.flip(pack)
+        self.behave(**{"no check": True})
+        self.live(code=1)
+        self.behave()
+        pack.write_bytes(good)
+        self.assertEqual(self.stored(self.live(), 1).read_bytes(), good)
+        shutil.rmtree(self.backups)
+        self.backups.mkdir(mode=0o700)
+        self.flip(pack)
+        self.cut(1)
+        pack.write_bytes(good)
+        self.assertEqual(self.stored(self.live(), 1).read_bytes(), good)
+
+    @unittest.skipUnless(os.geteuid() == 0, "only root could be led elsewhere")
+    def test_a_workdir_that_the_server_can_change_is_not_used_for_a_check(self):
+        nobody = pwd.getpwnam("nobody")
+        workdir = self.work / "theirs"
+        workdir.mkdir()
+        os.chown(workdir, nobody.pw_uid, nobody.pw_gid)
+        self.to_nobody()
+        self.live("--owner", "nobody")
+        pack = self.directory("main", "data") / f"{1:016x}.nfpk"
+        pack.unlink()
+        self.live("--owner", "nobody")
+        self.flip(self.pack(1, b"content 1 " * 1000))
+        self.to_nobody()
+        used = self.work / "used"
+
+        def patch(tool):
+            real = tool.in_use
+
+            def in_use(directory):
+                if "nerofs-drill-" in str(directory):
+                    used.touch()
+                return real(directory)
+
+            tool.in_use = in_use
+
+        self.assertEqual(self.patched(patch, "--owner", "nobody", "--workdir", workdir), 1, self.said)
+        self.assertFalse(used.exists())
+        self.assertIn("name a --workdir that only root can change", self.said)
+
+    def test_a_pack_that_was_copied_is_not_logged_as_read_back(self):
+        self.live()
+        pack = self.directory("main", "data") / f"{1:016x}.nfpk"
+        pack.unlink()
+        self.live()
+        self.flip(self.pack(1, b"content 1 " * 1000))
+
+        def patch(tool):
+            def link(*a, **k):
+                raise OSError(errno.EMLINK, "no")
+
+            def stopped(copy):
+                raise SystemExit(1)
+
+            tool.os.link = link
+            tool.DataCopy.write_list = stopped
+
+        self.assertEqual(self.patched(patch, "--workdir", self.work), 1, self.said)
+        [partial] = self.backups.glob(".nerofs-*")
+        self.assertIn("has it whole", self.said)
+        lines = [json.loads(line) for line in (partial / "packs.log").read_text().splitlines()]
+        self.assertNotIn("read", [line for line in lines if line["name"] == pack.name][-1])
+
+    def test_too_many_packs_are_refused_before_the_first_is_copied(self):
+        def patch(tool):
+            tool.MOST_PACKS = 2
+            tool.copy_pack = lambda *a: os._exit(9)
+
+        self.assertEqual(self.patched(patch), 1, self.said)
+        self.assertIn("more than 2 files", self.said)
+
+        def large(tool):
+            # The records of very many packs, beside which their list must still be read back.
+            tool.MEMORY = 256 << 20
+            tool.records = bytearray(tool.MEMORY)
+
+        self.assertEqual(self.patched(large), 0, self.said)
+
+    def test_a_signal_beside_the_commands_leaves_no_image(self):
+        for verb in ("make", "release"):
+            def patch(tool, verb=verb):
+                real, sent = tool.unbroken, []
+
+                def unbroken(command, *a):
+                    if command[2] == "release" == verb and not sent:
+                        sent.append(True)
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    out = real(command, *a)
+                    if command[2] == "make" == verb:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    return out
+
+                tool.unbroken = unbroken
+
+            with self.subTest(verb):
+                self.assertEqual(self.patched(patch), 1, self.said)
+                self.assertEqual(self.calls(), [["make", "main"], ["release", "main"]])
+                self.no_image()
+
+    def test_a_native_dataset_beside_others_needs_a_backup_with_a_stop_now_and_then(self):
+        self.make_dataset("plain")
+        self.write_config("main", "plain")
+        self.config.write_text(self.config.read_text().replace('name = "main"', f'name = "main"\n{self.OBJECT}'))
+        proved = ("--drill", "--owner", "nobody", "--workdir", self.work)
+        nightly = self.live(*proved, code=1)
+        self.assertIn("Make one with a stop for all datasets, every week: nerofs-backup create --to", self.said)
+        shutil.rmtree(nightly)
+        result = self.tool("create", "--to", self.backups, "--config", self.config, "--server", self.server,
+                           "--orders", self.work / "orders.json", *proved)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        full = next(self.backups.glob("nerofs-*"))
+
+        def aged(hours):
+            created = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - hours * 3600))
+            self.change_manifest(full, lambda m: m.update(created=created))
+            content = (full / "manifest.json").read_bytes()
+            (full / "drill-passed.json").write_text(json.dumps(
+                {"passed": created, "manifest_sha256": hashlib.sha256(content).hexdigest()}
+            ))
+
+        aged(6 * 24)
+        # The nightly one is quiet now, and so is the check with an age that suits the weekly one.
+        nightly = self.live(*proved)
+        self.assertEqual(json.loads((nightly / "manifest.json").read_text())["left_out"], ["plain"])
+        note = self.work / "note.json"
+
+        def status(hours):
+            return self.tool("status", "--in", self.backups, "--max-age", hours, "--note", note, "--owner", "nobody")
+
+        result = status(194)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(note.read_text())["left_out"], [])
+        self.refused(status(26), "does not hold plain")
+        self.assertEqual(json.loads(note.read_text())["left_out"], ["plain"])
+        aged(9 * 24)
+        self.live(*proved, code=1)
+        self.refused(status(194), "does not hold plain")
+        aged(1)
+        (full / "drill-passed.json").unlink()
+        self.refused(status(194), "does not hold plain")
+
+
+def main():
+    """Without arguments: the classes side by side, each in a process of its own."""
+    if len(sys.argv) > 1:
+        unittest.main()
+    runs = [
+        subprocess.Popen(
+            [sys.executable, __file__, name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
+        )
+        for name in ("BackupTest", "LiveBackupTest")
+    ]
+    for run in runs:
+        print(run.communicate()[0], flush=True)
+    sys.exit(max(abs(run.returncode) for run in runs))
+
+
 if __name__ == "__main__":
-    unittest.main()
+    main()

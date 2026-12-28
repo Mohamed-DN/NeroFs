@@ -154,8 +154,9 @@ class Client:
             if end:
                 return bytes(out)
 
-    def tree(self, handle=None, above=""):
-        """Every path with the SHA-256 of its content, or None for a directory."""
+    def tree(self, handle=None, above="", lost=None):
+        """Every path with the SHA-256 of its content, or None for a directory. A file that cannot be read is an
+        error, or goes into `lost`."""
         handle, out = handle or self.root, {}
         cookie, verifier, end = 0, bytes(8), False
         found = []
@@ -177,9 +178,14 @@ class Client:
         for path, kind, child in found:
             if kind == 2:
                 out[path] = None
-                out |= self.tree(child, path + "/")
+                out |= self.tree(child, path + "/", lost)
             else:
-                out[path] = digest(self.read(child))
+                try:
+                    out[path] = digest(self.read(child))
+                except OSError:
+                    if lost is None:
+                        raise
+                    lost.append(path)
         return out
 
 
@@ -323,7 +329,7 @@ class LiveBackupTrial(unittest.TestCase):
         for path in ("live/metadata/backup-image", "live/data/.backup-image"):
             self.assertFalse((self.own / path).exists(), path)
 
-    def restore(self, backup, encrypted):
+    def restore(self, backup, encrypted, lost=None):
         """Restores into new directories, serves them and returns every file. The live server is gone by then."""
         config = self.configure(encrypted, "restored")
         more = ["--original-is-gone"] if encrypted else []
@@ -333,7 +339,7 @@ class LiveBackupTrial(unittest.TestCase):
         ))
         if encrypted:
             self.run_server("key-copy", "prepare", "--config", config, "--take-over")
-        found = self.start_server(config).tree()
+        found = self.start_server(config).tree(lost=lost)
         self.stop_server()
         return {path: content for path, content in found.items() if content is not None}
 
@@ -530,6 +536,53 @@ class LiveBackupTrial(unittest.TestCase):
         self.assertFalse((backup / "drill-passed.json").exists())
         self.stop_server()
         print(f"a changed byte in {rotten.name} was found", flush=True)
+
+    def test_a_pack_that_cannot_be_opened_costs_only_its_files(self):
+        config = self.configure()
+        client = self.start_server(config)
+        self.many_packs(client, "a", 6, MIB)
+        packs = sorted((self.own / "live/data").glob("*.nfpk"), key=lambda p: -p.stat().st_size)
+        # The end of one, with which no dataset opens, and a block in the middle of another.
+        self.zero(packs[0], packs[0].stat().st_size - 4096)
+        self.zero(packs[1], packs[1].stat().st_size // 2)
+        said = self.tool(self.create(config), code=1)
+        self.assertIn("leaves it out: no dataset opens with it", said)
+        self.assertIn("holds what is left of it", said)
+        [backup] = self.finished()
+        self.assertEqual({packs[0].name, packs[1].name} & set(self.packs(backup)), {packs[1].name})
+        self.stop_server()
+        lost = []
+        found = self.restore(backup, False, lost)
+        self.assertEqual(len(lost), 2)
+        self.assertEqual(found, {path: content for path, content in self.files.items() if path not in lost})
+        print(f"without {packs[0].name}: {len(found)} files are back, {len(lost)} are lost", flush=True)
+
+    def test_a_damaged_pack_comes_from_an_older_backup(self):
+        config = self.configure()
+        client = self.start_server(config)
+        self.many_packs(client, "a", 3, MIB)
+        self.tool(self.create(config))
+        [older] = self.finished()
+        # Another one that shares nothing with it, in which the disk damaged a pack.
+        newer = self.backups / "nerofs-20200101T000000Z"
+        older.rename(newer)
+        older = self.backups / "nerofs-20190101T000000Z"
+        shutil.copytree(newer, older)
+        pack = max((self.own / "live/data").glob("*.nfpk"), key=lambda p: p.stat().st_size)
+        self.zero(newer / "main.data" / pack.name, 8192)
+        self.assertIn(newer.name, self.tool(self.command("verify", "--from", newer), code=1))
+        # The server's own lost its end since then.
+        self.zero(pack, pack.stat().st_size - 4096)
+        said = self.tool(self.create(config, "--drill"))
+        self.assertIn(f"{older.name} has it whole", said)
+        self.stop_server()
+        self.assertEqual(self.restore(self.finished()[-1], False), self.files)
+        print(f"{pack.name} came from the older backup", flush=True)
+
+    def zero(self, path, offset):
+        with open(path, "r+b") as f:
+            f.seek(offset)
+            f.write(bytes(4096))
 
 
 if __name__ == "__main__":
