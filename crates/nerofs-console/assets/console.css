@@ -98,7 +98,7 @@ thead th { border: 0; color: var(--soft); font-size: .875rem; padding-bottom: 8p
 .connect { margin-top: 10px; }
 
 .nights { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 3px; margin-top: 8px; }
-.nights li { height: 28px; background: color-mix(in srgb, var(--soft) 40%, var(--ground)); }
+.nights li { height: 28px; background: color-mix(in srgb, var(--soft) 75%, var(--ground)); }
 .nights .missed { background: none; position: relative; } .nights .missed::after { content: ""; position: absolute; left: calc(50% - 4px); top: 10px; width: 8px; height: 8px; border-radius: 50%; background: var(--dot); }
 .nights ~ p { margin-top: 10px; }
 .lead { margin-top: 8px; max-width: 70ch; }
@@ -125,7 +125,7 @@ nav.way :is(a, span) { display: inline-block; padding: 6px 0; } nav.way [aria-cu
 .weeks { max-width: 760px; margin-top: 18px; } .weekdays, .month { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; } .weekdays { margin-bottom: 6px; color: var(--soft); font-size: .875rem; }
 .month li > * { position: relative; display: block; height: 72px; padding: 6px 8px; border-top: 1px solid var(--rule); text-decoration: none; font-variant-numeric: tabular-nums; } .month .none { color: var(--soft); border-color: transparent; white-space: nowrap; }
 .month a:hover { background: color-mix(in srgb, var(--rule) 50%, transparent); } .month a[aria-current] { outline: 2px solid var(--ink); outline-offset: 1px; font-weight: 700; }
-.patch { --k: var(--k1); position: absolute; inset: auto 0 0; height: 0; background: repeating-linear-gradient(to top, color-mix(in srgb, var(--k) 58%, var(--ground)) 0 5px, color-mix(in srgb, var(--k) 26%, var(--ground)) 5px 6px); }
+.patch { --k: var(--k1); position: absolute; inset: auto 0 0; height: 0; background: repeating-linear-gradient(to top, color-mix(in srgb, var(--k) 80%, var(--ground)) 0 5px, color-mix(in srgb, var(--k) 36%, var(--ground)) 5px 6px); }
 .num { display: block; line-height: 1.2; white-space: nowrap; }
 .patch:not(.t0, .unknown) { border-top: 1px solid var(--k); } .patch.t1 { height: 6px; } .patch.t2 { height: 11px; } .patch.t3 { height: 17px; } .patch.t4 { height: 23px; } .patch.t5 { height: 29px; } .patch.t6 { height: 35px; } .patch.unknown { height: 0; background: none; border-bottom: 2px dashed var(--soft); }
 .month .look { position: absolute; top: 12px; right: 8px; width: 9px; height: 9px; border-radius: 50%; background: var(--dot); }
@@ -143,6 +143,9 @@ nav.kinds { display: flex; flex-wrap: wrap; gap: 0 22px; margin: 0 0 18px; } nav
 .choices { display: flex; flex-wrap: wrap; gap: 14px 24px; } .choices label { width: auto; } pre { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Who may open a folder. */
+.space { display: grid; gap: 14px; } .unsaved { margin: 0; font-weight: 700; } .unsaved:empty { display: none; } .unsaved::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 8px; border-radius: 50%; background: var(--dot); } button:disabled { opacity: .7; border-style: dashed; cursor: default; }
+dialog.leave { margin: auto; max-width: min(420px, calc(100vw - 32px)); padding: 24px; border: 1.5px solid var(--ink); border-radius: 6px; background: var(--field); color: var(--ink); } dialog.leave::backdrop { background: rgb(0 0 0 / .35); } dialog.leave p { margin: 8px 0 20px; } .row-of-buttons { display: flex; flex-wrap: wrap; gap: 12px; }
+.also { display: flex; flex-wrap: wrap; gap: 4px 22px; margin: 14px 0 0; } .also a { padding: 8px 0; } .beside:has(> form.aside) { margin-top: 12px; } form.aside { margin: 0; } .apart { margin-top: 40px; }
 .doors { display: flex; flex-wrap: wrap; gap: 12px; } :is(.permissions, .story) nav.way { margin: 26px 0 0; }
 .facts { display: flex; flex-wrap: wrap; gap: 14px 40px; margin: 18px 0 0; } .facts dt { color: var(--soft); } .facts dd { margin: 0; font-weight: 700; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .may { margin-top: 14px; } .may li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 4px 24px; padding: 14px 0; border-top: 1px solid var(--rule); align-items: baseline; } .may strong, .may div > span { display: block; overflow-wrap: anywhere; } .may div > span, .may .no div + div strong { color: var(--soft); } .may div:first-child strong { font-weight: 400; } .may .no div + div strong { font-weight: 400; }
@@ -167,7 +170,7 @@ fieldset { border: 0; padding: 0; display: grid; gap: 12px; width: 100%; } legen
 .trouble { font-weight: 700; padding-left: 26px; position: relative; } .trouble::before { content: ""; position: absolute; left: 0; top: .36em; width: 12px; height: 12px; border-radius: 50%; background: var(--dot); }
 .big { font-size: 1.5rem; } .hint { color: var(--soft); max-width: 60ch; }
 details { width: 100%; } section > details:first-child > summary { font-size: 1.375rem; font-weight: 700; color: var(--ink); } summary { cursor: pointer; padding: 6px 0; color: var(--soft); text-decoration: underline; text-decoration-color: var(--rule); text-underline-offset: 4px; } summary:hover { color: var(--ink); } summary ~ p, summary + form { margin-top: 10px; } details code, .how code { user-select: all; } summary + label { margin-top: 10px; } .how { display: grid; gap: 14px; margin: 18px 0; } .how strong { display: block; }
-.qr { width: 220px; height: 220px; }
+.qr { margin-top: 12px; width: 220px; height: 220px; }
 
 .accounts li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) 170px; gap: 24px; padding: 16px 0; border-top: 1px solid var(--rule); align-items: center; }
 .accounts .act { justify-self: end; } .accounts strong, .accounts div > span { display: block; } .accounts div > strong + span, .ways span + span { color: var(--soft); } .accounts .waiting strong { font-weight: 400; }
@@ -184,14 +187,16 @@ details { width: 100%; } section > details:first-child > summary { font-size: 1.
   .today main { display: block; } .today .head { max-width: 640px; } .today .body { margin-top: 48px; } .today .head .looked { padding-top: 26px; }
 }
 @media (max-width: 699px) {
+  /* The menu at the bottom does not hide what the keyboard has reached. */
+  html { scroll-padding-bottom: 96px; }
   header, main { padding-left: 20px; padding-right: 20px; }
   #stale { padding-left: 20px; padding-right: 20px; }
   h1, .door > .name { font-size: 2.75rem; } h2 { font-size: 1.1875rem; } body { font-size: 1rem; }
   header { min-height: 66px; } .word { font-size: 1.3125rem; } .mark { width: 27px; height: 27px; } .me { margin-left: auto; }
-  nav { position: fixed; z-index: 5; inset: auto 0 0; margin: 0; gap: 0 10px; justify-content: space-between; background: var(--ground); padding: 4px 20px calc(12px + env(safe-area-inset-bottom)); }
+  nav { position: fixed; z-index: 5; inset: auto 0 0; margin: 0; gap: 0 5px; justify-content: space-between; background: var(--ground); padding: 4px 20px calc(12px + env(safe-area-inset-bottom)); }
   main { padding-top: 8px; } header ~ main { padding-bottom: 6.5rem; }
   /* 44 pixels for a finger. The negative margins keep the lines where they were. */
-  header nav a { min-width: 44px; text-align: center; }
+  header nav a { min-width: 44px; text-align: center; font-size: clamp(.75rem, 4vw, 1rem); }
   summary { padding: 11px 0; margin: -5px 0; }
   nav.way :is(a, span) { padding: 11px 0; margin: -5px 0; }
   .record :is(.trail strong, p.lead) a:not(.button) { position: relative; padding-block: 13px; }

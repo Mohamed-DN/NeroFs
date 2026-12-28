@@ -16,7 +16,8 @@ use nerofs_api::permissions::{
     Known, MAX_USERS, May, Permissions, SharePermissions, Step, Thing, UserPermissions,
 };
 
-use crate::pages::{Me, Page, beside, document, info, menu, top};
+use crate::names::network;
+use crate::pages::{Me, Page, again, beside, document, info, menu, top};
 use crate::past::shown;
 use crate::text::Words;
 use crate::trail;
@@ -37,19 +38,26 @@ impl Place {
     #[must_use]
     pub fn read(asked: &HashMap<String, String>) -> Self {
         let field = |name: &str| asked.get(name).map(String::as_str);
-        let typed = field("path").map(|text| {
-            let names = text.trim().split('/');
-            let names = names.filter(|n| !matches!(*n, "" | "." | ".."));
-            names.fold(Way::default(), |at, n| at.with(n.as_bytes().to_vec()))
-        });
-        // As a link has it, so that a path that the server would refuse is none here.
-        let at = typed.map_or_else(
-            || field("at").and_then(Way::read),
-            |typed| Way::read(&typed.text()),
-        );
+        let dataset = field("dataset").unwrap_or_default();
+        if let Some(path) = field("path") {
+            return Self::typed(dataset, path);
+        }
         Self {
-            dataset: field("dataset").unwrap_or_default().to_owned(),
-            at: at.unwrap_or_default(),
+            dataset: dataset.to_owned(),
+            at: field("at").and_then(Way::read).unwrap_or_default(),
+        }
+    }
+
+    /// The place that somebody wrote as a path.
+    #[must_use]
+    pub fn typed(dataset: &str, path: &str) -> Self {
+        let names = path.trim().split('/');
+        let names = names.filter(|n| !matches!(*n, "" | "." | ".."));
+        let at = names.fold(Way::default(), |at, n| at.with(n.as_bytes().to_vec()));
+        Self {
+            dataset: dataset.to_owned(),
+            // As a link has it, so that a path that the server would refuse is none here.
+            at: Way::read(&at.text()).unwrap_or_default(),
         }
     }
 
@@ -174,17 +182,19 @@ fn list(groups: &[u32]) -> String {
     groups.join(", ")
 }
 
-/// The field for a path, for the page `page`.
+/// The field for a path, for the page `page`, with the shares from which one can start.
 pub(crate) fn asks(
     w: &Words,
     page: &str,
     datasets: &[String],
+    starts: &[(String, Place)],
     to: &Place,
     trouble: Option<&str>,
 ) -> Html {
     let names = to.at.steps();
     let names: Vec<String> = names.iter().filter_map(|s| s.name().map(shown)).collect();
-    html! { form.find method="get" action=(page) role="search" {
+    html! {
+    form.find method="get" action=(page) role="search" {
         @if let Some(t) = trouble { p.trouble role="alert" { (t) } }
         label for="path" { (w.t("Cartella o file", "Folder or file")) }
         div.ask {
@@ -192,9 +202,21 @@ pub(crate) fn asks(
             button.go type="submit" { (w.t("Mostra", "Show")) }
         }
         @if datasets.len() > 1 { div.choices {
-            label { (w.t("Dove", "Where")) select name="dataset" { @for d in datasets { option value=(d) selected[*d == to.dataset] { (d) } } } }
+            label { (w.t("Posizione", "Location")) select name="dataset" { @for d in datasets { option value=(d) selected[*d == to.dataset] { (d) } } } }
         } }
-    } }
+    }
+    @if !starts.is_empty() { ul.inside aria-label=(w.t("Cartelle condivise", "Shared folders")) { @for (name, place) in starts { li { a href=(place.address(page)) { bdi { (shown(name.as_bytes())) } } } } } }
+    }
+}
+
+/// A name between the quotes of the language, apart from the words around it.
+pub(crate) fn quoted(w: &Words, name: &str) -> Html {
+    html! { (w.t("«", "“")) bdi { (name) } (w.t("»", "”")) }
+}
+
+/// What belongs to somebody: `UID di Anna`, `UID of Anna`.
+fn whose(w: &Words, what: &str, name: &str) -> Html {
+    html! { (what) " " (w.t("di", "of")) " " bdi { (name) } }
 }
 
 /// Every folder on the way to `to`, each with the address that `link` gives it.
@@ -227,11 +249,13 @@ pub struct View<'a> {
     pub known: &'a BTreeMap<u32, String>,
     /// Every dataset.
     pub datasets: &'a [String],
+    /// The shares, from which one can start.
+    pub starts: &'a [(String, Place)],
 }
 
 impl View<'_> {
     const fn title(&self) -> &'static str {
-        self.w.t("Permessi", "Permissions")
+        self.w.t("Autorizzazioni", "Permissions")
     }
 
     fn page(&self, head: Html, body: Html) -> Html {
@@ -252,8 +276,8 @@ impl View<'_> {
     pub fn off(&self) -> Html {
         let w = self.w;
         self.plain(html! { section {
-            (trail::off_state(w, w.t("Si accende insieme al registro, che scrive chi cancella, crea, cambia o rinomina i file.", "It is turned on together with the log, which writes who deletes, makes, changes or renames files.")))
-            p.lead { strong { (w.t("Prima dillo a chi usa i file.", "Tell the people who use the files first.")) } }
+            (trail::off_state(w, w.t("Si attiva insieme al registro attività, che registra chi elimina, crea, modifica o rinomina i file.", "It is turned on together with the audit log, which records who deletes, creates, changes or renames files.")))
+            p.lead { strong { (w.t("Prima di attivarlo, informa gli utenti che le operazioni sui file vengono registrate.", "Before turning it on, tell users that file activity will be recorded.")) } }
             (trail::begin(w))
         } })
     }
@@ -262,8 +286,7 @@ impl View<'_> {
     #[must_use]
     pub fn locked(&self, to: &Place, trouble: Option<&str>) -> Html {
         let about = self.w.t(
-            "Mostra i nomi delle cartelle di tutti. Resta aperto 15 minuti, e il server scrive che hai guardato.",
-            "It shows the names of everybody's folders. It stays open for 15 minutes, and the server notes that you looked.",
+            "Mostra i nomi delle cartelle di tutti gli utenti. Resta aperto 15 minuti e la consultazione viene registrata.", "Shows the names of all users' folders. It stays open for 15 minutes and the access is logged.",
         );
         self.plain(trail::locked(
             self.w,
@@ -279,8 +302,7 @@ impl View<'_> {
     pub fn answer(&self, to: &Place, found: &Permissions) -> Html {
         let w = self.w;
         let about = w.t(
-            "Per chi arriva con NFS. Con NFS il dispositivo dice da solo chi è, tranne quelli riconosciuti da NeroNet. iPhone e Windows passano dal ponte SMB: lì decide la password, e poi contano tutti come la persona della condivisione.\nI file dentro una cartella hanno permessi propri, e il proprietario può cambiare i suoi.",
-            "For whoever comes over NFS. Over NFS the device says by itself who it is, except those that NeroNet recognizes. iPhone and Windows go through the SMB bridge: there the password decides, and then everybody counts as the person of the share.\nThe files in a folder have permissions of their own, and an owner can change theirs.",
+            concat!("Per i dispositivi connessi con NFS. Con NFS ogni dispositivo dichiara la propria identità, tranne quelli riconosciuti da ", network!(), ". iPhone e Windows usano il bridge SMB: l'accesso richiede la password e tutti vengono trattati come l'utente della condivisione.\nI file in una cartella hanno autorizzazioni proprie, che il proprietario può modificare."), concat!("For devices connected over NFS. With NFS each device declares its own identity, except those recognized by ", network!(), ". iPhone and Windows use the SMB bridge: access requires the password and everyone is treated as the user of the share.\nFiles in a folder have their own permissions, which the owner can change."),
         );
         let head = beside(
             html! { h1 { (self.title()) } },
@@ -290,17 +312,18 @@ impl View<'_> {
         let left_out = self.known.len().saturating_sub(MAX_USERS);
         let body = html! {
             section {
-                (asks(w, "/permissions", self.datasets, to, None))
+                (asks(w, "/permissions", self.datasets, &[], to, None))
                 (way(w, to, &Place::link))
-                @if let Some(end) = found.steps.last().filter(|_| decides) { (self.facts(end)) }
+                @if let Some(end) = found.steps.last().filter(|_| decides) { (self.facts(found, end)) }
+                p.also { a href=(to.address("/story")) { (w.t("Cronologia", "History")) } }
             }
             @if !decides {
-                section { p { @if found.thing == Thing::Link { (w.t("Collegamento: contano i permessi del posto a cui porta.", "Link: the permissions of the place where it leads count.")) } @else { (w.t("Né file né cartella", "Neither file nor folder")) } } }
+                section { p { @if found.thing == Thing::Link { (w.t("Link: si applicano le autorizzazioni della destinazione.", "Link: the permissions of its target apply.")) } @else { (w.t("Né file né cartella", "Neither file nor folder")) } } }
             } @else if found.shares.is_empty() {
-                section { p { (w.t("Nessuna condivisione", "No share")) } }
+                section { p { (w.t("Nessuna condivisione", "Not shared")) } }
             } @else {
                 @for s in &found.shares { (self.share(found, s)) }
-                @if left_out > 0 { section { p.note { (w.t("Persone non mostrate:", "People not shown:")) " " (left_out) } } }
+                @if left_out > 0 { section { p.note { (w.t("Utenti non mostrati:", "Users not shown:")) " " (left_out) } } }
             }
             @if !found.folders.is_empty() || found.more_folders { (self.folders(to, found)) }
         };
@@ -309,21 +332,42 @@ impl View<'_> {
 
     fn person(&self, uid: u32) -> String {
         if uid == 0 {
-            return self.w.t("sistema (0)", "system (0)").to_owned();
+            return self.w.t("sistema", "system").to_owned();
         }
         self.known.get(&uid).map_or_else(
             || format!("{} {uid}", self.w.t("utente", "user")),
-            |name| format!("{} ({uid})", shown(name.as_bytes())),
+            |name| {
+                // Two people can have the same name; then only the number tells them apart.
+                let twice = self.known.values().filter(|n| *n == name).count() > 1;
+                let name = shown(name.as_bytes());
+                if twice {
+                    format!("{name} ({uid})")
+                } else {
+                    name
+                }
+            },
         )
     }
 
-    fn facts(&self, end: &Step) -> Html {
+    /// The owner, and behind a line that opens the numbers for whoever works with them.
+    fn facts(&self, found: &Permissions, end: &Step) -> Html {
         let w = self.w;
-        html! { dl.facts {
-            div { dt { (w.t("Proprietario", "Owner")) } dd { bdi { (self.person(end.uid)) } } }
-            div { dt { (w.t("Gruppo", "Group")) } dd { (end.gid) } }
-            div { dt { (w.t("Permessi", "Permissions")) } dd { (format!("{:04o}", end.mode)) } }
-        } }
+        let users = found.shares.iter().flat_map(|s| &s.users);
+        let mut all: Vec<u32> = users
+            .filter(|u| u.known != Known::Others)
+            .map(|u| u.uid)
+            .collect();
+        all.push(end.uid);
+        all.sort_unstable();
+        all.dedup();
+        html! {
+            dl.facts { div { dt { (w.t("Proprietario", "Owner")) } dd { bdi { (self.person(end.uid)) } } } }
+            details { summary { (w.t("Dettagli", "Details")) } dl.facts {
+                div { dt { (w.t("Gruppo", "Group")) } dd { (end.gid) } }
+                div { dt { (w.t("Autorizzazioni", "Permissions")) } dd { (format!("{:04o}", end.mode)) } }
+                @for uid in all { @if let Some(name) = self.known.get(&uid) { div { dt { (whose(w, "UID", &shown(name.as_bytes()))) } dd { (uid) } } } }
+            } }
+        }
     }
 
     fn share(&self, found: &Permissions, s: &SharePermissions) -> Html {
@@ -336,7 +380,7 @@ impl View<'_> {
         });
         html! { section {
             div.top {
-                h2 { (w.t("Condivisione", "Share")) " " bdi { (shown(s.name.as_bytes())) } }
+                h2 { (w.t("Cartella condivisa", "Shared folder")) " " (quoted(w, &shown(s.name.as_bytes()))) }
                 @if !s.zones.is_empty() { p { (w.t("Reti:", "Networks:")) " " bdi { (shown(s.zones.join(", ").as_bytes())) } } }
             }
             @if s.zones.is_empty() {
@@ -344,7 +388,7 @@ impl View<'_> {
             } @else {
                 ul.may {
                     @if s.root { li.bad {
-                        div { strong { (w.t("Root di ogni dispositivo", "Root of every device")) } }
+                        div { strong { (w.t("Amministratore locale di ogni dispositivo", "Local administrator of any device")) } }
                         div { strong { (self.word(found.thing, Level::Both)) } }
                     } }
                     @if users.is_empty() { li.no { div { strong { (w.t("Nessuno", "Nobody")) } } } }
@@ -354,7 +398,7 @@ impl View<'_> {
                         (self.user(found, u, twice))
                     }
                 }
-                @if s.more_users > 0 { p.note { (w.t("Persone di NeroNet non mostrate:", "People of NeroNet not shown:")) " " (s.more_users) } }
+                @if s.more_users > 0 { p.note { (w.t(concat!("Utenti di ", network!(), " non mostrati:"), concat!(network!(), " users not shown:"))) " " (s.more_users) } }
             }
         } }
     }
@@ -365,12 +409,13 @@ impl View<'_> {
         let small = |level: Level| self.word(found.thing, level).to_lowercase();
         html! { li.no[verdict == Verdict::Sure(Level::Nothing)] {
             div {
-                strong { bdi { @match u.known {
-                    Known::Others => (w.t("Tutti gli altri", "Everybody else")),
-                    Known::Everybody => { (w.t("Tutti, come", "Everybody, as")) " " (self.person(u.uid)) },
-                    _ => (self.person(u.uid)),
-                } } }
-                @if u.known == Known::NeroNet { span { (w.t("da NeroNet", "from NeroNet")) } }
+                strong { @match u.known {
+                    Known::Others => (w.t("Tutti gli altri", "Everyone else")),
+                    Known::Everybody => (w.t("Tutti", "Everyone")),
+                    _ => { bdi { (self.person(u.uid)) } },
+                } }
+                @if u.known == Known::Everybody { span { (whose(w, w.t("con le autorizzazioni", "with the permissions"), &self.person(u.uid))) } }
+                @if u.known == Known::NeroNet { span { (w.t(concat!("da ", network!()), concat!("from ", network!()))) } }
                 @if elsewhere { span { (w.t("da altre reti", "from other networks")) } }
             }
             div {
@@ -400,19 +445,26 @@ impl View<'_> {
         let parent = found.steps.len().checked_sub(2);
         let group = parent.and_then(|i| found.steps.get(i)).map(|s| s.gid);
         let who = match (u.remove, group) {
-            (May::Yes, _) => w.t("sì", "yes").to_owned(),
-            (May::InGroup, Some(g)) => format!("{} {g}", w.t("nel gruppo", "in group")),
+            (May::Yes, _) => String::new(),
+            (May::InGroup, Some(g)) => format!(", {} {g}", w.t("nel gruppo", "in group")),
             (May::OutOfGroup, Some(g)) => {
-                format!("{} {g}", w.t("fuori dal gruppo", "outside group"))
+                format!(", {} {g}", w.t("fuori dal gruppo", "outside group"))
             }
             _ => return html! {},
         };
+        // What is in a folder that they may not change keeps it from being deleted.
         let what = if found.thing == Thing::Folder {
-            w.t("Eliminazione della cartella:", "Deletion of the folder:")
+            w.t(
+                "Può comunque rinominare la cartella, o eliminarla se è vuota",
+                "Can still rename the folder, or delete it if it is empty",
+            )
         } else {
-            w.t("Eliminazione del file:", "Deletion of the file:")
+            w.t(
+                "Può comunque eliminare il file",
+                "Can still delete the file",
+            )
         };
-        html! { span { (what) " " (who) } }
+        html! { span { (what) (who) } }
     }
 
     /// Which folder is in the way.
@@ -420,21 +472,21 @@ impl View<'_> {
         let w = self.w;
         let name = path::decode_name(&step.name).unwrap_or_default();
         html! {
-            (w.t("Cartella chiusa:", "Closed folder:")) " "
-            bdi { @if name.is_empty() { "/" } @else { (shown(&name)) } } ", "
-            (w.t("di", "owned by")) " " bdi { (self.person(step.uid)) }
+            (w.t("Bloccato dalla cartella", "Blocked by the folder")) " "
+            (quoted(w, &if name.is_empty() { "/".to_owned() } else { shown(&name) })) " "
+            (w.t("di", "of")) " " bdi { (self.person(step.uid)) }
         }
     }
 
     const fn word(&self, thing: Thing, level: Level) -> &'static str {
         let w = self.w;
         match level {
-            Level::Both => w.t("Lettura e modifica", "Read and change"),
-            Level::Read => w.t("Sola lettura", "Read only"),
-            Level::Write if matches!(thing, Thing::Folder) => w.t("Sola aggiunta", "Add only"),
-            Level::Write => w.t("Sola scrittura", "Write only"),
-            Level::Through => w.t("Solo passaggio", "Pass through only"),
-            Level::Names => w.t("Solo i nomi", "Names only"),
+            Level::Both => w.t("Lettura e scrittura", "Read and write"),
+            Level::Read => w.t("Sola lettura", "Read-only"),
+            Level::Write if matches!(thing, Thing::Folder) => w.t("Solo aggiunta", "Append only"),
+            Level::Write => w.t("Sola scrittura", "Write-only"),
+            Level::Through => w.t("Solo attraversamento", "Traverse only"),
+            Level::Names => w.t("Solo elenco dei nomi", "List names only"),
             Level::Nothing => w.t("Nessun accesso", "No access"),
         }
     }
@@ -450,7 +502,7 @@ impl View<'_> {
         html! { section {
             h2 { (w.t("Cartelle", "Folders")) }
             ul.inside { @for n in names { li { a href=(to.to(to.at.with(n.clone())).link()) { bdi { (shown(&n)) } } } } }
-            @if found.more_folders { p.note { (w.t("Elenco non completo. Le altre si aprono scrivendo il percorso.", "The list is not complete. Type the path of the others.")) } }
+            @if found.more_folders { p.note { (w.t("Elenco incompleto. Per aprire le altre cartelle inserisci il percorso.", "The list is incomplete. To open other folders, enter the path.")) } }
         } }
     }
 
@@ -460,23 +512,25 @@ impl View<'_> {
         let w = self.w;
         let ours = match e.code.as_str() {
             "no_such_path" => Some(w.t(
-                "Percorso non trovato. Maiuscole e minuscole contano.",
-                "Path not found. Capital and small letters count.",
+                "Percorso non trovato. Controlla maiuscole e minuscole.",
+                "Path not found. Check capital and small letters.",
             )),
-            "too_many" => Some(w.t(
-                "Limite di quest'ora raggiunto. Riprova più tardi.",
-                "The limit of this hour is reached. Try again later.",
-            )),
+            "too_many" => Some(w.t("Limite orario raggiunto.", "Hourly limit reached.")),
             "busy" | "starting" => Some(w.t(
                 "Il server è occupato. Riprova tra poco.",
-                "The server is busy. Try again soon.",
+                "The server is busy. Try again shortly.",
             )),
             _ => None,
         };
-        let other = w.t("Il server ha rifiutato:", "The server refused:");
+        let other = w.t(
+            "Il server ha rifiutato l'operazione:",
+            "The server rejected the operation:",
+        );
+        let when = again(w, e).filter(|_| e.code == "too_many");
         let body = html! { section {
-            (asks(w, "/permissions", self.datasets, to, Some(ours.unwrap_or(other))))
-            @if e.code != "no_such_path" { p.note lang="en" { bdi { (shown(e.message.as_bytes())) " " (shown(e.next_step.as_bytes())) } } }
+            (asks(w, "/permissions", self.datasets, self.starts, to, Some(ours.unwrap_or(other))))
+            @if let Some(when) = when { p { (when) } }
+            @if ours.is_none() { p.note lang="en" { bdi { (shown(e.message.as_bytes())) " " (shown(e.next_step.as_bytes())) } } }
         } };
         self.plain(body)
     }

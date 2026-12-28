@@ -296,9 +296,9 @@ pub fn cloth(
     let Some(c) = Cloth::new(w, v, d, colours, total) else {
         let why = match d.state {
             DatasetState::NotOpen | DatasetState::Closed => {
-                w.t("Questi dati non si sono aperti.", "This data did not open.")
+                w.t("Dati non disponibili.", "Data unavailable.")
             }
-            _ => w.t("Il disco non ha risposto.", "The disk did not answer."),
+            _ => w.t("Il disco non ha risposto.", "The disk isn't responding."),
         };
         return html! { p.empty { (why) } };
     };
@@ -311,7 +311,7 @@ pub fn cloth(
             .map(|b| format!("{} {}", b.name, w.size(b.size)))
             .collect::<Vec<_>>()
             .join(", "),
-        w.t("notti senza copia:", "nights without a backup:"),
+        w.t("notti senza backup:", "nights without a backup:"),
         missed
     );
     html! { @for (i, look) in LOOKS.iter().enumerate() { (draw(w, v, d, &c, *look, &format!("w{id}-{i}-"), &label, marks)) } }
@@ -704,6 +704,6 @@ mod tests {
         d.data = None;
         let v = view(d);
         let html = cloth(&words(), &v, &v.datasets[0], 0, &[], &[]).into_string();
-        assert!(html.contains("did not answer"));
+        assert!(html.contains("responding"));
     }
 }

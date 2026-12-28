@@ -52,6 +52,8 @@ hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"
 http-body-util = "0.1.5"
 prometheus-client = "=0.26.0"
 # The certificates for NFS over TLS (RFC 9289). Same requirement as nerofs-nfs.
+# Same requirement as nerofs-core.
+aws-lc-rs = "1.18.1"
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
 # The admin channel, and the lines of the NeroNet node's whois socket. Same requirements as nerofs-security.
 serde = { version = "1.0.229", features = ["derive"] }
