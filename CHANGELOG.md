@@ -763,3 +763,6 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   a place for its key copies (`docs/OPERATIONS.md`, section 6.2). `nerofs-server check` says when an image is there, and `nerofs-server verify-packs --dir DIR` tells the backup tool which pack files are damaged.
   **The way back:** an older version serves the dataset as before but never removes an image. Release it before you go back. If you forgot, stop the server and remove `backup-image` in `metadata_dir` and
   `.backup-image` in `data_dir`; nothing else may be removed there.
+- 2026-12-28 — **New** (`nerofs-backup create --live`, Experimental): backups of datasets in object mode without a stop, that copy only what is new and go on after an interruption. Each is complete, and
+  any other can be deleted. For the nightly one set `NEROFS_BACKUP_LIVE=--live` in `backup.env`. Datasets in native mode still need the backup with a stop. An older tool refuses such a backup
+  (format 2). `docs/OPERATIONS.md`, section 6.4.
