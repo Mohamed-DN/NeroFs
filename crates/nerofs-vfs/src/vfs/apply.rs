@@ -1503,6 +1503,7 @@ where
         e
     };
     let paced = inner.pace.begin();
+    let syncs = super::applier::SyncsBeside::default();
     let pending = || {
         let records = inner.pending_records.load(Ordering::SeqCst) as u64;
         (records, inner.pending_bytes.load(Ordering::SeqCst))
@@ -1511,7 +1512,7 @@ where
         .data
         .sync_dirty_beside(&|| Ok(inner.promised_bytes()), &|done, total| {
             paced.progress(done, total, pending);
-            super::applier::sync_when_due(inner);
+            syncs.sync_when_due(inner);
         })
         .map_err(|e| fail(FailureCause::DataPlane, e))?;
     drop(paced);

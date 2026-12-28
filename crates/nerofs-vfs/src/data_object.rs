@@ -1653,6 +1653,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
             return Err(e);
         }
 
+        progress(mandatory, mandatory);
         // INV-5: packs are written and durably fsynced BEFORE manifests are exposed for commit.
         if let Err(e) = self.tier.sync() {
             let mut st = self.lock()?;
