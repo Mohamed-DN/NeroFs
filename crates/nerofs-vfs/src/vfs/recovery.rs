@@ -90,6 +90,7 @@ use super::overlay::{
     get_inode_row, is_erased, live_inode, record_kvs, seal_casefold_name, sealed_domains,
     unreadable_leftovers,
 };
+use super::pace::Pace;
 use super::restore::finish_restore;
 use super::schedule::Paces;
 use super::scrub::ScrubRuntime;
@@ -917,7 +918,7 @@ fn checkpoint<E: MetadataEngine, S: DataStore>(
 ) -> Result<()> {
     let applied = engine.read()?.applied_lsn()?;
     // The rest of the journal may need all the room there is.
-    data.sync_dirty_beside(&|| Ok(u64::MAX))?;
+    data.sync_dirty_beside(&|| Ok(u64::MAX), &|_, _| {})?;
     write_checkpoint_with_carve(engine, data, applied, Vec::new(), snapshots.clone())
 }
 
@@ -1548,7 +1549,7 @@ where
         if start.checkpoint != last || start.carved != last {
             // Everything is applied. A dataset that never gets to another checkpoint before it is opened
             // again must still give up old chunks.
-            data.sync_dirty_beside(&|| Ok(options.min_free_bytes))?;
+            data.sync_dirty_beside(&|| Ok(options.min_free_bytes), &|_, _| {})?;
             write_checkpoint_with_carve(&*engine, &*data, last, Vec::new(), snapshots.clone())?;
             let retire_floor = if options.retain_journal_until_drained {
                 last.min(drained)
@@ -1602,6 +1603,7 @@ where
             overlay: RwLock::new(Overlay::default()),
             pending_bytes: AtomicU64::new(0),
             pending_records: AtomicUsize::new(0),
+            pace: Pace::new(),
             held_bytes: AtomicU64::new(0),
             last_lsn: AtomicU64::new(last.get()),
             last_change: AtomicU64::new(0),
@@ -1809,6 +1811,7 @@ where
             overlay: RwLock::new(overlay),
             pending_bytes: AtomicU64::new(pending),
             pending_records: AtomicUsize::new(pending_records),
+            pace: Pace::new(),
             held_bytes: AtomicU64::new(0),
             last_lsn: AtomicU64::new(last.get()),
             last_change: AtomicU64::new(0),

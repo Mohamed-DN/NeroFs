@@ -13,6 +13,7 @@
 //! nothing left to do; after a data-plane, engine or precondition failure it applies nothing.
 //! No checkpoint runs while the dataset is failed (§4.6).
 
+use std::cell::Cell;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -25,6 +26,7 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::MetadataEngine;
 
 use super::apply::{apply_batch, checkpoint, checkpoint_if_room};
+use super::overlay::Overlay;
 use super::snapshot::cleanup_once;
 use super::{ApplierState, FailureCause, Inner, poisoned};
 use crate::data::DataStore;
@@ -137,6 +139,51 @@ where
     Ok(batch.len())
 }
 
+/// Syncs of the journal in the middle of a checkpoint. What a crash may take must not grow with the length of
+/// a checkpoint, as far as the data store tells how it gets on.
+#[derive(Debug, Default)]
+pub(crate) struct SyncsBeside {
+    /// Not before this. On a disk that needs longer than the flush interval for a sync, the next one is due
+    /// at once, and the checkpoint would do little else.
+    next: Cell<Option<MonoInstant>>,
+}
+
+impl SyncsBeside {
+    /// A sync may take one part in five of the time: this many times as long nothing is synced.
+    const PAUSE: u32 = 4;
+
+    /// Syncs if a record waits for it longer than the flush interval.
+    pub(crate) fn sync_when_due<E, D, S>(&self, inner: &Inner<E, D, S>)
+    where
+        E: MetadataEngine,
+        D: JournalDir,
+        S: DataStore,
+    {
+        let from = inner.clock.monotonic();
+        if self.is_too_early(from)
+            || inner.failures.has(FailureCause::Journal)
+            || !inner.overlay.read().is_ok_and(|ov| is_due(inner, &ov))
+        {
+            return;
+        }
+        if let Err(e) = inner.journal.sync() {
+            inner.fail(FailureCause::Journal, &e);
+        }
+        self.synced(from, inner.clock.monotonic());
+    }
+
+    fn is_too_early(&self, now: MonoInstant) -> bool {
+        self.next.get().is_some_and(|next| now < next)
+    }
+
+    fn synced(&self, from: MonoInstant, to: MonoInstant) {
+        let pause = to
+            .saturating_duration_since(from)
+            .saturating_mul(Self::PAUSE);
+        self.next.set(to.checked_add(pause));
+    }
+}
+
 /// Whether the journal must be synced before this step (§4.3 flush rule).
 fn needs_sync<E, D, S>(inner: &Inner<E, D, S>, force: bool) -> Result<bool>
 where
@@ -158,15 +205,21 @@ where
     {
         return Ok(true);
     }
-    // The oldest record that is not durable yet.
-    let Some(oldest) = ov.first_after(durable) else {
-        return Ok(false);
-    };
-    let age = inner
-        .clock
-        .monotonic()
-        .saturating_duration_since(oldest.logged);
-    Ok(age >= inner.options.flush_interval)
+    Ok(is_due(inner, &ov))
+}
+
+/// Whether the oldest record that is not durable yet is older than the flush interval.
+fn is_due<E, D, S>(inner: &Inner<E, D, S>, ov: &Overlay) -> bool
+where
+    E: MetadataEngine,
+    D: JournalDir,
+    S: DataStore,
+{
+    ov.first_after(inner.journal.durable_lsn())
+        .is_some_and(|oldest| {
+            let now = inner.clock.monotonic();
+            now.saturating_duration_since(oldest.logged) >= inner.options.flush_interval
+        })
 }
 
 /// Runs a checkpoint if the cadence says so (§4.4); a failure is recorded in the dataset state.
@@ -406,5 +459,21 @@ where
                 inner.served.notify_all();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_syncs_leave_most_of_the_time_to_the_checkpoint() {
+        let at = |ms: u64| MonoInstant::from_nanos(ms * 1_000_000);
+        let syncs = SyncsBeside::default();
+        assert!(!syncs.is_too_early(at(0)));
+        syncs.synced(at(1000), at(3000));
+        assert!(syncs.is_too_early(at(3000)));
+        assert!(syncs.is_too_early(at(10_999)));
+        assert!(!syncs.is_too_early(at(11_000)));
     }
 }

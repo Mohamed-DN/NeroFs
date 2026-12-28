@@ -54,15 +54,15 @@ use crate::vfs::{ApplierMode, EraseOptions, FileType, Vfs, VfsOptions};
 const ROOT: InodeId = InodeId::ROOT;
 
 /// A dataset on real files.
-type FileVfs = Vfs<BatchEngine<RedbBackend>, FsDir, ObjectData<FsPackBackend>>;
+pub(super) type FileVfs = Vfs<BatchEngine<RedbBackend>, FsDir, ObjectData<FsPackBackend>>;
 
 /// Room for one dataset on real files.
-struct Place {
+pub(super) struct Place {
     root: tempfile::TempDir,
 }
 
 impl Place {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         for name in ["metadata", "journal", "packs"] {
             std::fs::create_dir(root.path().join(name)).unwrap();
@@ -106,7 +106,7 @@ impl Place {
     }
 
     /// Opens an image: whatever is missing in it is an error and never a new dataset.
-    fn open(&self, options: VfsOptions) -> FileVfs {
+    pub(super) fn open(&self, options: VfsOptions) -> FileVfs {
         let options = VfsOptions {
             allow_create: false,
             ..options
@@ -127,7 +127,11 @@ impl Place {
     }
 }
 
-fn make<E, D, S>(v: &Vfs<E, D, S>, to: &Place, go_on: &dyn Fn() -> Result<()>) -> Result<ImageMade>
+pub(super) fn make<E, D, S>(
+    v: &Vfs<E, D, S>,
+    to: &Place,
+    go_on: &dyn Fn() -> Result<()>,
+) -> Result<ImageMade>
 where
     E: MetadataEngine + 'static,
     D: JournalDir + 'static,
@@ -150,7 +154,7 @@ fn image_of(v: &ObjVfs) -> (Place, ImageMade) {
 }
 
 /// The files of an image are what its maker says, and there is nothing else.
-fn assert_files(to: &Place, made: &ImageMade) {
+pub(super) fn assert_files(to: &Place, made: &ImageMade) {
     let (packs, pack_bytes) = to.files("packs");
     assert_eq!(
         (packs.len() as u64, pack_bytes),

@@ -42,6 +42,9 @@ pub enum ReadPath {
     MayBeCached,
 }
 
+/// Bytes nobody asked for that [`LocalTier::will_need`] has read along, to make one request of two.
+const READ_OVER: u64 = 64 << 10;
+
 /// Storage backend for immutable `NFPK` pack files.
 pub trait PackBackend: Send + Sync {
     /// Lists all sealed pack ids currently stored in the backend (sorted ascending).
@@ -88,6 +91,12 @@ pub trait PackBackend: Send + Sync {
             self.read_pack_range(pack_id, offset, len)?,
             ReadPath::MayBeCached,
         ))
+    }
+
+    /// Tells the backend that these byte ranges `(offset, len)` of a pack are read soon, so that the disk
+    /// can fetch them together and beforehand. A hint: nothing is returned and no failure is told.
+    fn will_need(&self, pack_id: u64, ranges: &[(u64, u64)]) {
+        let _ = (pack_id, ranges);
     }
 
     /// Byte length of a pack file.
@@ -235,6 +244,16 @@ fn drop_cached_range(_file: &File, _offset: u64, _len: u64) -> ReadPath {
     ReadPath::MayBeCached
 }
 
+#[cfg(target_os = "linux")]
+fn fetch_into_cache(file: &File, offset: u64, len: u64) {
+    if let Some(len) = std::num::NonZeroU64::new(len) {
+        let _ = rustix::fs::fadvise(file, offset, Some(len), rustix::fs::Advice::WillNeed);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fetch_into_cache(_file: &File, _offset: u64, _len: u64) {}
+
 fn read_exact_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| map_io("seek pack", e))?;
@@ -347,6 +366,14 @@ impl PackBackend for FsPackBackend {
         let mut file = self.open_pack(pack_id)?;
         let path = drop_cached_range(&file, offset, len as u64);
         Ok((read_exact_at(&mut file, offset, len)?, path))
+    }
+
+    fn will_need(&self, pack_id: u64, ranges: &[(u64, u64)]) {
+        if let Ok(file) = self.open_pack(pack_id) {
+            for (offset, len) in ranges {
+                fetch_into_cache(&file, *offset, *len);
+            }
+        }
     }
 
     fn pack_len(&self, pack_id: u64) -> Result<u64> {
@@ -1319,6 +1346,32 @@ impl<B: PackBackend> LocalTier<B> {
             }
         }
         self.read_sealed(address, None, false)
+    }
+
+    /// Tells the backend that these chunks are read soon, see [`PackBackend::will_need`]. Those that lie
+    /// next to each other are asked for together. Chunks that are not in a sealed pack are left out.
+    pub fn will_need(&self, addresses: &[ChunkAddress]) {
+        let mut packs: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
+        {
+            let Ok(st) = self.lock() else { return };
+            for loc in addresses.iter().filter_map(|a| st.chunks.get(a)) {
+                let range = (loc.offset, u64::from(loc.length));
+                packs.entry(loc.pack_id).or_default().push(range);
+            }
+        }
+        for (pack_id, mut ranges) in packs {
+            ranges.sort_unstable();
+            ranges.dedup_by(|next, last| {
+                let gap = next.0.saturating_sub(last.0.saturating_add(last.1));
+                let joined = gap <= READ_OVER;
+                if joined {
+                    let end = next.0.saturating_add(next.1);
+                    last.1 = last.1.max(end.saturating_sub(last.0));
+                }
+                joined
+            });
+            self.backend.will_need(pack_id, &ranges);
+        }
     }
 
     /// Whether a sealed pack holds `address` and its bytes on the medium still verify.
@@ -2329,6 +2382,62 @@ mod tests {
         let pack = tier.pack_ids().unwrap()[0];
         backend.inner.remove_pack(pack).unwrap();
         assert_eq!(tier.get_chunk(a).unwrap_err().kind(), ErrorKind::Corrupt);
+    }
+
+    #[test]
+    fn neighbours_are_announced_together() {
+        type Ranges = (u64, Vec<(u64, u64)>);
+        #[derive(Default)]
+        struct Asked(SimObject, Mutex<Vec<Ranges>>);
+        impl PackBackend for Asked {
+            fn list_packs(&self) -> Result<Vec<u64>> {
+                self.0.list_packs()
+            }
+            fn write_pack(&self, pack_id: u64, bytes: &[u8]) -> Result<()> {
+                self.0.write_pack(pack_id, bytes)
+            }
+            fn read_pack(&self, pack_id: u64) -> Result<Vec<u8>> {
+                self.0.read_pack(pack_id)
+            }
+            fn read_pack_range(&self, pack_id: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
+                self.0.read_pack_range(pack_id, offset, len)
+            }
+            fn will_need(&self, pack_id: u64, ranges: &[(u64, u64)]) {
+                self.1.lock().unwrap().push((pack_id, ranges.to_vec()));
+            }
+            fn remove_pack(&self, pack_id: u64) -> Result<()> {
+                self.0.remove_pack(pack_id)
+            }
+            fn sync_pack(&self, pack_id: u64) -> Result<()> {
+                self.0.sync_pack(pack_id)
+            }
+            fn sync_dir(&self) -> Result<()> {
+                self.0.sync_dir()
+            }
+        }
+        let tier = LocalTier::open(Asked::default(), DS, 64 << 20, 32 << 20).unwrap();
+        let len = 60 << 10;
+        let all: Vec<_> = (0..8u8)
+            .map(|i| tier.stage_chunk(vec![i; len]).unwrap())
+            .collect();
+        tier.sync().unwrap();
+        let pack = tier.pack_ids().unwrap()[0];
+        let mut spans = tier.sealed_pack(pack).unwrap().unwrap().spans;
+        spans.sort_unstable_by_key(|s| s.1);
+        let asked = |addrs: &[ChunkAddress]| {
+            tier.will_need(addrs);
+            std::mem::take(&mut *tier.backend.1.lock().unwrap())
+        };
+        let len = len as u64;
+        let (first, at) = (spans[0], |i: usize| spans[i].1);
+        assert_eq!(asked(&all), [(pack, vec![(first.1, 8 * len)])]);
+        // One that is left out is read along, two are not. Asking twice changes nothing.
+        let some = [spans[5].0, spans[0].0, spans[2].0, spans[0].0];
+        let ranges = vec![(first.1, 3 * len), (at(5), len)];
+        assert_eq!(asked(&some), [(pack, ranges)]);
+        // Neither unknown chunks nor those in memory.
+        let waiting = tier.stage_chunk(vec![9; 100]).unwrap();
+        assert!(asked(&[waiting, chunk_address(b"none")]).is_empty());
     }
 
     #[test]

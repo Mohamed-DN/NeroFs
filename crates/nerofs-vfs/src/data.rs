@@ -198,13 +198,18 @@ pub trait DataStore: Send + Sync {
     fn sync_dirty(&self) -> Result<()>;
 
     /// [`DataStore::sync_dirty`] while other changes wait: `promised` tells how much room the store must
-    /// leave for them if it writes more than it has to.
+    /// leave for them if it writes more than it has to. A store that takes long calls `progress` with how
+    /// much of its work is done, and with the whole.
     ///
     /// # Errors
     ///
     /// As [`DataStore::sync_dirty`].
-    fn sync_dirty_beside(&self, promised: &ReservedBytes<'_>) -> Result<()> {
-        let _ = promised;
+    fn sync_dirty_beside(
+        &self,
+        promised: &ReservedBytes<'_>,
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<()> {
+        let _ = (promised, progress);
         self.sync_dirty()
     }
 

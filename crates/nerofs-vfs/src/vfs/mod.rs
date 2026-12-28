@@ -56,6 +56,7 @@ mod image;
 mod my_versions;
 mod ops;
 mod overlay;
+mod pace;
 mod perm;
 mod profile;
 mod purge;
@@ -131,6 +132,7 @@ use crate::crypto::DatasetCrypto;
 use crate::data::{DataSpace, DataStore};
 use crate::state::StateManager;
 use overlay::Overlay;
+use pace::Pace;
 use turn::TurnLock;
 
 /// Largest number of entries one `readdir` call returns.
@@ -665,6 +667,8 @@ struct Inner<E, D: JournalDir, S> {
     pending_bytes: AtomicU64,
     /// Mirror of the number of records in the overlay, stored with `pending_bytes`.
     pending_records: AtomicUsize,
+    /// How much may be pending beside a checkpoint.
+    pace: Pace,
     /// Room set aside for copies of packs ([`Vfs::hold_space`]), read without the lock of the budget.
     held_bytes: AtomicU64,
     /// How often this dataset was restored from a snapshot (`WP-2.5c` §7.1). A restore closes the
@@ -819,10 +823,12 @@ where
             .saturating_add(self.options.min_free_bytes)
     }
 
-    /// Whether more is logged and not applied than the options allow (back-pressure).
+    /// Whether more is logged and not applied than the options, and a checkpoint that runs, allow
+    /// (back-pressure).
     fn is_backlog_full(&self) -> bool {
-        self.pending_bytes.load(Ordering::SeqCst) > self.options.max_pending_bytes
-            || self.pending_records.load(Ordering::SeqCst) > self.options.max_pending_records
+        let records = self.options.max_pending_records as u64;
+        self.pending_bytes.load(Ordering::SeqCst) > self.pace.bytes(self.options.max_pending_bytes)
+            || self.pending_records.load(Ordering::SeqCst) as u64 > self.pace.records(records)
     }
 
     fn lock_applier(&self) -> Result<MutexGuard<'_, ApplierState>> {

@@ -17,6 +17,7 @@
     reason = "test harness drives real OS files, env knobs, child processes, and wall-clock polling"
 )]
 
+mod beside_checkpoint;
 mod binding;
 mod crash;
 mod damage;
