@@ -141,6 +141,15 @@ jobs:
         with:
           name: test-newer-amd64
           path: dist-newer
+      # The registry limits how often a runner may ask, and answers 429. That is waited out, nothing else is hidden:
+      # the build after it fails if the image never came.
+      - name: fetch the base image
+        run: |
+          image=$(sed -n 's/^FROM //p' packaging/test/blackout.Dockerfile)
+          for pause in 15 30 60 120; do
+            docker pull --quiet "$image" && break
+            sleep "$pause"
+          done
       - run: docker build --tag nerofs-blackout - < packaging/test/blackout.Dockerfile
       - run: sudo ROUNDS=3 packaging/test/blackout.py dist/*.deb dist-newer/*.deb dist/*.tar.gz
 
