@@ -4,15 +4,15 @@
 
 //! The certificates of the `nfs` listeners with a `tls` table. Only TLS 1.3, no early data, no resumption.
 //!
-//! The files are looked at again before a handshake, at most every [`LOOK_AGAIN`]: a renewed certificate
-//! needs no restart. New files that cannot be used are logged and the old ones stay.
+//! The files are read again before a handshake, at most every [`LOOK_AGAIN`]: a renewed certificate needs no
+//! restart. New files that cannot be used are logged and the old ones stay.
 
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use aws_lc_rs::digest::{SHA256, digest};
 use nerofs_core::config::ListenerTls;
 use nerofs_core::{Error, ErrorKind, Result};
 use rustls::pki_types::pem::PemObject;
@@ -28,22 +28,14 @@ const LOOK_AGAIN: Duration = Duration::from_secs(30);
 /// A disk that hangs does not hold a handshake for longer: it goes on with what was read before.
 const LOOK_LIMIT: Duration = Duration::from_secs(2);
 
-/// What tells one version of the files from another: of each file device, inode, size and change time.
-type Stamp = Vec<(u64, u64, u64, i64, i64)>;
+/// The SHA-256 of each file as it was read. The times of a file would not do: two writes close together can carry the
+/// same one, and what was read between them would stay in use until the next renewal.
+type Contents = Vec<[u8; 32]>;
 
-fn stamp(tls: &ListenerTls) -> std::io::Result<Stamp> {
-    [
-        Some(&tls.cert_file),
-        Some(&tls.key_file),
-        tls.client_ca_file.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|path| {
-        let m = std::fs::metadata(path)?;
-        Ok((m.dev(), m.ino(), m.size(), m.ctime(), m.ctime_nsec()))
-    })
-    .collect()
+fn sha256(content: &[u8]) -> [u8; 32] {
+    let mut out = [0; 32];
+    out.copy_from_slice(digest(&SHA256, content).as_ref());
+    out
 }
 
 fn invalid(path: &Path, why: impl std::fmt::Display) -> Error {
@@ -53,8 +45,10 @@ fn invalid(path: &Path, why: impl std::fmt::Display) -> Error {
     )
 }
 
-fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
-    let chain = CertificateDer::pem_slice_iter(&read_ca(path)?)
+fn certificates(path: &Path, contents: &mut Contents) -> Result<Vec<CertificateDer<'static>>> {
+    let pem = read_ca(path)?;
+    contents.push(sha256(&pem));
+    let chain = CertificateDer::pem_slice_iter(&pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| invalid(path, format!("not a PEM file: {e}")))?;
     if chain.is_empty() {
@@ -63,15 +57,18 @@ fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     Ok(chain)
 }
 
-/// Reads the files of `tls` and checks that they belong together.
+/// Reads the files of `tls` and checks that they belong together. Also returns what was in them.
 ///
 /// # Errors
 ///
 /// `InvalidConfig` or `Io`, with the file.
-pub(crate) fn load(tls: &ListenerTls) -> Result<Arc<ServerConfig>> {
+fn load(tls: &ListenerTls) -> Result<(Arc<ServerConfig>, Contents)> {
+    let mut contents = Contents::new();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let chain = certificates(&tls.cert_file)?;
-    let key = PrivateKeyDer::from_pem_slice(read_secret_file(&tls.key_file)?.as_bytes())
+    let chain = certificates(&tls.cert_file, &mut contents)?;
+    let pem = read_secret_file(&tls.key_file)?;
+    contents.push(sha256(pem.as_bytes()));
+    let key = PrivateKeyDer::from_pem_slice(pem.as_bytes())
         .map_err(|e| invalid(&tls.key_file, format!("no private key in PEM form: {e}")))?;
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -80,7 +77,7 @@ pub(crate) fn load(tls: &ListenerTls) -> Result<Arc<ServerConfig>> {
         None => builder.with_no_client_auth(),
         Some(path) => {
             let mut roots = RootCertStore::empty();
-            for ca in certificates(path)? {
+            for ca in certificates(path, &mut contents)? {
                 roots.add(ca).map_err(|e| invalid(path, e))?;
             }
             let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
@@ -99,13 +96,13 @@ pub(crate) fn load(tls: &ListenerTls) -> Result<Arc<ServerConfig>> {
     // Every connection shows its certificate again.
     config.send_tls13_tickets = 0;
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-    Ok(Arc::new(config))
+    Ok((Arc::new(config), contents))
 }
 
 #[derive(Debug)]
 struct Loaded {
     config: Arc<ServerConfig>,
-    stamp: Stamp,
+    contents: Contents,
     looked: Instant,
 }
 
@@ -132,20 +129,11 @@ impl Certificates {
     ///
     /// As [`load`].
     pub(crate) fn open(tls: &ListenerTls) -> Result<Self> {
-        // The stamp first: a change in between is seen at the next look.
-        let stamp = stamp(tls).map_err(|e| {
-            Error::new(
-                ErrorKind::Io,
-                format!(
-                    "cannot inspect the TLS files at {}: {e}",
-                    tls.cert_file.display()
-                ),
-            )
-        })?;
+        let (config, contents) = load(tls)?;
         Ok(Self {
             now: Mutex::new(Loaded {
-                config: load(tls)?,
-                stamp,
+                config,
+                contents,
                 looked: Instant::now(),
             }),
             tls: tls.clone(),
@@ -161,27 +149,22 @@ impl Certificates {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Reads the files again if they changed.
+    /// Reads the files again, and takes them if something else is in them.
     fn look(&self) {
-        let new = match stamp(&self.tls) {
-            Ok(new) if new == self.lock().stamp => return,
-            Ok(new) => new,
-            Err(e) => {
-                tracing::warn!(error = %e, file = %self.tls.cert_file.display(), "the TLS files cannot be looked at; the certificate read before stays in use");
-                return;
-            }
-        };
         match load(&self.tls) {
-            Ok(config) => {
+            Ok((config, contents)) => {
                 let mut now = self.lock();
+                if now.contents == contents {
+                    return;
+                }
                 now.config = config;
-                now.stamp = new;
+                now.contents = contents;
                 drop(now);
                 tracing::info!(file = %self.tls.cert_file.display(), "new TLS certificate in use for new connections");
             }
-            // The stamp stays, so the next look tries again: perhaps only one of two files is there yet.
+            // The next look tries again: perhaps only one of two files is there yet.
             Err(e) => {
-                tracing::warn!(error = %e, "the changed TLS files cannot be used; the certificate read before stays in use");
+                tracing::warn!(error = %e, "the TLS files cannot be used now; the certificate read before stays in use");
             }
         }
     }
@@ -254,10 +237,7 @@ mod tests {
             Arc::clone(&open.lock().config)
         };
         let old = now();
-        assert!(
-            Arc::ptr_eq(&old, &now()),
-            "unchanged files are not read again"
-        );
+        assert!(Arc::ptr_eq(&old, &now()), "unchanged files change nothing");
         renew(true, false);
         assert!(Arc::ptr_eq(&old, &now()), "the key is still the old one");
         renew(false, true);

@@ -778,3 +778,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2026-12-28 — **New** (`nerofs-backup create --live`, Experimental): backups of datasets in object mode without a stop, that copy only what is new and go on after an interruption. Each is complete, and
   any other can be deleted. For the nightly one set `NEROFS_BACKUP_LIVE=--live` in `backup.env`. Datasets in native mode still need the backup with a stop. An older tool refuses such a backup
   (format 2). `docs/OPERATIONS.md`, section 6.4.
+- 2026-12-28 — **Fixed** (NFS over TLS): a renewed certificate is told from the one in use by what is in the files, no longer by their times. Two writes within a few milliseconds
+  can carry the same time; a look at the files between them would have kept the old certificate until the next renewal or restart.
