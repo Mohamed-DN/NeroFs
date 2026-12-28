@@ -28,7 +28,9 @@ create   writes a new directory below DIR. With --service it stops that systemd 
          drill then fails.
          With --live nothing is stopped or locked (--service is not used): for each dataset in object mode
          `nerofs backup-image make` makes an image, which is saved and released. Packs that the backup
-         before has are taken over by hard link, and a part of them is read again in each run. A dataset
+         before has are taken over by hard link, and a part of them is read again in each run. New ones are
+         checked with `nerofs-server verify-packs`; a damaged one is saved and named, and the command fails after
+         it saved the rest. What an interrupted run had copied stays for the next one. A dataset
          in native mode is left out. A tool of an older version refuses such a backup.
 status   says when the last backup was made and when one last passed its drill, and fails when the
          newest backup, or the newest one that passed, is older than --max-age.
@@ -116,11 +118,21 @@ OWNER_FILE = ".nerofs-dataset"
 PACK_NAME = re.compile(r"[0-9a-f]{16}\.nfpk")
 DATASET_ID = re.compile(r"[0-9A-Za-z-]{1,64}")
 PACK_HEADER, PACK_FOOTER = 86, 64
+# What is larger is not from a healthy server: it writes packs of 64 MiB and one chunk, and two short lines.
+MOST_PACK = 256 << 20
+MOST_OWNER = 4096
+MOST_PACKS = 4_000_000
 # Where the server keeps its images, inside the metadata and the data directory of a dataset.
 IMAGES = {"metadata": "backup-image", "data": ".backup-image"}
 # Of the packs of an unfinished live backup: which were copied completely.
 PACK_LOG = "packs.log"
 LOG_GROUP = 64
+# What an interrupted live backup had copied waits so long for the next one.
+KEEP_WORK_DAYS = 30
+# New packs are checked in groups of so many, or of so many bytes.
+CHECK_FILES, CHECK_BYTES = 256, 1 << 30
+# How many seconds a live backup waits, all in all, for a server that does not answer yet.
+SERVER_PATIENCE = 120
 # The largest list of packs that is read.
 MOST_LIST = 512 << 20
 # Each live backup reads this part of what it takes over again.
@@ -387,28 +399,39 @@ def dataset_lock(dataset):
         os.close(fd)
 
 
-def sha256_copy(source, sink=None):
+def sha256_copy(source, sink=None, most=None):
     digest, size = hashlib.sha256(), 0
     while chunk := source.read(1 << 20):
         digest.update(chunk)
         size += len(chunk)
+        if most is not None and size > most:
+            raise Failure("it is larger than the room for it")
         if sink is not None:
             sink.write(chunk)
     return digest.hexdigest(), size
 
 
-def archive(directory, server_user, target, leave_out=()):
-    """Archives a directory, keeping holes in sparse files, and returns its checksum and size."""
+def archive(directory, target, leave_out=(), most=None):
+    """Archives a directory, keeping holes in sparse files, and returns its checksum and size.
+
+    `directory` opens it: dataset_directory() or image_directory().
+    """
     command = ["tar", "--create", "--sparse", "--numeric-owner", "--exclude=./lost+found", *leave_out, "--file=-", "."]
     with (
         open(target, "xb") as sink,
-        dataset_directory(directory, server_user) as (place, reader),
-        subprocess.Popen(command, stdout=subprocess.PIPE, **run_as(reader) | {"cwd": place}) as tar,
+        directory as (place, reader),
+        subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, **run_as(reader) | {"cwd": place}
+        ) as tar,
     ):
-        checksum, size = sha256_copy(tar.stdout, sink)
+        try:
+            checksum, size = sha256_copy(tar.stdout, sink, most)
+        except BaseException:
+            tar.kill()
+            raise
         # tar exits with 1 when a file changed while it was read: nothing may change here.
         if tar.wait() != 0:
-            raise Failure(f"cannot archive {directory}: tar exited with status {tar.returncode}")
+            raise Failure(f"cannot make {target.name}: tar exited with status {tar.returncode}")
         sink.flush()
         os.fsync(sink.fileno())
     return {"file": target.name, "sha256": checksum, "bytes": size}
@@ -610,7 +633,9 @@ def copy_dataset(args, dataset, partial, owner):
         leave_out = [*NO_KEYS] if part == "metadata" else []
         if part in IMAGES:
             leave_out.append(f"--exclude=./{IMAGES[part]}")
-        entry[part] = archive(dataset[f"{part}_dir"], args.owner, partial / f"{dataset['name']}.{part}.tar", leave_out)
+        entry[part] = archive(
+            dataset_directory(dataset[f"{part}_dir"], args.owner), partial / f"{dataset['name']}.{part}.tar", leave_out
+        )
     return entry
 
 
@@ -734,18 +759,54 @@ def unbroken(command):
     return child.returncode, answer, errors, bool(seen)
 
 
+def plain(text, most=500):
+    """What a server or its user says, as one line that a terminal or a log can show."""
+    return "".join(c if c.isprintable() else " " for c in str(text)[:most])
+
+
 def why_not(status, answer, errors):
     """What the command `nerofs` said when it failed."""
     with contextlib.suppress(ValueError, KeyError, TypeError, RecursionError):
-        return json.loads(answer)["error"]["message"]
+        return plain(json.loads(answer)["error"]["message"])
     lines = errors.strip().splitlines()
-    return lines[0] if lines else f"status {status}"
+    return plain(lines[0]) if lines else f"status {status}"
+
+
+def not_yet(status, answer):
+    """Whether nothing was done because no server runs yet, it stops, or other work of the dataset goes on. Then the
+    same can be asked again.
+    """
+    with contextlib.suppress(ValueError, KeyError, TypeError, RecursionError):
+        return status != 0 and json.loads(answer)["error"]["code"] in ("unreachable", "stopping", "busy")
+    return False
+
+
+class Patience:
+    """How long a run still waits for the server, all in all. After a boot it can take a moment until it answers."""
+
+    def __init__(self, seconds):
+        self.left = seconds
+        self.said = False
+
+    def wait(self, why):
+        """Waits a little; False when the time is over."""
+        if self.left <= 0:
+            return False
+        if not self.said:
+            say(f"{why}; waiting for it, up to {self.left} seconds")
+            self.said = True
+        time.sleep(1)
+        self.left -= 1
+        return True
 
 
 @contextlib.contextmanager
-def server_image(cli, name, problems):
+def server_image(cli, name, problems, patience):
     """Has the server make an image of a dataset, and releases it in the end, whatever happened."""
-    status, answer, errors, stopped = unbroken([cli, "backup-image", "make", name, "--output", "json"])
+    while True:
+        status, answer, errors, stopped = unbroken([cli, "backup-image", "make", name, "--output", "json"])
+        if stopped or not not_yet(status, answer) or not patience.wait(why_not(status, answer, errors)):
+            break
     try:
         image = json.loads(answer)["result"]["image"]
         identity = image["id"]
@@ -773,18 +834,91 @@ def server_image(cli, name, problems):
 
 
 def image_directories(dataset, image):
-    """Where the parts of an image are. Refuses any place but the one inside the directories of the dataset."""
+    """Where the parts of an image are: (the setting of the dataset, the steps below that directory). Refuses any
+    place but the one inside the directories of the dataset.
+    """
     places = {}
-    for part, root, tail in (
-        ("journal", "metadata", (IMAGES["metadata"], image["id"], "journal")),
-        ("metadata", "metadata", (IMAGES["metadata"], image["id"], "metadata")),
-        ("data", "data", (IMAGES["data"], image["id"])),
+    for part, root, steps in (
+        ("journal", "metadata_dir", (IMAGES["metadata"], image["id"], "journal")),
+        ("metadata", "metadata_dir", (IMAGES["metadata"], image["id"], "metadata")),
+        ("data", "data_dir", (IMAGES["data"], image["id"])),
     ):
-        configured = dataset[f"{root}_dir"]
-        places[part] = os.path.join(os.path.normpath(configured), *tail)
-        if image.get(f"{part}_dir") not in (places[part], os.path.join(os.path.realpath(configured), *tail)):
-            raise Failure(f"the server named {image.get(f'{part}_dir')!r} as the {part} of its image, not {places[part]}")
+        wanted = [os.path.join(way(dataset[root]), *steps) for way in (os.path.normpath, os.path.realpath)]
+        if image.get(f"{part}_dir") not in wanted:
+            named = plain(repr(image.get(f"{part}_dir")))
+            raise Failure(f"the server named {named} as the {part} of its image, not {wanted[0]}")
+        places[part] = (dataset[root], steps)
     return places
+
+
+def drop_rights(owner):
+    """For a child process: only the rights of that user are left. Leaving uid 0 also drops every capability."""
+    os.setgroups([])
+    os.setresgid(owner[1], owner[1], owner[1])
+    os.setresuid(owner[0], owner[0], owner[0])
+
+
+def open_below(place, steps):
+    """Opens a directory below another one and follows no link on the way."""
+    here = os.open(place, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    for step in steps:
+        above = here
+        try:
+            here = os.open(step, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=above)
+        finally:
+            os.close(above)
+    return here
+
+
+def opened_by(owner, action):
+    """The descriptor that `action` opens in a process with the rights of that user."""
+    ours, theirs = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    child = os.fork()
+    if child == 0:
+        try:
+            ours.close()
+            drop_rights(owner)
+            socket.send_fds(theirs, [b"."], [action()])
+        except OSError as e:
+            theirs.send(str(e.strerror).encode("utf-8", "replace"))
+        finally:
+            os._exit(0)
+    try:
+        theirs.close()
+        answer, fds, _, _ = socket.recv_fds(ours, 4096, 1)
+    finally:
+        ours.close()
+        os.waitpid(child, 0)
+    if not fds:
+        raise Failure(answer.decode("utf-8", "replace") or "the process that opens it was killed")
+    return fds[0]
+
+
+@contextlib.contextmanager
+def image_directory(place, server_user):
+    """Opens a directory of an image, as dataset_directory() does. The server can change every path of an image at any
+    time, so root opens none: a process with the rights of the owner of the dataset does.
+    """
+    configured, steps = place
+    with dataset_directory(configured, server_user) as (top, reader):
+        def opening():
+            return open_below(top, steps)
+
+        try:
+            if reader is None or reader[0] == 0:
+                fd = opening()
+            else:
+                # The group of the directory can be one with more rights than the server has.
+                with contextlib.suppress(KeyError):
+                    reader = (reader[0], pwd.getpwuid(reader[0]).pw_gid)
+                fd = opened_by(reader, opening)
+        except (OSError, Failure) as e:
+            why = e.strerror if isinstance(e, OSError) else e
+            raise Failure(f"{os.path.join(configured, *steps)}, a part of the image, cannot be opened: {why}") from e
+    try:
+        yield f"/proc/self/fd/{fd}", reader
+    finally:
+        os.close(fd)
 
 
 def check_archive(path, part):
@@ -800,7 +934,7 @@ def check_archive(path, part):
 
 @contextlib.contextmanager
 def files_of(place, owner):
-    """Yields a function that opens a file of a directory of a dataset, with the rights of `owner` and never
+    """Yields a function that opens a file of a directory of an image, with the rights of `owner` and never
     through a link. A process of that user opens the files and hands them over.
     """
 
@@ -829,9 +963,7 @@ def files_of(place, owner):
     if child == 0:
         try:
             ours.close()
-            os.setgroups([])
-            os.setgid(owner[1])
-            os.setuid(owner[0])
+            drop_rights(owner)
             directory = os.open(place, os.O_RDONLY | os.O_DIRECTORY)
             while name := theirs.recv(4096):
                 try:
@@ -852,7 +984,8 @@ def files_of(place, owner):
         except OSError as e:
             raise Failure(f"{name} of the image cannot be opened: {e.strerror}") from e
         if not fds:
-            raise Failure(f"{name} of the image cannot be opened: {answer.decode('utf-8', 'replace')}")
+            why = answer.decode("utf-8", "replace") or "the process that opens it was killed"
+            raise Failure(f"{name} of the image cannot be opened: {why}")
         if not stat.S_ISREG(os.fstat(fds[0]).st_mode):
             os.close(fds[0])
             raise Failure(f"{name} of the image is not a regular file")
@@ -869,14 +1002,21 @@ def list_image(place, owner):
     """The files of the data directory of an image, as name and size. It holds packs and the owner file only."""
 
     def scan():
+        found = []
         with os.scandir(place) as entries:
-            found = [(e.name, e.stat(follow_symlinks=False)) for e in entries]
-        return [[name, status.st_mode, status.st_size] for name, status in found]
+            for entry in entries:
+                if len(found) > MOST_PACKS:
+                    raise Failure(f"the image holds more than {MOST_PACKS} files")
+                status = entry.stat(follow_symlinks=False)
+                found.append([entry.name, status.st_mode, status.st_size])
+        return found
 
     files = {}
     for name, mode, size in as_owner(owner, scan):
         if not stat.S_ISREG(mode) or not (name == OWNER_FILE or PACK_NAME.fullmatch(name)):
-            raise Failure(f"the image holds {name!r}, which is no pack")
+            raise Failure(f"the image holds {plain(repr(name))}, which is no pack")
+        if not 0 <= size <= (MOST_OWNER if name == OWNER_FILE else MOST_PACK):
+            raise Failure(f"{name} of the image has {size} bytes, more than the server writes")
         files[name] = size
     if OWNER_FILE not in files:
         raise Failure(f"the image has no {OWNER_FILE}")
@@ -894,19 +1034,47 @@ def pack_ends(fd, name, size):
     return header, footer
 
 
+class NotOurs(OSError):
+    """A file or directory that somebody else could have made or changed. Its content is not judged."""
+
+
+def only_we_write(status):
+    return status.st_uid == os.geteuid() and not status.st_mode & 0o022
+
+
+def open_backup_directory(path):
+    """Opens a directory of a backup, if only this user can change what is in it."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    if not only_we_write(os.fstat(fd)):
+        os.close(fd)
+        raise NotOurs(errno.EPERM, "others can change it", str(path))
+    return fd
+
+
 def open_ours(directory, name):
-    """Opens a plain file of a backup that this user made."""
+    """Opens a plain file of a backup that only this user can change."""
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
     status = os.fstat(fd)
-    if not stat.S_ISREG(status.st_mode) or status.st_uid != os.geteuid():
+    if not stat.S_ISREG(status.st_mode):
         os.close(fd)
-        raise OSError(errno.EINVAL, "not a plain file of this user", name)
+        raise OSError(errno.EINVAL, "not a plain file", name)
+    if not only_we_write(status):
+        os.close(fd)
+        raise NotOurs(errno.EPERM, "others can change it", name)
     return fd
+
+
+def from_the_disk(fd):
+    """Has the next read of a file come from the disk: what is in memory proves nothing. Only what is on the disk
+    already is dropped, so after an fsync that is all of it.
+    """
+    with contextlib.suppress(OSError):
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
 
 
 def disk_checksum(fd):
     """The SHA-256 of a file of a backup, read from the disk and not from memory."""
-    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    from_the_disk(fd)
     with open(fd, "rb", buffering=0, closefd=False) as f:
         f.seek(0)
         return sha256_copy(f)[0]
@@ -923,20 +1091,28 @@ def copy_pack(source, size, directory, name):
             sink.write(chunk)
             left -= len(chunk)
         if left or os.read(source, 1):
-            raise Failure(f"{name} of the image changed its size while it was read")
+            raise Failure(f"{name} changed its size while it was read")
         sink.flush()
         os.fsync(sink.fileno())
     return digest.hexdigest()
 
 
-def try_link(source, target, name):
-    """Takes a file over by a hard link; False where the file system makes none, or no more."""
+def try_link(source, target, name, checked):
+    """Takes a file of a backup over by a hard link; False where the file system makes none, or no more.
+
+    The one rule for links: both directories lie in the directory of the backups and only this user can change them
+    (open_backup_directory), and the file is a plain one that only this user can change (open_ours): `checked`,
+    which is open. How many names it has says nothing, because every backup that shares it adds one.
+    """
     try:
         os.link(name, name, src_dir_fd=source, dst_dir_fd=target, follow_symlinks=False)
     except OSError as e:
         if e.errno in (errno.EMLINK, errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
             return False
         raise
+    if not os.path.samestat(os.stat(name, dir_fd=target, follow_symlinks=False), os.fstat(checked)):
+        os.unlink(name, dir_fd=target)
+        raise Failure(f"{name}: somebody else changes the backups")
     return True
 
 
@@ -963,7 +1139,10 @@ class PackLog:
 
 
 def read_log(partial):
-    """What an interrupted run copied: (dataset id, name) to (path, bytes, sha256). A torn line is no line."""
+    """What an interrupted run copied and still has: (dataset id, name) to its line, with the `path` of its directory.
+
+    The last line of a file counts, and one that says `damaged` takes the file out. A torn line is no line.
+    """
     copied = {}
     try:
         with open_regular(partial / PACK_LOG) as f:
@@ -974,23 +1153,81 @@ def read_log(partial):
                     good = (
                         DATASET_NAME.fullmatch(dataset) and PACK_NAME.fullmatch(name) and DATASET_ID.fullmatch(identity)
                         and type(entry["bytes"]) is int and SHA256.fullmatch(entry["sha256"])
+                        and type(entry.get("read", 0)) is int
                     )
                     if good:
-                        copied[identity, name] = (partial / f"{dataset}.data", entry["bytes"], entry["sha256"])
+                        copied[identity, name] = entry | {"path": partial / f"{dataset}.data"}
                 except (ValueError, KeyError, TypeError, RecursionError):
                     pass
     except OSError:
         pass
-    return copied
+
+    def there(entry):
+        with contextlib.suppress(OSError):
+            status = os.lstat(entry["path"] / entry["name"])
+            return stat.S_ISREG(status.st_mode) and status.st_size == entry["bytes"]
+        return False
+
+    return {key: entry for key, entry in copied.items() if "damaged" not in entry and there(entry)}
+
+
+def keep_work(partial):
+    """After an interruption: keeps the packs that were copied, for the next run, and removes the rest.
+
+    Returns whether there was anything to keep.
+    """
+    copied = read_log(partial)
+    if not copied:
+        return False
+    wanted = {partial / PACK_LOG, *(entry["path"] for entry in copied.values())}
+    for path in partial.iterdir():
+        if path not in wanted:
+            shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+    fsync_dir(partial)
+    return True
+
+
+def set_aside(partial, name):
+    """Moves what was copied of a dataset that failed out of a backup that goes on without it.
+
+    Returns the mark that says it is in use, or None if there was nothing to keep.
+    """
+    copied = [entry for entry in read_log(partial).values() if entry["path"].name == f"{name}.data"]
+    if not copied:
+        return None
+    place = partial.with_name(f"{partial.name.removesuffix('.partial')}.{name}.partial")
+    place.mkdir(mode=0o700)
+    mark = in_use(place)
+    try:
+        (partial / f"{name}.data").rename(place / f"{name}.data")
+        with open(place / PACK_LOG, "x", encoding="utf-8") as f:
+            for entry in copied:
+                f.write(json.dumps({key: value for key, value in entry.items() if key != "path"}) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        fsync_dir(place)
+        fsync_dir(place.parent)
+    except BaseException:
+        os.close(mark)
+        raise
+    say(f"what was copied of dataset \"{name}\" stays in {place} for the next live backup")
+    return mark
 
 
 def finished_backups(parent):
-    """The finished backups in a directory, the newest first; those with a date in the future last."""
+    """The finished backups in a directory, the newest first; those with a date in the future last.
+
+    Only those that nobody but this user can change.
+    """
     found = []
     for path in parent.glob("nerofs-*"):
         try:
             datetime.datetime.strptime(path.name, NAME)
+            os.close(open_backup_directory(path))
             manifest = read_manifest(path)
+        except NotOurs:
+            say(f"warning: nothing is taken over from {path.name}: others can change it")
+            continue
         except (ValueError, Failure, OSError):
             continue
         found.append((read_time(manifest["created"]), path, manifest))
@@ -1015,7 +1252,8 @@ def base_of(earlier, identity):
         except (Failure, OSError) as e:
             say(f"warning: nothing is taken over from {path.name}: {e}")
             continue
-        return path / f"{name}.data", {p["name"]: p for p in packs}
+        # What was damaged on the server is copied again: it may be repaired.
+        return path / f"{name}.data", {p["name"]: p for p in packs if "damaged" not in p}
     return None, {}
 
 
@@ -1053,9 +1291,9 @@ def reusable(dataset, server_user, earlier, resumable):
         if manifest["format"] == FORMAT_LIVE and name in manifest["datasets"]:
             with contextlib.suppress(Failure, OSError):
                 packs = read_packs(path, manifest["datasets"][name]["data"])
-                known = {(p["name"], p["bytes"]) for p in packs}
+                known = {(p["name"], p["bytes"]) for p in packs if "damaged" not in p}
                 break
-    known |= {(file, size) for (_, file), (_, size, _) in resumable.items()}
+    known |= {(file, entry["bytes"]) for (_, file), entry in resumable.items()}
 
     def sizes(directory):
         found = []
@@ -1080,164 +1318,366 @@ def reusable(dataset, server_user, earlier, resumable):
     return new, total
 
 
-def copy_packs(partial, name, place, server_user, image, earlier, resumable, log):
-    """Saves the data of an image: takes over what a backup has, and copies the rest.
-
-    Returns the id of the dataset and the entry of its list in the manifest.
+def verify_new_packs(server, directory, reader, names):
+    """Asks `nerofs-server verify-packs` whether packs are whole: their content, not only what a copy has in common
+    with them. Returns why not, for each that is not.
     """
-    data = partial / f"{name}.data"
-    data.mkdir(mode=0o700)
-    target = os.open(data, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    sources = {}
-
-    def directory(path):
-        if path not in sources:
-            sources[path] = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        return sources[path]
-
     try:
-        with dataset_directory(place, server_user) as (image_place, reader):
-            files = list_image(image_place, reader)
-            packs = [size for file, size in files.items() if file != OWNER_FILE]
+        # The directory is held open, so nobody can put another one in its place.
+        done = subprocess.run(
+            [server, "verify-packs", "--dir", "."], input="".join(f"{name}\n" for name in names), capture_output=True,
+            encoding="utf-8", errors="replace", check=False, **run_as(reader) | {"cwd": directory},
+        )
+    except OSError as e:
+        raise Failure(f"{server}: {e.strerror}") from e
+    try:
+        report = json.loads(done.stdout)
+        damaged = {d["name"]: plain(d["reason"], 200) for d in report["damaged"]}
+        if done.returncode == 0 and report["checked"] == len(names) and damaged.keys() <= set(names):
+            return damaged
+    except (ValueError, KeyError, TypeError, RecursionError):
+        pass
+    lines = done.stderr.strip().splitlines() or [f"an answer that this tool does not understand, status {done.returncode}"]
+    raise Failure(plain(lines[-1].removeprefix("nerofs-server: ")))
+
+
+class DataCopy:
+    """Saves the data of one image: takes over what backups have, copies the rest and has it checked."""
+
+    def __init__(self, args, partial, name, log, earlier, resumable):
+        self.args, self.partial, self.name, self.log = args, partial, name, log
+        self.earlier, self.resumable = earlier, resumable
+        self.now = int(time.time())
+        # Of each file saved: its line in the list.
+        self.records = {}
+        # Packs whose content was not checked yet, and why it could not be.
+        self.unchecked, self.unchecked_bytes, self.no_check = [], 0, None
+        self.damaged, self.taken, self.read_back = [], [], set()
+        self.sources = {}
+        data = partial / f"{name}.data"
+        data.mkdir(mode=0o700)
+        self.target = open_backup_directory(data)
+
+    def close(self):
+        for fd in (self.target, *self.sources.values()):
+            os.close(fd)
+
+    def directory(self, path):
+        if path not in self.sources:
+            self.sources[path] = open_backup_directory(path)
+        return self.sources[path]
+
+    def note(self, file):
+        """Writes into the log what the list says about a pack; the time only if it was read back from the disk."""
+        record = {key: value for key, value in self.records[file].items() if key != "read" or file in self.read_back}
+        self.log.add(self.target, dataset=self.name, id=self.identity, **record)
+
+    def to_check(self, file):
+        self.unchecked.append(file)
+        self.unchecked_bytes += self.records[file]["bytes"]
+        if len(self.unchecked) >= CHECK_FILES or self.unchecked_bytes >= CHECK_BYTES:
+            self.check()
+
+    def copy(self, file, source):
+        size = self.files[file]
+        checksum = copy_pack(source, size, self.target, file)
+        self.records[file] = {"name": file, "bytes": size, "sha256": checksum, "read": self.now}
+        if file != OWNER_FILE:
+            self.records[file]["unchecked"] = True
+            self.note(file)
+            self.to_check(file)
+
+    def open_source(self, file):
+        source = self.open_image(file)
+        if os.fstat(source).st_size != self.files[file]:
+            os.close(source)
+            raise Failure(f"{file} of the image changed its size")
+        return source
+
+    def resume(self, file):
+        """From an interrupted run: only what agrees in everything. It is read once after the interruption, because a
+        disk can have promised more than it had written. What was read back then need not be read by the third run too,
+        or the first backup of a large dataset would spend its nights reading.
+        """
+        size = self.files[file]
+        entry = self.resumable.get((self.identity, file))
+        if entry is None or entry["bytes"] != size:
+            return
+        with contextlib.ExitStack() as opened:
+            source = self.open_source(file)
+            opened.callback(os.close, source)
+            ends = pack_ends(source, file, size)
+            try:
+                directory = self.directory(entry["path"])
+                old = open_ours(directory, file)
+            except OSError:
+                return
+            opened.callback(os.close, old)
+            if ends is None or os.fstat(old).st_size != size or pack_ends(old, file, size) != ends:
+                return
+            read = entry.get("read")
+            if read is None:
+                try:
+                    if disk_checksum(old) != entry["sha256"]:
+                        say(f"{file}, which an interrupted run copied, is not whole and is copied again")
+                        return
+                except OSError:
+                    return
+                read = self.now
+            self.records[file] = {"name": file, "bytes": size, "sha256": entry["sha256"], "read": read}
+            self.read_back.add(file)
+            if entry.get("unchecked"):
+                self.records[file]["unchecked"] = True
+            # The line first: until the file has moved, the older log is the one that counts.
+            self.note(file)
+            os.rename(file, file, src_dir_fd=directory, dst_dir_fd=self.target)
+        if entry.get("unchecked"):
+            self.to_check(file)
+
+    def take_over(self, file, ends):
+        """From the backup before. Never by the name alone: a number can be given to another pack."""
+        if (entry := self.listed.get(file)) is None:
+            return False
+        size = self.files[file]
+        inode, damaged, same = None, True, False
+        old = None
+        try:
+            try:
+                directory = self.directory(self.base)
+                old = open_ours(directory, file)
+                status = os.fstat(old)
+                inode = (status.st_dev, status.st_ino)
+                if status.st_size == entry["bytes"]:
+                    same = status.st_size == size and pack_ends(old, file, size) == ends
+                    # If not: another pack under this number, or damage at an end of the file.
+                    damaged = not same and disk_checksum(old) != entry["sha256"]
+            except NotOurs:
+                damaged = False
+            except OSError:
+                pass
+            if damaged:
+                name_damaged(self.earlier, self.identity, self.name, file, inode, entry["sha256"])
+            if not same or not try_link(directory, self.target, file, old):
+                return False
+        finally:
+            if old is not None:
+                os.close(old)
+        self.records[file] = dict(entry)
+        self.taken.append(file)
+        if entry.get("unchecked"):
+            self.to_check(file)
+        return True
+
+    def check(self):
+        """Has the server's program look into the new packs. A copy has the same checksum as a damaged original."""
+        names, self.unchecked, self.unchecked_bytes = self.unchecked, [], 0
+        if not names:
+            return
+        try:
+            damaged = verify_new_packs(self.server, self.place, self.reader, names)
+        except Failure as e:
+            # Perhaps the image is gone.
+            for file in names:
+                os.close(self.open_source(file))
+            if self.no_check is None:
+                say(f"warning: new packs of dataset \"{self.name}\" were not checked: {e}")
+            self.no_check = str(e)
+            return
+        for file in names:
+            if file in damaged:
+                self.replace_damaged(file, damaged[file])
+            else:
+                del self.records[file]["unchecked"]
+                self.note(file)
+
+    def replace_damaged(self, file, reason):
+        """The server's own pack is damaged. An older backup may have it from a better time."""
+        source = self.open_source(file)
+        try:
+            ends = pack_ends(source, file, self.files[file])
+        finally:
+            os.close(source)
+        found = self.whole_one(file, ends) if ends is not None else None
+        if found is None:
+            self.records[file]["damaged"] = reason
+            del self.records[file]["unchecked"]
+            self.damaged.append(file)
+            self.note(file)
+            say(f"WARNING: DAMAGED ON THE SERVER: {file} of dataset \"{self.name}\": {reason}. The backup goes on and holds it "
+                "as it is.")
+            return
+        path, entry = found
+        self.records[file] = entry
+        self.read_back.add(file)
+        self.note(file)
+        say(f"WARNING: DAMAGED ON THE SERVER: {file} of dataset \"{self.name}\": {reason}. {path.name} has it whole, and "
+            f"this backup took it from there. Next: nerofs scrub start {self.name} (docs/OPERATIONS.md, section 5.10)")
+
+    def whole_one(self, file, ends):
+        """Looks in the older backups for a pack that is whole, and puts it in the place of the damaged one."""
+        size, tried = self.files[file], {self.records[file]["sha256"]}
+        for path, name, parts in packs_of(self.earlier, self.identity):
+            old = None
+            try:
+                entry = {p["name"]: p for p in read_packs(path, parts["data"])}.get(file)
+                if entry is None or "damaged" in entry or entry["bytes"] != size or entry["sha256"] in tried:
+                    continue
+                directory = self.directory(path / f"{name}.data")
+                old = open_ours(directory, file)
+                if (
+                    os.fstat(old).st_size != size or pack_ends(old, file, size) != ends
+                    or disk_checksum(old) != entry["sha256"]
+                ):
+                    continue
+                tried.add(entry["sha256"])
+                if not self.is_whole(old, file):
+                    continue
+                os.unlink(file, dir_fd=self.target)
+                if not try_link(directory, self.target, file, old):
+                    copy_pack(old, size, self.target, file)
+                return path, {"name": file, "bytes": size, "sha256": entry["sha256"], "read": self.now}
+            except (Failure, OSError) as e:
+                if file not in os.listdir(self.target):
+                    raise
+                say(f"warning: {file} of {path.name} cannot be used: {e}")
+            finally:
+                if old is not None:
+                    os.close(old)
+        return None
+
+    def is_whole(self, old, file):
+        """Has a pack of a backup checked. The user of the server cannot open the backup, so it gets a copy."""
+        with tempfile.TemporaryDirectory(prefix="nerofs-drill-", dir=scratch_parent(self.args.workdir)) as scratch:
+            mark = in_use(scratch)
+            try:
+                # The outer directory stays ours, so that the next run can remove it after a power cut.
+                os.mkdir(f"{scratch}/pack", 0o700)
+                place = os.open(f"{scratch}/pack", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                try:
+                    copy_pack(old, self.files[file], place, file)
+                    if self.reader is not None:
+                        os.chown(file, *self.reader, dir_fd=place, follow_symlinks=False)
+                        # Last: from now on that user can change what is in it.
+                        os.fchown(place, *self.reader)
+                    return not verify_new_packs(self.server, f"/proc/self/fd/{place}", self.reader, [file])
+                finally:
+                    os.close(place)
+            finally:
+                os.close(mark)
+
+    def run(self, place, image, kept):
+        """Saves everything. Returns the entry of the data in the manifest."""
+        self.server = find_server(self.args.server)
+        with image_directory(place, self.args.owner) as (self.place, self.reader):
+            self.files = list_image(self.place, self.reader)
+            packs = [size for file, size in self.files.items() if file != OWNER_FILE]
             if (len(packs), sum(packs)) != (image.get("packs"), image.get("pack_bytes")):
                 raise Failure(
-                    f"the image has {len(packs)} packs of {sum(packs)} bytes, not the {image.get('packs')} of "
-                    f"{image.get('pack_bytes')} that the server made: was it removed meanwhile?"
+                    f"the image has {len(packs)} packs of {sum(packs)} bytes, not as many as the server made: was it "
+                    "removed meanwhile?"
                 )
-            with files_of(image_place, reader) as open_image:
-                fd = open_image(OWNER_FILE)
-                try:
-                    identity = os.pread(fd, 128, 0).decode("utf-8", "replace").split("\n")[0].strip()
-                finally:
-                    os.close(fd)
-                if not DATASET_ID.fullmatch(identity):
-                    raise Failure(f"{OWNER_FILE} of the image names no dataset")
-                base, listed = base_of(earlier, identity)
-                need = image.get("metadata_bytes")
-                need = need if type(need) is int and need > 0 else 0
-                need += sum(
-                    size for file, size in files.items()
-                    if listed.get(file, {}).get("bytes") != size and resumable.get((identity, file), (0, -1))[1] != size
+            with files_of(self.place, self.reader) as self.open_image:
+                self.identity = self.read_identity()
+                self.base, self.listed = base_of(self.earlier, self.identity)
+                for file in self.files:
+                    self.resume(file)
+                self.check()
+                self.log.sync(self.target)
+                # All that is of use of them is here now, and the next run finds it here. What else they hold takes room.
+                for path in list(kept):
+                    if (path / f"{self.name}.data").is_dir():
+                        shutil.rmtree(path / f"{self.name}.data", ignore_errors=True)
+                        if not read_log(path):
+                            shutil.rmtree(path, ignore_errors=True)
+                            kept.remove(path)
+                rest = [file for file in self.files if file not in self.records]
+                need_space(
+                    self.partial,
+                    sum(self.files[f] for f in rest if self.listed.get(f, {}).get("bytes") != self.files[f]),
+                    f"dataset \"{self.name}\"",
                 )
-                need_space(partial, need, f"dataset \"{name}\"")
-                now = int(time.time())
-                records, taken = {}, []
+                for file in rest:
+                    self.save(file)
+                self.check()
+                self.read_again(self.taken)
+                self.check()
+        self.log.sync(self.target)
+        return self.write_list()
 
-                def copy(file, size, source):
-                    checksum = copy_pack(source, size, target, file)
-                    if file != OWNER_FILE:
-                        log.add(target, dataset=name, id=identity, name=file, bytes=size, sha256=checksum)
-                    records[file] = {"name": file, "bytes": size, "sha256": checksum, "read": now}
-
-                def resume(file, size, ends):
-                    """From an interrupted run: only what agrees in everything."""
-                    path, length, checksum = resumable.get((identity, file), (None, None, None))
-                    if length != size:
-                        return False
-                    try:
-                        old = open_ours(directory(path), file)
-                        try:
-                            good = pack_ends(old, file, os.fstat(old).st_size) == ends and disk_checksum(old) == checksum
-                        finally:
-                            os.close(old)
-                    except OSError:
-                        return False
-                    if not good or not try_link(directory(path), target, file):
-                        return False
-                    log.add(target, dataset=name, id=identity, name=file, bytes=size, sha256=checksum)
-                    records[file] = {"name": file, "bytes": size, "sha256": checksum, "read": now}
-                    return True
-
-                def take_over(file, size, ends):
-                    """From the backup before. Never by the name alone: a number can be given to another pack."""
-                    if (entry := listed.get(file)) is None:
-                        return False
-                    inode, damaged, same = None, True, False
-                    try:
-                        old = open_ours(directory(base), file)
-                        try:
-                            status = os.fstat(old)
-                            inode = (status.st_dev, status.st_ino)
-                            if status.st_size == entry["bytes"]:
-                                same = status.st_size == size and pack_ends(old, file, size) == ends
-                                # If not: another pack under this number, or damage at an end of the file.
-                                damaged = not same and disk_checksum(old) != entry["sha256"]
-                        finally:
-                            os.close(old)
-                    except OSError:
-                        pass
-                    if damaged:
-                        name_damaged(earlier, identity, name, file, inode, entry["sha256"])
-                    if not same or not try_link(directory(base), target, file):
-                        return False
-                    records[file] = dict(entry)
-                    taken.append(file)
-                    return True
-
-                for file, size in files.items():
-                    source = open_image(file)
-                    try:
-                        if os.fstat(source).st_size != size:
-                            raise Failure(f"{file} of the image changed its size")
-                        ends = pack_ends(source, file, size)
-                        if ends is None and file != OWNER_FILE:
-                            say(f"warning: {file} of dataset \"{name}\" does not look like its pack; it is saved as it "
-                                "is, and the drill will say whether it is whole")
-                        if ends is None or not (resume(file, size, ends) or take_over(file, size, ends)):
-                            copy(file, size, source)
-                    finally:
-                        os.close(source)
-
-                # Files that backups share rot together: a part of them is read in every run, so that all are read
-                # in about 30. A time in the future counts as never.
-                taken.sort(key=lambda file: (records[file]["read"] if records[file]["read"] <= now else 0, file))
-                due = -(-sum(records[file]["bytes"] for file in taken) // READ_AGAIN)
-                for file in taken:
-                    if due <= 0:
-                        break
-                    record = records[file]
-                    due -= record["bytes"]
-                    inode = None
-                    try:
-                        old = open_ours(target, file)
-                        try:
-                            status = os.fstat(old)
-                            inode = (status.st_dev, status.st_ino)
-                            good = status.st_size == record["bytes"] and disk_checksum(old) == record["sha256"]
-                        finally:
-                            os.close(old)
-                    except OSError:
-                        good = False
-                    if good:
-                        record["read"] = now
-                        continue
-                    name_damaged(earlier, identity, name, file, inode, record["sha256"])
-                    os.unlink(file, dir_fd=target)
-                    source = open_image(file)
-                    try:
-                        copy(file, files[file], source)
-                    finally:
-                        os.close(source)
-                    if records[file]["sha256"] != record["sha256"]:
-                        say(f"WARNING: the server's own {file} of dataset \"{name}\" is not what an earlier backup read "
-                            "either: check the dataset (nerofs scrub start)")
-        log.sync(target)
-    finally:
-        for fd in (target, *sources.values()):
+    def read_identity(self):
+        fd = self.open_image(OWNER_FILE)
+        try:
+            identity = os.pread(fd, 128, 0).decode("utf-8", "replace").split("\n")[0].strip()
+        finally:
             os.close(fd)
-    content = json.dumps([records[file] for file in sorted(records)], indent=1).encode() + b"\n"
-    listing = partial / f"{name}.packs.json"
-    with open(listing, "xb") as f:
-        f.write(content)
-        f.flush()
-        os.fsync(f.fileno())
-    return identity, {"file": listing.name, "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)}
+        if not DATASET_ID.fullmatch(identity):
+            raise Failure(f"{OWNER_FILE} of the image names no dataset")
+        return identity
+
+    def save(self, file):
+        source = self.open_source(file)
+        try:
+            ends = pack_ends(source, file, self.files[file])
+            if ends is None or not self.take_over(file, ends):
+                self.copy(file, source)
+        finally:
+            os.close(source)
+
+    def read_again(self, taken):
+        """Files that backups share rot together: a part of them is read in every run, so that all are read
+        in about 30.
+        """
+        records = self.records
+        # A time in the future counts as never.
+        taken.sort(key=lambda file: (records[file]["read"] if records[file]["read"] <= self.now else 0, file))
+        due = -(-sum(records[file]["bytes"] for file in taken) // READ_AGAIN)
+        for file in taken:
+            if due <= 0:
+                break
+            record = records[file]
+            due -= record["bytes"]
+            inode = None
+            try:
+                old = open_ours(self.target, file)
+                try:
+                    status = os.fstat(old)
+                    inode = (status.st_dev, status.st_ino)
+                    good = status.st_size == record["bytes"] and disk_checksum(old) == record["sha256"]
+                finally:
+                    os.close(old)
+            except OSError:
+                good = False
+            if good:
+                record["read"] = self.now
+                continue
+            name_damaged(self.earlier, self.identity, self.name, file, inode, record["sha256"])
+            os.unlink(file, dir_fd=self.target)
+            source = self.open_source(file)
+            try:
+                self.copy(file, source)
+            finally:
+                os.close(source)
+            if records[file]["sha256"] != record["sha256"]:
+                say(f"WARNING: the server's own {file} of dataset \"{self.name}\" is not what an earlier backup read "
+                    f"either: check the dataset (nerofs scrub start {self.name})")
+
+    def write_list(self):
+        content = json.dumps([self.records[file] for file in sorted(self.records)], indent=1).encode() + b"\n"
+        listing = self.partial / f"{self.name}.packs.json"
+        with open(listing, "xb") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        entry = {"file": listing.name, "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)}
+        # A list that no restore can read must be noticed now.
+        read_packs(self.partial, entry)
+        return entry
 
 
-def copy_image(args, dataset, partial, earlier, resumable, log, problems):
+def copy_image(args, dataset, partial, earlier, resumable, kept, log, problems):
     """Has the server make an image of a dataset and saves it. Returns its entry in the manifest."""
     name = dataset["name"]
-    with server_image(args.cli, name, problems) as image:
+    with server_image(args.cli, name, problems, args.patience) as image:
         places = image_directories(dataset, image)
         entry = {}
         if is_encrypted(dataset):
@@ -1247,16 +1687,41 @@ def copy_image(args, dataset, partial, earlier, resumable, log, problems):
             entry["keys"] = image["keys"]
         elif image.get("keys") is not None:
             raise Failure("the server says the image is encrypted, but the configuration does not")
+        for key in ("lsn", "taken"):
+            if type(image.get(key)) is int and 0 <= image[key] < 1 << 64:
+                entry[key] = image[key]
+        need = image.get("metadata_bytes")
+        need_space(partial, need if type(need) is int and need > 0 else 0, f"the metadata of dataset \"{name}\"")
         for part in ("journal", "metadata"):
             target = partial / f"{name}.{part}.tar"
-            entry[part] = archive(places[part], args.owner, target, NO_KEYS if part == "metadata" else ())
+            entry[part] = archive(
+                image_directory(places[part], args.owner), target, NO_KEYS if part == "metadata" else (),
+                # Whatever it is given to read, it leaves room on the backup disk.
+                most=shutil.disk_usage(partial).free - RESERVE,
+            )
             check_archive(target, part)
-        entry["id"], entry["data"] = copy_packs(
-            partial, name, places["data"], args.owner, image, earlier, resumable, log
+        data = DataCopy(args, partial, name, log, earlier, resumable)
+        try:
+            entry["data"] = data.run(places["data"], image, kept)
+        finally:
+            data.close()
+        entry["id"] = data.identity
+    next_step = (
+        f"keep your older backups, look at the disk of the server, then: nerofs scrub start {name} "
+        "(docs/OPERATIONS.md, section 5.10)"
+    )
+    if data.damaged:
+        entry["damaged"] = sorted(data.damaged)
+        problems.append(
+            f"{len(data.damaged)} pack(s) of dataset \"{name}\" are damaged on the server and in this backup "
+            f"({', '.join(entry['damaged'][:5])}{', ...' if len(data.damaged) > 5 else ''}); all else is saved. Next: {next_step}"
         )
-    for key in ("lsn", "taken"):
-        if type(image.get(key)) in (int, str):
-            entry[key] = image[key]
+    elif any(type(image.get(key)) is int and image[key] > 0 for key in ("damaged_chunks", "damaged_files")):
+        problems.append(f"the server knows of damage in dataset \"{name}\", which is in this backup too. Next: {next_step}")
+    if data.no_check is not None:
+        problems.append(
+            f"new packs of dataset \"{name}\" are saved but were not checked, and the next backup tries again: {data.no_check}"
+        )
     return entry
 
 
@@ -1299,26 +1764,35 @@ def save_stopped(args, datasets, partial, owner, manifest, left_out, *_):
     return problems
 
 
-def save_live(args, datasets, partial, owner, manifest, left_out, earlier, resumable):
+def save_live(args, datasets, partial, owner, manifest, left_out, earlier, resumable, kept):
     """Saves an image of each dataset while the server goes on. Returns what went wrong beside them."""
     problems = []
     shutil.copyfile(args.config, partial / CONFIG_COPY)
     # Before the images: every space that this record says NeroNet made is then in them. The other way round it
     # could name a space that a restored dataset does not have, and whose number it can give to another one.
     record_orders(args, partial, manifest, problems)
-    log = PackLog(partial)
+    log, marks = PackLog(partial), []
     try:
         fsync_dir(partial)
         for d in datasets:
             say(f"copying dataset \"{d['name']}\"")
             try:
-                manifest["datasets"][d["name"]] = copy_image(args, d, partial, earlier, resumable, log, problems)
+                manifest["datasets"][d["name"]] = copy_image(
+                    args, d, partial, earlier, resumable, kept, log, problems
+                )
             except (Failure, OSError) as e:
+                try:
+                    if (mark := set_aside(partial, d["name"])) is not None:
+                        marks.append(mark)
+                except (Failure, OSError) as problem:
+                    say(f"warning: what was copied of it is lost: {problem}")
                 forget_dataset(partial, d["name"])
                 left_out[d["name"]] = f"dataset \"{d['name']}\" was not backed up: {e}"
                 say(f"warning: {left_out[d['name']]}")
     finally:
         log.file.close()
+        for mark in marks:
+            os.close(mark)
     if not manifest["datasets"]:
         raise Failure("; ".join([*left_out.values(), *problems]))
     manifest["left_out"] = sorted(left_out)
@@ -1341,6 +1815,9 @@ def create(args):
         args.cli = shutil.which(cli)
         if args.cli is None:
             raise Failure(f"{cli}: not found; name the command `nerofs` with --cli")
+        # It checks the packs.
+        find_server(args.server)
+        args.patience = Patience(SERVER_PATIENCE)
         if args.service is not None:
             say(f"with --live nothing is stopped: {args.service} stays as it is")
     datasets, size, left_out = [], 0, {}
@@ -1374,7 +1851,7 @@ def create(args):
     if args.other_disk and same_disk(parent, "/"):
         raise Failure(f"{parent} is on the system disk; is the backup disk mounted?")
     # A live backup goes on from what an interrupted one had copied, and removes that only when it is done.
-    with leftovers(parent, ".nerofs-*.partial", keep=PACK_LOG if args.live else None) as kept:
+    with leftovers(parent, ".nerofs-*.partial", **{"keep": read_log} if args.live else {}) as kept:
         write_backup(args, parent, datasets, size, left_out, kept)
 
 
@@ -1385,18 +1862,26 @@ def write_backup(args, parent, datasets, size, left_out, kept):
         earlier = finished_backups(parent)
         for path in kept:
             resumable.update(read_log(path))
-        new_size = 0
+        sizes = {}
         for d in list(datasets):
             try:
-                new, total = reusable(d, args.owner, earlier, resumable)
-                new_size += new
-                size += total
+                sizes[d["name"]] = reusable(d, args.owner, earlier, resumable)
             except Failure as e:
                 say(f"warning: {e}")
                 left_out[d["name"]] = str(e)
                 datasets.remove(d)
         if not datasets:
             raise Failure("; ".join(left_out.values()))
+        new_size, size = (sum(part) for part in zip(*sizes.values()))
+        if kept and shutil.disk_usage(parent).free < new_size + RESERVE:
+            # What the dataset has no more takes room there too. Without all of it there may be enough.
+            anew = sum(reusable(d, args.owner, earlier, {})[0] for d in datasets)
+            if shutil.disk_usage(parent).free + sum(map(own_room, kept)) >= anew + RESERVE:
+                say("the backup disk is short of room, so what interrupted runs had copied goes")
+                for path in kept:
+                    shutil.rmtree(path, ignore_errors=True)
+                kept.clear()
+                resumable, new_size = {}, anew
     # All of this before the service is stopped: a mistake must not cost an outage.
     need_space(parent, new_size, "this backup")
     owner = owner_ids(args.owner) if args.drill or any(map(is_encrypted, datasets)) else None
@@ -1412,11 +1897,14 @@ def write_backup(args, parent, datasets, size, left_out, kept):
         except Failure as e:
             # A backup without a proof is better than none; the drill reports the failure in the end.
             say(f"warning: {e}")
-    started = datetime.datetime.now(datetime.UTC)
-    final = parent / started.strftime(NAME)
-    partial = parent / f".{final.name}.partial"
-    if final.exists():
-        raise Failure(f"{final} already exists")
+    while True:
+        started = datetime.datetime.now(datetime.UTC)
+        final = parent / started.strftime(NAME)
+        partial = parent / f".{final.name}.partial"
+        if not final.exists() and not partial.exists():
+            break
+        # Of a run in this very second.
+        time.sleep(0.2)
     partial.mkdir(mode=0o700)
     mark = in_use(partial)
     try:
@@ -1427,7 +1915,7 @@ def write_backup(args, parent, datasets, size, left_out, kept):
             "datasets": {},
         }
         save = save_live if args.live else save_stopped
-        problems = save(args, datasets, partial, owner, manifest, left_out, earlier, resumable)
+        problems = save(args, datasets, partial, owner, manifest, left_out, earlier, resumable, kept)
         with open(partial / CONFIG_COPY, "rb") as f:
             manifest["config_sha256"] = sha256_copy(f)[0]
             os.fsync(f.fileno())
@@ -1442,12 +1930,22 @@ def write_backup(args, parent, datasets, size, left_out, kept):
         if args.live:
             (final / PACK_LOG).unlink(missing_ok=True)
             fsync_dir(final)
-            # What they hold of a dataset that failed this time is still wanted.
-            for path in kept if all(d["name"] in manifest["datasets"] for d in datasets) else []:
+            for path in kept:
+                # What they hold of a dataset that failed this time is still wanted.
+                if any(entry["path"].name.removesuffix(".data") in left_out for entry in read_log(path).values()):
+                    continue
                 say(f"removing {path}, which an interrupted run left behind")
                 shutil.rmtree(path, ignore_errors=True)
     except BaseException:
-        shutil.rmtree(partial, ignore_errors=True)
+        # A first backup of several TB may need more than one night.
+        stays = False
+        if args.live:
+            with contextlib.suppress(OSError):
+                stays = keep_work(partial)
+        if stays:
+            say(f"what was copied stays in {partial}, and the next live backup goes on from there")
+        else:
+            shutil.rmtree(partial, ignore_errors=True)
         raise
     finally:
         os.close(mark)
@@ -1546,6 +2044,11 @@ def read_manifest(source, noted=None):
         if version == FORMAT_LIVE:
             identity = parts.get("id")
             need(isinstance(identity, str) and DATASET_ID.fullmatch(identity), f"id of dataset \"{name}\"")
+        damaged = parts.get("damaged", [])
+        need(
+            isinstance(damaged, list) and all(isinstance(file, str) and PACK_NAME.fullmatch(file) for file in damaged),
+            f"list of damaged files of dataset \"{name}\"",
+        )
         for part in PARTS:
             entry = parts.get(part)
             file = f"{name}.packs.json" if version == FORMAT_LIVE and part == "data" else f"{name}.{part}.tar"
@@ -1623,6 +2126,8 @@ def status(args):
                 if manifest["format"] == FORMAT_LIVE:
                     with backup_data(path, name, read_packs(path, parts["data"])):
                         pass
+            if damaged := sum(len(parts.get("damaged", [])) for parts in manifest["datasets"].values()):
+                say(f"{path.name}: holds {damaged} pack(s) that were damaged on the server already")
             backups.append((
                 read_time(manifest["created"]), proven(path), path, list(manifest["datasets"]),
                 manifest.get("left_out", []),
@@ -1652,7 +2157,7 @@ def status(args):
         result = f"passed its drill on {passed:%Y-%m-%d %H:%M} UTC" if passed else "never passed a drill"
         say(f"{path.name}: {result}" + (f"; WITHOUT {', '.join(left_out)}" if left_out else ""))
     for path in sorted(args.directory.glob(".nerofs-*.partial")):
-        say(f"{path.name}: a backup that is being made now or was cut off; the next one removes it or says why not")
+        say(f"{path.name}: a backup that is being made now or was cut off; the next one goes on from it or removes it, or says why not")
     limit = datetime.timedelta(hours=args.max_age)
     for what, moment in (("backup", newest), ("backup that passed its drill", newest_proven)):
         if moment is None:
@@ -1831,6 +2336,7 @@ def open_regular(path):
 def read_packs(source, entry):
     """The list of the packs of a dataset in a backup of format 2."""
     with open_regular(source / entry["file"]) as f:
+        from_the_disk(f.fileno())
         content = f.read(min(entry["bytes"], MOST_LIST) + 1)
     if len(content) != entry["bytes"] or hashlib.sha256(content).hexdigest() != entry["sha256"]:
         raise Failure(f"{source}: damaged backup: {entry['file']} does not match its checksum")
@@ -1839,8 +2345,9 @@ def read_packs(source, entry):
             packs = json.loads(content)
         names = [p["name"] for p in packs]
         good = isinstance(packs, list) and names == sorted(set(names)) and OWNER_FILE in names and all(
-            set(p) == {"name", "bytes", "sha256", "read"}
+            {"name", "bytes", "sha256", "read"} <= set(p) <= {"name", "bytes", "sha256", "read", "unchecked", "damaged"}
             and (p["name"] == OWNER_FILE or PACK_NAME.fullmatch(p["name"]))
+            and p.get("unchecked", True) is True and isinstance(p.get("damaged", ""), str)
             and type(p["bytes"]) is int and p["bytes"] >= 0 and type(p["read"]) is int
             and SHA256.fullmatch(p["sha256"])
             for p in packs
@@ -1904,6 +2411,8 @@ def verify_packs(source, name, entry):
 
 def verify(source, noted=None):
     """Checks every file of a backup. Returns its manifest, with the `room` each part needs on a disk."""
+    with contextlib.suppress(OSError), open_regular(source / MANIFEST) as f:
+        from_the_disk(f.fileno())
     manifest = read_manifest(source, noted)
     expected = [(CONFIG_COPY, None, {"sha256": manifest["config_sha256"]})]
     packs = 0
@@ -1918,6 +2427,7 @@ def verify(source, noted=None):
     for name, part, entry in expected:
         try:
             with open_regular(source / name) as f:
+                from_the_disk(f.fileno())
                 checksum, size, room, problem = read_archive(f, part) if part else (*sha256_copy(f), 0, None)
         except OSError as e:
             raise Failure(f"{source}: damaged backup: {name}: {e.strerror}") from e
@@ -1927,6 +2437,10 @@ def verify(source, noted=None):
             raise Failure(f"{source}: refused, not a backup of a dataset: {name}: {problem}")
         entry["room"] = room
     say(f"{source}: {len(expected) + packs} files match their checksums")
+    for name, parts in manifest["datasets"].items():
+        if parts.get("damaged"):
+            say(f"WARNING: {len(parts['damaged'])} pack(s) of dataset \"{name}\" were damaged on the server when this backup was "
+                "made. Files in them cannot be read; an older backup may have them")
     return manifest
 
 
@@ -2339,12 +2853,12 @@ def only_ours(directory):
 
 
 @contextlib.contextmanager
-def leftovers(parent, pattern, keep=None):
+def leftovers(parent, pattern, keep=lambda path: False):
     """Removes the unfinished copies of runs that a power cut or a kill ended: each is as large as the data.
 
-    Those that hold the file `keep` stay, locked, and are yielded.
+    Those for which `keep` says so stay, locked, and are yielded; but not for ever.
     """
-    old = [path for path in sorted(parent.glob(pattern)) if is_old(path)]
+    old = [path for path in sorted(parent.glob(pattern)) if is_left(path)]
     if old and not only_ours(parent):
         say(f"others can change {parent}: remove by hand what interrupted runs left there: {', '.join(map(str, old))}")
         old = []
@@ -2356,7 +2870,7 @@ def leftovers(parent, pattern, keep=None):
                 if (fd := claim_leftover(above, path)) is None:
                     continue
                 locks.append(fd)
-                if keep is not None and (path / keep).is_file():
+                if not too_old(path) and keep(path):
                     kept.append(path)
                     continue
                 say(f"removing {path}, which an interrupted run left behind")
@@ -2377,12 +2891,29 @@ def remove_leftovers(parent, pattern):
         pass
 
 
-def is_old(path):
-    # A run marks its directory right after it has made it.
+def is_left(path):
+    """Whether a run can have left this: it marks its directory right after it has made it, and then makes the log."""
     try:
-        return abs(time.time() - os.lstat(path).st_mtime) >= 60
+        return abs(time.time() - os.lstat(path).st_mtime) >= 60 or stat.S_ISREG(os.lstat(path / PACK_LOG).st_mode)
     except OSError:
         return False
+
+
+def too_old(path):
+    """Whether the run that made this was so long ago that no backup goes on from it any more."""
+    try:
+        made = datetime.datetime.strptime(path.name.split(".")[1], NAME).replace(tzinfo=datetime.UTC)
+    except (IndexError, ValueError):
+        return True
+    return datetime.datetime.now(datetime.UTC) - made > datetime.timedelta(days=KEEP_WORK_DAYS)
+
+
+def own_room(directory):
+    """The room that a directory gives back when it goes: files that a backup shares stay."""
+    return sum(
+        status.st_blocks * 512
+        for path in directory.rglob("*") if stat.S_ISREG((status := path.lstat()).st_mode) and status.st_nlink == 1
+    )
 
 
 def claim_leftover(above, path):
@@ -2405,7 +2936,7 @@ def claim_leftover(above, path):
             return None
         # It can have been made anew between the look at its time and the lock.
         there = os.stat(path.name, dir_fd=above, follow_symlinks=False)
-        ours = os.path.samestat(there, os.fstat(fd)) and abs(time.time() - there.st_mtime) >= 60
+        ours = os.path.samestat(there, os.fstat(fd)) and is_left(path)
         return fd if ours else None
     except OSError as e:
         say(f"warning: {path}, left by an interrupted run, cannot be removed: {e.strerror}")

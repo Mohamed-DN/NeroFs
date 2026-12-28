@@ -1084,8 +1084,8 @@ sudo systemctl enable --now nerofs-backup.timer nerofs-backup-check.timer
 turn on the live backup (section 6.4). A machine that
 was off at 02:00 makes the backup when it starts again. The drill needs room for all your data in
 `NEROFS_BACKUP_WORKDIR`, a directory that only root can change or one like `/var/tmp`. A backup that takes longer than 12 hours is
-cut off; raise `TimeoutStartSec` with `systemctl edit nerofs-backup.service`. If the power
-fails during a backup or a drill, the next one removes what it left unfinished, or says
+cut off (a live one goes on the next night); raise `TimeoutStartSec` with `systemctl edit nerofs-backup.service`. If the power
+fails during a backup or a drill, the next one removes what it left unfinished (a live one goes on from it, section 6.4), or says
 what to remove by hand: on some network disks it cannot tell whether another run still works there. `nerofs-backup-check.timer` runs `status`
 at 08:00, at 20:00 and an hour after a start (raise
 `NEROFS_BACKUP_MAX_AGE_HOURS` if a backup with its drill takes longer than six hours), so it also notices a backup that never started. A problem shows as a failed unit in `systemctl --failed` and in
@@ -1222,7 +1222,8 @@ sudo nerofs-backup create --live --to /mnt/backup
 
 Nobody loses a connection. For each dataset the server makes an *image*, the dataset at one moment (`nerofs backup-image
 make`), the tool saves it and releases it. While an image is made, writes wait for a moment, as for a snapshot. While it
-exists, what you delete gives its room back only with the release.
+exists, what you delete gives its room back only with the release. If no server answers yet, for example right after a start of the machine, or
+other work on the dataset goes on, the tool waits, two minutes at most.
 
 For the nightly backup, set this in `/etc/nerofs/backup.env`; the timers stay as they are (section 6.1):
 
@@ -1234,8 +1235,16 @@ NEROFS_BACKUP_LIVE=--live
 has is taken over by a hard link, so it takes no room and no time. Each backup is still complete. The metadata and the
 journal are copied whole each time. The drill still needs room for all your data.
 
-**After a power cut or a kill**, run it again: it takes over the packs that the unfinished backup had copied, and removes
-the rest. A backup that *fails* or is stopped with Ctrl-C or by systemd removes what it made, as always.
+**After an interruption**, run it again, or wait for the next night: a power cut, a kill, Ctrl-C, the limit of 12 hours of the nightly
+unit, or a server that stopped during the copy. The packs that were copied stay in a hidden directory, `.nerofs-DATE.partial`, and the next live backup reads them once
+and goes on from there. So a first backup of several TB may take several nights. That directory is no backup. It goes by itself: with the next live backup that has the
+dataset, when it is 30 days old, when a new backup needs its room, and with any backup *with* a stop. The drill
+does not go on from where it was: if it needs more than 12 hours, raise `TimeoutStartSec` (section 6.1).
+
+**A pack that is damaged on the server.** A copy of it would have a correct checksum, so `nerofs-server verify-packs` looks into every new
+pack once, at the copy. If one is damaged, the tool takes it from an older backup that has it whole, and says so. If none has, the backup goes on and holds
+the damaged one, the log says `DAMAGED ON THE SERVER`, and the command ends with an error: **all else is saved, but keep your older backups**, look at the disk, and go on with
+section 5.10. Each run tries that pack again until it is whole. The backup counts as proven only if its drill passes.
 
 **Shared files rot together.** A file that several backups share is one file on the disk: if the disk damages it, all of them
 are damaged. So each run reads about a thirtieth of what it takes over again, those not read for the longest first, and all
@@ -1243,6 +1252,12 @@ of it in about 30 runs. A damaged file is copied anew from the server, and the l
 older backups that have it; their note of a passed drill is removed. The run still succeeds: **look for that line**
 (`journalctl -u nerofs-backup | grep DAMAGED`) and check the disk. `verify` and `drill` read everything. A second backup disk, filled in
 turn, shares nothing with the first.
+
+What the tool reads to prove a backup comes from the disk and not from memory (`verify`, `drill`, packs of an interrupted run). It cannot
+do that for the cache of the disk itself, of a network disk or of ZFS.
+
+Files are taken over only from backups that nobody but root can change. On a network disk that gives root's files to another user, or without hard
+links, each backup copies everything.
 
 What it does not do:
 
@@ -1257,7 +1272,8 @@ What it does not do:
 
 ## 7. Restore
 
-Both kinds of backup are restored the same way. A restore copies the files; it never links a dataset to a backup.
+Both kinds of backup are restored the same way. A restore copies the files; it never links a dataset to a backup. If it warns that packs were
+damaged on the server when the backup was made, a file with a part in them gives an error when it is read: take that file from an older backup.
 
 **Unmount the share on every client first.** Restoring fills **missing or empty** directories. The tool never overwrites a dataset, so move the
 old one away first and delete it only when you are happy with the result:
