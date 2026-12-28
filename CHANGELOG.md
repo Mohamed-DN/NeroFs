@@ -768,3 +768,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   the nightly backup. Each share now has 60 an hour and not 6. A copy for a person never takes the last hundredth of the room for files (4 GiB at most).
 - 2026-12-27 — **Changed** (`nerofs-spaces`): a space that is ordered as 20 GB gets 20,000,000,000 bytes, as on the box of a disk and as the web console shows it. Before, it got 20 GiB. Spaces that exist
   keep their limit.
+- 2026-12-28 — **Fixed** (NFS over TLS): a renewed certificate is told from the one in use by what is in the files, no longer by their times. Two writes within a few milliseconds
+  can carry the same time; a look at the files between them would have kept the old certificate until the next renewal or restart.
