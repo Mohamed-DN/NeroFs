@@ -27,8 +27,10 @@ use nerofs_metadata::engine::{Commit, MetadataEngine, WriteTxn};
 use nerofs_metadata::erase::EraseState;
 use nerofs_metadata::mem::{MemEngine, MemRead, MemWrite};
 use nerofs_metadata::redb_engine::{self, RedbBackend};
+use nerofs_metadata::scrub_rows::ScrubTarget;
 use nerofs_metadata::snapshot::{SnapshotRecord, SnapshotState};
 use nerofs_storage::object::cdc::ChunkPolicy;
+use nerofs_storage::object::damage::RawDamage;
 use nerofs_storage::object::remote::SimRemote;
 use nerofs_storage::object::remote_tier::{RemoteBridge, RemoteTierConfig};
 use nerofs_storage::object::tier::{FsPackBackend, LocalTier, PackBackend};
@@ -46,6 +48,7 @@ use crate::data::{DataStore, SimData};
 use crate::data_object::ObjectData;
 use crate::model::{self, Model, Outcome};
 use crate::vfs::image::{ImageDirs, ImageMade};
+use crate::vfs::scrub::ScrubPolicy;
 use crate::vfs::{ApplierMode, EraseOptions, FileType, Vfs, VfsOptions};
 
 const ROOT: InodeId = InodeId::ROOT;
@@ -474,6 +477,65 @@ fn a_collection_waits_for_the_links() {
     check(&to, &options, &want, "collected");
 }
 
+/// Whoever makes image after image keeps the collection waiting for one of them at most.
+#[test]
+fn a_collection_gets_its_turn_between_images() {
+    let t = Setup::new(0x14A_6E02);
+    let v = t.open();
+    put_file(&v, ROOT, b"a", &[1; 9_000]);
+    v.checkpoint().unwrap();
+    v.unlink(&root(), ROOT, b"a").unwrap();
+    v.checkpoint().unwrap();
+    let packs = || t.s.pack_backend.list_packs().unwrap().len();
+    assert!(packs() > 0);
+    let in_line = |n| {
+        while v.inner.drain_lock.waiting() < n {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let (first, second) = (Place::new(), Place::new());
+    std::thread::scope(|scope| {
+        let (asked, v) = (Cell::new(0), &v);
+        let made = make(v, &first, &|| {
+            asked.set(asked.get() + 1);
+            if asked.get() == 3 {
+                // While the first image holds the packs the collection comes, and then the next image.
+                scope.spawn(|| v.run_gc(&gc_now()).unwrap());
+                in_line(1);
+                scope.spawn(|| {
+                    // The packs were collected before this one got to them.
+                    assert_eq!(make(v, &second, &|| Ok(())).unwrap().packs, 0);
+                });
+                in_line(2);
+            }
+            Ok(())
+        });
+        assert!(made.unwrap().packs > 0);
+    });
+    v.close().unwrap();
+}
+
+/// An upload of hours holds the packs too. The server can stop all the same.
+#[test]
+fn an_image_that_waits_can_be_stopped() {
+    let t = Setup::new(0x14A_6E03);
+    let v = t.open();
+    let to = Place::new();
+    let asked = Cell::new(0);
+    let upload = v.inner.drain_lock.lock();
+    let e = make(&v, &to, &|| {
+        asked.set(asked.get() + 1);
+        if asked.get() < 4 {
+            return Ok(());
+        }
+        Err(Error::new(ErrorKind::Unavailable, "the server is stopping"))
+    });
+    assert_eq!(kind(e), ErrorKind::Unavailable);
+    drop(upload);
+    make(&v, &to, &|| Ok(())).unwrap();
+    v.close().unwrap();
+}
+
 /// On real files, with the applier thread: one thread writes, one takes and deletes snapshots, one
 /// collects, and images are made all the time.
 #[test]
@@ -875,4 +937,222 @@ fn an_image_that_cannot_be_made_leaves_the_dataset_as_it_is() {
     v.write(&root(), f, 0, b"new", Durability::LocalDurable)
         .unwrap();
     v.checkpoint().unwrap();
+}
+
+/// Opens the image `to` as the server opens a dataset with a damaged pack.
+fn open_damaged(to: &Place) -> FileVfs {
+    let packs = FsPackBackend::open(to.at("packs")).unwrap();
+    let tier = LocalTier::open_degraded(packs, DATASET, 64 << 20, 64 << 10).unwrap();
+    let data = ObjectData::new(tier, DATASET, None, ChunkPolicy::TestSmallFastCdc, 1 << 30);
+    let options = VfsOptions {
+        allow_create: false,
+        ..manual_options()
+    };
+    Vfs::open(
+        Arc::new(redb_engine::open(&to.at("metadata")).unwrap()),
+        FsDir::new(to.at("journal")).unwrap(),
+        Arc::new(data),
+        DATASET,
+        Arc::new(SystemClock::new()),
+        options,
+    )
+    .unwrap()
+}
+
+/// Three files, each in a pack of its own, the first of them only in a snapshot.
+fn three_packs(v: &ObjVfs, s: &ObjStack) -> Vec<u64> {
+    for name in [b"old", b"one", b"two"] {
+        put_file(v, ROOT, name, &[name[1]; 9_000]);
+        v.checkpoint().unwrap();
+    }
+    v.create_snapshot("s").unwrap();
+    v.unlink(&root(), ROOT, b"old").unwrap();
+    v.checkpoint().unwrap();
+    let packs = s.pack_backend.list_packs().unwrap();
+    assert_eq!(packs.len(), 3);
+    packs
+}
+
+/// A chunk that a file of today or of a snapshot needs, and that is gone here: no image, with the reason.
+/// The same when the remote store still has it.
+#[test]
+fn there_is_no_image_without_all_file_data() {
+    for (lost, with_remote) in [(0, false), (1, false), (0, true), (1, true)] {
+        let ctx = format!("pack {lost}, remote {with_remote}");
+        let mut s = ObjStack::new(16 << 20, ChunkPolicy::TestSmallFastCdc);
+        s.remote = with_remote.then(SimRemote::new);
+        let options = VfsOptions {
+            crypto: Some(make_crypto(11)),
+            ..manual_options()
+        };
+        let (v, _) = s.open_with(options.clone()).unwrap();
+        let packs = three_packs(&v, &s);
+        if with_remote {
+            v.drain_remote().unwrap();
+        }
+        image_of(&v);
+        v.close().unwrap();
+        s.pack_backend.delete_pack_raw(packs[lost]).unwrap();
+        let (v, _) = s.open_with(options).unwrap();
+        let to = Place::new();
+        let e = make(&v, &to, &|| Ok(())).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{ctx}: {e}");
+        let place = if with_remote {
+            "only in the S3 store"
+        } else {
+            "is missing"
+        };
+        assert!(e.message().contains(place), "{ctx}: {e}");
+        assert!(to.files("packs").0.is_empty(), "{ctx}");
+        assert!(v.failures().is_empty());
+        put_new(&v, b"goes on");
+    }
+}
+
+/// A backup with one damaged file is better than none: the image has the damaged pack, says how much
+/// nobody can read, and the rest of it reads.
+#[test]
+fn a_damaged_pack_keeps_nobody_from_an_image() {
+    let s = ObjStack::new(16 << 20, ChunkPolicy::TestSmallFastCdc);
+    let open = || {
+        let tier = LocalTier::open_degraded(s.pack_backend.clone(), DATASET, 16 << 20, 64 << 10);
+        let policy = ChunkPolicy::TestSmallFastCdc;
+        let data = Arc::new(ObjectData::new(
+            tier.unwrap(),
+            DATASET,
+            None,
+            policy,
+            1 << 30,
+        ));
+        s.open_on(data, manual_options()).unwrap()
+    };
+    let v = open();
+    let packs = three_packs(&v, &s);
+    assert_eq!(image_of(&v).1.damaged_chunks, 0);
+    // Damage in the data of a pack, that the check of the stored data finds.
+    let flip = |offset| RawDamage::BitFlip { offset, mask: 4 };
+    s.pack_backend.inject(packs[1], &flip(400)).unwrap();
+    let time = Arc::clone(&s.clock);
+    let policy = ScrubPolicy::new(Arc::new(move |d| {
+        time.advance(d);
+        true
+    }));
+    v.scrub_pass(ScrubTarget::LocalPacks, &policy).unwrap();
+    assert_eq!(image_of(&v).1.damaged_chunks, 1);
+    // Damage in its index: nobody knows any more what is in it.
+    v.close().unwrap();
+    let len = usize::try_from(s.pack_backend.pack_len(packs[1]).unwrap()).unwrap();
+    s.pack_backend.inject(packs[1], &flip(len - 5)).unwrap();
+    let v = open();
+    let (to, made) = image_of(&v);
+    assert_eq!((made.packs, made.damaged_files), (3, 0));
+    assert!(made.damaged_chunks > 0);
+
+    let image = open_damaged(&to);
+    let file = |name: &[u8]| image.lookup(&root(), ROOT, name).unwrap().ino;
+    assert_eq!(
+        image.read(&root(), file(b"two"), 0, 9_000).unwrap(),
+        [b'w'; 9_000]
+    );
+    image.read(&root(), file(b"one"), 0, 9_000).unwrap_err();
+    let id = image.list_snapshots().unwrap()[0].snapshot_id;
+    let old = image.snapshot_view(id).unwrap();
+    let ino = old.lookup(&root(), ROOT, b"old").unwrap().ino;
+    assert_eq!(old.read(&root(), ino, 0, 9_000).unwrap(), [b'l'; 9_000]);
+}
+
+/// What nobody can read any more need not be there: an erase that is under way does not stop images.
+#[test]
+fn erased_data_that_is_gone_keeps_nobody_from_an_image() {
+    let t = Setup::new(0x14A_6E06);
+    let v = t.open();
+    put_file(&v, ROOT, b"open", b"public");
+    v.checkpoint().unwrap();
+    let before = t.s.pack_backend.list_packs().unwrap();
+    let erased = tree(&v);
+    v.checkpoint().unwrap();
+    let mut secret = t.s.pack_backend.list_packs().unwrap();
+    secret.retain(|p| !before.contains(p));
+    assert!(!secret.is_empty());
+    let delay = Duration::ZERO;
+    let job = v.request_erase(&admin(), erased.domain, EraseOptions { delay });
+    v.seal_erase(job.unwrap().id).unwrap().unwrap();
+    v.close().unwrap();
+    for pack in secret {
+        t.s.pack_backend.delete_pack_raw(pack).unwrap();
+    }
+    let v = t.open();
+    assert_eq!(image_of(&v).1.damaged_chunks, 0);
+}
+
+/// Whichever file of an image a full disk meets first: the error says so, and the dataset goes on.
+#[test]
+fn a_full_disk_ends_only_the_image() {
+    use std::process::Command;
+
+    struct SmallDisk(Place);
+    impl Drop for SmallDisk {
+        fn drop(&mut self) {
+            let _ = Command::new("umount").arg(self.0.root.path()).status();
+        }
+    }
+
+    let s = ObjStack::new(16 << 20, ChunkPolicy::TestSmallFastCdc);
+    let v = s.open_with(manual_options()).unwrap().0;
+    let f = put_file(&v, ROOT, b"f", &[1; 9_000]);
+    let packs = Place::new();
+    let mut whole = false;
+    let mut refused = 0;
+    // In pages: from no room at all, also for the first file, to enough. Then none for the journal alone.
+    let rooms = (0..64).step_by(3).chain((64..1024).step_by(64));
+    for (room, journal_alone) in rooms.chain([4096]).map(|r| (r, false)).chain([(0, true)]) {
+        let disk = SmallDisk(Place {
+            root: tempfile::tempdir().unwrap(),
+        });
+        let at = |name: &str| disk.0.at(name);
+        let mounted = Command::new("mount")
+            .args(["-t", "tmpfs", "-o", "size=32m", "nerofs-test"])
+            .arg(disk.0.root.path())
+            .output();
+        if !mounted.is_ok_and(|o| o.status.success()) {
+            eprintln!("SKIPPED: this needs root, to mount a small file system");
+            return;
+        }
+        for name in ["metadata", "journal"] {
+            std::fs::create_dir(at(name)).unwrap();
+        }
+        let filler = std::fs::File::create(at("filler")).unwrap();
+        filler.set_len(0).unwrap();
+        std::fs::write(at("filler"), vec![1; (8192 - room) * 4096]).unwrap();
+        for old in packs.files("packs").0 {
+            std::fs::remove_file(packs.at("packs").join(old)).unwrap();
+        }
+        let elsewhere = Place::new();
+        let metadata = if journal_alone {
+            elsewhere.at("metadata")
+        } else {
+            at("metadata")
+        };
+        let (journal, packs) = (at("journal"), packs.at("packs"));
+        let to = ImageDirs {
+            metadata: &metadata,
+            journal: &journal,
+            packs: &packs,
+        };
+        match v.make_image(&to, &|| Ok(())) {
+            Ok(_) => {
+                assert!(!journal_alone);
+                whole = true;
+            }
+            Err(e) => {
+                assert_eq!(e.kind(), ErrorKind::NoSpace, "{room} pages: {e}");
+                refused += 1;
+            }
+        }
+        assert!(v.failures().is_empty(), "{room} pages");
+        v.write(&root(), f, 0, b"goes on", Durability::LocalDurable)
+            .unwrap();
+        v.checkpoint().unwrap();
+    }
+    assert!(whole && refused > 3, "{refused}");
 }

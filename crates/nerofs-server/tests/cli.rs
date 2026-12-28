@@ -6,7 +6,7 @@
 
 use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use tempfile::NamedTempFile;
 
@@ -297,5 +297,37 @@ fn check_validates_dataset_directories_and_existing_secret_files() -> io::Result
     std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
     let out = run_with_file(&["check", "--config"], &cfg)?;
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    Ok(())
+}
+
+#[test]
+fn verify_packs_answers_with_one_object() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("0000000000000001.nfpk"), b"no pack")?;
+    let ask = |names: &str| -> io::Result<Output> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nerofs-server"))
+            .args(["verify-packs", "--dir"])
+            .arg(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut to) = child.stdin.take() {
+            to.write_all(names.as_bytes())?;
+        }
+        child.wait_with_output()
+    };
+    let out = ask("0000000000000001.nfpk\n")?;
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let answer: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(answer["checked"], 1);
+    assert_eq!(answer["damaged"][0]["name"], "0000000000000001.nfpk");
+    assert!(answer["damaged"][0]["reason"].is_string());
+    // Nothing on the output that could be taken for an answer.
+    for names in ["../0000000000000001.nfpk\n", "0000000000000002.nfpk\n"] {
+        let out = ask(names)?;
+        assert_eq!((out.status.code(), out.stdout.len()), (Some(1), 0));
+        assert!(!stderr(&out).is_empty());
+    }
     Ok(())
 }

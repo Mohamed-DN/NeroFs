@@ -70,6 +70,7 @@ mod snapshot;
 mod story;
 #[cfg(test)]
 mod tests;
+mod turn;
 
 use std::collections::BTreeSet;
 use std::error::Error as _;
@@ -130,6 +131,7 @@ use crate::crypto::DatasetCrypto;
 use crate::data::{DataSpace, DataStore};
 use crate::state::StateManager;
 use overlay::Overlay;
+use turn::TurnLock;
 
 /// Largest number of entries one `readdir` call returns.
 pub const MAX_READDIR: u32 = 1024;
@@ -695,8 +697,8 @@ struct Inner<E, D: JournalDir, S> {
     failures: Failures,
     applier: Mutex<ApplierState>,
     /// Serializes concurrent `Vfs::drain_remote` and `Vfs::run_gc` calls so `W` advances
-    /// monotonically and GC never races drain.
-    drain_lock: Mutex<()>,
+    /// monotonically and GC never races drain. Nor does an image, whose links need every pack to stay.
+    drain_lock: TurnLock,
     /// Serializes the steps of erase jobs (`WP-2.5d`); taken before the mutation lock.
     erase_lock: Mutex<erase_keys::HolderRetry>,
     /// In-memory monotonic grace-period tracker (`T-O6`, `WP-2.2b`). Resets conservatively on

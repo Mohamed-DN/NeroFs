@@ -160,7 +160,7 @@ impl KeyCopyShown {
         )
     }
 
-    /// The fingerprint of what was saved last since the start.
+    /// What the file of the copy held when it was last made sure of. `None` if that failed.
     pub(crate) fn saved(&self) -> Option<KeysPrint> {
         self.1
             .lock()
@@ -228,12 +228,15 @@ impl LocalHolder {
                 };
                 let secret = pending.to_secret(&mut OsRng)?;
                 match worker::do_it(pending.dir(), &job, secret, DISK_PATIENCE)? {
-                    Answer::Written(root_key_checked) => Ok(root_key_checked),
+                    Answer::Written {
+                        keys,
+                        root_key_checked,
+                    } => Ok((keys, root_key_checked)),
                     _ => Err(worker::defect()),
                 }
             });
             theirs.set(match &saved {
-                Ok(root_key_checked) => KeyCopySample {
+                Ok((_, root_key_checked)) => KeyCopySample {
                     state: KeyCopyState::Good,
                     root_key_checked: *root_key_checked,
                 },
@@ -242,13 +245,13 @@ impl LocalHolder {
                     ..theirs.get()
                 },
             });
-            if saved.is_ok() {
-                // An erase must not fail because of it.
-                let print = KeyStoreFingerprint::of(contents).ok();
-                *theirs.1.lock().unwrap_or_else(PoisonError::into_inner) =
-                    print.as_ref().map(KeysPrint::of);
-            }
-            saved.map(drop)
+            // Without a copy that is certain, no older print is handed out either.
+            let (print, done) = match saved {
+                Ok((keys, _)) => (Some(keys), Ok(())),
+                Err(e) => (None, Err(e)),
+            };
+            *theirs.1.lock().unwrap_or_else(PoisonError::into_inner) = print;
+            done
         };
         Ok((Some(Box::new(save)), shown))
     }
@@ -606,7 +609,7 @@ pub fn save_key_copy(config: &Config, name: &str) -> Result<KeyCopyReport> {
     };
     save(&contents)?;
     Ok(KeyCopyReport {
-        keys: KeysPrint::of(&KeyStoreFingerprint::of(&contents)?),
+        keys: shown.saved().ok_or_else(worker::defect)?,
         root_key_checked: shown.get().root_key_checked,
         passed_over: Vec::new(),
     })
@@ -979,6 +982,57 @@ mod tests {
         open(&config).unwrap();
         // The holder that had a place noted takes no copy from the original.
         assert!(save_key_copy(&config, "tank").is_err());
+    }
+
+    /// The print is that of the file, made sure of by the same call. Without one there is no print, not even an older.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_print_is_read_back_from_the_copy() {
+        let (root, place) = (tempdir_in("/tmp"), tempdir_in("/dev/shm"));
+        let dir = |name: &str| {
+            let dir = root.path().join(name);
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, mode).unwrap();
+            dir
+        };
+        let kek = || SecretKey::from_bytes([7; 32]);
+        let holder = Arc::new(LocalSealedKeyHolder::open(dir("holder"), kek()).unwrap());
+        let copy_dir = KeyCopyPlace::new(place.path());
+        holder.prepare_place(&copy_dir, false, &mut OsRng).unwrap();
+        let (id, domain) = (
+            DatasetId::from_bytes([1; 16]),
+            DomainId::from_bytes([2; 16]),
+        );
+        let mut store = FlatKeyStore::init(id, &*holder, dir("keys"), &mut OsRng).unwrap();
+        store.create_domain(domain, &*holder, &mut OsRng).unwrap();
+        let local = LocalHolder {
+            holder,
+            copy_dir: Some(place.path().to_owned()),
+            others: Arc::new([]),
+        };
+        let (save, shown) = local.copies(id, domain).unwrap();
+        let mut save = save.unwrap();
+        let contents = store.encode_snapshot().unwrap();
+        let of_file = || KeysPrint::of(copy_dir.newest(id, &kek()).unwrap().fingerprint());
+        let file = || {
+            let mut files = std::fs::read_dir(place.path()).unwrap().flatten();
+            files
+                .find(|f| f.path().extension().is_some_and(|e| e == "nfkc"))
+                .unwrap()
+                .path()
+        };
+        assert_eq!(shown.saved(), None);
+        save(&contents).unwrap();
+        assert_eq!(shown.saved(), Some(of_file()));
+        // Damaged meanwhile: it is made again, and that is what counts.
+        std::fs::write(file(), b"damaged").unwrap();
+        save(&contents).unwrap();
+        assert_eq!(shown.saved(), Some(of_file()));
+        // The disk is not there any more.
+        std::fs::remove_file(place.path().join("nerofs-key-copies")).unwrap();
+        save(&contents).unwrap_err();
+        assert_eq!(shown.saved(), None);
     }
 
     #[test]

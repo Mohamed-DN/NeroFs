@@ -110,11 +110,7 @@ where
     /// mismatch during compaction or verification.
     pub fn run_gc(&self, policy: &GcPolicy) -> Result<GcReport> {
         // Lock order: drain_lock -> turn at the store -> mutation -> overlay -> applier -> ObjectData -> LocalTier.
-        let _drain_guard = self
-            .inner
-            .drain_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _drain_guard = self.inner.drain_lock.lock();
         self.inner.failures.check_mutable()?;
         if !self.inner.data.uses_carve_cursor() {
             return Ok(GcReport::default());

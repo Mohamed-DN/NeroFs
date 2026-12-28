@@ -933,6 +933,11 @@ pub struct ImageKeys {
     pub erased: Vec<String>,
 }
 
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde asks so")]
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// An image of a dataset at one moment, on its own disks, for a backup
 /// (`POST /v1/datasets/{name}/backup-image`, on the administrator's socket only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -955,6 +960,12 @@ pub struct BackupImage {
     pub pack_bytes: u64,
     /// Size of its metadata file in bytes.
     pub metadata_bytes: u64,
+    /// Pieces of file data that are damaged in the dataset, as far as the server knows, and so in the image.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub damaged_chunks: u64,
+    /// Files, today's and those of snapshots, of which nobody can say any more where their data is.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub damaged_files: u64,
     /// Only for an encrypted dataset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<ImageKeys>,

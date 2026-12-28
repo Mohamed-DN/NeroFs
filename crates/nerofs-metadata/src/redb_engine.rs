@@ -173,6 +173,11 @@ fn map(e: impl Into<redb::Error>) -> Error {
                 format!("metadata file damaged ({e}); run integrity check"),
             )
         }
+        redb::Error::Io(e) => {
+            // The text of the other I/O errors, and the cause for whoever asks for a full disk.
+            let text = redb::Error::Io(std::io::Error::new(e.kind(), e.to_string())).to_string();
+            io(text).with_source(e)
+        }
         other => io(other),
     }
 }
@@ -324,7 +329,8 @@ pub fn check_closed(dir: &Path, options: &RedbOptions) -> Result<OpenReport> {
     reason = "the engine owns its file; this is its I/O seam"
 )]
 fn create_file(dir: &Path) -> Result<()> {
-    let failed = |what: &str, e: io::Error| io(format!("{what} in {}: {e}", dir.display()));
+    let failed =
+        |what: &str, e: io::Error| io(format!("{what} in {}: {e}", dir.display())).with_source(e);
 
     let path = dir.join(FILE_NAME);
     match std::fs::symlink_metadata(&path) {
@@ -422,7 +428,7 @@ fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     std::fs::File::open(dir)
         .and_then(|d| d.sync_all())
-        .map_err(|e| io(format!("cannot sync {}: {e}", dir.display())))?;
+        .map_err(|e| io(format!("cannot sync {}: {e}", dir.display())).with_source(e))?;
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())

@@ -11,6 +11,7 @@
     reason = "test helpers; a failure is a failed test"
 )]
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nerofs_core::crypto::{
-    DomainKeyStore, DomainSubkeys, HEADER_LEN, open_chunk, parse_header, unkeyed_tag,
+    DomainKeyStore, DomainSubkeys, HEADER_LEN, SecretKey, open_chunk, parse_header, unkeyed_tag,
 };
 use nerofs_core::durability::Durability;
 use nerofs_core::id::{DatasetId, DomainId, InodeId, KeyEpoch, Lsn, WekEpoch};
@@ -40,14 +41,15 @@ use nerofs_metadata::schema::{
 use nerofs_metadata::snapshot::{PREFIX_PRESERVED, decode_preserved, parse_preserved_key};
 use nerofs_security::keyholder::openbao::{LabHttpTransport, OpenBaoToken};
 use nerofs_security::{
-    FlatKeyStore, HeldKeyStore, KeyHolder, MemoryKeyHolder, OpenBaoConfig, OpenBaoTransitKeyHolder,
+    FlatKeyStore, HeldKeyStore, KeyCopies, KeyCopyPlace, KeyCopyPlan, KeyHolder,
+    LocalSealedKeyHolder, MemoryKeyHolder, OpenBaoConfig, OpenBaoTransitKeyHolder,
     OpenBaoTransport,
 };
 use nerofs_storage::object::{ChunkPolicy, FsPackBackend, LocalTier};
 use nerofs_vfs::data_object::ObjectData;
 use nerofs_vfs::vfs::{
-    EraseCapability, EraseGap, EraseOptions, KeyStoreHandle, RestoreOptions, SemanticProfile,
-    SetXattrFlags,
+    EraseCapability, EraseGap, EraseOptions, ImageDirs, KeyStoreHandle, RestoreOptions,
+    SemanticProfile, SetXattrFlags,
 };
 use nerofs_vfs::{ApplierMode, DatasetCrypto, Vfs, VfsOptions};
 
@@ -67,6 +69,8 @@ struct Site {
     /// The copies of the key store that the server saved.
     saved: Arc<Mutex<Vec<Vec<u8>>>>,
     profile: SemanticProfile,
+    /// Where key copies go, if the holder is one that makes them.
+    copies: Option<KeyCopies>,
 }
 
 fn private_dir(dir: &Path) {
@@ -86,6 +90,7 @@ impl Site {
             clock: Arc::new(ManualClock::new(1_700_000_000_000_000_000)),
             saved: Arc::default(),
             profile: SemanticProfile::Posix,
+            copies: None,
         };
         let root = site.root("live");
         PARTS.iter().for_each(|part| private_dir(&root.join(part)));
@@ -115,14 +120,25 @@ impl Site {
     }
 
     fn open(&self, name: &str, restored: bool) -> Result<FileVfs> {
+        self.open_with(name, restored, &self.holder, self.copies.clone())
+    }
+
+    fn open_with(
+        &self,
+        name: &str,
+        restored: bool,
+        holder: &Arc<dyn KeyHolder>,
+        copies: Option<KeyCopies>,
+    ) -> Result<FileVfs> {
         let root = self.root(name);
-        let store = FlatKeyStore::open(DATASET, root.join("keys"), &*self.holder)?;
+        let store = FlatKeyStore::open(DATASET, root.join("keys"), &**holder)?;
         let saved = Arc::clone(&self.saved);
-        let holder = Arc::clone(&self.holder);
+        let holder = Arc::clone(holder);
         let store = HeldKeyStore::new(store, holder, Box::new(SeededRng::new(2))).with_copies(
             Box::new(move |copy| {
                 saved.lock().unwrap().push(copy.to_vec());
-                Ok(())
+                let mut rng = SeededRng::new(saved.lock().unwrap().len() as u64);
+                copies.as_ref().map_or(Ok(()), |c| c.save(copy, &mut rng))
             }),
         );
         let rng = Box::new(SeededRng::new(3));
@@ -493,6 +509,177 @@ fn fill(v: &FileVfs, dir: InodeId, marker: &[u8], tag: &str) {
     let (ns, how) = (XattrNamespace::User, SetXattrFlags::Default);
     v.setxattr(&p, file, ns, &name("attr"), marker, how)
         .unwrap();
+}
+
+/// Backup images at every state of an erase, made before, during and after each step, and opened as a restore does
+/// it: on another machine, with the root key and the key copy that is in its place then.
+#[test]
+fn no_image_opens_erased_data_with_the_key_copy() {
+    let kek = || SecretKey::from_bytes([9; 32]);
+    let keys = tempfile::tempdir().unwrap();
+    let at = |name: &str| {
+        let dir = keys.path().join(name);
+        private_dir(&dir);
+        dir
+    };
+    let holder = Arc::new(LocalSealedKeyHolder::open(at("holder"), kek()).unwrap());
+    let place = KeyCopyPlace::new(at("place"));
+    let mut rng = SeededRng::new(6);
+    holder.prepare_place(&place, false, &mut rng).unwrap();
+    let mut site = Site::new(Arc::clone(&holder) as _);
+    let fit = Arc::new(|_: &Path| Ok(())) as _;
+    let plan = KeyCopies::plan(&holder, DATASET, DEFAULT, Some(&at("place")), &fit).unwrap();
+    site.copies = match plan {
+        KeyCopyPlan::Copies(copies) => Some(copies),
+        _ => None,
+    };
+    let site = site;
+
+    let p = Principal::root();
+    let admin = EraseCapability::for_administrator(&p).unwrap();
+    let v = site.open("live", false).unwrap();
+    let mkdir = |name: &[u8]| v.mkdir(&p, InodeId::ROOT, name, 0o700).unwrap().ino;
+    let (case, other) = (mkdir(b"case"), mkdir(b"other"));
+    let domain = v.set_directory_domain(&admin, case).unwrap();
+    fill(&v, case, SECRET, "-a");
+    fill(&v, other, PUBLIC, "-a");
+    v.create_snapshot("before").unwrap();
+    // One part in the journal, one in packs.
+    v.checkpoint().unwrap();
+    fill(&v, case, SECRET, "-b");
+    fill(&v, other, PUBLIC, "-b");
+    let small = |marker: &[u8]| [marker, b"small-a"].concat();
+    let secret = |v: &FileVfs| read(v, &[b"case", &small(SECRET)]);
+    let public = |v: &FileVfs| read(v, &[b"other", &small(PUBLIC)]).unwrap() == PUBLIC;
+
+    // The image, and the keys that a restore of it gets now.
+    let image = |name: &str, during: &dyn Fn()| {
+        let dirs = ["metadata", "journal", "packs", "keys"].map(|part| {
+            let dir = site.root(name).join(part);
+            private_dir(&dir);
+            dir
+        });
+        let to = ImageDirs {
+            metadata: &dirs[0],
+            journal: &dirs[1],
+            packs: &dirs[2],
+        };
+        let asked = Cell::new(0);
+        v.make_image(&to, &|| {
+            asked.set(asked.get() + 1);
+            // The image has its moment, and no links yet.
+            if asked.get() == 3 {
+                during();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(asked.get() > 3);
+        v.renew_key_copy().unwrap();
+    };
+    let restore = |name: &str| -> Arc<dyn KeyHolder> {
+        let copy = place.newest(DATASET, &kek()).unwrap();
+        let new = LocalSealedKeyHolder::open(at(&format!("holder-{name}")), kek()).unwrap();
+        new.add_from_copy(&copy, &mut SeededRng::new(8)).unwrap();
+        copy.write_key_store(&site.root(name).join("keys")).unwrap();
+        Arc::new(new)
+    };
+    let opened = |name: &str| {
+        let v = site.open_with(name, true, &restore(name), None).unwrap();
+        assert!(public(&v), "{name}");
+        v
+    };
+    // As it is for a restore at once: with a copy of the image, because the open goes on with the erase.
+    let restored_now = |name: &str| {
+        let now = format!("{name}-now");
+        for part in ["metadata", "journal", "packs", "keys"] {
+            private_dir(&site.root(&now).join(part));
+            for (path, content) in files(&site.root(name).join(part)) {
+                let to = site.root(&now).join(part).join(path.file_name().unwrap());
+                std::fs::write(to, content).unwrap();
+            }
+        }
+        let v = opened(&now);
+        let found = secret(&v);
+        v.close().unwrap();
+        found.map_err(|e| e.kind())
+    };
+    let gone = |found: Result<Vec<u8>, ErrorKind>| {
+        matches!(found, Err(ErrorKind::NotFound | ErrorKind::Stale))
+    };
+
+    let id = Cell::new(Lsn::ZERO);
+    let state = || v.erase_receipt(id.get()).unwrap().job.state;
+    let hour = Duration::from_secs(3600);
+    let blocked = site.root("live").join("keys/keystore.nfks.tmp");
+    let request = || {
+        let later = EraseOptions { delay: hour };
+        id.set(v.request_erase(&admin, domain, later).unwrap().id);
+    };
+    let seal = || {
+        // The key store cannot be written, so it stops after the seal.
+        std::fs::create_dir(&blocked).unwrap();
+        site.clock.advance(hour);
+        assert_eq!(v.advance_erases().unwrap().failed.len(), 1);
+        std::fs::remove_dir(&blocked).unwrap();
+    };
+    let go_on = |after: Duration| {
+        site.clock.advance(after);
+        assert_eq!(v.advance_erases().unwrap().failed, []);
+    };
+    image("before", &|| ());
+    assert_eq!(restored_now("before").unwrap(), SECRET);
+    let steps: [(&str, EraseState, &dyn Fn()); 4] = [
+        ("request", EraseState::Requested, &request),
+        ("seal", EraseState::Sealed, &seal),
+        ("keys", EraseState::KeysDeleted, &|| go_on(hour)),
+        // A holder in a file confirms nothing, so this is the end.
+        ("roll", EraseState::KeysDeleted, &|| go_on(DAY)),
+    ];
+    let mut names = vec!["before".to_owned()];
+    for (name, reached, step) in steps {
+        let [during, after] = ["during", "after"].map(|when| format!("{when}-{name}"));
+        image(&during, step);
+        assert_eq!(state(), reached);
+        image(&after, &|| ());
+        // The control: it is there as long as its keys are, and not a moment longer.
+        let there = |name| !gone(restored_now(name));
+        assert_eq!(there(&during), reached <= EraseState::Sealed);
+        assert_eq!(there(&after), reached == EraseState::Requested);
+        // So for the older ones too, from the moment the key copy was replaced.
+        if name == "keys" {
+            for old in &names {
+                let _ = std::fs::remove_dir_all(site.root(&format!("{old}-now")));
+                let _ = std::fs::remove_dir_all(keys.path().join(format!("holder-{old}-now")));
+                assert!(gone(restored_now(old)), "{old}");
+            }
+        }
+        names.extend([during, after]);
+    }
+    let gaps = v.erase_receipt(id.get()).unwrap().gaps;
+    assert_eq!(gaps, [EraseGap::HolderCannotConfirm]);
+    v.close().unwrap();
+
+    // All that anybody finds in the images with the keys of now.
+    for name in &names {
+        let store = std::fs::read(site.root("live").join(KEY_STORE)).unwrap();
+        std::fs::write(site.root(name).join(KEY_STORE), store).unwrap();
+    }
+    let opponent = Opponent::new(&site, &names, &[DEFAULT, domain]);
+    assert!(opponent.keys.len() >= names.len());
+    assert_eq!(opponent.loot(&site, SECRET), Loot::default());
+    let loot = opponent.loot(&site, PUBLIC);
+    assert!(loot.chunks > 0 && loot.rows.len() >= 4, "{loot:?}");
+    for name in &names {
+        std::fs::remove_file(site.root(name).join(KEY_STORE)).unwrap();
+        let v = opened(name);
+        for _ in 0..3 {
+            assert!(gone(secret(&v).map_err(|e| e.kind())), "{name}");
+            assert!(public(&v), "{name}");
+            v.advance_erases().unwrap();
+        }
+        v.close().unwrap();
+    }
 }
 
 /// `erase_key_reachability`, `erase_marker_scan` and `erase_survivors_verify` of ADR-0014. The dataset

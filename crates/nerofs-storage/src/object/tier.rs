@@ -1411,6 +1411,15 @@ impl<B: PackBackend> LocalTier<B> {
             .is_ok_and(|st| st.pending.contains_key(&address) || st.chunks.contains_key(&address))
     }
 
+    /// Whether a pack that this tier could index has `address`.
+    ///
+    /// # Errors
+    ///
+    /// Lock poison errors.
+    pub fn has_sealed_chunk(&self, address: ChunkAddress) -> Result<bool> {
+        Ok(self.lock()?.chunks.contains_key(&address))
+    }
+
     /// Envelope length of `address`, or `None` if it is not indexed in this local tier.
     #[must_use]
     pub fn chunk_len(&self, address: ChunkAddress) -> Option<u32> {

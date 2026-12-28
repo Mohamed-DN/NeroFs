@@ -2189,7 +2189,7 @@ async fn make_image(
         ));
     };
     let id = clean(&image.id);
-    let text = format!(
+    let mut text = format!(
         "Backup image {id} of dataset {dataset} is made:\n  metadata  {}\n  journal   {}\n  data      {}\n\
          It is on the same disks, so it is no backup. When the backup has read it:\n  \
          sudo nerofs backup-image release {dataset} {id}\n",
@@ -2197,6 +2197,14 @@ async fn make_image(
         clean(&image.journal_dir),
         clean(&image.data_dir),
     );
+    if image.damaged_chunks > 0 || image.damaged_files > 0 {
+        let _ = writeln!(
+            text,
+            "Something in this dataset is damaged, and so in the image: {} pieces of file data and the lists of {} files. \
+             Keep the older backups.",
+            image.damaged_chunks, image.damaged_files
+        );
+    }
     Ok(Output::new(job.all, text, false))
 }
 

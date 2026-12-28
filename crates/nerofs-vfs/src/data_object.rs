@@ -48,11 +48,13 @@ use nerofs_storage::object::manifest::{
 use nerofs_storage::object::pack::{PACK_ENTRY_LEN, PACK_FOOTER_LEN, PACK_HEADER_LEN};
 use nerofs_storage::object::remote_tier::{DrainBacklog, DrainBatch, DrainedPack, RemoteBridge};
 use nerofs_storage::object::repair::ReservedBytes;
-use nerofs_storage::object::tier::{CompactionOutcome, LocalPackSummary, LocalTier, PackBackend};
+use nerofs_storage::object::tier::{
+    CompactionOutcome, LocalPackSummary, LocalTier, PackBackend, QuarantinedPack,
+};
 
 use crate::carve::{self, Source};
 use crate::crypto::DatasetCrypto;
-use crate::data::{ApplyMode, DataSpace, DataStore, MAX_IO};
+use crate::data::{ApplyMode, ChunkNotAtHand, ChunkPlace, DataSpace, DataStore, MAX_IO};
 use crate::data_scrub::{ScrubData, Unreadable};
 use crate::vfs::manifest_room;
 
@@ -60,6 +62,8 @@ mod scrub;
 
 /// Default maximum logical file size for the object plane (16 TiB, matching ext4).
 pub const DEFAULT_OBJECT_MAX_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024 * 1024;
+/// About the largest pack: what a compaction puts into one.
+const LARGEST_PACK: u64 = 64 << 20;
 /// Attempts of a read that changes of the file and collections overtake.
 const MAX_OVERTAKEN_READS: u32 = 16;
 /// A file with this many extents takes no more edits. Its whole manifest is written, and is in memory
@@ -1318,6 +1322,47 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
 
     fn link_local_packs(&self, to: &Path, go_on: &dyn Fn() -> Result<()>) -> Result<(u64, u64)> {
         self.tier.link_packs(to, go_on)
+    }
+
+    fn chunks_not_at_hand(&self, id: InodeId, manifest: &[u8]) -> Result<Vec<ChunkNotAtHand>> {
+        let m = self.open_manifest(id, manifest)?;
+        if let Some(c) = &self.crypto
+            && c.is_domain_sealed(m.domain_id)?
+        {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for extent in &m.extents {
+            let Some(address) = extent.chunk_ref().map(|c| c.address) else {
+                continue;
+            };
+            let place = if self.tier.has_sealed_chunk(address)? {
+                if !self.damaged.lock().is_ok_and(|set| set.contains(&address)) {
+                    continue;
+                }
+                ChunkPlace::Damaged
+            } else if match &self.remote {
+                Some(remote) => remote.catalog().contains_chunk(address)?,
+                None => false,
+            } {
+                ChunkPlace::Remote
+            } else {
+                ChunkPlace::Nowhere
+            };
+            out.push(ChunkNotAtHand {
+                address,
+                bytes: extent.plain_len,
+                place,
+            });
+        }
+        Ok(out)
+    }
+
+    fn room_of_damaged_packs(&self) -> Result<u64> {
+        // Of a pack that was cut off its size says too little.
+        let most = |p: &QuarantinedPack| p.byte_len.max(LARGEST_PACK);
+        let packs = self.tier.quarantined_packs()?;
+        Ok(packs.iter().map(most).fold(0, u64::saturating_add))
     }
 
     fn remote_bridge(&self) -> Option<Arc<RemoteBridge>> {

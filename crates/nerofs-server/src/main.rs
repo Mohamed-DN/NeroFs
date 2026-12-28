@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -28,7 +28,7 @@ use nerofs_server::{
     StorageServices, WORKER, check_datasets, check_root_key, generate_kek_file, give_up_key_copies,
     harden_process, log_filter, prepare_key_copies, restore_keys, run_worker, save_key_copy,
     semantic_profile, shares, stop_waiting_for_workers, use_worker_processes, verify_copies,
-    workers_left,
+    verify_packs, workers_left,
 };
 use nerofs_storage::{BlockingPool, BlockingPoolConfig, IoBackend};
 use nerofs_vfs::data_native::MAX_DIRTY_FILES;
@@ -46,6 +46,7 @@ Usage: nerofs-server serve --config <PATH>
        nerofs-server keygen --out <PATH>
        nerofs-server switch-profile --config <PATH> --dataset <NAME> --to <PROFILE>
        nerofs-server verify-copy --config <PATH>
+       nerofs-server verify-packs --dir <DIR>
        nerofs-server key-copy prepare --config <PATH> [--holder <NAME>] [--take-over]
        nerofs-server key-copy check --config <PATH> [--holder <NAME>] --kek <FILE>
        nerofs-server key-copy save --config <PATH> --dataset <NAME>
@@ -61,6 +62,8 @@ Commands:
   switch-profile Change the file name rules of a dataset (posix, windows or mixed); the
                  server must be stopped
   verify-copy    Check that every file in a restored copy has its data (not for live datasets)
+  verify-packs   For nerofs-backup: check the pack files of <DIR> whose names come on the
+                 standard input, one per line. It needs no keys, and the server may run
   key-copy       Copies of the keys of encrypted datasets, without which no backup opens
                  (docs/OPERATIONS.md, section 6.2). All but check need the server to be stopped:
                  prepare makes copy_dir the place for them; check tries the root key that you
@@ -92,6 +95,7 @@ enum Command {
         to: ProfileConfig,
     },
     VerifyCopy(PathBuf),
+    VerifyPacks(PathBuf),
     KeyCopy(PathBuf, KeyCopyCommand),
     /// Not for people: [`WORKER`].
     Worker,
@@ -201,6 +205,8 @@ fn parse<I: IntoIterator<Item = String>>(args: I) -> Command {
         ["serve", "--config", path] => Command::Serve(PathBuf::from(path)),
         ["check", "--config", path] => Command::Check(PathBuf::from(path)),
         ["verify-copy", "--config", path] => Command::VerifyCopy(PathBuf::from(path)),
+        ["verify-packs", "--dir", dir] => Command::VerifyPacks(PathBuf::from(dir)),
+        ["verify-packs", ..] => Command::Invalid("verify-packs requires --dir <DIR>".to_owned()),
         ["key-copy", rest @ ..] => parse_key_copy(rest).unwrap_or_else(Command::Invalid),
         ["keygen", "--out", path] => Command::Keygen(PathBuf::from(path)),
         ["keygen", ..] => Command::Invalid("keygen requires --out <PATH>".to_owned()),
@@ -541,6 +547,16 @@ fn verify_copy(path: &Path) -> ExitCode {
     }
 }
 
+/// One JSON object. That something is damaged is an answer, not a failure.
+fn check_packs(dir: &Path) -> Result<(), String> {
+    harden_process();
+    let report = verify_packs(dir, std::io::stdin().lock())
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let line =
+        serde_json::to_string(&report).map_err(|e| format!("cannot write the answer: {e}"))?;
+    writeln!(std::io::stdout(), "{line}").map_err(|e| format!("cannot write the answer: {e}"))
+}
+
 fn key_copy(path: &Path, command: KeyCopyCommand) -> Result<(), String> {
     let config = load_config(path)?;
     init_logging(&config.log)?;
@@ -684,6 +700,13 @@ fn main() -> ExitCode {
             }
         },
         Command::VerifyCopy(path) => verify_copy(&path),
+        Command::VerifyPacks(dir) => match check_packs(&dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("nerofs-server: {message}");
+                ExitCode::from(EXIT_FAILURE)
+            }
+        },
         Command::KeyCopy(config, command) => match key_copy(&config, command) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
@@ -742,6 +765,12 @@ mod tests {
             parse(args(&["verify-copy", "--config", "a.toml"])),
             Command::VerifyCopy(PathBuf::from("a.toml"))
         );
+        assert_eq!(
+            parse(args(&["verify-packs", "--dir", "/b"])),
+            Command::VerifyPacks(PathBuf::from("/b"))
+        );
+        assert!(invalid(&["verify-packs", "--dir"]).contains("--dir"));
+        assert!(invalid(&["verify-packs", "--dir", "/b", "x"]).contains("--dir"));
     }
 
     #[test]

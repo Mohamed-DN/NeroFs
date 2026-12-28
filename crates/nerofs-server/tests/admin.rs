@@ -1126,6 +1126,8 @@ impl AdminDataset for SlowDataset {
             packs: 2,
             pack_bytes: 3,
             metadata_bytes: 4,
+            damaged_chunks: 0,
+            damaged_files: 0,
             keys: None,
             root_key_checked: None,
         })

@@ -34,22 +34,30 @@ const CACHE_BYTES: usize = 32 << 20;
 /// A row of the table `meta`.
 type MetaRow = (String, Vec<u8>);
 
-/// As [`super::map`], but a full disk is told apart: it ends only the copy.
-fn map_new(e: impl Into<redb::Error>) -> Error {
-    match e.into() {
-        redb::Error::Io(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-            ) =>
-        {
-            Error::new(
-                ErrorKind::NoSpace,
-                format!("no room for the copy of the metadata: {e}"),
-            )
-        }
-        e => map(e),
+/// Below this a file system counts as full: redb asks for more than one page at a time.
+#[cfg(target_os = "linux")]
+const FULL_BELOW: u64 = 64 << 10;
+
+/// An error of the new file in `dir`. A full disk is told apart, because it ends only the copy. redb does
+/// not always say so: it goes on with "an earlier error", or panics.
+fn of_new_file(dir: &Path, e: Error) -> Error {
+    if matches!(e.kind(), ErrorKind::NoSpace | ErrorKind::AlreadyExists)
+        || !(e.is_disk_full() || is_full(dir))
+    {
+        return e;
     }
+    let text = format!("no room for the copy of the metadata: {}", e.message());
+    Error::new(ErrorKind::NoSpace, text).with_source(e)
+}
+
+#[cfg(target_os = "linux")]
+fn is_full(dir: &Path) -> bool {
+    rustix::fs::statvfs(dir).is_ok_and(|fs| fs.f_bavail.saturating_mul(fs.f_frsize) < FULL_BELOW)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_full(_: &Path) -> bool {
+    false
 }
 
 impl RedbSnap {
@@ -91,7 +99,8 @@ impl RedbSnap {
 
 /// See [`crate::engine::MetadataEngine::write_copy`].
 pub(super) fn write(from: RedbSnap, dir: &Path, go_on: &dyn Fn() -> Result<()>) -> Result<u64> {
-    let copy = NewFile::create(dir)?;
+    let failed = |e| of_new_file(dir, e);
+    let copy = NewFile::create(dir).map_err(failed)?;
     let mut last: Option<Vec<u8>> = None;
     loop {
         go_on()?;
@@ -100,13 +109,13 @@ pub(super) fn write(from: RedbSnap, dir: &Path, go_on: &dyn Fn() -> Result<()>) 
         if rows.is_empty() {
             break;
         }
-        copy.add(&rows)?;
+        copy.add(&rows).map_err(failed)?;
         last = rows.pop().map(|(k, _)| k);
     }
     let meta = from.meta_rows()?;
     drop(from);
     go_on()?;
-    copy.finish(dir, &meta)
+    copy.finish(dir, &meta).map_err(failed)
 }
 
 /// As [`write`], for the engine in memory, which has everything at hand.
@@ -117,14 +126,16 @@ pub(crate) fn write_rows(
     dir: &Path,
     go_on: &dyn Fn() -> Result<()>,
 ) -> Result<u64> {
-    let copy = NewFile::create(dir)?;
+    let failed = |e| of_new_file(dir, e);
+    let copy = NewFile::create(dir).map_err(failed)?;
     for rows in rows.chunks(64) {
         go_on()?;
-        copy.add(rows)?;
+        copy.add(rows).map_err(failed)?;
     }
     go_on()?;
     let applied = applied.get().to_be_bytes().to_vec();
     copy.finish(dir, &[(super::LSN_KEY.to_owned(), applied)])
+        .map_err(failed)
 }
 
 struct NewFile(RedbBackend);
@@ -151,18 +162,18 @@ impl NewFile {
 
     fn commit(&self, change: impl FnOnce(&redb::WriteTransaction) -> Result<()>) -> Result<()> {
         self.0.health.guarded(|| {
-            let mut tx = self.0.db()?.begin_write().map_err(map_new)?;
-            tx.set_durability(Durability::Immediate).map_err(map_new)?;
+            let mut tx = self.0.db()?.begin_write().map_err(map)?;
+            tx.set_durability(Durability::Immediate).map_err(map)?;
             change(&tx)?;
-            tx.commit().map_err(map_new)
+            tx.commit().map_err(map)
         })
     }
 
     fn add(&self, rows: &[Entry]) -> Result<()> {
         self.commit(|tx| {
-            let mut kv = tx.open_table(KV).map_err(map_new)?;
+            let mut kv = tx.open_table(KV).map_err(map)?;
             for (k, v) in rows {
-                kv.insert(k.as_slice(), v.as_slice()).map_err(map_new)?;
+                kv.insert(k.as_slice(), v.as_slice()).map_err(map)?;
             }
             Ok(())
         })
@@ -176,9 +187,9 @@ impl NewFile {
     )]
     fn finish(self, dir: &Path, meta: &[MetaRow]) -> Result<u64> {
         self.commit(|tx| {
-            let mut table = tx.open_table(META).map_err(map_new)?;
+            let mut table = tx.open_table(META).map_err(map)?;
             for (k, v) in meta {
-                table.insert(k.as_str(), v.as_slice()).map_err(map_new)?;
+                table.insert(k.as_str(), v.as_slice()).map_err(map)?;
             }
             Ok(())
         })?;
@@ -194,7 +205,7 @@ impl NewFile {
             file.sync_all()?;
             Ok((header, file.metadata()?.len()))
         };
-        let (header, len) = read_header().map_err(super::io)?;
+        let (header, len) = read_header().map_err(|e| super::io(&e).with_source(e))?;
         if file.has_failed() || header.unclean() {
             return Err(super::io("the copy of the metadata could not be closed"));
         }

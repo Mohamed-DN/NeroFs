@@ -152,6 +152,34 @@ impl Error {
     pub fn message(&self) -> &str {
         &self.message
     }
+
+    /// This error as [`ErrorKind::NoSpace`] if its cause is a full disk ([`Self::is_disk_full`]): for work
+    /// that a full disk ends and that harms nothing else.
+    #[must_use]
+    pub fn telling_full_disk(self) -> Self {
+        if self.kind == ErrorKind::NoSpace || !self.is_disk_full() {
+            return self;
+        }
+        let text = format!("no room left on the disk: {}", self.message);
+        Self::new(ErrorKind::NoSpace, text).with_source(self)
+    }
+
+    /// Whether it comes from a disk or a host quota that is full, whatever its kind says.
+    #[must_use]
+    pub fn is_disk_full(&self) -> bool {
+        let mut next = self.source();
+        while let Some(e) = next {
+            let kind = e.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+            if matches!(
+                kind,
+                Some(std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded)
+            ) {
+                return true;
+            }
+            next = e.source();
+        }
+        false
+    }
 }
 
 impl fmt::Display for Error {
@@ -187,6 +215,24 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::NotFound);
         assert_eq!(e.message(), "inode 42");
         assert!(e.source().is_none());
+    }
+
+    #[test]
+    fn a_full_disk_is_found_under_other_errors() {
+        let full = |kind| Error::from(std::io::Error::from(kind));
+        let e = full(std::io::ErrorKind::StorageFull);
+        let e = Error::new(ErrorKind::Unavailable, "outer").with_source(e);
+        assert!(e.is_disk_full());
+        let told = e.telling_full_disk();
+        assert_eq!(told.kind(), ErrorKind::NoSpace);
+        assert!(told.message().contains("outer"), "{told}");
+        assert_eq!(
+            full(std::io::ErrorKind::Other).telling_full_disk().kind(),
+            ErrorKind::Io
+        );
+        assert!(full(std::io::ErrorKind::QuotaExceeded).is_disk_full());
+        assert!(!full(std::io::ErrorKind::NotFound).is_disk_full());
+        assert!(!Error::new(ErrorKind::NoSpace, "ours").is_disk_full());
     }
 
     #[test]

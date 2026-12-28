@@ -756,3 +756,10 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   the nightly backup. Each share now has 60 an hour and not 6. A copy for a person never takes the last hundredth of the room for files (4 GiB at most).
 - 2026-12-27 — **Changed** (`nerofs-spaces`): a space that is ordered as 20 GB gets 20,000,000,000 bytes, as on the box of a disk and as the web console shows it. Before, it got 20 GiB. Spaces that exist
   keep their limit.
+- 2026-12-28 — **New** (`nerofs-server`): a dataset in object mode can be backed up without a stop. `nerofs backup-image make DATASET` keeps it as it is at that moment, in directories that a backup reads
+  while everybody goes on working, and `nerofs backup-image release DATASET ID` removes them. Nothing happens unless you ask for it. File data takes no room twice, but what is deleted meanwhile gives its room back
+  only when the image is gone: when it is released, when the next one is made, at the next start, after a day, or at once when a disk gets short. There is no image if a part of the
+  file data is missing or only in the S3 store; the error says so. If the check of the stored data has found damage, there is one, and the answer says how much is damaged: keep the older backups then. An encrypted dataset needs
+  a place for its key copies (`docs/OPERATIONS.md`, section 6.2). `nerofs-server check` says when an image is there, and `nerofs-server verify-packs --dir DIR` tells the backup tool which pack files are damaged.
+  **The way back:** an older version serves the dataset as before but never removes an image. Release it before you go back. If you forgot, stop the server and remove `backup-image` in `metadata_dir` and
+  `.backup-image` in `data_dir`; nothing else may be removed there.

@@ -655,6 +655,7 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
             ));
         }
         notes.extend(key_copies::note(config, d));
+        notes.extend(Images::new(d).note());
         if !d.encrypted() && d.s3.is_some() {
             notes.push(format!(
                 "dataset \"{}\": not encrypted; the S3 store will hold readable data",
@@ -1859,6 +1860,8 @@ impl<S: DataStore + 'static> VfsAdmin<S> {
             packs: made.packs,
             pack_bytes: made.pack_bytes,
             metadata_bytes: made.metadata_bytes,
+            damaged_chunks: made.damaged_chunks,
+            damaged_files: made.damaged_files,
             keys,
             root_key_checked,
         };
@@ -1925,7 +1928,9 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
     }
 
     fn make_backup_image(&self, stop: &dyn Fn() -> bool) -> Result<BackupImage> {
+        // A full disk ends only the image.
         self.with(|vfs| self.backup_image(vfs, stop))
+            .map_err(Error::telling_full_disk)
     }
 
     fn release_backup_image(&self, id: &str) -> Result<bool> {

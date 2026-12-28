@@ -46,6 +46,7 @@ mod storage;
 mod store_answers;
 mod tls;
 mod verify_copy;
+mod verify_packs;
 
 pub use admin::{AdminChannel, shares};
 pub use alerts::{Alert, AlertCode, AlertFiles, Alerts, OpenAlerts, Severity};
@@ -81,3 +82,4 @@ pub use spaces::{SpaceError, Spaces};
 pub use storage::{StorageServices, generate_kek_file};
 pub use store_answers::StoreSample;
 pub use verify_copy::{VerifyReport, verify_copies};
+pub use verify_packs::{DamagedPack, PacksReport, verify_packs};

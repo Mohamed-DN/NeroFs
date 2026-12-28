@@ -649,6 +649,23 @@ where
             .collect())
     }
 
+    /// The chunks that the check of the local packs found damaged and that were not repaired.
+    pub(super) fn damaged_local_chunks(&self) -> Result<Vec<ChunkAddress>> {
+        self.inner.scrub.with(|st| {
+            let local = st.findings.iter().filter(|(id, row)| {
+                id.target == ScrubTarget::LocalPacks
+                    && row.class == FindingClass::Damaged
+                    && row.state != FindingState::Repaired
+            });
+            local
+                .filter_map(|(id, _)| match id.item {
+                    FindingItem::Chunk(_, address) => Some(address),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
     /// Up to `limit` findings after `after`, in the order of their ids.
     ///
     /// # Errors
@@ -1353,11 +1370,10 @@ where
         }
         // The snapshot may have been deleted meanwhile, and its chunks collected. Nothing is while this
         // lock is held.
-        let _drain = self
-            .inner
-            .drain_lock
-            .lock()
-            .map_err(|_| poisoned("drain"))?;
+        let drain = self.inner.drain_lock.lock();
+        if drain.poisoned {
+            return Err(poisoned("drain"));
+        }
         for (item, class) in self.check_preserved(data)?.0 {
             out.find(item, class);
         }

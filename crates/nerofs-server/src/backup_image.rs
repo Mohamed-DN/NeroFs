@@ -157,7 +157,12 @@ fn remove_in(base: &Path, id: &str) -> Result<()> {
         Err(e) => return Err(io("cannot remove", &path, e)),
     }
     sync_directory(base)?;
-    // Fails while something else is in it.
+    remove_base(base)
+}
+
+/// Removes `base` if there is nothing in it.
+fn remove_base(base: &Path) -> Result<()> {
+    // Removes no link and no file, and fails while something is in it.
     if std::fs::remove_dir(base).is_ok()
         && let Some(parent) = base.parent()
     {
@@ -236,6 +241,20 @@ impl Images {
         Ok(ids)
     }
 
+    /// What `nerofs-server check` says about it, also beside a running server.
+    pub(crate) fn note(&self) -> Option<String> {
+        let said = match self.on_disk() {
+            Ok(ids) if ids.is_empty() => return None,
+            Ok(_) => format!(
+                "a backup image is there, in {} and {}. The backup removes it, or else the next start of the server",
+                self.bases()[0].display(),
+                self.bases()[1].display()
+            ),
+            Err(e) => e.message().to_owned(),
+        };
+        Some(format!("dataset \"{}\": {said}", self.dataset))
+    }
+
     /// Removes what there is of image `id`. After an error or a cut the rest is found again.
     fn remove(&self, id: &str) -> Result<()> {
         let [metadata, data] = self.bases();
@@ -247,6 +266,10 @@ impl Images {
         for id in self.on_disk()? {
             self.remove(&id)?;
             tracing::info!(dataset = %self.dataset, id, "backup image removed");
+        }
+        // A cut may have left them empty.
+        for base in self.bases() {
+            remove_base(&base)?;
         }
         state.made = None;
         Ok(())
@@ -580,6 +603,12 @@ mod tests {
         assert!(!lab.at(&format!("m/backup-image/{id}")).exists());
         assert!(!lab.at("d/.backup-image").exists());
         lab.images.clear().unwrap();
+        // Before the first directory of an image, or after its last.
+        for base in ["m/backup-image", "d/.backup-image"] {
+            std::fs::create_dir(lab.at(base)).unwrap();
+            lab.images.clear().unwrap();
+            assert!(!lab.at(base).exists());
+        }
     }
 
     #[test]

@@ -353,6 +353,18 @@ impl Caller {
 
     /// What kept a backup image from being made.
     fn image_error(&self, dataset: &str, e: &Error) -> ApiError {
+        if e.kind() == ErrorKind::NotFound {
+            let (_, error) = self.refuse(
+                StatusCode::CONFLICT,
+                "data_missing",
+                e.message(),
+                format!(
+                    "Copy the files of dataset {dataset} out of its share: that also reads what is only in the S3 store, \
+                     and names every file that cannot be read any more."
+                ),
+            );
+            return error;
+        }
         if e.kind() != ErrorKind::NoSpace {
             return self.engine_error(dataset, e).1;
         }

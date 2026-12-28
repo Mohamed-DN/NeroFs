@@ -24,10 +24,18 @@ A pack never changes once it has its name; it is only created and removed. So a 
 
 **How, in this order.** (1) Take `drain_lock`: no garbage collection, no repair and no upload that could remove a pack. (2) `quiesce`: every
 write that was answered is in the manifests and in packs, and applied, carved and data-synced are all `X`. (3) Under that guard, take the read
-transaction, then let the writers go. (4) Link every pack in the directory. (5) Let `drain_lock` go. (6) Write the metadata from the read
+transaction, then let the writers go. (4) Look whether the packs have every chunk that the read transaction names, for the files of today and of
+every snapshot, then link every pack in the directory. (5) Let `drain_lock` go. (6) Write the metadata from the read
 transaction, page by page, then the journal. (7) Sync files and directories; only then is the image given out.
 
-Writers wait for 2 and 3 only, as for a snapshot. Garbage collection waits for 4: about one link for each 16 MiB.
+Writers wait for 2 and 3 only, as for a snapshot. Garbage collection waits for 4: one look at every manifest, and about one link for each 16 MiB.
+`drain_lock` goes to whoever waited longest, so image after image keeps garbage collection waiting for one of them at most. An image that waits
+for it, behind a long upload for example, ends when the server stops.
+
+**What is missing and what is damaged.** A chunk that is only in the S3 store, or nowhere, means no image, with an error that says which. What
+nobody can read by design is left out: the manifests of a domain that is sealed or erased. Damage does not keep an image away, because a backup with
+one bad file is better than none. The answer then has `damaged_chunks` and `damaged_files`, as far as the check of the stored data has found
+them; the image looks at no content itself.
 
 **Why a journal that starts at `X + 1`.** A dataset whose metadata knows an LSN refuses an empty journal, and it must: that is what a lost
 journal looks like. The image therefore says itself where it goes on. Nothing in the way a dataset is opened is relaxed.
@@ -43,7 +51,7 @@ The tool then finds a file missing, and that backup fails and says so.
 ## 3. The keys
 
 As in part B, a backup holds no keys. After the metadata was read, the running server makes sure that `copy_dir` has a good copy of the present key
-store, and hands out its fingerprint. The order matters: a store that is read later knows every domain that the metadata names, as a living one or as
+store, and hands out its fingerprint, which the same step reads back from the file of the copy. The order matters: a store that is read later knows every domain that the metadata names, as a living one or as
 one that was erased. Without a good copy there is no image, as there is no backup today.
 
 What is erased after the image was made is still in the image in sealed form. Its key is gone from the store and, after the roll, from
@@ -57,6 +65,8 @@ packs and a list with name, size and SHA-256 of each.
 - **What is new.** A pack of the last finished backup is taken over by a hard link if name, size, header and footer are those of the
   image. **Never by the name alone:** a server may give the number of a removed pack to another one after a restart. The footer has the
   digest of the index, and the index names the content of each chunk.
+- **Is a pack whole?** `nerofs-server verify-packs --dir DIR` reads names of packs from its standard input and answers with one JSON object,
+  `{"checked": n, "damaged": [{"name", "reason"}]}`. It needs no configuration and no keys, and may run beside the server.
 - **Rot.** Files shared by links rot together. Each run therefore reads a part of what it takes over again and compares it with the list,
   the ones that were not read for the longest time first, so that all of it is read in about 30 runs. A file that does not agree is
   copied anew from the server, and the older backups that have it are named. `verify` and `drill` read everything.
@@ -80,6 +90,9 @@ Links on the same disk protect from nothing that destroys that disk, and malware
 
 An image belongs to the server that made it and lies beside its dataset; nothing about it is only in memory. The job that makes it is. Another server
 that opens the dataset removes the image like any start.
+
+An older version of the server serves the dataset as before, but does not know images and removes none: what lies in `backup-image` and
+`.backup-image` then keeps its room until somebody removes it, or a newer version starts.
 
 ## 7. Tests that decide
 
