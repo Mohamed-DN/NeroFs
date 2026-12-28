@@ -844,14 +844,14 @@ impl KeyCopyPlace {
         Some(i64::from_be_bytes(at.try_into().ok()?))
     }
 
-    /// Makes `wanted` the only copy of its dataset here.
+    /// Makes `wanted` the only copy of its dataset here. Returns what its file holds, read back from the disk.
     fn replace(
         &self,
         noted: &str,
         wanted: &KeyCopy,
         kek: &SecretKey,
         rng: &mut dyn Rng,
-    ) -> Result<()> {
+    ) -> Result<KeyStoreFingerprint> {
         self.require(noted)?;
         let _lock = self.lock()?;
         self.require(noted)?;
@@ -860,7 +860,9 @@ impl KeyCopyPlace {
         let mut good = None;
         for path in self.files_of(dataset)? {
             match Self::open_file(&path, dataset, kek) {
-                Ok(copy) if good.is_none() && copy.same_as(wanted) => good = Some(path),
+                Ok(copy) if good.is_none() && copy.same_as(wanted) => {
+                    good = Some(copy.fingerprint);
+                }
                 Ok(copy) => {
                     wanted.fingerprint.covers(&copy.fingerprint).map_err(|e| {
                         Error::new(
@@ -882,18 +884,25 @@ impl KeyCopyPlace {
                 }
             }
         }
-        if good.is_none() {
-            self.write_new(wanted, kek, rng)?;
-        }
+        let good = match good {
+            Some(good) => good,
+            None => self.write_new(wanted, kek, rng)?,
+        };
         for path in &others {
             fs::remove_file(path)?;
             reach(Step::Removed)?;
         }
         // Also without any: an earlier attempt may have removed them and then failed here.
-        sync_dir(&self.dir)
+        sync_dir(&self.dir)?;
+        Ok(good)
     }
 
-    fn write_new(&self, wanted: &KeyCopy, kek: &SecretKey, rng: &mut dyn Rng) -> Result<()> {
+    fn write_new(
+        &self,
+        wanted: &KeyCopy,
+        kek: &SecretKey,
+        rng: &mut dyn Rng,
+    ) -> Result<KeyStoreFingerprint> {
         let mut tail = [0u8; 8];
         rng.fill_bytes(&mut tail)?;
         let KeyStoreFingerprint { dataset, epoch, .. } = &wanted.fingerprint;
@@ -906,34 +915,35 @@ impl KeyCopyPlace {
         let mut file = create_private(&path)?;
         let sealed = wanted.seal(kek, rng)?;
         let written = write_and_prove(&mut file, &sealed, &self.dir, || {
-            if Self::open_file(&path, *dataset, kek)?.same_as(wanted) {
-                Ok(())
+            let read = Self::open_file(&path, *dataset, kek)?;
+            if read.same_as(wanted) {
+                Ok(read.fingerprint)
             } else {
                 Err(corrupt("the disk gave back another key copy than it got"))
             }
         });
-        if let Err(e) = written {
+        match written {
+            Ok(read) => Ok(read),
             #[cfg(test)]
-            if fault::is_crash(&e) {
-                return Err(e);
+            Err(e) if fault::is_crash(&e) => Err(e),
+            Err(e) => {
+                // The older copy stays the only one.
+                let removed = fs::remove_file(&path).map_err(Error::from);
+                if let Err(why) = removed.and_then(|()| sync_dir(&self.dir)) {
+                    tracing::warn!(error = %why, "the unfinished key copy could not be removed");
+                }
+                Err(e)
             }
-            // The older copy stays the only one.
-            let removed = fs::remove_file(&path).map_err(Error::from);
-            if let Err(why) = removed.and_then(|()| sync_dir(&self.dir)) {
-                tracing::warn!(error = %why, "the unfinished key copy could not be removed");
-            }
-            return Err(e);
         }
-        Ok(())
     }
 }
 
-fn write_and_prove(
+fn write_and_prove<T>(
     file: &mut File,
     sealed: &[u8],
     dir: &Path,
-    prove: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+    prove: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     let half = sealed.len() / 2;
     file.write_all(&sealed[..half])?;
     reach(Step::Written)?;
@@ -941,8 +951,9 @@ fn write_and_prove(
     file.sync_all()?;
     sync_dir(dir)?;
     reach(Step::Synced)?;
-    prove()?;
-    reach(Step::Proven)
+    let proven = prove()?;
+    reach(Step::Proven)?;
+    Ok(proven)
 }
 
 /// Has the next read of a file come from its disk. Where this is not possible, that read is still one of
@@ -1146,16 +1157,18 @@ impl PendingKeyCopy {
         })
     }
 
-    /// Writes the copy. Returns when the root key, brought from elsewhere, last opened the copies there.
+    /// Writes the copy. Returns what its file holds, read back from the disk, and when the root key, brought from
+    /// elsewhere, last opened the copies there.
     ///
     /// # Errors
     ///
     /// As [`KeyCopies::save`].
-    pub fn write(&self, rng: &mut dyn Rng) -> Result<Option<i64>> {
+    pub fn write(&self, rng: &mut dyn Rng) -> Result<(KeyStoreFingerprint, Option<i64>)> {
         (self.fit)(&self.place.dir)?;
-        self.place
+        let saved = self
+            .place
             .replace(&self.marker, &self.wanted, &self.kek, rng)?;
-        Ok(self.place.root_key_checked(&self.kek))
+        Ok((saved, self.place.root_key_checked(&self.kek)))
     }
 }
 

@@ -34,6 +34,8 @@
 //! file has to be made in place: in an existing empty file, behind a symbolic link without a target,
 //! and on a file system without hard links.
 
+mod copy;
+
 use std::io;
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -54,6 +56,9 @@ use crate::batch::{Backend, Batch, BatchEngine, Snapshot, lsn_conflict};
 use crate::checked_backend::{
     CheckedBackend, CheckedFile, CowView, Health, Medium, RawFile, Upkeep, ViewBackend,
 };
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) use copy::write_rows;
+
 use crate::engine::{Commit, Entry, MetaScrubStep, OpenReport, bounds_valid};
 
 const KV: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv");
@@ -167,6 +172,11 @@ fn map(e: impl Into<redb::Error>) -> Error {
                 ErrorKind::Corrupt,
                 format!("metadata file damaged ({e}); run integrity check"),
             )
+        }
+        redb::Error::Io(e) => {
+            // The text of the other I/O errors, and the cause for whoever asks for a full disk.
+            let text = redb::Error::Io(std::io::Error::new(e.kind(), e.to_string())).to_string();
+            io(text).with_source(e)
         }
         other => io(other),
     }
@@ -319,7 +329,8 @@ pub fn check_closed(dir: &Path, options: &RedbOptions) -> Result<OpenReport> {
     reason = "the engine owns its file; this is its I/O seam"
 )]
 fn create_file(dir: &Path) -> Result<()> {
-    let failed = |what: &str, e: io::Error| io(format!("{what} in {}: {e}", dir.display()));
+    let failed =
+        |what: &str, e: io::Error| io(format!("{what} in {}: {e}", dir.display())).with_source(e);
 
     let path = dir.join(FILE_NAME);
     match std::fs::symlink_metadata(&path) {
@@ -417,7 +428,7 @@ fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     std::fs::File::open(dir)
         .and_then(|d| d.sync_all())
-        .map_err(|e| io(format!("cannot sync {}: {e}", dir.display())))?;
+        .map_err(|e| io(format!("cannot sync {}: {e}", dir.display())).with_source(e))?;
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
@@ -1321,6 +1332,15 @@ impl Backend for RedbBackend {
 
     fn has_older_readers(&self) -> bool {
         self.generations().has_older()
+    }
+
+    fn write_copy(
+        &self,
+        from: RedbSnap,
+        dir: &Path,
+        go_on: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
+        copy::write(from, dir, go_on)
     }
 
     fn reusable_bytes(&self) -> Result<u64> {

@@ -23,6 +23,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use nerofs_api::BackupImage;
 use nerofs_core::config::{
     ChunkingConfig, Config, DataMode, DatasetConfig, ManyChangesConfig, ProfileConfig,
 };
@@ -58,9 +59,9 @@ use nerofs_vfs::data::DataStore;
 use nerofs_vfs::data_native::NativeData;
 use nerofs_vfs::data_object::{DEFAULT_OBJECT_MAX_FILE_SIZE, ObjectData};
 use nerofs_vfs::vfs::{
-    FolderCompared, FolderStory, FoundList, InBin, MAX_READDIR, PathVersion, Person, QuotaMismatch,
-    QuotaStatus, RecoverRequest, Recovered, SnapshotOrigin, SnapshotRecord, SnapshotSchedule,
-    SnapshotState,
+    FolderCompared, FolderStory, FoundList, ImageDirs, InBin, MAX_READDIR, PathVersion, Person,
+    QuotaMismatch, QuotaStatus, RecoverRequest, Recovered, SnapshotOrigin, SnapshotRecord,
+    SnapshotSchedule, SnapshotState,
 };
 use nerofs_vfs::{
     Attr, DirPage, FailureCause, FileType, Gone, Limits, Moved, PathConf, SetAttr, StatFs, Vfs,
@@ -68,6 +69,7 @@ use nerofs_vfs::{
 };
 
 use crate::audit::{AuditSettings, Names, Recorder};
+use crate::backup_image::{Images, Released};
 use crate::key_copies::{self, KeyCopyShown};
 use crate::maintenance::{Maintenance, Schedule};
 use crate::many_changes::{Change, Ended, Folders, Keeper, ManyChanges, Watching};
@@ -124,6 +126,7 @@ pub struct OpenDataset {
     encrypted: bool,
     /// Keeps other processes out of the directories while anything uses the dataset.
     locks: Arc<DirLocks>,
+    images: Arc<Images>,
 }
 
 /// What `open_object` opens.
@@ -652,6 +655,7 @@ pub fn check_datasets(config: &Config) -> Result<Vec<String>> {
             ));
         }
         notes.extend(key_copies::note(config, d));
+        notes.extend(Images::new(d).note());
         if !d.encrypted() && d.s3.is_some() {
             notes.push(format!(
                 "dataset \"{}\": not encrypted; the S3 store will hold readable data",
@@ -902,6 +906,11 @@ impl OpenDataset {
         };
         // Two configurations may name the same journal with different data directories.
         let journal_lock = lock_dir(&cfg.journal_dir)?;
+        // Nobody reads the images of an earlier run: they go before the dataset is served.
+        let images = Arc::new(Images::new(cfg));
+        if background && let Err(e) = images.clear() {
+            tracing::warn!(dataset = %cfg.name, error = %e, "cannot remove old backup images");
+        }
         if !object {
             found = Some(load_or_create_dataset_id(&id_path)?);
         }
@@ -965,6 +974,8 @@ impl OpenDataset {
             )?;
             (key_copy, store) = (opened.key_copy, opened.store);
             let vfs = opened.vfs;
+            let theirs = Arc::clone(&images);
+            vfs.set_relief(Box::new(move || theirs.make_room()));
             if background {
                 let secs = |n: u32| Duration::from_secs(u64::from(n));
                 maintenance = Some(Maintenance::start(
@@ -976,6 +987,7 @@ impl OpenDataset {
                         gc_grace: secs(cfg.gc_grace()),
                         low_space: low_space(capacity(cfg)),
                         key_copy: key_copy.as_ref().is_some_and(KeyCopyShown::wanted),
+                        images: Arc::clone(&images),
                         snapshots: cfg
                             .snapshots
                             .as_ref()
@@ -1056,6 +1068,7 @@ impl OpenDataset {
             changes: None,
             encrypted: cfg.encrypted(),
             locks,
+            images,
         })
     }
 
@@ -1337,6 +1350,8 @@ impl OpenDataset {
             audit: self.audit.clone(),
             changes: self.changes(),
             encrypted: self.encrypted,
+            images: Arc::clone(&self.images),
+            key_copy: self.key_copy.clone(),
         })
     }
 
@@ -1540,6 +1555,18 @@ pub trait AdminDataset: Send + Sync + 'static {
     ///
     /// As [`Vfs::list_snapshots`].
     fn snapshots(&self) -> Result<SnapshotsNow>;
+    /// Removes the image of the dataset and makes a new one. It ends early once `stop` says so.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` if the keys cannot be copied; `NoSpace`; as [`Vfs::make_image`].
+    fn make_backup_image(&self, stop: &dyn Fn() -> bool) -> Result<BackupImage>;
+    /// Removes image `id`; `false` if there is none.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` if there is another one; `InvalidArgument` if `id` is no id; `Io`.
+    fn release_backup_image(&self, id: &str) -> Result<bool>;
     /// See [`Vfs::create_snapshot`].
     ///
     /// # Errors
@@ -1749,6 +1776,8 @@ struct VfsAdmin<S: DataStore + 'static> {
     audit: Option<Arc<Recorder>>,
     changes: Option<Arc<ManyChanges>>,
     encrypted: bool,
+    images: Arc<Images>,
+    key_copy: Option<KeyCopyShown>,
 }
 
 impl<S: DataStore + 'static> VfsAdmin<S> {
@@ -1762,6 +1791,83 @@ impl<S: DataStore + 'static> VfsAdmin<S> {
             ));
         };
         f(&vfs)
+    }
+
+    /// The keys of an encrypted dataset can only be saved with a `local-file` holder that has a place.
+    fn key_copies(&self) -> Result<Option<&KeyCopyShown>> {
+        if !self.encrypted {
+            return Ok(None);
+        }
+        let Some(shown) = &self.key_copy else {
+            return Err(key_copies::other_key_service(&self.name));
+        };
+        if !shown.wanted() {
+            let told = shown.get().told(0);
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                format!(
+                    "dataset \"{}\": {}. {}",
+                    self.name, told.message, told.next_step
+                ),
+            ));
+        }
+        Ok(Some(shown))
+    }
+
+    fn backup_image(&self, vfs: &AnyVfs<S>, stop: &dyn Fn() -> bool) -> Result<BackupImage> {
+        // Before the old image goes.
+        let shown = self.key_copies()?;
+        let making = self.images.begin()?;
+        self.images.room_to_begin(vfs.room_beside_image()?)?;
+        let go_on = || {
+            if stop() {
+                return Err(Error::new(ErrorKind::Unavailable, "the server is stopping"));
+            }
+            self.images.room_left(vfs.room_beside_image()?)
+        };
+        let taken = SystemClock::new().now().secs();
+        let dirs = ImageDirs {
+            metadata: &making.dirs.metadata,
+            journal: &making.dirs.journal,
+            packs: &making.dirs.data,
+        };
+        let made = vfs.make_image(&dirs, &go_on)?;
+        making.add_small_files()?;
+        // After the metadata was read, so that the store knows every domain that it names. Waits for the disk
+        // of the copies only so long as the start and an erase do.
+        let (keys, root_key_checked) = match shown {
+            None => (None, None),
+            Some(shown) => {
+                // As `key-copy save` says it, and not as a fault of the dataset.
+                let found =
+                    vfs.renew_key_copy_and(|| (shown.saved(), shown.get().root_key_checked));
+                let (keys, checked) = found
+                    .map_err(|e| Error::new(ErrorKind::InvalidArgument, e.message().to_owned()))?;
+                let keys = keys.ok_or_else(|| {
+                    Error::new(ErrorKind::Io, "the copy of the keys has no print")
+                })?;
+                (Some(keys.into_api()), Some(checked))
+            }
+        };
+        go_on()?;
+        let text = |path: &Path| path.display().to_string();
+        let image = BackupImage {
+            id: making.id.clone(),
+            lsn: made.lsn,
+            taken,
+            metadata_dir: text(&making.dirs.metadata),
+            journal_dir: text(&making.dirs.journal),
+            data_dir: text(&making.dirs.data),
+            packs: made.packs,
+            pack_bytes: made.pack_bytes,
+            metadata_bytes: made.metadata_bytes,
+            damaged_chunks: made.damaged_chunks,
+            damaged_files: made.damaged_files,
+            keys,
+            root_key_checked,
+        };
+        making.finish()?;
+        Ok(image)
     }
 
     fn with_scrub<T>(&self, f: impl FnOnce(&AnyVfs<S>, &Scrub) -> Result<T>) -> Result<T> {
@@ -1820,6 +1926,23 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
 
     fn verify_quotas(&self) -> Result<Vec<QuotaMismatch>> {
         self.with(|vfs| vfs.verify_quotas())
+    }
+
+    fn make_backup_image(&self, stop: &dyn Fn() -> bool) -> Result<BackupImage> {
+        // A full disk ends only the image.
+        self.with(|vfs| self.backup_image(vfs, stop))
+            .map_err(Error::telling_full_disk)
+    }
+
+    fn release_backup_image(&self, id: &str) -> Result<bool> {
+        self.with(|_| match self.images.release(id)? {
+            Released::Removed => Ok(true),
+            Released::Gone => Ok(false),
+            Released::Other => Err(Error::new(
+                ErrorKind::NotFound,
+                "the dataset has another backup image than the one with this id",
+            )),
+        })
     }
 
     fn snapshots(&self) -> Result<SnapshotsNow> {

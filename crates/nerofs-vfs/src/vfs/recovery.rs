@@ -95,6 +95,7 @@ use super::restore::finish_restore;
 use super::schedule::Paces;
 use super::scrub::ScrubRuntime;
 use super::snapshot::{load_snapshot_set, read_snapshot_global};
+use super::turn::TurnLock;
 use super::{
     Alloc, ApplierMode, ApplierState, Control, DiskWork, FailureCause, Failures, ID_BLOCK,
     INIT_LIMIT, Inner, Vfs, VfsOptions, applier, quota,
@@ -1632,7 +1633,8 @@ where
                 purging: false,
                 purged_files: BTreeSet::new(),
             }),
-            drain_lock: Mutex::new(()),
+            drain_lock: TurnLock::default(),
+            relief: super::image::ReliefSlot::default(),
             erase_lock: Mutex::default(),
             gc_tracker: Mutex::new(GcTracker::new()),
             clock,
@@ -1839,7 +1841,8 @@ where
                 purging: false,
                 purged_files: BTreeSet::new(),
             }),
-            drain_lock: Mutex::new(()),
+            drain_lock: TurnLock::default(),
+            relief: super::image::ReliefSlot::default(),
             erase_lock: Mutex::default(),
             gc_tracker: Mutex::new(GcTracker::new()),
             clock,

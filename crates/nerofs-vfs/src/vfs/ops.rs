@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, MutexGuard, PoisonError, RwLockReadGuard};
+use std::sync::{Arc, MutexGuard, RwLockReadGuard};
 use std::time::Duration;
 
 use nerofs_core::durability::Durability;
@@ -2361,11 +2361,7 @@ where
     /// As [`Vfs::drain_remote`]. Packs that were uploaded before a failure, or in spite of one
     /// (a damaged pack does not keep the others back), are committed.
     pub fn drain_remote_until(&self, stop: &dyn Fn() -> bool) -> Result<super::DrainReport> {
-        let _drain_guard = self
-            .inner
-            .drain_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _drain_guard = self.inner.drain_lock.lock();
         let remote_bridge = self.inner.data.remote_bridge();
         self.inner.failures.check_mutable()?;
         if !self.inner.data.supports_remote_durable() {

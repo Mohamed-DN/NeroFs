@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use nerofs_core::format::FormatStamp;
@@ -22,7 +23,7 @@ use nerofs_core::{Error, ErrorKind, Result};
 
 use crate::engine::{
     Commit, Entry, MetaScrubStep, MetadataEngine, OpenReport, ReadTxn, WriteTxn, bounds_valid,
-    check_kv, check_lsn, range_with_changes, scrub_unsupported,
+    check_kv, check_lsn, copy_unsupported, range_with_changes, scrub_unsupported,
 };
 
 /// Changes of one transaction: `Some(value)` to put, `None` to delete.
@@ -123,6 +124,21 @@ pub trait Backend: Send + Sync {
     /// See [`MetadataEngine::has_older_readers`].
     fn has_older_readers(&self) -> bool {
         false
+    }
+
+    /// See [`MetadataEngine::write_copy`].
+    ///
+    /// # Errors
+    ///
+    /// As [`MetadataEngine::write_copy`]; [`ErrorKind::Unsupported`] by default.
+    fn write_copy(
+        &self,
+        from: Self::Snapshot<'_>,
+        dir: &Path,
+        go_on: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
+        let _ = (from, dir, go_on);
+        Err(copy_unsupported())
     }
 
     /// See [`MetadataEngine::reusable_bytes`].
@@ -322,6 +338,15 @@ impl<B: Backend> MetadataEngine for BatchEngine<B> {
 
     fn has_older_readers(&self) -> bool {
         self.backend.has_older_readers()
+    }
+
+    fn write_copy(
+        &self,
+        from: Self::Read<'_>,
+        dir: &Path,
+        go_on: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
+        self.backend.write_copy(from.snap, dir, go_on)
     }
 
     fn reusable_bytes(&self) -> Result<u64> {

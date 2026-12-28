@@ -115,6 +115,12 @@ jobs:
           name: test-newer-${{ matrix.arch }}
           path: dist-newer
       - run: (cd dist && sha256sum --check SHA256SUMS-*)
+      - name: live backup with the programs of the package
+        run: |
+          mkdir /var/tmp/programs  # the user nobody must reach it
+          for package in dist/*.deb; do dpkg-deb --extract "$package" /var/tmp/programs; done
+          sudo env NEROFS_SERVER="/var/tmp/programs/usr/bin/nerofs-server" NEROFS_CLI="/var/tmp/programs/usr/bin/nerofs" \
+            python3 packaging/test/live_backup_test.py
       - run: sudo apt-get update
       - run: sudo packaging/test/package-test.sh dist/*.deb dist-newer/*.deb
 

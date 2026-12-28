@@ -64,6 +64,7 @@
 //! durability survives into steady operation.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use nerofs_core::id::{ChunkAddress, DatasetId, DomainId, InodeId};
@@ -94,6 +95,28 @@ pub enum ApplyMode {
     /// file is created by `write_at` and `truncate`, and `remove` of a missing file succeeds.
     /// Never use it for an id without that reason.
     Recovery,
+}
+
+/// See [`DataStore::chunks_not_at_hand`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkNotAtHand {
+    /// The chunk.
+    pub address: ChunkAddress,
+    /// Bytes of the file that are in it.
+    pub bytes: u32,
+    /// Where it is.
+    pub place: ChunkPlace,
+}
+
+/// See [`ChunkNotAtHand`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkPlace {
+    /// In a local pack, damaged.
+    Damaged,
+    /// Only in the remote store.
+    Remote,
+    /// Nowhere that is known.
+    Nowhere,
 }
 
 /// Host storage for file contents, keyed by inode id.
@@ -530,6 +553,42 @@ pub trait DataStore: Send + Sync {
     ///
     /// `ReadOnly` or backend I/O errors.
     fn remove_local_packs(&self, _pack_ids: &[u64]) -> Result<u64> {
+        Ok(0)
+    }
+
+    /// Links every pack of the local tier into the directory `to`, durably, and returns how many there
+    /// are and their size. The caller keeps them from being removed. `go_on` can end it with an error.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` without packs; `NotFound` if one is missing; what `go_on` returns; I/O errors.
+    fn link_local_packs(&self, _to: &Path, _go_on: &dyn Fn() -> Result<()>) -> Result<(u64, u64)> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "this data store has no packs",
+        ))
+    }
+
+    /// The chunks of a stored manifest that [`Self::link_local_packs`] would leave out, or that are known
+    /// to be damaged. None for a file of a domain that is sealed or erased: nobody reads it any more, and
+    /// its chunks may be gone.
+    ///
+    /// # Errors
+    ///
+    /// `Corrupt` if the manifest is damaged; `Unsupported` without packs; lock errors.
+    fn chunks_not_at_hand(&self, _id: InodeId, _manifest: &[u8]) -> Result<Vec<ChunkNotAtHand>> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "this data store has no packs",
+        ))
+    }
+
+    /// The most that the local packs that could not be indexed may have had in them; 0 if there are none.
+    ///
+    /// # Errors
+    ///
+    /// Lock errors.
+    fn room_of_damaged_packs(&self) -> Result<u64> {
         Ok(0)
     }
 

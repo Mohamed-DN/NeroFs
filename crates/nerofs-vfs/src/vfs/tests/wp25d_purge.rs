@@ -48,7 +48,7 @@ pub(super) fn gc_everything() -> GcPolicy {
 }
 
 /// Every stored row that belongs to an inode, live (epoch 0) or preserved in an epoch.
-fn inode_rows(engine: &MemEngine) -> BTreeMap<(u64, Vec<u8>), Option<Vec<u8>>> {
+pub(super) fn inode_rows(engine: &MemEngine) -> BTreeMap<(u64, Vec<u8>), Option<Vec<u8>>> {
     let r = engine.read().unwrap();
     let all = r
         .range(
@@ -70,7 +70,7 @@ fn inode_rows(engine: &MemEngine) -> BTreeMap<(u64, Vec<u8>), Option<Vec<u8>>> {
         .collect()
 }
 
-fn ino_of(key: &[u8]) -> InodeId {
+pub(super) fn ino_of(key: &[u8]) -> InodeId {
     protected_inode(key).and_then(InodeId::new).unwrap()
 }
 

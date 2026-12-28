@@ -343,6 +343,15 @@ impl MetadataEngine for CrashEngine {
     fn format(&self) -> FormatStamp {
         self.inner.format()
     }
+
+    fn write_copy(
+        &self,
+        from: MemRead,
+        dir: &std::path::Path,
+        go_on: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
+        self.inner.write_copy(from, dir, go_on)
+    }
 }
 
 /// `SimData` behind the countdown.

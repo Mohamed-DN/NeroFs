@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use nerofs_core::format::{FormatStamp, FormatSupport};
@@ -250,6 +251,12 @@ impl MetadataEngine for MemEngine {
 
     fn format(&self) -> FormatStamp {
         FormatStamp::current(MEM_FORMAT)
+    }
+
+    /// The copy is a file of the redb engine.
+    fn write_copy(&self, from: MemRead, dir: &Path, go_on: &dyn Fn() -> Result<()>) -> Result<u64> {
+        let rows = from.range(Bound::Unbounded, Bound::Unbounded, usize::MAX)?;
+        crate::redb_engine::write_rows(&rows, from.applied_lsn()?, dir, go_on)
     }
 }
 

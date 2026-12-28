@@ -351,6 +351,32 @@ impl Caller {
         error
     }
 
+    /// What kept a backup image from being made.
+    fn image_error(&self, dataset: &str, e: &Error) -> ApiError {
+        if e.kind() == ErrorKind::NotFound {
+            let (_, error) = self.refuse(
+                StatusCode::CONFLICT,
+                "data_missing",
+                e.message(),
+                format!(
+                    "Copy the files of dataset {dataset} out of its share: that also reads what is only in the S3 store, \
+                     and names every file that cannot be read any more."
+                ),
+            );
+            return error;
+        }
+        if e.kind() != ErrorKind::NoSpace {
+            return self.engine_error(dataset, e).1;
+        }
+        let (_, error) = self.refuse(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "no_space",
+            e.message(),
+            "No image was left behind. Make room on that disk, or enlarge it, then try again.",
+        );
+        error
+    }
+
     /// The same for what was asked of a snapshot, on a dataset that can have them.
     fn snapshot_error(&self, dataset: &str, e: &Error) -> ApiError {
         let refuse = |code: &str, message: &str, next_step: String| {
@@ -1090,6 +1116,19 @@ impl State {
                         let job = self.keep_snapshot(caller, &slot, id, wanted).await?;
                         Ok(job_answer(&job))
                     }
+                    // For the backup tool, as root: the paths are of no use to the page.
+                    ["backup-image"] if door == Door::Admin => {
+                        only(Method::POST)?;
+                        no_options(caller, body).await?;
+                        let job = self.make_backup_image(caller, &slot).await?;
+                        Ok(job_answer(&job))
+                    }
+                    ["backup-image", id] if door == Door::Admin => {
+                        only(Method::DELETE)?;
+                        no_options(caller, body).await?;
+                        let job = self.release_backup_image(caller, &slot, id).await?;
+                        Ok(job_answer(&job))
+                    }
                     // Names of files are not for the page, which has no login of its own.
                     ["versions"] if door == Door::Admin => {
                         only(Method::GET)?;
@@ -1784,6 +1823,80 @@ impl State {
         })
     }
 
+    async fn make_backup_image(self: &Arc<Self>, caller: &Caller, slot: &Arc<Slot>) -> Answer<Job> {
+        let busy = Self::busy_permit(caller, slot)?;
+        if !self.read(caller, slot, |d| d.keeps_snapshots()).await? {
+            return Err(caller.refuse(
+                StatusCode::CONFLICT,
+                "needs_object_mode",
+                format!(
+                    "dataset {} stores plain files, and those cannot be saved while it runs",
+                    slot.dataset.name()
+                ),
+                "Save it with a stop: nerofs-backup create (docs/OPERATIONS.md, section 6).",
+            ));
+        }
+        let change = Change {
+            action: JobAction::BackupImage.as_str(),
+            subject: String::new(),
+            values: String::new(),
+        };
+        let job = new_job(caller, JobAction::BackupImage);
+        let state = Arc::clone(self);
+        let run = move |dataset: &dyn AdminDataset| {
+            let stop = || state.stopping.load(Ordering::SeqCst);
+            let image = dataset.make_backup_image(&stop)?;
+            Ok(JobResult {
+                changed: true,
+                image: Some(image),
+                ..JobResult::default()
+            })
+        };
+        self.work(caller, slot, busy, job, change, run, Caller::image_error)
+    }
+
+    /// At once, and also while other work runs: a backup gives its room back as soon as it has read it.
+    async fn release_backup_image(
+        &self,
+        caller: &Caller,
+        slot: &Arc<Slot>,
+        id: &str,
+    ) -> Answer<Job> {
+        let permit = self.work_permit(caller)?;
+        let (who, theirs, id) = (caller.clone(), Arc::clone(slot), id.to_owned());
+        let done = tokio::task::spawn_blocking(move || {
+            let _held = permit;
+            let dataset = theirs.dataset.as_ref();
+            let change = Change {
+                action: "backup_image_release",
+                subject: id.clone(),
+                values: String::new(),
+            };
+            audited(&who, Some(dataset), &change, || {
+                dataset.release_backup_image(&id)
+            })
+        })
+        .await;
+        let changed = flatten(done.ok()).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                return caller.refuse(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    e.message(),
+                    "Nothing was removed. It goes when its backup releases it, or after 24 hours.",
+                );
+            }
+            caller.engine_error(slot.dataset.name(), &e)
+        })?;
+        let mut job = new_job(caller, JobAction::BackupImage);
+        job.state = JobState::Done;
+        job.result = Some(JobResult {
+            changed,
+            ..JobResult::default()
+        });
+        Ok(job)
+    }
+
     async fn create_snapshot(
         &self,
         caller: &Caller,
@@ -1957,6 +2070,7 @@ fn which(caller: &Caller, id: Option<u32>) -> Answer<Option<u32>> {
 fn without_names(mut job: Job) -> Job {
     if let Some(result) = &mut job.result {
         result.recovered = None;
+        result.image = None;
     }
     job
 }
@@ -2114,6 +2228,7 @@ fn run_quota_job(dataset: &dyn AdminDataset, action: JobAction) -> Result<JobRes
         | JobAction::SnapshotRecover
         | JobAction::ChangesOk
         | JobAction::AuditVerify
+        | JobAction::BackupImage
         | JobAction::Unknown => Err(panicked()),
         JobAction::QuotaCheck => {
             let found = dataset.verify_quotas()?;

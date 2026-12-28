@@ -29,13 +29,13 @@ use nerofs_security::{KeyCopyPlace, PendingKeyCopy};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::fit;
+use super::{KeysPrint, fit};
 use crate::storage;
 
 /// The argument that makes `nerofs-server` such a process.
 pub const WORKER: &str = "key-copy-worker";
-/// Longest answer. It holds a path or a message.
-const MAX_ANSWER: u64 = 64 * 1024;
+/// Longest answer. One for a copy names every domain, those that were erased too.
+const MAX_ANSWER: u64 = 256 * 1024 * 1024;
 /// Longest part of a job. The key store in a copy has at most one small row for each domain.
 const MAX_PART: usize = 256 * 1024 * 1024;
 
@@ -97,8 +97,12 @@ pub(super) enum Job {
 pub(super) enum Answer {
     Path(PathBuf),
     Prepared(bool),
-    /// When the root key was last tried.
-    Written(Option<i64>),
+    Written {
+        /// What the file of the copy holds, as the disk gave it back.
+        keys: KeysPrint,
+        /// When the root key was last tried.
+        root_key_checked: Option<i64>,
+    },
     Failed {
         kind: String,
         message: String,
@@ -297,7 +301,10 @@ fn perform(dir: &Path, job: Job, secret: &[u8]) -> Answer {
             let is_fit = std::sync::Arc::new(move |dir: &Path| fit(dir, &others));
             PendingKeyCopy::from_secret(dir, marker, secret, is_fit)
                 .and_then(|copy| copy.write(&mut OsRng))
-                .map(Answer::Written)
+                .map(|(keys, root_key_checked)| Answer::Written {
+                    keys: KeysPrint::of(&keys),
+                    root_key_checked,
+                })
         }
     };
     done.unwrap_or_else(|e| Answer::Failed {

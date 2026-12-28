@@ -104,7 +104,32 @@ pub fn read_manifest<R: ReadTxn>(r: &R, ino: InodeId) -> Result<Option<Vec<u8>>>
 /// # Errors
 ///
 /// Engine errors, those of [`join_manifests`] and of `f`.
-pub fn for_each_manifest<R, F>(r: &R, mut f: F) -> Result<()>
+pub fn for_each_manifest<R, F>(r: &R, f: F) -> Result<()>
+where
+    R: ReadTxn,
+    F: FnMut(InodeId, &[u8]) -> Result<()>,
+{
+    for_each_joined(r, join_manifests, f)
+}
+
+/// As [`for_each_manifest`], but a manifest without one of its pieces is handed over cut off, as by
+/// [`join_readable_pieces`], and does not decode.
+///
+/// # Errors
+///
+/// Engine errors, those of [`join_readable_pieces`] and of `f`.
+pub fn for_each_readable_manifest<R, F>(r: &R, f: F) -> Result<()>
+where
+    R: ReadTxn,
+    F: FnMut(InodeId, &[u8]) -> Result<()>,
+{
+    for_each_joined(r, join_readable_pieces, f)
+}
+
+/// Puts the pieces of manifests together.
+type Join = fn(Vec<Entry>) -> Result<Vec<(InodeId, Vec<u8>)>>;
+
+fn for_each_joined<R, F>(r: &R, join: Join, mut f: F) -> Result<()>
 where
     R: ReadTxn,
     F: FnMut(InodeId, &[u8]) -> Result<()>,
@@ -122,14 +147,14 @@ where
         for (key, value) in rows {
             // A first piece ends the manifest before it.
             if parse_manifest_key(&key)?.1 == 0 {
-                for (ino, bytes) in join_manifests(std::mem::take(&mut open))? {
+                for (ino, bytes) in join(std::mem::take(&mut open))? {
                     f(ino, &bytes)?;
                 }
             }
             open.push((key, value));
         }
         let Some(last) = last else {
-            for (ino, bytes) in join_manifests(open)? {
+            for (ino, bytes) in join(open)? {
                 f(ino, &bytes)?;
             }
             return Ok(());

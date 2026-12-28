@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use nerofs_core::{Error, ErrorKind, Result};
 use nerofs_storage::object::gc::GcPolicy;
 
+use crate::backup_image::Images;
 use crate::datasets::ObjectVfs;
 use crate::snapshots::{Ran, Shown, Snapshots};
 
@@ -46,6 +47,20 @@ pub(crate) struct Schedule {
     pub(crate) snapshots: Option<Snapshots>,
     /// Whether the keys have copies.
     pub(crate) key_copy: bool,
+    /// The backup images, which go after a day or when room gets short.
+    pub(crate) images: Arc<Images>,
+}
+
+/// How often it is looked whether an image has to go.
+const IMAGE_TICK: Duration = Duration::from_secs(1);
+
+/// Looks after the backup images, beside collections and uploads that last long, and also when the dataset has
+/// failed: a full disk may be why.
+fn tend_images(vfs: &ObjectVfs, images: &Images, signal: &Signal) {
+    while !signal.pause(IMAGE_TICK) {
+        // Without an answer of the disks only the reserve counts.
+        images.tend(&|| vfs.room_beside_image().unwrap_or(0));
+    }
 }
 
 /// How often the copy of the keys is opened again.
@@ -117,6 +132,16 @@ impl Signal {
     fn stopped(&self) -> bool {
         *self.stop.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Waits for `how_long`, or until the thread should end; then `true`.
+    fn pause(&self, how_long: Duration) -> bool {
+        let stop = self.stop.lock().unwrap_or_else(PoisonError::into_inner);
+        let (stop, _) = self
+            .wake
+            .wait_timeout_while(stop, how_long, |stop| !*stop)
+            .unwrap_or_else(PoisonError::into_inner);
+        *stop
+    }
 }
 
 /// The running thread. [`Maintenance::stop`] must be called before the VFS is closed: the thread
@@ -128,7 +153,8 @@ pub(crate) struct Maintenance {
     stopping: Arc<AtomicBool>,
     snapshots: Option<Shown>,
     collects: bool,
-    thread: Option<JoinHandle<()>>,
+    /// The work, and what looks after the images.
+    threads: Vec<JoinHandle<()>>,
 }
 
 /// One repeated task: when it is due, and how its failures are reported.
@@ -207,22 +233,35 @@ impl Maintenance {
         let signal = Arc::new(Signal::default());
         let snapshots = schedule.snapshots.as_ref().map(Snapshots::shown);
         let collects = schedule.gc.is_some();
-        let (name, theirs) = (dataset.to_owned(), Arc::clone(&signal));
-        let thread = std::thread::Builder::new()
-            .name("nerofs-maint".to_owned())
-            .spawn(move || {
-                run(&name, &vfs, schedule, &theirs);
-            })
-            .map_err(|e| {
-                Error::new(ErrorKind::Io, "cannot start the maintenance thread").with_source(e)
-            })?;
-        Ok(Self {
+        // Ends what was started if the second one cannot be.
+        let mut started = Self {
             signal,
             stopping,
             snapshots,
             collects,
-            thread: Some(thread),
-        })
+            threads: Vec::new(),
+        };
+        let theirs = Arc::clone(&started.signal);
+        let (images, looked_at) = (Arc::clone(&schedule.images), Arc::clone(&vfs));
+        started.spawn("nerofs-image", move || {
+            tend_images(&looked_at, &images, &theirs);
+        })?;
+        let (name, theirs) = (dataset.to_owned(), Arc::clone(&started.signal));
+        started.spawn("nerofs-maint", move || {
+            run(&name, &vfs, schedule, &theirs);
+        })?;
+        Ok(started)
+    }
+
+    fn spawn(&mut self, name: &str, work: impl FnOnce() + Send + 'static) -> Result<()> {
+        let thread = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(work)
+            .map_err(|e| {
+                Error::new(ErrorKind::Io, "cannot start the maintenance thread").with_source(e)
+            })?;
+        self.threads.push(thread);
+        Ok(())
     }
 
     /// Whether unused data is collected at all.
@@ -253,10 +292,10 @@ impl Maintenance {
 
     fn join(&mut self) {
         self.request_stop();
-        if let Some(t) = self.thread.take()
-            && t.join().is_err()
-        {
-            tracing::error!("the maintenance thread panicked");
+        for t in self.threads.drain(..) {
+            if t.join().is_err() {
+                tracing::error!("the maintenance thread panicked");
+            }
         }
     }
 }
@@ -390,15 +429,8 @@ fn run(dataset: &str, vfs: &ObjectVfs, mut schedule: Schedule, signal: &Signal) 
         .flatten()
         .min()
         .map_or(SPACE_TICK, |due| due.saturating_duration_since(now));
-        {
-            let stop = signal.stop.lock().unwrap_or_else(PoisonError::into_inner);
-            let (stop, _) = signal
-                .wake
-                .wait_timeout_while(stop, wait, |stop| !*stop)
-                .unwrap_or_else(PoisonError::into_inner);
-            if *stop {
-                return;
-            }
+        if signal.pause(wait) {
+            return;
         }
         if !vfs.failures().is_empty() {
             // Read-only until it is reopened; the VFS has already logged why.

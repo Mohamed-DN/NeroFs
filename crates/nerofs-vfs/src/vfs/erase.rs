@@ -504,6 +504,15 @@ fn refused(message: &'static str) -> Error {
     Error::new(ErrorKind::NotPermitted, message)
 }
 
+/// Recovery from the state in `r` starts after this LSN.
+pub(super) fn stored_replay_floor(r: &impl ReadTxn) -> Result<Lsn> {
+    let synced = r.get(&checkpoint_key())?;
+    let synced = synced.map_or(Ok(Lsn::ZERO), |raw| decode_data_lsn(&raw))?;
+    let carved = r.get(&carved_key())?;
+    let carved = carved.map_or(Ok(synced), |raw| decode_carved_lsn(&raw))?;
+    Ok(synced.min(carved))
+}
+
 impl<E, D, S> Vfs<E, D, S>
 where
     E: MetadataEngine + 'static,
@@ -853,12 +862,7 @@ where
 
     /// Recovery starts after this LSN, by the last durable checkpoint.
     fn replay_floor(&self) -> Result<Lsn> {
-        let snap = self.inner.engine.read()?;
-        let synced = snap.get(&checkpoint_key())?;
-        let synced = synced.map_or(Ok(Lsn::ZERO), |raw| decode_data_lsn(&raw))?;
-        let carved = snap.get(&carved_key())?;
-        let carved = carved.map_or(Ok(synced), |raw| decode_carved_lsn(&raw))?;
-        Ok(synced.min(carved))
+        stored_replay_floor(&self.inner.engine.read()?)
     }
 
     /// Seals the requested erase `id`: its domains leave the namespace, durably and for good. `None`

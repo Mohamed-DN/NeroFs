@@ -52,6 +52,7 @@ mod ext;
 mod file_ops;
 mod find;
 mod gc;
+mod image;
 mod my_versions;
 mod ops;
 mod overlay;
@@ -70,6 +71,7 @@ mod snapshot;
 mod story;
 #[cfg(test)]
 mod tests;
+mod turn;
 
 use std::collections::BTreeSet;
 use std::error::Error as _;
@@ -100,6 +102,7 @@ pub use ext::{
     MAX_XATTR_COUNT_PER_INODE, PreallocPolicy, SetXattrFlags, SpecialFileKind, XattrBridge,
 };
 pub use find::{Found, FoundIn, FoundList, InBin};
+pub use image::{ImageDirs, ImageMade, Relief};
 pub use my_versions::{Person, Shown};
 pub use nerofs_metadata::acl::{
     Ace, AceFlags, AceMask, AceType, AceWho, Acl, AclFidelity, AclFlags, AclRefusalReason,
@@ -130,6 +133,7 @@ use crate::data::{DataSpace, DataStore};
 use crate::state::StateManager;
 use overlay::Overlay;
 use pace::Pace;
+use turn::TurnLock;
 
 /// Largest number of entries one `readdir` call returns.
 pub const MAX_READDIR: u32 = 1024;
@@ -697,8 +701,9 @@ struct Inner<E, D: JournalDir, S> {
     failures: Failures,
     applier: Mutex<ApplierState>,
     /// Serializes concurrent `Vfs::drain_remote` and `Vfs::run_gc` calls so `W` advances
-    /// monotonically and GC never races drain.
-    drain_lock: Mutex<()>,
+    /// monotonically and GC never races drain. Nor does an image, whose links need every pack to stay.
+    drain_lock: TurnLock,
+    relief: image::ReliefSlot,
     /// Serializes the steps of erase jobs (`WP-2.5d`); taken before the mutation lock.
     erase_lock: Mutex<erase_keys::HolderRetry>,
     /// In-memory monotonic grace-period tracker (`T-O6`, `WP-2.2b`). Resets conservatively on

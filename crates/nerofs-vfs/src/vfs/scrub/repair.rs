@@ -287,11 +287,10 @@ where
     }
 
     fn repair_unit(&self, unit: Unit) -> Result<Verdict> {
-        let _drain = self
-            .inner
-            .drain_lock
-            .lock()
-            .map_err(|_| poisoned("drain"))?;
+        let drain = self.inner.drain_lock.lock();
+        if drain.poisoned {
+            return Err(poisoned("drain"));
+        }
         let remote = self.inner.data.remote_bridge();
         let _remote_ops = remote.as_ref().map(|r| r.lock_remote_ops());
         self.inner.failures.check_mutable()?;

@@ -24,6 +24,8 @@ mod damage;
 mod file_ops;
 mod find;
 mod gc;
+#[cfg(unix)]
+mod image;
 mod large_manifests;
 mod mb3;
 mod metadata_damage;
@@ -325,15 +327,43 @@ pub(super) fn model_state(m: &Model) -> State {
     }
 }
 
+/// The read calls that a dataset and a view of one of its snapshots have in common, as root.
+pub(super) trait Shown {
+    fn attr(&self, ino: InodeId) -> Result<Attr>;
+    fn page(&self, dir: InodeId, cookie: u64, verifier: u64) -> Result<DirPage>;
+    fn bytes(&self, ino: InodeId, offset: u64, len: u32) -> Result<Vec<u8>>;
+    fn target(&self, ino: InodeId) -> Result<Vec<u8>>;
+}
+
+macro_rules! shown {
+    ($t:ty) => {
+        impl<E, D, S> Shown for $t
+        where
+            E: MetadataEngine + 'static,
+            D: JournalDir + 'static,
+            S: DataStore + 'static,
+        {
+            fn attr(&self, ino: InodeId) -> Result<Attr> {
+                self.getattr(ino)
+            }
+            fn page(&self, dir: InodeId, cookie: u64, verifier: u64) -> Result<DirPage> {
+                self.readdir(&root(), dir, cookie, verifier, super::MAX_READDIR)
+            }
+            fn bytes(&self, ino: InodeId, offset: u64, len: u32) -> Result<Vec<u8>> {
+                self.read(&root(), ino, offset, len)
+            }
+            fn target(&self, ino: InodeId) -> Result<Vec<u8>> {
+                self.readlink(ino)
+            }
+        }
+    };
+}
+shown!(Vfs<E, D, S>);
+shown!(super::SnapshotView<'_, E, D, S>);
+
 /// Reads the whole state through the public API: every inode reachable from the root. Hard links
 /// make an inode reachable by several names; it is read once.
-pub(super) fn vfs_state<E, D, S>(v: &Vfs<E, D, S>) -> Result<State>
-where
-    E: MetadataEngine + 'static,
-    D: JournalDir + 'static,
-    S: DataStore + 'static,
-{
-    let root = Principal::root();
+pub(super) fn vfs_state(v: &impl Shown) -> Result<State> {
     let mut attrs = BTreeMap::new();
     let mut files = BTreeMap::new();
     let mut dirs = BTreeMap::new();
@@ -344,7 +374,7 @@ where
         if attrs.contains_key(&ino) {
             continue;
         }
-        let a = v.getattr(ino)?;
+        let a = v.attr(ino)?;
         match a.file_type {
             FileType::Directory => {
                 let mut entries = Vec::new();
@@ -352,7 +382,7 @@ where
                 let mut cookie = 0u64;
                 let mut verifier = 0u64;
                 loop {
-                    let page = v.readdir(&root, ino, cookie, verifier, super::MAX_READDIR)?;
+                    let page = v.page(ino, cookie, verifier)?;
                     verifier = page.verifier;
                     for e in &page.entries {
                         assert!(e.cookie > cookie, "cookies must increase");
@@ -374,7 +404,7 @@ where
                 let mut bytes = Vec::new();
                 let max = u32::try_from(crate::data::MAX_IO).unwrap();
                 loop {
-                    let chunk = v.read(&root, ino, bytes.len() as u64, max)?;
+                    let chunk = v.bytes(ino, bytes.len() as u64, max)?;
                     if chunk.is_empty() {
                         break;
                     }
@@ -383,7 +413,7 @@ where
                 files.insert(ino, bytes);
             }
             FileType::Symlink => {
-                links.insert(ino, v.readlink(ino)?);
+                links.insert(ino, v.target(ino)?);
             }
             FileType::Fifo | FileType::Socket | FileType::CharDevice | FileType::BlockDevice => {
                 unreachable!("special files not in phase-1 model")
