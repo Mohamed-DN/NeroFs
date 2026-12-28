@@ -694,9 +694,7 @@ impl Overlay {
 
     /// The oldest pending record above `lsn`.
     pub(crate) fn first_after(&self, lsn: Lsn) -> Option<&Pending> {
-        // PERF (1.7): linear in the durable-but-unapplied prefix of the queue; an index by LSN
-        // (the queue is sorted) would make it a binary search.
-        self.queue.iter().find(|p| p.lsn > lsn)
+        self.queue.get(self.queue.partition_point(|p| p.lsn <= lsn))
     }
 
     /// Pending payload bytes.

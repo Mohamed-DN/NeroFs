@@ -25,6 +25,7 @@ use nerofs_journal::dir::JournalDir;
 use nerofs_metadata::engine::MetadataEngine;
 
 use super::apply::{apply_batch, checkpoint, checkpoint_if_room};
+use super::overlay::Overlay;
 use super::snapshot::cleanup_once;
 use super::{ApplierState, FailureCause, Inner, poisoned};
 use crate::data::DataStore;
@@ -137,6 +138,23 @@ where
     Ok(batch.len())
 }
 
+/// Syncs the journal in the middle of a checkpoint if a record waits for it longer than the flush interval:
+/// what a crash may take must not grow with the length of a checkpoint.
+pub(crate) fn sync_when_due<E, D, S>(inner: &Inner<E, D, S>)
+where
+    E: MetadataEngine,
+    D: JournalDir,
+    S: DataStore,
+{
+    let due = inner.overlay.read().is_ok_and(|ov| is_due(inner, &ov));
+    if !due || inner.failures.has(FailureCause::Journal) {
+        return;
+    }
+    if let Err(e) = inner.journal.sync() {
+        inner.fail(FailureCause::Journal, &e);
+    }
+}
+
 /// Whether the journal must be synced before this step (§4.3 flush rule).
 fn needs_sync<E, D, S>(inner: &Inner<E, D, S>, force: bool) -> Result<bool>
 where
@@ -158,15 +176,21 @@ where
     {
         return Ok(true);
     }
-    // The oldest record that is not durable yet.
-    let Some(oldest) = ov.first_after(durable) else {
-        return Ok(false);
-    };
-    let age = inner
-        .clock
-        .monotonic()
-        .saturating_duration_since(oldest.logged);
-    Ok(age >= inner.options.flush_interval)
+    Ok(is_due(inner, &ov))
+}
+
+/// Whether the oldest record that is not durable yet is older than the flush interval.
+fn is_due<E, D, S>(inner: &Inner<E, D, S>, ov: &Overlay) -> bool
+where
+    E: MetadataEngine,
+    D: JournalDir,
+    S: DataStore,
+{
+    ov.first_after(inner.journal.durable_lsn())
+        .is_some_and(|oldest| {
+            let now = inner.clock.monotonic();
+            now.saturating_duration_since(oldest.logged) >= inner.options.flush_interval
+        })
 }
 
 /// Runs a checkpoint if the cadence says so (§4.4); a failure is recorded in the dataset state.

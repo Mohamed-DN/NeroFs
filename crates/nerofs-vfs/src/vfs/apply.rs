@@ -1502,10 +1502,19 @@ where
         inner.fail(cause, &e);
         e
     };
+    let paced = inner.pace.begin();
+    let pending = || {
+        let records = inner.pending_records.load(Ordering::SeqCst) as u64;
+        (records, inner.pending_bytes.load(Ordering::SeqCst))
+    };
     inner
         .data
-        .sync_dirty_beside(&|| Ok(inner.promised_bytes()))
+        .sync_dirty_beside(&|| Ok(inner.promised_bytes()), &|done, total| {
+            paced.progress(done, total, pending);
+            super::applier::sync_when_due(inner);
+        })
         .map_err(|e| fail(FailureCause::DataPlane, e))?;
+    drop(paced);
     // Without a word on the room they stay in memory.
     let room = inner
         .scrub

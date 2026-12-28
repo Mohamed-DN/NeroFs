@@ -77,6 +77,8 @@ const MAX_COLLECTION_ROOM: u64 = 64 << 20;
 const MAX_EMPTIED_BYTES: u64 = 64 << 20;
 /// Packs are emptied while less than one part in [`CARVE_RESERVE_PART`] is free, at most this much.
 const MAX_EMPTY_BELOW: u64 = 256 << 20;
+/// How much of its old chunks the carve pass asks the disk for at a time, about a pack.
+const READ_AHEAD: u64 = 16 << 20;
 /// Fixed file-slot count reported in `DataSpace`.
 const REPORTED_FILE_SLOTS: u64 = 1 << 24;
 
@@ -645,12 +647,14 @@ impl<B: PackBackend> ObjectData<B> {
     }
 
     /// Writes the new version of a file: `base` after its edits, see [`carve`]. At most one
-    /// [`carve::Grain::window`] of plaintext is held, and the last two chunks that were read.
+    /// [`carve::Grain::window`] of plaintext is held, and the last two chunks that were read. `step` hears
+    /// how many of its parts are done.
     fn carve_file(
         &self,
         base: &Manifest,
         edited: &Edited,
         pass: &CarvePass<'_, B>,
+        step: &dyn Fn(usize, usize),
         pin_guards: &mut Vec<CarveHoldGuard>,
     ) -> Result<Manifest> {
         let (plan, _announced) = pass.plan(base, edited)?;
@@ -667,8 +671,11 @@ impl<B: PackBackend> ObjectData<B> {
             buf.clear();
             Ok::<(), Error>(())
         };
-        for part in &plan.parts {
+        let mut ahead = ReadAhead::new(base, &plan);
+        for (done, part) in plan.parts.iter().enumerate() {
+            step(done, plan.parts.len());
             let piece = part.piece;
+            ahead.reach(&self.tier, piece.start);
             let ext = match piece.source {
                 Source::Base(i) => Some(base.extents.get(i).ok_or_else(|| {
                     Error::new(ErrorKind::Corrupt, "carve plan names a missing extent")
@@ -831,6 +838,67 @@ fn cost_of_partly_used(manifests: &[(InodeId, Arc<Manifest>)]) -> BTreeMap<Chunk
         }
     }
     out
+}
+
+/// Has the old chunks that a carve pass needs of a file fetched before it gets to them. One by one, each
+/// would cost a wait for the disk, and a pack holds its chunks in the order of their addresses, not in that
+/// of the file.
+struct ReadAhead {
+    /// Where in the file each chunk is needed, and its length.
+    needed: Vec<(u64, ChunkAddress, u64)>,
+    /// How many of them were asked for.
+    asked: usize,
+    /// The next ones are asked for when the pass is here.
+    next_at: u64,
+}
+
+impl ReadAhead {
+    fn new(base: &Manifest, plan: &carve::Plan<'_>) -> Self {
+        let mut needed: Vec<(u64, ChunkAddress, u64)> = Vec::new();
+        for part in plan.parts.iter().filter(|p| p.rewrite) {
+            if let Source::Base(i) = part.piece.source
+                && let Some(e) = base.extents.get(i)
+                && let Some(c) = e.chunk_ref()
+                && needed.last().is_none_or(|(_, a, _)| *a != c.address)
+            {
+                needed.push((part.piece.start, c.address, u64::from(e.plain_len)));
+            }
+        }
+        Self {
+            needed,
+            asked: 0,
+            next_at: 0,
+        }
+    }
+
+    /// The pass is at `at` in the file.
+    fn reach<B: PackBackend>(&mut self, tier: &LocalTier<B>, at: u64) {
+        if at < self.next_at {
+            return;
+        }
+        let rest = self.needed.get(self.asked..).unwrap_or_default();
+        let mut bytes = 0u64;
+        let mut batch = Vec::new();
+        self.next_at = u64::MAX;
+        for (start, address, len) in rest {
+            if bytes >= READ_AHEAD {
+                break;
+            }
+            // Early enough for the disk to be ready with the next ones.
+            if bytes <= READ_AHEAD / 4 * 3 {
+                self.next_at = *start;
+            }
+            bytes = bytes.saturating_add(*len);
+            batch.push(*address);
+        }
+        self.asked += batch.len();
+        if self.asked >= self.needed.len() {
+            self.next_at = u64::MAX;
+        }
+        if batch.len() > 1 {
+            tier.will_need(&batch);
+        }
+    }
 }
 
 /// The view of one carve pass on the store, see [`carve::Chunks`].
@@ -1466,10 +1534,14 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
     }
 
     fn sync_dirty(&self) -> Result<()> {
-        self.sync_dirty_beside(&|| Ok(0))
+        self.sync_dirty_beside(&|| Ok(0), &|_, _| {})
     }
 
-    fn sync_dirty_beside(&self, promised: &ReservedBytes<'_>) -> Result<()> {
+    fn sync_dirty_beside(
+        &self,
+        promised: &ReservedBytes<'_>,
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<()> {
         let (dirty_inodes, removed_inodes, base_manifests, unwanted) = {
             let st = self.lock()?;
             Self::writable(&st)?;
@@ -1510,7 +1582,17 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
         let costs = dirty_inodes.iter().flat_map(|(_, s)| s).map(|s| s.cost);
         let mandatory = costs.fold(0, u64::saturating_add);
         let pass = CarvePass::new(self, promised, mandatory).giving_up(unwanted);
+        let mut before = 0u64;
         for (ino, staged) in &dirty_inodes {
+            // A file counts as much as its edits.
+            let cost = staged.as_ref().map_or(0, |s| s.cost);
+            let from = before;
+            before = before.saturating_add(cost);
+            let step = |part: usize, parts: usize| {
+                let done = u128::from(cost) * part as u128 / parts.max(1) as u128;
+                let done = u64::try_from(done).unwrap_or(cost);
+                progress(from.saturating_add(done), mandatory);
+            };
             if self.crypto.is_some()
                 && !base_manifests.contains_key(ino)
                 && staged
@@ -1535,7 +1617,7 @@ impl<B: PackBackend> DataStore for ObjectData<B> {
                     &untouched
                 }
             };
-            let m = match self.carve_file(&base, edited, &pass, &mut pin_guards) {
+            let m = match self.carve_file(&base, edited, &pass, &step, &mut pin_guards) {
                 Ok(m) => m,
                 // The key was destroyed since the file was chosen. It can stay as it is.
                 Err(e) if staged.is_none() && e.kind() == ErrorKind::PermissionDenied => continue,

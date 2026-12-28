@@ -1127,3 +1127,20 @@ fn edits_around_an_unreadable_chunk_are_kept() {
         from = end;
     }
 }
+
+/// Bytes that edits cover do not need the old chunk, so its damage does not matter for them.
+#[test]
+fn new_bytes_over_a_damaged_chunk_can_be_read_before_the_checkpoint() {
+    let (packs, data, id) = store(true);
+    write(&data, id, 0, &[1; 8192]);
+    data.sync_dirty().unwrap();
+    let pack = packs.list_packs().unwrap()[0];
+    let middle = packs.read_pack(pack).unwrap().len() / 2;
+    packs.corrupt_pack_byte(pack, middle, 0xff).unwrap();
+    write(&data, id, 1000, &[2; 100]);
+    data.punch_hole(id, 1100, 100, ApplyMode::Steady).unwrap();
+    let read = |off, len| data.read_at(id, off, len);
+    assert_eq!(read(1000, 200).unwrap(), [[2; 100], [0; 100]].concat());
+    assert_eq!(read(999, 2).unwrap_err().kind(), ErrorKind::Corrupt);
+    assert_eq!(read(1199, 2).unwrap_err().kind(), ErrorKind::Corrupt);
+}
