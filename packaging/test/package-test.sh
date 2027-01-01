@@ -24,7 +24,8 @@ if [[ -e /etc/nerofs || -e /var/lib/nerofs ]] || command -v nerofs-server >/dev/
 fi
 
 port=20490
-work="$(mktemp -d)"
+# Not in /tmp: on Debian 13 that is memory, and no place for a dataset or a backup.
+work="$(mktemp -d -p /var/tmp)"
 chmod 0755 "$work" # user nobody works below it
 mnt="$work/mnt"
 mkdir "$mnt" "$work/backups"
@@ -324,7 +325,14 @@ grep -q '"keep": {"days": 2, "weeks": 0, "months": 0}' /var/lib/nerofs-backup/st
 sed -i "s|^NEROFS_BACKUP_KEEP=.*|NEROFS_BACKUP_KEEP=|" /etc/nerofs/backup.env
 wait_ready
 systemctl enable --now nerofs-backup.timer nerofs-backup-check.timer
+# The timer may begin at once with a backup that it missed, and until that ends nobody knows the next time.
 for (( i = 0; i < 20; i++ )); do
+    for (( j = 0; j < 120; j++ )); do
+        [[ "$(systemctl show --property=ActiveState --value nerofs-backup.service)" == activating ]] || break
+        sleep 1
+    done
+    # systemd stops a unit that is started more than five times in ten seconds.
+    systemctl reset-failed nerofs-backup-check.service 2>/dev/null || true
     systemctl start nerofs-backup-check.service
     if grep -Eq '"next": [1-9][0-9]{9}[,}]' /var/lib/nerofs-backup/status.json; then break; fi
     sleep 1
@@ -334,33 +342,33 @@ ok "the timer's backup passes its drill, and the check fails without one"
 
 step "the guided start"
 systemctl disable --now nerofs-backup.timer nerofs-backup-check.timer
-truncate -s 2G "$work/second.img"
-mkfs.ext4 -q "$work/second.img"
-mkdir "$work/second"
-mount -o loop "$work/second.img" "$work/second"
+truncate -s 2G "$work/other-disk.img"
+mkfs.ext4 -q "$work/other-disk.img"
+mkdir "$work/other-disk"
+mount -o loop "$work/other-disk.img" "$work/other-disk"
 offered="$(nerofs-backup setup 2>&1)"
-grep -qF " $work/second " <<< "$offered" || die "the second disk is not offered: $offered"
+grep -qF " $work/other-disk " <<< "$offered" || die "the second disk is not offered: $offered"
 ! grep -qF " $mnt " <<< "$offered" || die "its own share is offered: $offered"
 cp -p /etc/nerofs/backup.env "$work/backup.env"
 trial=/run/systemd/system/nerofs-backup.service.d
 mkdir -p "$trial"
 printf '[Service]\nExecStartPre=/bin/false\n' > "$trial/fails.conf"
-refused "the settings are as before" nerofs-backup setup --to "$work/second/nerofs" --yes
+refused "the settings are as before" nerofs-backup setup --to "$work/other-disk/nerofs" --yes
 cmp /etc/nerofs/backup.env "$work/backup.env" || die "a first backup that failed changed the settings"
 [[ "$(ls "$trial")" == fails.conf ]] || die "a first backup that failed left its settings behind"
 rm -r "$trial"
 systemctl daemon-reload
-nerofs-backup setup --to "$work/second/nerofs" --yes --once
+nerofs-backup setup --to "$work/other-disk/nerofs" --yes --once
 ! systemctl is-enabled --quiet nerofs-backup.timer || die "--once switched the timer on"
-grep -qxF "NEROFS_BACKUP_DIR=\"$work/second/nerofs\"" /etc/nerofs/backup.env || die "the settings do not name the new place"
+grep -qxF "NEROFS_BACKUP_DIR=\"$work/other-disk/nerofs\"" /etc/nerofs/backup.env || die "the settings do not name the new place"
 [[ ! -e "$trial" ]] || die "the settings of the first backup are still in /run"
 wait_ready
-nerofs-backup setup --to "$work/second/nerofs" --yes
+nerofs-backup setup --to "$work/other-disk/nerofs" --yes
 systemctl is-enabled --quiet nerofs-backup.timer || die "the nightly backup is not on"
 wait_ready
 same_tree first
 cp -p "$work/backup.env" /etc/nerofs/backup.env
-umount "$work/second"
+umount "$work/other-disk"
 systemctl start nerofs-backup-check.service
 wait_alerts none
 ok "setup leaves the settings alone until the first backup has passed"
@@ -427,7 +435,8 @@ done
 kill -HUP "$tool"; kill -TERM "$tool"
 if wait "$tool"; then die "an interrupted backup reported success"; fi
 wait_ready
-[[ -z "$(ls -A "$work/interrupted")" ]] || die "an interrupted backup left files behind"
+# The lock stays for the next one who asks.
+[[ "$(ls -A "$work/interrupted")" == .nerofs-lock ]] || die "an interrupted backup left files behind"
 ok "a hang-up during the copy starts the service again and leaves no partial copy"
 nerofs-backup create --to "$work/interrupted" --service nerofs | head -n 1
 wait_ready

@@ -304,6 +304,9 @@ then, so what exactly cured it is not proven. The SMB client of macOS 26.7 did n
 60 ms delay: photos of 26 MB arrived whole with multichannel on and off, with and without leases and `vfs_fruit`, and
 after a restart of Samba, with the share open once or twice, it signed in once for each and went on.
 
+**How fast a phone can save**, 2027-01-01. `save-speed.sh` saves the way an iPhone does, with NeroFS on the disk and on a disk in memory. On 5G the network
+decides; on Wi-Fi the disk costs about half a second for a video of 67 MB. The numbers, and why NeroFS still confirms nothing from memory: [ADR-0024](adr/0024-no-confirmation-from-memory.md).
+
 Not checked: other Samba versions, loss of power of the physical machine, and a phone that changes network during a
 copy.
 

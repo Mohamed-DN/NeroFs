@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# A copy of the main branch at every push.
+#
+# Each push to main (or master) makes a branch named after the moment, Rome time:
+#     main.bkp_2027-01-01_18-52-10
+# It holds main as that push left it. To undo a bad push or a force push, take the copy before it:
+#     git fetch origin
+#     git push --force origin origin/main.bkp_2027-01-01_18-52-10:refs/heads/main
+#
+# A copy goes away seven days after a newer one has taken its place. The copy of what is on main
+# now always stays, so there is a way back even after months without a push.
+# Cleaning runs at each push, and on Mondays and Thursdays. That run also makes the copy
+# if a push went by without one (for example with "[skip ci]" in its message).
+#
+# REMOVED SOMETHING PRIVATE FROM MAIN? The copies still show it, to everybody if the repository
+# is public. Delete them at once, do not wait for the week:
+#     git ls-remote --heads origin 'main.bkp_*'
+#     git push origin --delete NAME-OF-THE-COPY
+# GitHub can still show an old commit to whoever knows its number: change any password in it.
+#
+# This is a safety net against mistakes. Who can write to the repository can delete the copies too.
+name: Copy of main
+
+on:
+  push:
+    branches: [main, master]
+  schedule:
+    - cron: "37 3 * * 1,4"
+  workflow_dispatch:
+
+# Only what is needed to make and delete branches.
+permissions:
+  contents: write
+
+jobs:
+  copy:
+    if: ${{ !github.event.deleted && contains(fromJSON('["main", "master"]'), github.ref_name) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Copy main, remove old copies
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          BRANCH: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          TZ: Europe/Rome
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="$BRANCH.bkp_"
+
+          copies() { # "name commit" for each copy, oldest first; any other branch is ignored
+            gh api --paginate "repos/$REPO/git/matching-refs/heads/$prefix" \
+              --jq '.[] | (.ref | ltrimstr("refs/heads/")) + " " + .object.sha' |
+              { grep -E "^${BRANCH}\.bkp_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2} " || true; } |
+              sort
+          }
+
+          taken_at() { # seconds since 1970 of the moment in a copy's name; fails if it is no date
+            local t="${1#"$prefix"}"
+            date -d "${t%_*} $(tr - : <<<"${t#*_}")" +%s 2>/dev/null
+          }
+
+          found="$(copies)"
+          if [[ "$EVENT" == push ]] || ! grep -q " $SHA\$" <<<"$found"; then
+            for try in 1 2 3 4 5; do
+              name="$prefix$(date +%Y-%m-%d_%H-%M-%S)"
+              if gh api "repos/$REPO/git/refs" -f ref="refs/heads/$name" -f sha="$SHA" --silent; then
+                echo "Made $name at $SHA"
+                break
+              fi
+              if [[ "$try" == 5 ]]; then
+                echo "::error::No copy of $BRANCH was made for $SHA"
+                exit 1
+              fi
+              sleep "$((try * 2))"
+            done
+          fi
+
+          head="$(gh api "repos/$REPO/git/ref/heads/$BRANCH" --jq .object.sha)"
+          limit="$(($(date +%s) - 7 * 24 * 60 * 60))"
+          mapfile -t list < <(copies)
+          for ((i = 0; i + 1 < ${#list[@]}; i++)); do
+            read -r name sha <<<"${list[i]}"
+            read -r newer _ <<<"${list[i + 1]}"
+            [[ "$sha" != "$head" ]] || continue
+            taken_at "$name" >/dev/null || continue
+            replaced="$(taken_at "$newer")" || continue
+            if ((replaced < limit)); then
+              gh api -X DELETE "repos/$REPO/git/refs/heads/$name" --silent &&
+                echo "Removed $name" || echo "::warning::$name was not removed"
+            fi
+          done
