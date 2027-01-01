@@ -177,6 +177,8 @@ CHUNK_DAMAGED = "chunk envelope "
 MOST_TOLD = 60
 SERVICE, TIMER, CHECK_TIMER = "nerofs-backup.service", "nerofs-backup.timer", "nerofs-backup-check.timer"
 SETTINGS = Path("/etc/nerofs/backup.env")
+# The settings of a first backup, until it has passed. In memory: a power cut takes them away.
+TRIAL = Path("/run/systemd/system") / f"{SERVICE}.d"
 # A backup loses something on these: large files, owners, links or the note of damage.
 UNFIT = {"vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk", "iso9660", "squashfs", "tmpfs"}
 # What `setup` proposes to keep: one of each of the last so many days, weeks and months.
@@ -187,6 +189,8 @@ REMOVING = ".removing"
 ALERTS_TOO_OLD = 600
 # Below this a dataset may shrink as it likes: it says nothing.
 SMALL = 64 << 20
+# No disk of this machine, or not known to be one. `setup` does not offer them.
+REMOTE = ("nfs", "cifs", "smb", "fuse", "9p", "virtiofs", "ceph", "glusterfs", "afs", "ncp")
 # So long a backup with a stop is enough for the datasets that a live backup leaves out.
 STOP_DAYS = 8
 # The largest list of packs that is read.
@@ -2526,18 +2530,26 @@ def next_run():
     """Whether the nightly backup is on, and when it runs next (seconds since 1970); None for what systemd does not say."""
     try:
         answer = subprocess.run(
-            ["systemctl", "show", "--timestamp=unix", "--property=ActiveState,NextElapseUSecRealtime", TIMER],
+            ["systemctl", "show", "--property=ActiveState", TIMER],
             capture_output=True, text=True, check=False, timeout=10,
         )
+        # As a number: `systemctl show` writes it as a date, in the words of the version.
+        unit = "".join(c if c.isascii() and c.isalnum() else f"_{ord(c):02x}" for c in TIMER)
+        when = subprocess.run(
+            ["busctl", "get-property", "org.freedesktop.systemd1", f"/org/freedesktop/systemd1/unit/{unit}",
+             "org.freedesktop.systemd1.Timer", "NextElapseUSecRealtime"],
+            capture_output=True, text=True, check=False, timeout=10,
+        ).stdout
     except (OSError, subprocess.SubprocessError):
         return None, None
     found = dict(line.split("=", 1) for line in answer.stdout.splitlines() if "=" in line)
     if answer.returncode != 0 or "ActiveState" not in found:
         return None, None
     # While the backup itself runs, systemd has not worked out the next time yet.
-    moment = re.fullmatch(r"@([0-9]{1,12})", found.get("NextElapseUSecRealtime", ""))
+    # It says 0 then, or the largest number there is.
+    moment = re.fullmatch(r"t ([0-9]{7,18})", when.strip())
     on = found["ActiveState"] == "active"
-    return on, int(moment[1]) if on and moment else None
+    return on, int(moment[1]) // 1_000_000 if on and moment else None
 
 
 def told(path, manifest, passed, packed):
@@ -3020,7 +3032,7 @@ def possible_places(datasets):
     places = []
     for mount in mounts:
         target = mount["target"]
-        if mount["fstype"] in UNFIT or "ro" in mount["options"].split(",") or target.startswith(("/boot", "/run", "/snap")):
+        if mount["fstype"] in UNFIT or mount["fstype"].startswith(REMOTE) or "ro" in mount["options"].split(",") or target.startswith(("/boot", "/run", "/snap")):
             continue
         with contextlib.suppress(OSError):
             devices = devices_of(target)
@@ -3092,14 +3104,34 @@ def check_name(path):
         raise Failure(f"{str(path)!r}: choose a directory whose name has only letters, digits, spaces and . , _ + : @ -")
 
 
-def save_settings(path, settings):
-    """Writes settings into the file of the nightly backup and leaves the rest of it alone."""
+def with_settings(path, settings):
+    """The text of the nightly backup's file with these settings, and the rest of it as it is."""
     for value in settings.values():
         check_name(value)
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
     lines = [line for line in lines if line.split("=")[0].strip() not in settings]
     lines += [f'{name}="{value}"' if value else f"{name}=" for name, value in settings.items()]
-    write_file(path, "\n".join(lines) + "\n", stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644)
+    return "\n".join(lines) + "\n"
+
+
+@contextlib.contextmanager
+def trial(text):
+    """The service of the nightly backup runs with these settings until the block ends. The file of the settings is not touched:
+    whatever happens in between, a full disk, a signal or a power cut, a nightly backup that was on keeps its place."""
+    files = {TRIAL / "setup.env": text, TRIAL / "setup.conf": f"[Service]\nEnvironmentFile=\nEnvironmentFile={TRIAL}/setup.env\n"}
+    try:
+        TRIAL.mkdir(mode=0o755, parents=True, exist_ok=True)
+        for path, content in files.items():
+            write_file(path, content, 0o644)
+        if subprocess.run(["systemctl", "daemon-reload"], check=False).returncode != 0:
+            raise Failure("systemd did not take the settings of the first backup; nothing was changed")
+        yield
+    finally:
+        for path in files:
+            path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            TRIAL.rmdir()
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
 
 
 def setup(args):
@@ -3135,25 +3167,35 @@ def setup(args):
             with contextlib.suppress(OSError):
                 parent.rmdir()
         raise
-    before = (SETTINGS.read_text(encoding="utf-8"), stat.S_IMODE(SETTINGS.stat().st_mode)) if SETTINGS.exists() else None
-    save_settings(SETTINGS, {
+    settings = {
         "NEROFS_BACKUP_DIR": str(parent),
         "NEROFS_BACKUP_WORKDIR": str(scratch_parent(args.workdir)),
         "NEROFS_BACKUP_LIVE": "--live" if args.live else "",
         # A yes to one backup says nothing about those that come later.
         **({} if args.once else {"NEROFS_BACKUP_KEEP": ",".join(f"{n}{unit}" for unit, n in args.keep.items())}),
-    })
+    }
+    text = with_settings(SETTINGS, settings)
     say(f"the first backup and its drill: this can take long. In another terminal: journalctl -fu {SERVICE}")
-    if subprocess.run(["systemctl", "start", SERVICE], check=False).returncode != 0:
-        # A nightly one that was on already goes on to its old place.
-        if before is None:
-            SETTINGS.unlink()
-        else:
-            write_file(SETTINGS, *before)
+    passed = False
+    try:
+        # It removes nothing, whatever the rule is: that begins with the next one.
+        with trial(with_settings(SETTINGS, {**settings, "NEROFS_BACKUP_KEEP": ""})):
+            passed = subprocess.run(["systemctl", "start", SERVICE], check=False).returncode == 0
+    except SystemExit:
+        say(f"the settings are as before. A backup that has begun goes on by itself; to end it: sudo systemctl stop {SERVICE}")
+        raise
+    if not passed:
+        # The run left a note about the new place. A nightly backup that was on has another one.
+        if unit_state(CHECK_TIMER).get("ActiveState") == "active":
+            subprocess.run(["systemctl", "start", "--no-block", CHECK_TIMER.replace(".timer", ".service")], check=False)
         raise Failure(
             f"the backup did not pass: the settings are as before, and no timer was switched on. Why: journalctl -u {SERVICE} -n 30. "
             "Then run this command again"
         )
+    try:
+        write_file(SETTINGS, text, stat.S_IMODE(SETTINGS.stat().st_mode) if SETTINGS.exists() else 0o644)
+    except OSError as e:
+        raise Failure(f"the first backup passed, but {SETTINGS} could not be written ({e.strerror}): it is as before, and no timer was switched on") from e
     if args.once:
         subprocess.run(["systemctl", "start", "--no-block", CHECK_TIMER.replace(".timer", ".service")], check=False)
         say("the first backup passed its drill; the timers are as before")
@@ -3182,7 +3224,7 @@ def agree(args, datasets, parent):
     say(f"{len(datasets)} dataset(s), {gib(size)}, {'once, now,' if args.once else 'every night at 02:00'} to {parent}")
     say(
         "nothing is stopped for it" if args.live
-        else f"THE SHARED FOLDERS ARE NOT AVAILABLE during the copy, {'now' if args.once else 'every night and now for the first one'}"
+        else "THE SHARED FOLDERS ARE NOT AVAILABLE during the copy" + ("" if args.once else ", every night and now for the first one")
     )
     # Without that watch the server could not say that the old backups are needed.
     blind = [d["name"] for d in datasets if "many_changes" not in d]
