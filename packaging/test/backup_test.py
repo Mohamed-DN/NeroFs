@@ -18,6 +18,7 @@ import io
 import json
 import os
 import pwd
+import re
 import resource
 import shutil
 import signal
@@ -636,10 +637,11 @@ class BackupTest(unittest.TestCase):
 
     # ---- The first backup ------------------------------------------------------------------------
 
-    def begin(self, *args, devices=None, first=0, answer="yes", units="loaded", ours=True, full=False):
+    def begin(self, *args, devices=None, first=0, answer="yes", units="loaded", ours=True, full=False, running=(), makes=True):
         """Runs `setup` with a systemd of our own. Returns what went wrong, what systemd was asked and the settings.
 
         `first`: how the first backup ends, or "signal" if one comes meanwhile. `full`: no room for the settings.
+        `running`: what the unit says when it is asked, one by one. `makes`: whether a proven backup is there after it.
         """
         tool, asked = load_tool(), []
         settings = self.work / "backup.env"
@@ -647,12 +649,14 @@ class BackupTest(unittest.TestCase):
             settings.write_text("# Mine.\nNEROFS_BACKUP_DIR=\nNEROFS_BACKUP_MAX_AGE_HOURS=30\n")
         really, tool_only_ours, really_write = subprocess.run, tool.only_ours, tool.write_file
         trial = self.work / "run" / "nerofs-backup.service.d"
+        states = list(running)
 
         def run(command, **options):
             if command[0] != "systemctl":
                 return really(command, **options)
             if command[1] == "show":
-                return subprocess.CompletedProcess(command, 0, f"LoadState={units}\nActiveState=inactive\n", "")
+                state = states.pop(0) if states and command[-1] == tool.SERVICE else "inactive"
+                return subprocess.CompletedProcess(command, 0, f"LoadState={units}\nActiveState={state}\n", "")
             if command[1:] == ["daemon-reload"]:
                 return subprocess.CompletedProcess(command, 0)
             asked.append(" ".join(command[1:]))
@@ -661,6 +665,13 @@ class BackupTest(unittest.TestCase):
             self.tried = (trial / "setup.env").read_text(), settings.read_text(), (trial / "setup.conf").read_text()
             if first == "signal":
                 sys.exit(1)
+            if makes and first == 0:
+                to = Path(re.search('NEROFS_BACKUP_DIR="(.*)"', self.tried[0])[1])
+                backup = to / datetime.datetime.now(datetime.UTC).strftime(tool.NAME)
+                backup.mkdir(exist_ok=True)
+                (backup / "manifest.json").write_text("{}")
+                (backup / "drill-passed.json").write_text(json.dumps({
+                    "passed": "2026-01-01T00:00:00+00:00", "manifest_sha256": hashlib.sha256(b"{}").hexdigest()}))
             return subprocess.CompletedProcess(command, first)
 
         def write_file(path, *more):
@@ -714,6 +725,18 @@ class BackupTest(unittest.TestCase):
         _, asked, settings = self.begin("--to", place, first="signal")
         self.assertEqual((asked, settings), (["start nerofs-backup.service"], before[2]))
         self.assertTrue(any("goes on by itself" in line for line in self.said))
+        # It waited for a backup that ran already, or for one that went to another place.
+        for state in ("activating", "active"):
+            errors, asked, settings = self.begin("--to", place, running=["inactive", state])
+            self.assertIn("a backup is running", errors)
+            self.assertEqual((asked, settings), ([], before[2]))
+        errors, asked, settings = self.begin("--to", place, running=["inactive", "inactive", "activating"])
+        self.assertIn("a backup is running", errors)
+        self.assertEqual((asked, settings), ([], before[2]))
+        errors, asked, settings = self.begin("--to", place, makes=False)
+        self.assertIn("no timer was switched on", errors)
+        self.assertTrue(any("there is no new one in" in line for line in self.said) or "there is no new one in" in errors)
+        self.assertEqual((asked, settings), (["start nerofs-backup.service"], before[2]))
         errors, asked, settings = self.begin("--to", place, full=True)
         self.assertIn("No space left on device", errors)
         self.assertEqual((asked, settings), (["start nerofs-backup.service"], before[2]))
@@ -1015,6 +1038,32 @@ class BackupTest(unittest.TestCase):
         self.server_says()
         self.assertEqual(self.prune("3d", "--yes").returncode, 0)
         self.assertFalse(hidden.exists())
+
+    def test_in_the_unit_it_works_only_where_the_run_put_its_backup(self):
+        for day in range(1, 5):
+            last = self.old(f"2026-03-0{day}")
+        runtime = self.work / "runtime"
+        runtime.mkdir()
+        with unittest.mock.patch.dict(os.environ, RUNTIME_DIRECTORY=str(runtime)):
+            for noted in (None, self.work / "other" / last.name, last.parent / "nerofs-20260305T120000Z"):
+                if noted is not None:
+                    (runtime / "proven").write_text(str(noted))
+                result = self.prune("2d", "--yes")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("made no proven backup in", result.stdout + result.stderr)
+                self.assertEqual(len(self.left()), 4)
+            (runtime / "proven").unlink()
+            shutil.rmtree(self.work / "backups")
+            (self.work / "backups").mkdir(mode=0o700)
+            self.write_config("main")
+            made = self.create("--drill", "--owner", "nobody", "--workdir", self.work, "--server", self.server)
+            self.assertEqual((runtime / "proven").read_text(), str(made.resolve()))
+            shutil.rmtree(made)
+            for day in range(1, 5):
+                last = self.old(f"2026-03-0{day}")
+            (runtime / "proven").write_text(str(last))
+            self.assertEqual(self.prune("2d", "--yes").returncode, 0)
+        self.assertEqual(self.left(), ["20260303", "20260304"])
 
     def test_the_server_hears_why_old_backups_stayed(self):
         for day in range(1, 5):

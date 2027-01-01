@@ -1089,7 +1089,7 @@ It checks that the disk is another one than those of the system and the data, th
 its drill, and that each encrypted dataset has its key copy (section 6.2). Then it says that the shares are away during the copy, and asks. With `yes` it makes the
 first backup with its drill, and only if that one passed it writes `/etc/nerofs/backup.env` with the rule for old backups (`--keep`, below) and **turns the timers on**. That first run removes no old backup. Whatever
 happens before, a failed check, a backup that did not pass, a full disk, Ctrl-C or a power cut, the settings are as before, so a nightly backup that was on goes on to its old place.
-After Ctrl-C a backup that has begun goes on by itself; `sudo systemctl stop nerofs-backup` ends it and starts the server again.
+While a backup runs, `setup` refuses. After Ctrl-C a backup that has begun goes on by itself, and removes no older one; `sudo systemctl stop nerofs-backup` ends it and starts the server again.
 `--live` is for datasets in object mode (section 6.4), `--workdir DIR` names the place of the drill, `--yes` does not ask. `--once` makes only the first
 backup with its drill and leaves the timers as they are, and the rule for old backups; after 26 hours NeroFS then says that the backup is late, which is so. If a nightly backup was on already, it goes to the new place from then on.
 

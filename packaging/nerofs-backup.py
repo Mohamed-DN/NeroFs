@@ -150,6 +150,8 @@ SERVER_PATIENCE = 120
 # A file of a backup that was found damaged gets this bit, which means nothing else on a file. All backups that share
 # the file see it, it takes no room on a full disk, and it goes when the file goes.
 DAMAGED = stat.S_ISVTX
+# In the unit's own directory: which backup this run made and proved. `prune` after it asks for that.
+JUST_PROVEN = "proven"
 # Damage that could not be noted beside the backup, for example because its disk is read-only.
 # systemd names it for the units; it is the same place.
 STATE = Path(os.environ.get("STATE_DIRECTORY") or "/var/lib/nerofs-backup")
@@ -2407,6 +2409,8 @@ def write_backup(args, parent, datasets, size, left_out, kept):
     if args.drill:
         try:
             prove(final, args)
+            if runtime := os.environ.get("RUNTIME_DIRECTORY"):
+                (Path(runtime) / JUST_PROVEN).write_text(str(final), encoding="utf-8")
         except (Failure, OSError) as e:
             problems.append(f"{final}: {e}")
     else:
@@ -2834,6 +2838,10 @@ def changes_known(cli):
 
 def prune(args):
     """Removes old backups, and notes for the server when that did not work in a run that nobody watches."""
+    # systemd reads its settings anew for each command. If they changed meanwhile, this one would work in another place.
+    if (runtime := os.environ.get("RUNTIME_DIRECTORY")) and not just_proven(Path(runtime), args.directory):
+        say(f"no old backup is removed: this run has made no proven backup in {args.directory}")
+        return
     try:
         prune_directory(args)
     except (Failure, OSError) as e:
@@ -2846,6 +2854,15 @@ def prune(args):
     if not args.dry_run:
         with contextlib.suppress(OSError):
             (STATE / PRUNE_REFUSED).unlink(missing_ok=True)
+
+
+def just_proven(runtime, directory):
+    """Whether the backup that this run of the unit made and proved is in that directory."""
+    try:
+        backup = Path((runtime / JUST_PROVEN).read_text(encoding="utf-8"))
+        return backup.parent == directory.resolve() and proven(backup) is not None
+    except (OSError, ValueError):
+        return False
 
 
 def prune_refused():
@@ -3134,6 +3151,23 @@ def trial(text):
         subprocess.run(["systemctl", "daemon-reload"], check=False)
 
 
+def runs_already():
+    """Refuses while a backup runs: systemd would wait for that one, and setup would take it for its own."""
+    state = unit_state(SERVICE)
+    if state.get("ActiveState") not in ("inactive", "failed") or has_job(state):
+        raise Failure(f"a backup is running: wait for it, or end it with: sudo systemctl stop {SERVICE}. Nothing was changed")
+
+
+def proven_since(parent, start):
+    """Whether the directory holds a backup that was begun since then and passed its drill."""
+    for path in parent.glob("nerofs-*"):
+        with contextlib.suppress(ValueError):
+            made = datetime.datetime.strptime(path.name, NAME).replace(tzinfo=datetime.UTC)
+            if made >= start.replace(microsecond=0) and proven(path) is not None:
+                return True
+    return False
+
+
 def setup(args):
     """From no backup to one that was proven, and one every night."""
     if os.geteuid() != 0:
@@ -3180,7 +3214,13 @@ def setup(args):
     try:
         # It removes nothing, whatever the rule is: that begins with the next one.
         with trial(with_settings(SETTINGS, {**settings, "NEROFS_BACKUP_KEEP": ""})):
+            # Much time may have gone by with the question.
+            runs_already()
+            start = datetime.datetime.now(datetime.UTC)
             passed = subprocess.run(["systemctl", "start", SERVICE], check=False).returncode == 0
+            if passed and not proven_since(parent, start):
+                say(f"a backup ended well, but there is no new one in {parent}")
+                passed = False
     except SystemExit:
         say(f"the settings are as before. A backup that has begun goes on by itself; to end it: sudo systemctl stop {SERVICE}")
         raise
@@ -3216,6 +3256,7 @@ def agree(args, datasets, parent):
     for unit in (SERVICE, TIMER, CHECK_TIMER):
         if unit_state(unit).get("LoadState") != "loaded":
             raise Failure(f"{unit}: no such systemd unit; is the package nerofs installed?")
+    runs_already()
     problems, warnings, size = check_place(args, datasets, parent)
     for text in warnings:
         say(f"warning: {text}")
