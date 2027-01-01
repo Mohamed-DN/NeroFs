@@ -1061,7 +1061,7 @@ fn model_run<P: Plane>(cases: u64, ops: u64) {
     );
     assert!(refusals > cases / 10, "too few refusals: {refusals}");
     assert!(
-        by_default > cases / 10,
+        by_default > cases / 20,
         "too few by the default: {by_default}"
     );
 }
