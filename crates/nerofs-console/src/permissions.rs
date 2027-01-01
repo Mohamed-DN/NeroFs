@@ -276,7 +276,7 @@ impl View<'_> {
     pub fn off(&self) -> Html {
         let w = self.w;
         self.plain(html! { section {
-            (trail::off_state(w, w.t("Si attiva insieme al registro attività, che registra chi elimina, crea, modifica o rinomina i file.", "It is turned on together with the audit log, which records who deletes, creates, changes or renames files.")))
+            (trail::off_state(w, w.t("Si attiva con il registro attività, che registra chi elimina, crea, modifica o rinomina i file.", "It turns on with the audit log, which records who deletes, creates, changes or renames files.")))
             p.lead { strong { (w.t("Prima di attivarlo, informa gli utenti che le operazioni sui file vengono registrate.", "Before turning it on, tell users that file activity will be recorded.")) } }
             (trail::begin(w))
         } })
@@ -302,7 +302,7 @@ impl View<'_> {
     pub fn answer(&self, to: &Place, found: &Permissions) -> Html {
         let w = self.w;
         let about = w.t(
-            concat!("Per i dispositivi connessi con NFS. Con NFS ogni dispositivo dichiara la propria identità, tranne quelli riconosciuti da ", network!(), ". iPhone e Windows usano il bridge SMB: l'accesso richiede la password e tutti vengono trattati come l'utente della condivisione.\nI file in una cartella hanno autorizzazioni proprie, che il proprietario può modificare."), concat!("For devices connected over NFS. With NFS each device declares its own identity, except those recognized by ", network!(), ". iPhone and Windows use the SMB bridge: access requires the password and everyone is treated as the user of the share.\nFiles in a folder have their own permissions, which the owner can change."),
+            concat!("Vale per i dispositivi connessi con NFS. Ognuno dichiara la propria identità, tranne quelli riconosciuti da ", network!(), ".\niPhone e Windows accedono con una password tramite SMB. Tutti vengono trattati come l'utente della condivisione.\nI file in una cartella hanno autorizzazioni proprie, che il proprietario può modificare."), concat!("Applies to devices connected over NFS. Each one declares its own identity, except those recognized by ", network!(), ".\niPhone and Windows connect with a password over SMB. Everyone is treated as the user of the share.\nFiles in a folder have their own permissions, which the owner can change."),
         );
         let head = beside(
             html! { h1 { (self.title()) } },
@@ -318,7 +318,7 @@ impl View<'_> {
                 p.also { a href=(to.address("/story")) { (w.t("Cronologia", "History")) } }
             }
             @if !decides {
-                section { p { @if found.thing == Thing::Link { (w.t("Link: si applicano le autorizzazioni della destinazione.", "Link: the permissions of its target apply.")) } @else { (w.t("Né file né cartella", "Neither file nor folder")) } } }
+                section { p { @if found.thing == Thing::Link { (w.t("Questo è un collegamento. Valgono le autorizzazioni della destinazione.", "This is a link. The permissions of its target apply.")) } @else { (w.t("Né file né cartella", "Neither file nor folder")) } } }
             } @else if found.shares.is_empty() {
                 section { p { (w.t("Nessuna condivisione", "Not shared")) } }
             } @else {
@@ -483,7 +483,7 @@ impl View<'_> {
         match level {
             Level::Both => w.t("Lettura e scrittura", "Read and write"),
             Level::Read => w.t("Sola lettura", "Read-only"),
-            Level::Write if matches!(thing, Thing::Folder) => w.t("Solo aggiunta", "Append only"),
+            Level::Write if matches!(thing, Thing::Folder) => w.t("Solo aggiunta", "Add only"),
             Level::Write => w.t("Sola scrittura", "Write-only"),
             Level::Through => w.t("Solo attraversamento", "Traverse only"),
             Level::Names => w.t("Solo elenco dei nomi", "List names only"),
@@ -513,7 +513,7 @@ impl View<'_> {
         let ours = match e.code.as_str() {
             "no_such_path" => Some(w.t(
                 "Percorso non trovato. Controlla maiuscole e minuscole.",
-                "Path not found. Check capital and small letters.",
+                "Path not found. Check uppercase and lowercase letters.",
             )),
             "too_many" => Some(w.t("Limite orario raggiunto.", "Hourly limit reached.")),
             "busy" | "starting" => Some(w.t(

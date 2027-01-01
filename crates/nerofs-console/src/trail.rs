@@ -51,9 +51,9 @@ pub(crate) fn off_state(w: &Words, what: &str) -> Html {
 pub(crate) fn begin(w: &Words) -> Html {
     html! {
             ol.steps {
-                li { (w.t("In /etc/nerofs/nerofs.toml aggiungi, con il nome indicato sotto [[dataset]]:", "In /etc/nerofs/nerofs.toml add, with the name shown under [[dataset]]:")) pre { (command(&format!("[audit]\ndatasets = [\"{}\"]\nsocket = \"/run/nerofs-audit/audit.sock\"", w.t("NOME", "NAME")))) } }
-                li { (w.t("In /etc/nerofs/console.toml aggiungi, prima della prima riga tra parentesi quadre:", "In /etc/nerofs/console.toml add, before the first line in square brackets:")) pre { (command("audit = \"/run/nerofs-audit/audit.sock\"")) } }
-                li { (w.t("Poi:", "Then:")) pre { (command("sudo systemctl restart nerofs nerofs-console")) } }
+                li { (w.t("Aggiungi a /etc/nerofs/nerofs.toml, con il nome indicato sotto [[dataset]] al posto di NOME:", "Add to /etc/nerofs/nerofs.toml, with the name shown under [[dataset]] in place of NAME:")) pre { (command(&format!("[audit]\ndatasets = [\"{}\"]\nsocket = \"/run/nerofs-audit/audit.sock\"", w.t("NOME", "NAME")))) } }
+                li { (w.t("Aggiungi a /etc/nerofs/console.toml, prima della prima riga tra parentesi quadre:", "Add to /etc/nerofs/console.toml, before the first line in square brackets:")) pre { (command("audit = \"/run/nerofs-audit/audit.sock\"")) } }
+                li { (w.t("Riavvia i servizi:", "Restart the services:")) pre { (command("sudo systemctl restart nerofs nerofs-console")) } }
             }
     }
 }
@@ -155,9 +155,9 @@ impl Trail<'_> {
         let found_none = q.what != What::Record && found.events.iter().all(|e| hides(q, e));
         let about = format!(
             "{} {days} {}",
-            w.t("L'utente è quello dichiarato dal dispositivo: controlla anche l'indirizzo. I nomi sono quelli attuali: in passato lo stesso UID poteva appartenere a un altro utente. Chi condivide una cartella dell'app File compare come un unico utente. Il registro conserva fino a", "The user is the one reported by the device: check the address too. Names are current: in the past the same UID may have belonged to another user. Users who share a folder in the Files app appear as one user. The log keeps up to"
+            w.t("L'utente è quello dichiarato dal dispositivo. Controlla anche l'indirizzo.\nI nomi sono quelli attuali. In passato lo stesso UID poteva appartenere a un altro utente.\nChi condivide una cartella nell'app File compare come un unico utente.\nIl registro conserva fino a", "The user is the one reported by the device. Check the address too.\nNames are current. In the past, the same UID may have belonged to another user.\nUsers who share a folder in the Files app appear as one user.\nThe log keeps up to"
             ),
-            w.t("giorni, meno se è pieno, e la consultazione viene registrata.", "days, fewer if it is full, and the access is logged."
+            w.t("giorni, meno se è pieno. La consultazione viene registrata.", "days, fewer if it is full. The access is logged."
             )
         );
         let head = beside(
@@ -175,7 +175,7 @@ impl Trail<'_> {
                 @if let Some(uid) = q.uid { p.lead { (w.t("Solo", "Only")) " " strong { bdi { (self.person(uid)) } } ". " a href=(Question { uid: None, before: None, ..q.clone() }.link()) { (w.t("Mostra tutti gli utenti", "Show all users")) } } }
                 @if damaged { p.lead role="alert" { strong { (w.t("Registro attività danneggiato in parte: alcuni eventi potrebbero mancare.", "Audit log partly damaged: some events may be missing.")) } } }
                 @if found_none {
-                    p.lead role="status" { @if found.next.is_some() { (w.t("Nessun risultato finora", "No results so far")) } @else if q.name.is_empty() || found.events.is_empty() { (w.t("Nessun risultato", "No results")) } @else { (w.t("Nessun risultato per", "No results for")) " " (quoted(w, &q.name)) ". " (w.t("Eventi che potrebbero contenerne:", "Events that may contain one:")) } }
+                    p.lead role="status" { @if found.next.is_some() { (w.t("Nessun risultato finora", "No results so far")) } @else if q.name.is_empty() || found.events.is_empty() { (w.t("Nessun risultato", "No results")) } @else { (w.t("Nessun risultato per", "No results for")) " " (quoted(w, &q.name)) ". " (w.t("Questi eventi potrebbero contenerlo:", "These events may contain it:")) } }
                 }
                 @if !found.events.is_empty() { (self.list(q, found)) }
                 @if let Some(next) = &found.next { p.lead { a.button.quiet href=(Question { before: Some(next.clone()), ..q.clone() }.link()) { @if found_none { (w.t("Continua", "Continue")) } @else { (w.t("Meno recenti", "Older")) } } } }
@@ -330,7 +330,7 @@ impl Trail<'_> {
             AuditKind::Renamed if moved(e) => w.t("ha spostato", "moved"),
             AuditKind::Renamed => w.t("ha rinominato", "renamed"),
             AuditKind::Created | AuditKind::FolderCreated => w.t("ha creato", "created"),
-            AuditKind::SpecialCreated => w.t("ha creato il link", "created the link"),
+            AuditKind::SpecialCreated => w.t("ha creato il collegamento", "created the link"),
             AuditKind::Linked => w.t("ha creato un hard link per", "created a hard link for"),
             AuditKind::Deleted | AuditKind::FolderDeleted => w.t("ha eliminato", "deleted"),
             AuditKind::Changed => w.t("ha modificato", "changed"),
@@ -564,8 +564,8 @@ impl Trail<'_> {
         let w = self.w;
         let ours = match e.code.as_str() {
             "too_many" => w.t(
-                "Limite orario di pagine raggiunto. Riprova più tardi.",
-                "Hourly page limit reached. Try again later.",
+                "Limite orario di pagine raggiunto.",
+                "Hourly page limit reached.",
             ),
             "busy" => w.t(
                 "Il server è occupato. Riprova tra poco.",
