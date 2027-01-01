@@ -10,6 +10,7 @@
 pub mod aside;
 pub mod audit;
 pub mod auth;
+pub mod backups;
 pub mod cloth;
 pub mod config;
 pub mod forms;

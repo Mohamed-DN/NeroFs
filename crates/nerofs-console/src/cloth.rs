@@ -311,7 +311,10 @@ pub fn cloth(
             .map(|b| format!("{} {}", b.name, w.size(b.size)))
             .collect::<Vec<_>>()
             .join(", "),
-        w.t("notti senza backup:", "nights without a backup:"),
+        w.t(
+            "notti senza backup verificato:",
+            "nights without a verified backup:"
+        ),
         missed
     );
     html! { @for (i, look) in LOOKS.iter().enumerate() { (draw(w, v, d, &c, *look, &format!("w{id}-{i}-"), &label, marks)) } }
@@ -577,6 +580,7 @@ mod tests {
             now: NOW,
             alerts_checked_at: None,
             started_at: None,
+            backups: None,
             datasets: vec![d],
             shares: vec![],
         }
@@ -614,6 +618,7 @@ mod tests {
                 })
                 .collect(),
             problems: vec![],
+            keys: None,
             counted: true,
             people: Some(people),
         }

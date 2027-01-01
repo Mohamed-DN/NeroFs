@@ -17,6 +17,7 @@ use nerofs_api::story::{Change, Differences, Moment, Story};
 use nerofs_api::{Bytes, DatasetState, FileKind, JobState, RecoveredPath};
 use nerofs_console::audit::Question;
 use nerofs_console::auth::People;
+use nerofs_console::backups;
 use nerofs_console::forms;
 use nerofs_console::model::*;
 use nerofs_console::pages::{self, Me};
@@ -224,6 +225,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         now: NOW,
         alerts_checked_at: Some(NOW - 9),
         started_at: Some(NOW - 50_520),
+        backups: Some(Backups {
+            checked: NOW - 34_920,
+            disk: room(8000, 2210),
+            nightly: Some(true),
+            next: Some(NOW + 29_880),
+            unfinished: None,
+            unreadable: 1,
+            made: (0..12)
+                .map(|n| Made {
+                    at: NOW - 55_680 - n * DAY,
+                    proven: n != 2,
+                    live: n % 7 != 3,
+                    size: (2616 - 5 * n as u64) * GB,
+                    datasets: if n % 7 == 3 {
+                        vec!["famiglia".into(), "lavoro".into()]
+                    } else {
+                        vec!["famiglia".into()]
+                    },
+                    damaged: u64::from(n == 5),
+                    damaged_before: 0,
+                })
+                .collect(),
+            older: 4,
+        }),
         spaces: vec![],
         datasets: vec![
             Dataset {
@@ -238,8 +263,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 backup: Backup {
                     proven: Some(NOW - 55_680),
                     max_age: Some(2 * DAY),
-                    nights: nights(&[17]),
+                    nights: nights(&[2, 17]),
                 },
+                keys: None,
                 problems: vec![],
                 counted: true,
                 people: Some(vec![
@@ -285,6 +311,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     max_age: Some(2 * DAY),
                     nights: nights(&[0, 1, 2]),
                 },
+                keys: None,
                 problems: vec![],
                 counted: true,
                 people: Some(vec![
@@ -325,6 +352,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut calm = v.clone();
     calm.datasets.truncate(1);
     calm.shares.truncate(2);
+    let mut none = calm.clone();
+    none.backups = None;
+    for d in &mut none.datasets {
+        d.backup = Backup::default();
+    }
+    let mut away = calm.clone();
+    if let Some(b) = &mut away.backups {
+        (b.disk, b.nightly, b.next, b.unreadable) = (None, Some(false), None, 0);
+        b.made.clear();
+        b.older = 0;
+    }
     let accounts = vec![
         Account {
             name: "Mohamed".into(),
@@ -727,7 +765,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("calm", pages::today(&w, &me, &calm, &[], true)),
             ("space", pages::space(&w, &me, &v)),
             ("shares", pages::shares(&w, &me, &v)),
-            ("copies", pages::copies(&w, &me, &v)),
+            ("copies-first", backups::page(&w, &me, &none)),
+            ("copies-away", backups::page(&w, &me, &away)),
+            ("copies", backups::page(&w, &me, &v)),
             (
                 "people",
                 pages::people(

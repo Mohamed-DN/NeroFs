@@ -8,6 +8,7 @@ A dataset is its journal, metadata and data directories together; none of them i
 This tool copies the three while the server is stopped, so they belong to the same moment. With
 --live, and only for datasets in object mode, the running server makes an image of one moment instead.
 
+  nerofs-backup setup   [--to DIR] [--live] [--workdir DIR] [--yes]
   nerofs-backup create  --to DIR [--config FILE] [--service UNIT] [--other-disk]
                         [--drill] [--workdir DIR] [--server PATH] [--owner USER] [--orders FILE]
                         [--live] [--cli PATH]
@@ -18,6 +19,9 @@ This tool copies the three while the server is stopped, so they belong to the sa
   nerofs-backup restore --from BACKUP [--config FILE] [--dataset NAME] [--owner USER] [--manifest-sha256 SUM]
                         [--original-is-gone] [--server PATH] [--keys DIR] [--orders FILE]
 
+setup    begins nightly backups: without --to it lists the disks that fit. With it, it checks the place, asks,
+         writes /etc/nerofs/backup.env, makes the first backup with its drill, and only if that passed switches the
+         timers on. If a check fails it changes nothing.
 create   writes a new directory below DIR. With --service it stops that systemd unit first and
          starts it again afterwards, also when the backup fails. With --drill it then runs the drill
          on the new backup. --other-disk refuses a DIR on the system disk or on the disk of a
@@ -152,6 +156,16 @@ MOST_BAD_PACKS = 50
 # How `nerofs-server verify-packs` begins when a part of the content is damaged. With any other damage a dataset
 # that has the pack does not open at all.
 CHUNK_DAMAGED = "chunk envelope "
+# The note for the server tells of so many backups, the newest ones.
+MOST_TOLD = 60
+SERVICE, TIMER, CHECK_TIMER = "nerofs-backup.service", "nerofs-backup.timer", "nerofs-backup-check.timer"
+SETTINGS = Path("/etc/nerofs/backup.env")
+# The settings of a first backup, until it has passed. In memory: a power cut takes them away.
+TRIAL = Path("/run/systemd/system") / f"{SERVICE}.d"
+# A backup loses something on these: large files, owners, links or the note of damage.
+UNFIT = {"vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk", "iso9660", "squashfs", "tmpfs"}
+# No disk of this machine, or not known to be one. `setup` does not offer them.
+REMOTE = ("nfs", "cifs", "smb", "fuse", "9p", "virtiofs", "ceph", "glusterfs", "afs", "ncp")
 # So long a backup with a stop is enough for the datasets that a live backup leaves out.
 STOP_DAYS = 8
 # The largest list of packs that is read.
@@ -2434,10 +2448,57 @@ def proven(backup):
         return None
 
 
-def write_note(args, now, backups, saved=None):
-    """Tells the server what the check found: times and names of datasets, for its alerts.
+def next_run():
+    """Whether the nightly backup is on, and when it runs next (seconds since 1970); None for what systemd does not say."""
+    try:
+        answer = subprocess.run(
+            ["systemctl", "show", "--property=ActiveState", TIMER],
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+        # As a number: `systemctl show` writes it as a date, in the words of the version.
+        unit = "".join(c if c.isascii() and c.isalnum() else f"_{ord(c):02x}" for c in TIMER)
+        when = subprocess.run(
+            ["busctl", "get-property", "org.freedesktop.systemd1", f"/org/freedesktop/systemd1/unit/{unit}",
+             "org.freedesktop.systemd1.Timer", "NextElapseUSecRealtime"],
+            capture_output=True, text=True, check=False, timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    found = dict(line.split("=", 1) for line in answer.stdout.splitlines() if "=" in line)
+    if answer.returncode != 0 or "ActiveState" not in found:
+        return None, None
+    # While the backup itself runs, systemd has not worked out the next time yet.
+    # It says 0 then, or the largest number there is.
+    moment = re.fullmatch(r"t ([0-9]{7,18})", when.strip())
+    on = found["ActiveState"] == "active"
+    return on, int(moment[1]) // 1_000_000 if on and moment else None
 
-    `saved`: for each backup, what it leaves out and another one has.
+
+def told(path, manifest, passed, packed):
+    """What the note says about one backup: times, numbers and the names of datasets, never another text from it.
+
+    `packed`: the bytes in its packs, if it is a live one.
+    """
+    size, damaged = packed, 0
+    for parts in manifest["datasets"].values():
+        size += sum(parts[part]["bytes"] for part in PARTS)
+        damaged += len(parts.get("damaged", []))
+    return {
+        "made": int(read_time(manifest["created"]).timestamp()),
+        "proven": int(passed.timestamp()) if passed else 0,
+        "live": manifest["format"] == FORMAT_LIVE,
+        # Of a live one: as if it shared nothing with the others.
+        "size": size,
+        "datasets": list(manifest["datasets"]),
+        "damaged": len(damaged_files(path)),
+        "damaged_before": damaged,
+    }
+
+
+def write_note(args, now, backups, saved=None, listed=(), unreadable=0):
+    """Tells the server what the check found: times, numbers and names of datasets, for its alerts and the console.
+
+    `saved`: for each backup, what it leaves out and another one has. `listed`: see `told`.
     """
     datasets = {}
     # One with a date in the future would hide every later one.
@@ -2462,7 +2523,27 @@ def write_note(args, now, backups, saved=None):
         # Without any backup in sight nobody knows.
         "left_out": [name for name in newest[4] if name not in saved[newest[2]]] if newest else None,
         "datasets": datasets,
+        # What follows is for the console. A server that does not know it passes it over.
+        "disk": None,
+        "unfinished": 0,
+        "unreadable": unreadable,
+        "backups": [],
+        "older": 0,
     }
+    note["on"], note["next"] = next_run()
+    if args.directory.is_dir():
+        # An empty mount point looks like an empty backup disk. Only one with a backup, or on a disk of its own, is it.
+        with contextlib.suppress(OSError):
+            if listed or not same_disk(args.directory, "/"):
+                usage = shutil.disk_usage(args.directory)
+                note["disk"] = {"total": usage.total, "free": usage.free}
+        for path in args.directory.glob(".nerofs-*.partial"):
+            with contextlib.suppress(ValueError):
+                begun = datetime.datetime.strptime(path.name[1:].removesuffix(".partial"), NAME)
+                note["unfinished"] = max(note["unfinished"], int(begun.replace(tzinfo=datetime.UTC).timestamp()))
+        listed = [b for b in listed if b["made"] <= now.timestamp() + 300]
+        note["backups"] = sorted(listed, key=lambda b: b["made"], reverse=True)[:MOST_TOLD]
+        note["older"] = len(listed) - len(note["backups"])
     owner = owner_ids(args.owner)
     write_file(args.note, json.dumps(note) + "\n", 0o640, owner and owner[1])
 
@@ -2476,6 +2557,7 @@ def status(args):
     # (when it was made, when it passed its drill, where it is, the datasets it holds, those it does not)
     backups = []
     with_a_stop = {}
+    listed, unreadable = [], 0
     problems = [
         f"{file} is damaged, which cannot be noted on the backup disk: is that read-only?"
         for file, _ in note_what_waits(args.directory)
@@ -2488,12 +2570,15 @@ def status(args):
             continue
         try:
             manifest = read_manifest(path)
+            packed = 0
             for name, parts in manifest["datasets"].items():
                 for part in PARTS:
                     if (path / parts[part]["file"]).stat().st_size != parts[part]["bytes"]:
                         raise ValueError(f"{parts[part]['file']} has the wrong size")
                 if manifest["format"] == FORMAT_LIVE:
-                    with backup_data(path, name, read_packs(path, parts["data"])):
+                    packs = read_packs(path, parts["data"])
+                    packed += sum(pack["bytes"] for pack in packs)
+                    with backup_data(path, name, packs):
                         pass
             if damaged := sum(len(parts.get("damaged", [])) for parts in manifest["datasets"].values()):
                 say(f"{path.name}: holds {damaged} pack(s) that were damaged on the server already")
@@ -2501,13 +2586,17 @@ def status(args):
                 rotten[path] = found
                 say(f"{path.name}: {len(found)} file(s) are damaged on the backup disk: {', '.join(found[:5])}")
             with_a_stop[path] = manifest.get("saved_with_a_stop", [])
+            passed = proven(path)
+            listed.append(told(path, manifest, passed, packed))
             backups.append((
-                read_time(manifest["created"]), proven(path), path, list(manifest["datasets"]),
+                read_time(manifest["created"]), passed, path, list(manifest["datasets"]),
                 manifest.get("left_out", []),
             ))
         except Failure as e:
+            unreadable += 1
             problems.append(str(e))
         except (OSError, ValueError) as e:
+            unreadable += 1
             problems.append(f"{path}: not a complete backup: {e}")
     limit = datetime.timedelta(hours=args.max_age)
     # A dataset that is not in live backups on purpose counts as saved if another backup that is young enough and
@@ -2533,7 +2622,7 @@ def status(args):
             ]
         write_file(args.metrics, "\n".join(lines) + "\n", 0o644)
     if args.note is not None:
-        write_note(args, now, backups, saved)
+        write_note(args, now, backups, saved, listed, unreadable)
     for _, passed, path, _, left_out in backups:
         result = f"passed its drill on {passed:%Y-%m-%d %H:%M} UTC" if passed else "never passed a drill"
         say(f"{path.name}: {result}" + (f"; WITHOUT {', '.join(left_out)}" if left_out else ""))
@@ -2555,6 +2644,244 @@ def status(args):
     if problems:
         raise Failure("; ".join(problems))
     say(f"the newest backup and the newest proven one are at most {args.max_age:g} hours old")
+
+
+def ask_tool(*command):
+    """The output of a program that describes disks; empty if it cannot tell."""
+    try:
+        return subprocess.run(command, capture_output=True, text=True, check=False, timeout=30).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def mount_of(path):
+    """Where the file system of a path is mounted, from which device, and its type."""
+    found = ask_tool("findmnt", "--json", "--first-only", "--output", "TARGET,SOURCE,FSTYPE", "--target", str(path))
+    try:
+        mount = json.loads(found)["filesystems"][0]
+        return mount["target"], mount["source"].split("[")[0], mount["fstype"]
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return None, "", ""
+
+
+def devices_of(path):
+    """The disks under a path, also through partitions, LVM, RAID and encryption. Empty if nobody can tell."""
+    _, source, _ = mount_of(path)
+    if not source.startswith("/dev/"):
+        return set()
+    lines = ask_tool("lsblk", "--inverse", "--noheadings", "--list", "--output", "NAME,TYPE", source).splitlines()
+    return {line.split()[0] for line in lines if line.split()[1:] == ["disk"]}
+
+
+def possible_places(datasets):
+    """Mounted file systems on other disks than the system and the datasets: (directory, free, total)."""
+    found = ask_tool("findmnt", "--json", "--real", "--list", "--output", "TARGET,FSTYPE,OPTIONS")
+    try:
+        mounts = json.loads(found)["filesystems"]
+    except (ValueError, KeyError, TypeError):
+        return []
+    ours = ["/", *(d[f"{part}_dir"] for d in datasets for part in PARTS)]
+    taken = set().union(*map(devices_of, ours))
+    places = []
+    for mount in mounts:
+        target = mount["target"]
+        if mount["fstype"] in UNFIT or mount["fstype"].startswith(REMOTE) or "ro" in mount["options"].split(",") or target.startswith(("/boot", "/run", "/snap")):
+            continue
+        with contextlib.suppress(OSError):
+            devices = devices_of(target)
+            if devices & taken or any(same_disk(target, place) for place in ours):
+                continue
+            usage = shutil.disk_usage(target)
+            places.append((target, usage.free, usage.total))
+    return places
+
+
+def gib(size):
+    return f"{size / (1 << 30):.1f} GiB"
+
+
+def check_place(args, datasets, parent):
+    """What stands against nightly backups in this directory. Returns (problems, warnings)."""
+    problems, warnings = [], []
+    target, _, kind = mount_of(parent)
+    taken = devices_of(parent)
+    for what, place in (
+        ("the system", "/"),
+        *((f"dataset \"{d['name']}\"", d[f"{part}_dir"]) for d in datasets for part in PARTS),
+    ):
+        try:
+            shared = same_disk(parent, place) or taken & devices_of(place)
+        except OSError as e:
+            problems.append(f"{e.filename}: {e.strerror}")
+            continue
+        text = f"{parent} is on the same disk as {what}: is the backup disk mounted?"
+        if shared and text not in problems:
+            problems.append(text)
+    if kind in UNFIT:
+        problems.append(f"{parent} is on a disk formatted as {kind}: format it with ext4 or XFS, which deletes what is on it")
+    # On the way to it a directory like /tmp will do. In the directory itself nobody else may add a backup.
+    if not only_ours(parent) or os.stat(parent).st_mode & 0o022:
+        problems.append(f"others can change {parent}: sudo chown root: '{parent}' && sudo chmod 0700 '{parent}'")
+    fixed = target is None or ask_tool("findmnt", "--fstab", "--noheadings", "--output", "TARGET", "--mountpoint", target)
+    if not fixed:
+        warnings.append(f"{target} is not in /etc/fstab: after a restart the disk may not be there")
+    size = 0
+    for d in datasets:
+        try:
+            check_supported(args.config, d)
+            if args.live and not is_object(d):
+                raise Failure(f"dataset \"{d['name']}\" is in native mode: run this command without --live")
+            if is_encrypted(d):
+                check_key_place(args, d, parent)
+            size += readable_size(d, args.owner)
+        except Failure as e:
+            problems.append(str(e))
+    for check in (
+        lambda: need_space(parent, size, "a backup"),
+        lambda: check_workdir(scratch_parent(args.workdir), owner_ids(args.owner)),
+        lambda: need_space(
+            scratch_parent(args.workdir),
+            size * 2 if same_disk(scratch_parent(args.workdir), parent) else size, "the drill (see --workdir)",
+        ),
+    ):
+        try:
+            check()
+        except (Failure, OSError) as e:
+            problems.append(str(e))
+    return problems, warnings, size
+
+
+def check_name(path):
+    """Refuses a name that the file of the settings could not hold, or that means something else in there."""
+    if not re.fullmatch(r"[\w/.+:@ -]*", str(path)):
+        raise Failure(f"{str(path)!r}: choose a directory whose name has only letters, digits, spaces and . _ + : @ -")
+
+
+def with_settings(path, settings):
+    """The text of the nightly backup's file with these settings, and the rest of it as it is."""
+    for value in settings.values():
+        check_name(value)
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    lines = [line for line in lines if line.split("=")[0].strip() not in settings]
+    lines += [f'{name}="{value}"' if value else f"{name}=" for name, value in settings.items()]
+    return "\n".join(lines) + "\n"
+
+
+@contextlib.contextmanager
+def trial(text):
+    """The service of the nightly backup runs with these settings until the block ends. The file of the settings is not touched:
+    whatever happens in between, a full disk, a signal or a power cut, a nightly backup that was on keeps its place."""
+    files = {TRIAL / "setup.env": text, TRIAL / "setup.conf": f"[Service]\nEnvironmentFile=\nEnvironmentFile={TRIAL}/setup.env\n"}
+    try:
+        TRIAL.mkdir(mode=0o755, parents=True, exist_ok=True)
+        for path, content in files.items():
+            write_file(path, content, 0o644)
+        if subprocess.run(["systemctl", "daemon-reload"], check=False).returncode != 0:
+            raise Failure("systemd did not take the settings of the first backup; nothing was changed")
+        yield
+    finally:
+        for path in files:
+            path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            TRIAL.rmdir()
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+
+
+def setup(args):
+    """From no backup to one that was proven, and one every night."""
+    if os.geteuid() != 0:
+        raise Failure("run it as root: sudo nerofs-backup setup")
+    datasets = load_config(args.config)
+    if args.to is None:
+        places = possible_places(datasets)
+        if not places:
+            raise Failure(
+                "no mounted disk but those of the system and of your data. Connect another one, format it with ext4 or XFS, "
+                "mount it, and run this command again (docs/OPERATIONS.md, section 6.1)"
+            )
+        say("disks for the backups:")
+        for target, free, total in places:
+            show(f"  {target}   {gib(free)} free of {gib(total)}")
+        say(f"make a directory there and name it, for example: sudo nerofs-backup setup --to {places[0][0].rstrip('/')}/nerofs")
+        return
+    parent = args.to.resolve()
+    made = not parent.is_dir()
+    if made:
+        if not parent.parent.is_dir():
+            raise Failure(f"{parent.parent}: not a directory; is the backup disk mounted?")
+        # Looked at before it is made: on a disk that is not mounted nothing is left behind.
+        if same_disk(parent.parent, "/"):
+            raise Failure(f"{parent} would be on the system disk; is the backup disk mounted?")
+        parent.mkdir(mode=0o700)
+    try:
+        agree(args, datasets, parent)
+    except BaseException:
+        if made:
+            with contextlib.suppress(OSError):
+                parent.rmdir()
+        raise
+    text = with_settings(SETTINGS, {
+        "NEROFS_BACKUP_DIR": str(parent),
+        "NEROFS_BACKUP_WORKDIR": str(scratch_parent(args.workdir)),
+        "NEROFS_BACKUP_LIVE": "--live" if args.live else "",
+    })
+    say(f"the first backup and its drill: this can take long. In another terminal: journalctl -fu {SERVICE}")
+    passed = False
+    try:
+        with trial(text):
+            passed = subprocess.run(["systemctl", "start", SERVICE], check=False).returncode == 0
+    except SystemExit:
+        say(f"the settings are as before. A backup that has begun goes on by itself; to end it: sudo systemctl stop {SERVICE}")
+        raise
+    if not passed:
+        # The run left a note about the new place. A nightly backup that was on has another one.
+        if unit_state(CHECK_TIMER).get("ActiveState") == "active":
+            subprocess.run(["systemctl", "start", "--no-block", CHECK_TIMER.replace(".timer", ".service")], check=False)
+        raise Failure(
+            f"the backup did not pass: the settings are as before, and no timer was switched on. Why: journalctl -u {SERVICE} -n 30. "
+            "Then run this command again"
+        )
+    try:
+        write_file(SETTINGS, text, stat.S_IMODE(SETTINGS.stat().st_mode) if SETTINGS.exists() else 0o644)
+    except OSError as e:
+        raise Failure(f"the first backup passed, but {SETTINGS} could not be written ({e.strerror}): it is as before, and no timer was switched on") from e
+    if args.once:
+        subprocess.run(["systemctl", "start", "--no-block", CHECK_TIMER.replace(".timer", ".service")], check=False)
+        say("the first backup passed its drill; the timers are as before")
+        say(f"for one every night: sudo systemctl enable --now {TIMER} {CHECK_TIMER}")
+        return
+    if subprocess.run(["systemctl", "enable", "--now", TIMER, CHECK_TIMER], check=False).returncode != 0:
+        raise Failure(f"the first backup passed, but {TIMER} could not be switched on")
+    # The note of the run was written before the timer was on.
+    subprocess.run(["systemctl", "start", "--no-block", CHECK_TIMER.replace(".timer", ".service")], check=False)
+    say("the first backup passed its drill, and there is one every night from now on")
+
+
+def agree(args, datasets, parent):
+    """Checks everything and asks. Until this returns, nothing was changed."""
+    for path in (parent, scratch_parent(args.workdir)):
+        check_name(path)
+    find_server(args.server)
+    for unit in (SERVICE, TIMER, CHECK_TIMER):
+        if unit_state(unit).get("LoadState") != "loaded":
+            raise Failure(f"{unit}: no such systemd unit; is the package nerofs installed?")
+    problems, warnings, size = check_place(args, datasets, parent)
+    for text in warnings:
+        say(f"warning: {text}")
+    if problems:
+        raise Failure("nothing was changed:\n  - " + "\n  - ".join(problems))
+    say(f"{len(datasets)} dataset(s), {gib(size)}, {'once, now,' if args.once else 'every night at 02:00'} to {parent}")
+    say(
+        "nothing is stopped for it" if args.live
+        else "THE SHARED FOLDERS ARE NOT AVAILABLE during the copy" + ("" if args.once else ", every night and now for the first one")
+    )
+    if not args.yes:
+        try:
+            answer = input("Start now? Type yes: ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() not in ("yes", "y"):
+            raise Failure("nothing was changed")
 
 
 class HashingReader:
@@ -3582,6 +3909,13 @@ def main():
     p.add_argument("--cli", default="nerofs")
     p.set_defaults(keys=None)
     drill_options(p)
+    p = commands.add_parser("setup")
+    p.add_argument("--to", type=filled_path)
+    p.add_argument("--config", **config)
+    p.add_argument("--live", action="store_true")
+    p.add_argument("--yes", action="store_true")
+    p.add_argument("--once", action="store_true")
+    drill_options(p)
     p = commands.add_parser("status")
     p.add_argument("--in", type=filled_path, required=True, dest="directory")
     p.add_argument("--max-age", type=hours, default=26)
@@ -3618,7 +3952,8 @@ def main():
         if args.command == "verify":
             verify(args.source, args.manifest_sha256)
         else:
-            {"create": create, "drill": drill, "restore": restore, "status": status}[args.command](args)
+            actions = {"setup": setup, "create": create, "drill": drill, "restore": restore, "status": status}
+            actions[args.command](args)
     except (Failure, OSError) as e:
         print(f"nerofs-backup: error: {e}", file=sys.stderr)
         return 1

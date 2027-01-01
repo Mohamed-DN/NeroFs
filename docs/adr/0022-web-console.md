@@ -57,6 +57,9 @@ Option 3, with HTML made on the server.
    keep one for the day on which that person becomes an owner. Whoever has to come in through the shared sign-in gets none.
 7. **The page never claims more than is known.** Unknown is shown as unknown (also a night of which no later check of the backups was seen), a dataset without a proven backup or one that does not work is something to do until an owner puts that alert aside (below), and a silent server is said to be silent instead of
    showing its last numbers. It does not say that all files are intact, and it does not promise a single file back, because `nerofs-backup restore` restores a dataset.
+   The page of the backups shows what the last check of `nerofs-backup` wrote, with its time. A backup is called *Verified* only if its drill passed and nothing in it is known to be damaged. A disk that was not
+   there, or a nightly backup that is off, takes the title, also when the dates are still good. The console starts no backup and deletes none: both take rights on the disk that it does not have, and a page that
+   could delete the backups would give them to whoever takes an owner's session. Built for one machine, ready for several: the note says what its own server saved, and a second server has a note of its own.
    An owner can put four alerts about known states aside: no known backup, a late one, an incomplete one, and a disk that is getting full. The alert then stands below under *Snoozed*, with who did it and until
    when, and the page no longer counts it. It comes back after 30 days (a late backup after 7, because it gets later each day), when it gets more severe, when a quarter of the free space of that moment is gone, and when the clock was turned back. Everything else, damage above
    all, cannot be put aside. It changes only this page: the server, its log and its other ways to warn go on. At home only, and the activity names who did it.
@@ -179,7 +182,7 @@ each is a word that is pressed and counts at once, kept in a cookie that holds o
 
 A page says little by itself. What explains something stands in a bubble behind a small "i", one for a group: a tap, the mouse or the keyboard opens it, Escape or a tap elsewhere closes it, and it
 works without the script (the popover of HTML). A state is its value alone, such as a date, with an "i" that says what it is; whoever cannot see it hears
-the whole words. What is wrong is named in two or three words, such as "3 missed backups", and all well needs none. Errors, warnings that are true now, the next step, and what an action gives or takes away stay in sight.
+the whole words. What is wrong is named in a few words, such as "3 nights without a verified backup", and all well needs none. Errors, warnings that are true now, the next step, and what an action gives or takes away stay in sight.
 
 The words are those of enterprise products, one term for one thing and the same in all Nero consoles, in Italian and in English: *Users*, *Permissions*, *Audit log*, *History*, *Previous versions*, *Restore*, *Revoke*, *Snooze*.
 A title is a noun, a button a verb, a state one or two words. A term never says more than the page knows: a server that does not know of a backup says *No backup detected*, not that there is none.

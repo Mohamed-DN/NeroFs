@@ -26,7 +26,8 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::model::{
-    Alert, Backup, Dataset, Day, PersonUse, Problem, Room, Severity, Share, Time, View, Zone,
+    Alert, Backup, Backups, Dataset, Day, Keys, Made, PersonUse, Problem, Room, Severity, Share,
+    Time, View, Zone,
 };
 use crate::store;
 use crate::text::days_back;
@@ -253,6 +254,14 @@ impl Source {
                     max_age: backup.and_then(|b| i64::try_from(b.max_age_seconds).ok()),
                     nights: past.nights(now, &self.zone),
                 },
+                keys: d.key_copy.as_ref().map(|k| Keys {
+                    copied: match k.state.as_str() {
+                        "good" => Some(true),
+                        "none" | "given-up" | "failing" => Some(false),
+                        _ => None,
+                    },
+                    root_shown: k.root_key_checked_at.is_some(),
+                }),
                 problems: d
                     .problems
                     .into_iter()
@@ -278,6 +287,7 @@ impl Source {
                 .filter(|t| *t > 0),
             alerts_checked_at: o.status.alerts_checked_at.filter(|t| *t > 0),
             datasets: datasets.collect(),
+            backups: o.backups.map(backups),
             spaces: o.spaces,
             shares: o
                 .shares
@@ -401,6 +411,34 @@ fn room(s: Space) -> Room {
     Room {
         total: number(s.total_bytes.0),
         free: number(s.available_bytes.0),
+    }
+}
+
+fn backups(b: nerofs_api::Backups) -> Backups {
+    let time = |t: u64| Time::try_from(t).ok();
+    Backups {
+        checked: time(b.checked_at).unwrap_or(0),
+        disk: b.disk.map(room),
+        nightly: b.nightly,
+        next: b.next_at.and_then(time),
+        unfinished: b.unfinished_since.and_then(time),
+        unreadable: b.unreadable,
+        older: b.older,
+        made: b
+            .made
+            .into_iter()
+            .filter_map(|m| {
+                Some(Made {
+                    at: time(m.made_at)?,
+                    proven: m.proven_at.is_some(),
+                    live: m.live,
+                    size: number(m.size.0),
+                    datasets: m.datasets,
+                    damaged: m.damaged_files,
+                    damaged_before: m.damaged_before,
+                })
+            })
+            .collect(),
     }
 }
 
