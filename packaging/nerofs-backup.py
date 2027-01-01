@@ -199,6 +199,29 @@ def stop(*_):
     sys.exit(1)
 
 
+def heed_signals():
+    """Turns these signals into an exception, so the service is started again and partial copies go away."""
+    # nohup ignores SIGHUP before it starts us: keep that.
+    heeded = [s for s in STOP_SIGNALS if signal.getsignal(s) != signal.SIG_IGN]
+    usual = sys.unraisablehook
+
+    def lost(report):
+        """Python drops what is raised while it clears an object away, also the exception of stop(). Then the signal
+        comes once more, a moment later. A part that no signal may interrupt ignores it as always.
+        """
+        if report.exc_type is not SystemExit or not heeded:
+            usual(report)
+            return
+        for s in heeded:
+            signal.signal(s, stop)
+        signal.signal(signal.SIGALRM, lambda *_: os.kill(os.getpid(), heeded[-1]))
+        signal.setitimer(signal.ITIMER_REAL, 0.01)
+
+    sys.unraisablehook = lost
+    for s in heeded:
+        signal.signal(s, stop)
+
+
 def show(text):
     """Prints a line. A closed terminal or pipe must never stop a backup half way."""
     try:
@@ -3943,11 +3966,7 @@ def main():
     args = parser.parse_args()
 
     os.umask(0o077)
-    # Turn these signals into an exception, so the service is started again and partial copies go away.
-    for s in STOP_SIGNALS:
-        # nohup ignores SIGHUP before it starts us: keep that.
-        if signal.getsignal(s) != signal.SIG_IGN:
-            signal.signal(s, stop)
+    heed_signals()
     try:
         if args.command == "verify":
             verify(args.source, args.manifest_sha256)
