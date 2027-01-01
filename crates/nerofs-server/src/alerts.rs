@@ -1251,6 +1251,8 @@ pub struct OpenAlerts(Arc<Mutex<Look>>);
 struct Look {
     alerts: Arc<[Alert]>,
     facts: Arc<[Facts]>,
+    /// The backups that the last check of them found.
+    backups: Option<Arc<nerofs_api::Backups>>,
     /// By the wall clock; 0 before the first look.
     at: i64,
     /// Not everything has been asked yet: what an earlier run knew may be missing.
@@ -1271,6 +1273,8 @@ pub(crate) struct Facts {
     pub(crate) live_snapshots: Option<usize>,
     /// See [`DatasetSample::collects`].
     pub(crate) collects: Option<bool>,
+    /// Whether it keeps plain files; `None` if it is closed.
+    pub(crate) native: Option<bool>,
     /// Its snapshot schedule, if it is open and has one.
     pub(crate) snapshots: Option<SnapshotSample>,
     /// The copy of its keys, if it is open and has keys that can be copied.
@@ -1330,18 +1334,21 @@ impl OpenAlerts {
         self.look().facts
     }
 
-    #[cfg(test)]
-    pub(crate) fn set(&self, alerts: Vec<Alert>, at: i64) {
-        self.publish(alerts, Vec::new(), at, false);
+    /// The backups that the last check of them found; `None` if nobody checks.
+    pub(crate) fn backups(&self) -> Option<Arc<nerofs_api::Backups>> {
+        self.look().backups
     }
 
-    fn publish(&self, alerts: Vec<Alert>, facts: Vec<Facts>, at: i64, early: bool) {
-        let look = Look {
+    #[cfg(test)]
+    pub(crate) fn set(&self, alerts: Vec<Alert>, at: i64) {
+        self.publish(Look {
             alerts: alerts.into(),
-            facts: facts.into(),
             at,
-            early,
-        };
+            ..Look::default()
+        });
+    }
+
+    fn publish(&self, look: Look) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = look;
     }
 }
@@ -1352,6 +1359,8 @@ struct Watcher {
     /// `None` if the server was not told about backups.
     note: Option<NoteFile<Backups>>,
     backups: Backups,
+    /// What `backups` lists, for the console.
+    listed: Option<Arc<nerofs_api::Backups>>,
     disk_note: Option<NoteFile<Disks>>,
     disks: Disks,
     /// The last look by both clocks, and when the machine started or woke up.
@@ -1378,6 +1387,7 @@ impl Watcher {
             datasets,
             note: None,
             backups: Backups::NotAsked,
+            listed: None,
             disk_note: None,
             disks: Disks::NoNote,
             last: None,
@@ -1521,6 +1531,13 @@ impl Watcher {
         if backups == Backups::BadNote && self.backups != backups {
             tracing::warn!("the file with the state of the backups cannot be read or understood");
         }
+        if self.backups != backups {
+            let known: Vec<&str> = self.datasets.iter().map(|d| &*d.name).collect();
+            self.listed = match &backups {
+                Backups::Note(note) => note.listed(&known).map(Arc::new),
+                _ => None,
+            };
+        }
         self.backups = backups;
     }
 
@@ -1560,49 +1577,60 @@ impl Watcher {
                 since: entry.since,
             })
             .collect();
-        let facts = self.datasets.iter().map(|d| {
-            let sample = d.health.as_ref().and_then(|h| h.sample());
-            Facts {
-                dataset: Arc::clone(&d.name),
-                rooms: d
-                    .dirs
-                    .iter()
-                    .map(|dir| match dir.answer(now) {
-                        SpaceAnswer::Known(s) => Some((s.total, s.free)),
-                        SpaceAnswer::Waiting(_) | SpaceAnswer::Unknown => None,
-                    })
-                    .collect(),
-                backup: match &self.backups {
-                    Backups::Note(note) => Some(BackupFacts {
-                        checked: note.checked,
-                        max_age: note.max_age,
-                        proven: note
-                            .datasets
-                            .get(&*d.name)
-                            .map(|b| b.proven)
-                            .filter(|t| *t > 0),
-                    }),
-                    _ => None,
-                },
-                live_snapshots: sample.as_ref().map(|s| s.live_snapshots),
-                collects: sample.as_ref().and_then(|s| s.collects),
-                snapshots: sample.as_ref().and_then(|s| s.snapshots.clone()),
-                audit: sample.as_ref().and_then(|s| s.audit.clone()),
-                many_changes: sample.as_ref().and_then(|s| s.many_changes.clone()),
-                key_copy: sample.and_then(|s| s.key_copy),
-                disks: self
-                    .disks
-                    .of(&d.name, wall)
-                    .map(|(checked_at, c)| DiskHealth {
-                        checked_at,
-                        warns: c.warns,
-                        quiet: c.quiet,
-                        unknown: c.unknown,
-                    }),
-            }
+        let facts: Vec<_> = self
+            .datasets
+            .iter()
+            .map(|d| {
+                let sample = d.health.as_ref().and_then(|h| h.sample());
+                Facts {
+                    dataset: Arc::clone(&d.name),
+                    rooms: d
+                        .dirs
+                        .iter()
+                        .map(|dir| match dir.answer(now) {
+                            SpaceAnswer::Known(s) => Some((s.total, s.free)),
+                            SpaceAnswer::Waiting(_) | SpaceAnswer::Unknown => None,
+                        })
+                        .collect(),
+                    backup: match &self.backups {
+                        Backups::Note(note) => Some(BackupFacts {
+                            checked: note.checked,
+                            max_age: note.max_age,
+                            proven: note
+                                .datasets
+                                .get(&*d.name)
+                                .map(|b| b.proven)
+                                .filter(|t| *t > 0),
+                        }),
+                        _ => None,
+                    },
+                    live_snapshots: sample.as_ref().map(|s| s.live_snapshots),
+                    collects: sample.as_ref().and_then(|s| s.collects),
+                    // Only data in packs is ever collected.
+                    native: sample.as_ref().map(|s| s.collects.is_none()),
+                    snapshots: sample.as_ref().and_then(|s| s.snapshots.clone()),
+                    audit: sample.as_ref().and_then(|s| s.audit.clone()),
+                    many_changes: sample.as_ref().and_then(|s| s.many_changes.clone()),
+                    key_copy: sample.and_then(|s| s.key_copy),
+                    disks: self
+                        .disks
+                        .of(&d.name, wall)
+                        .map(|(checked_at, c)| DiskHealth {
+                            checked_at,
+                            warns: c.warns,
+                            quiet: c.quiet,
+                            unknown: c.unknown,
+                        }),
+                }
+            })
+            .collect();
+        self.open.publish(Look {
+            alerts,
+            facts: facts.into(),
+            backups: self.listed.clone(),
+            at: wall,
+            early: self.early(now),
         });
-        self.open
-            .publish(alerts, facts.collect(), wall, self.early(now));
     }
 
     fn save(&mut self, now: Duration) {
@@ -2380,8 +2408,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
         let (d, _fake) = watched("d");
-        let mut w =
-            Watcher::new(vec![d], None, OpenAlerts::default()).with_note(Some(path.clone()));
+        let open = OpenAlerts::default();
+        let mut w = Watcher::new(vec![d], None, open.clone()).with_note(Some(path.clone()));
         let mut look = |want: &[AlertCode]| {
             let found = (0..200).any(|_| {
                 w.tick(S(9000), 1_800_000_000);
@@ -2396,8 +2424,14 @@ mod tests {
         let good = r#"{"version":1,"checked":1799999999,"max_age":93600,"left_out":[],"datasets":{"d":{"proven":1799990000}}}"#;
         std::fs::write(&path, good).unwrap();
         look(&[]);
-        std::fs::write(&path, good.replace("[]", "[\"d\"]")).unwrap();
+        // An older tool lists no backups, a newer one does.
+        assert_eq!(open.backups(), None);
+        let made = r#"{"made":9,"proven":0,"live":false,"size":5,"datasets":["d","x"],"damaged":0,"damaged_before":0}"#;
+        let listed = good.replace("\"version\"", &format!("\"backups\":[{made}],\"version\""));
+        std::fs::write(&path, listed.replace("[]", "[\"d\"]")).unwrap();
         look(&[AlertCode::BackupIncomplete]);
+        let shown = open.backups().unwrap();
+        assert_eq!(shown.made.first().unwrap().datasets, ["d"]);
         std::fs::remove_file(&path).unwrap();
         // Neither a link nor anything else that is not a file.
         #[cfg(target_os = "linux")]

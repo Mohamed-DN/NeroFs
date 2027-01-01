@@ -172,6 +172,49 @@ pub struct Overview {
     /// older server.
     #[serde(default)]
     pub spaces: Vec<SpaceName>,
+    /// The backups that the last check found; `None` if nobody checks them, and from an older server.
+    #[serde(default)]
+    pub backups: Option<Backups>,
+}
+
+/// All backups of this server on the backup disk, as the last check found them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backups {
+    /// When the check ran, in seconds since 1970.
+    pub checked_at: u64,
+    /// Room on the backup disk; `None` if it was not there.
+    pub disk: Option<Space>,
+    /// Whether one is made every night; `None` if nobody knows.
+    pub nightly: Option<bool>,
+    /// When the next one begins, if that is known.
+    pub next_at: Option<u64>,
+    /// When the one began that was not finished at the time of the check.
+    pub unfinished_since: Option<u64>,
+    /// How many directories have the name of a backup and are not a complete one.
+    pub unreadable: u64,
+    /// The newest first.
+    pub made: Vec<BackupMade>,
+    /// How many older ones there are beside these.
+    pub older: u64,
+}
+
+/// One backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupMade {
+    /// When it was made, in seconds since 1970.
+    pub made_at: u64,
+    /// When it last passed its drill; `None` if it never did, which says nothing good.
+    pub proven_at: Option<u64>,
+    /// Whether it was made without a stop of the server.
+    pub live: bool,
+    /// How large all of it is. Live ones share files, so together they take less.
+    pub size: Bytes,
+    /// The datasets of this server that it holds.
+    pub datasets: Vec<String>,
+    /// How many of its files were found damaged on the backup disk.
+    pub damaged_files: u64,
+    /// How many files were damaged already on the server when it was made.
+    pub damaged_before: u64,
 }
 
 /// A file space in [`Overview`]: only what it is called. [`FileSpace`] has the rest.
@@ -207,6 +250,10 @@ pub struct Places {
     /// What its disks say about themselves; `None` if nobody has asked them lately.
     #[serde(default)]
     pub disks: Option<DiskHealth>,
+    /// Whether its files lie on the disk as they are (native mode): then it has no snapshots, and only a backup
+    /// with a stop saves it. `None` if it is closed, and from a server that does not say.
+    #[serde(default)]
+    pub native: Option<bool>,
 }
 
 /// How many disks under a dataset said what about themselves. None of them says that a disk is good: many fail

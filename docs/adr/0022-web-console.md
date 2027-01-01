@@ -57,6 +57,9 @@ Option 3, with HTML made on the server.
    keep one for the day on which that person becomes an owner. Whoever has to come in through the shared sign-in gets none.
 7. **The page never claims more than is known.** Unknown is shown as unknown (also a night of which no later check of the backups was seen), a dataset without a proven backup or one that does not work is something to do until an owner puts that alert aside (below), and a silent server is said to be silent instead of
    showing its last numbers. It does not say that all files are intact, and it does not promise a single file back, because `nerofs-backup restore` restores a dataset.
+   The page of the backups shows what the last check of `nerofs-backup` wrote, with its time. A backup is called *Verified* only if its drill passed and nothing in it is known to be damaged. A disk that was not
+   there, or a nightly backup that is off, takes the title, also when the dates are still good. The console starts no backup and deletes none: both take rights on the disk that it does not have, and a page that
+   could delete the backups would give them to whoever takes an owner's session. Built for one machine, ready for several: the note says what its own server saved, and a second server has a note of its own.
    An owner can put four alerts about known states aside: no known backup, a late one, an incomplete one, and a disk that is getting full. The alert then stands below under *Snoozed*, with who did it and until
    when, and the page no longer counts it. It comes back after 30 days (a late backup after 7, because it gets later each day), when it gets more severe, when a quarter of the free space of that moment is gone, and when the clock was turned back. Everything else, damage above
    all, cannot be put aside. It changes only this page: the server, its log and its other ways to warn go on. At home only, and the activity names who did it.

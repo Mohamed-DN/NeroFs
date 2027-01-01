@@ -74,7 +74,7 @@ main { padding-top: 20px; padding-bottom: 72px; }
 /* A state is a shape and words. Orange only where somebody has to look. */
 .sign { width: 22px; height: 22px; flex: none; fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linejoin: round; stroke-linecap: round; }
 .sign.good .in { fill: currentColor; stroke: none; } .sign.warning, .sign.urgent { color: var(--dot); } .sign.unknown, .sign.notice { color: var(--soft); } .sign .dash { stroke-dasharray: 3.2 5.7; }
-.state { display: flex; gap: 10px; align-items: center; margin-top: 14px; }
+.state { display: flex; gap: 10px; align-items: center; margin-top: 14px; } td .state { margin: 0; } th .live { color: var(--soft); font-weight: 400; margin-left: 6px; }
 
 .growth { margin-top: 8px; }
 .growth figcaption { display: flex; flex-wrap: wrap; gap: 2px 14px; margin-bottom: 18px; } .growth figcaption span, .axis { color: var(--soft); }

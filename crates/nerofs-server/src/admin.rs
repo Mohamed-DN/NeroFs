@@ -1468,6 +1468,7 @@ impl State {
                 snapshots: f.live_snapshots.and_then(|n| u64::try_from(n).ok()),
                 collects: f.collects,
                 disks: f.disks,
+                native: f.native,
             }
         });
         Overview {
@@ -1475,6 +1476,11 @@ impl State {
             places: places.collect(),
             shares: self.shares.get().cloned().unwrap_or_default(),
             spaces: self.spaces.get().map(|s| s.names()).unwrap_or_default(),
+            backups: self
+                .alerts
+                .get()
+                .and_then(OpenAlerts::backups)
+                .map(Arc::unwrap_or_clone),
         }
     }
 
@@ -2762,6 +2768,7 @@ mod tests {
             ..SnapshotSample::default()
         };
         let about = |live, collects, snapshots: Option<&SnapshotSample>| Facts {
+            native: None,
             dataset: "main".into(),
             rooms: Vec::new(),
             backup: None,

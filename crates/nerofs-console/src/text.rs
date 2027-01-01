@@ -301,6 +301,16 @@ impl Words {
         }
     }
 
+    /// As [`Words::moment`], for what is still to come: `oggi 23:00`, `domani 02:00`, `18 gen, 02:00`.
+    #[must_use]
+    pub fn ahead(&self, at: Time, now: Time) -> String {
+        let (d, n) = (self.zoned(at), self.zoned(now));
+        if n.date().tomorrow().is_ok_and(|t| t == d.date()) {
+            return format!("{} {}", self.t("domani", "tomorrow"), self.clock(at));
+        }
+        self.moment(at, now)
+    }
+
     /// `dal 18 dic, 09:00`, `dall'8 dic, 09:00`, `da ieri 23:10`; `since 18 Dec, 09:00`.
     #[must_use]
     pub fn from(&self, at: Time, now: Time) -> String {

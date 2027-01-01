@@ -1076,7 +1076,24 @@ contents: run `drill` again now and then, because a disk can damage a backup lat
 
 ### 6.1 Every night
 
-The package has two timers, both off until you turn them on:
+The package has two timers, both off until you turn them on. One command goes the whole way, from no backup to one that was proven and one every night:
+
+```sh
+sudo nerofs-backup setup                              # names the disks that fit
+sudo nerofs-backup setup --to /mnt/backup/nerofs
+```
+
+The disk must be connected, formatted with ext4 or XFS, mounted, and in `/etc/fstab` so that it is there after a restart. For a virtual machine, a virtual disk
+that is stored on the same physical disk as the data does not count, and the command cannot see that from inside: look on the host.
+It checks that the disk is another one than those of the system and the data, that nobody but root can change the directory, that there is room for a backup and
+its drill, and that each encrypted dataset has its key copy (section 6.2). Then it says that the shares are away during the copy, and asks. With `yes` it writes
+`/etc/nerofs/backup.env`, makes the first backup with its drill, and **turns the timers on only if that one passed**. If a check fails it has changed nothing.
+`--live` is for datasets in object mode (section 6.4), `--workdir DIR` names the place of the drill, `--yes` does not ask.
+
+The Backups page of the web console shows the same steps to whoever has no backup yet, and later the backups there are, the room on the disk and when the next one comes.
+It reads what the last run or check wrote in `/var/lib/nerofs-backup/status.json`, so it can be up to 12 hours old, and it starts and deletes nothing.
+
+By hand it is:
 
 ```sh
 sudoedit /etc/nerofs/backup.env                       # NEROFS_BACKUP_DIR=/mnt/backup, and the other settings

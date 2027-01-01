@@ -262,6 +262,11 @@ echo >> "$(find "$work/tampered" -name manifest.json)"
 refused "there is no backup that passed its drill" nerofs-backup status --in "$work/tampered"
 rm "$(find "$work/tampered" -name main.data.tar)"
 refused "not a complete backup" nerofs-backup status --in "$work/tampered"
+# The guided start refuses a disk that is no second disk, and changes nothing.
+cp -p /etc/nerofs/backup.env "$work/backup.env"
+refused "on the same disk as" nerofs-backup setup --to "$work/backups" --yes
+cmp /etc/nerofs/backup.env "$work/backup.env" || die "a refused setup changed the settings"
+! systemctl is-enabled --quiet nerofs-backup.timer || die "a refused setup switched the timer on"
 if systemctl start nerofs-backup.service; then die "a backup without a directory reported success"; fi
 [[ "$(systemctl show --property=MainPID --value nerofs)" == "$old_pid" ]] || die "it stopped the service"
 mount -t tmpfs -o size=2g tmpfs "$work/disk"

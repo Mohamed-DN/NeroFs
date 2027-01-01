@@ -577,6 +577,7 @@ mod tests {
             now: NOW,
             alerts_checked_at: None,
             started_at: None,
+            backups: None,
             datasets: vec![d],
             shares: vec![],
         }
@@ -614,6 +615,7 @@ mod tests {
                 })
                 .collect(),
             problems: vec![],
+            keys: None,
             counted: true,
             people: Some(people),
         }
