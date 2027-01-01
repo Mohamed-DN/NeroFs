@@ -871,7 +871,8 @@ struct Log {
     bytes: usize,
 }
 
-enum Step {
+#[cfg_attr(test, derive(Clone))]
+pub(crate) enum Step {
     Write(u64, Box<[u8]>),
     SetLen(u64),
     Sync,
@@ -952,6 +953,14 @@ impl<M: Medium> CowView<M> {
             }
         }
         Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn steps(&self) -> Vec<Step> {
+        lock(&self.state)
+            .log
+            .as_ref()
+            .map_or_else(Vec::new, |l| l.steps.clone())
     }
 
     /// Whether a change was refused because of the limit: the check then says nothing.
@@ -1268,6 +1277,8 @@ pub(crate) mod testing {
         pub(crate) flip_reads: AtomicUsize,
         /// Reads that begin here or behind it fail, if it is not zero.
         pub(crate) bad_from: AtomicU64,
+        /// A write that fails does so for want of room.
+        pub(crate) full: AtomicBool,
         /// What is free on the disk; 0 stands for plenty. Only told: writes do not fail.
         pub(crate) avail: AtomicU64,
         /// Bytes read so far.
@@ -1391,7 +1402,12 @@ pub(crate) mod testing {
                 if !self.faults.lose_write.load(Ordering::SeqCst) {
                     self.file.write(offset, &data[..data.len() / 2])?;
                 }
-                return Err(BackendError::from(io::Error::other("injected write error")));
+                let full = self.faults.full.load(Ordering::SeqCst);
+                return Err(BackendError::from(if full {
+                    io::Error::from(io::ErrorKind::StorageFull)
+                } else {
+                    io::Error::other("injected write error")
+                }));
             }
             self.file.write(offset, data)
         }
