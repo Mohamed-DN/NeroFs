@@ -601,34 +601,70 @@ class BackupTest(unittest.TestCase):
     def test_the_time_of_the_next_backup_comes_from_systemd(self):
         tool = load_tool()
         for answer, expected in (
-            ("ActiveState=active\nNextElapseUSecRealtime=@1767232800\n", (True, 1767232800)),
-            ("NextElapseUSecRealtime=\nActiveState=active\n", (True, None)),
-            ("NextElapseUSecRealtime=@1767232800\nActiveState=inactive\n", (False, None)),
-            ("", (None, None)),
+            (("ActiveState=active\n", "t 1767232800000000\n"), (True, 1767232800)),
+            (("ActiveState=active\n", "t 18446744073709551615\n"), (True, None)),
+            (("ActiveState=active\n", "t 0\n"), (True, None)),
+            (("ActiveState=active\n", ""), (True, None)),
+            (("ActiveState=inactive\n", "t 1767232800000000\n"), (False, None)),
+            (("", ""), (None, None)),
         ):
-            done = subprocess.CompletedProcess([], 0, answer, "")
-            with self.subTest(answer), unittest.mock.patch.object(tool.subprocess, "run", return_value=done):
+            done = [subprocess.CompletedProcess([], 0, text, "") for text in answer]
+            with self.subTest(answer), unittest.mock.patch.object(tool.subprocess, "run", side_effect=done):
                 self.assertEqual(tool.next_run(), expected)
         with unittest.mock.patch.object(tool.subprocess, "run", side_effect=FileNotFoundError):
             self.assertEqual(tool.next_run(), (None, None))
 
+    def test_no_mount_of_another_machine_is_offered_as_a_disk(self):
+        tool = load_tool()
+        mounts = [
+            {"target": str(self.work / name), "fstype": kind, "options": options}
+            for name, kind, options in (
+                ("good", "ext4", "rw"), ("share", "nfs4", "rw"), ("nas", "cifs", "rw"), ("old", "ext4", "ro,noatime"),
+                ("stick", "vfat", "rw"), ("host", "fuse.sshfs", "rw"),
+            )
+        ]
+        for mount in mounts:
+            Path(mount["target"]).mkdir()
+        with (
+            unittest.mock.patch.object(tool, "ask_tool", lambda *command: json.dumps({"filesystems": mounts})),
+            unittest.mock.patch.object(tool, "devices_of", lambda path: set()),
+            unittest.mock.patch.object(tool, "same_disk", lambda a, b: False),
+        ):
+            self.assertEqual([place[0] for place in tool.possible_places([])], [str(self.work / "good")])
+
     # ---- The first backup ------------------------------------------------------------------------
 
-    def begin(self, *args, devices=None, first=0, answer="yes", units="loaded", ours=True):
-        """Runs `setup` with a systemd of our own. Returns what went wrong, what systemd was asked and the settings."""
+    def begin(self, *args, devices=None, first=0, answer="yes", units="loaded", ours=True, full=False):
+        """Runs `setup` with a systemd of our own. Returns what went wrong, what systemd was asked and the settings.
+
+        `first`: how the first backup ends, or "signal" if one comes meanwhile. `full`: no room for the settings.
+        """
         tool, asked = load_tool(), []
         settings = self.work / "backup.env"
         if not settings.exists():
             settings.write_text("# Mine.\nNEROFS_BACKUP_DIR=\nNEROFS_BACKUP_MAX_AGE_HOURS=30\n")
-        really, tool_only_ours = subprocess.run, tool.only_ours
+        really, tool_only_ours, really_write = subprocess.run, tool.only_ours, tool.write_file
+        trial = self.work / "run" / "nerofs-backup.service.d"
 
         def run(command, **options):
             if command[0] != "systemctl":
                 return really(command, **options)
             if command[1] == "show":
                 return subprocess.CompletedProcess(command, 0, f"LoadState={units}\nActiveState=inactive\n", "")
+            if command[1:] == ["daemon-reload"]:
+                return subprocess.CompletedProcess(command, 0)
             asked.append(" ".join(command[1:]))
-            return subprocess.CompletedProcess(command, first if command[1:] == ["start", tool.SERVICE] else 0)
+            if command[1:] != ["start", tool.SERVICE]:
+                return subprocess.CompletedProcess(command, 0)
+            self.tried = (trial / "setup.env").read_text(), settings.read_text(), (trial / "setup.conf").read_text()
+            if first == "signal":
+                sys.exit(1)
+            return subprocess.CompletedProcess(command, first)
+
+        def write_file(path, *more):
+            if full and path == settings:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return really_write(path, *more)
 
         devices = devices or (lambda path: {"b"} if "backups" in str(path) else {"a"})
         argv = ["nerofs-backup", "setup", "--config", str(self.config), "--owner", "nobody",
@@ -636,6 +672,8 @@ class BackupTest(unittest.TestCase):
         self.said = []
         with (
             unittest.mock.patch.object(tool, "SETTINGS", settings),
+            unittest.mock.patch.object(tool, "TRIAL", trial),
+            unittest.mock.patch.object(tool, "write_file", write_file),
             unittest.mock.patch.object(tool, "devices_of", devices),
             unittest.mock.patch.object(tool, "same_disk", lambda a, b: devices(a) == devices(b)),
             unittest.mock.patch.object(tool, "only_ours", lambda path: True if ours else tool_only_ours(path)),
@@ -650,8 +688,11 @@ class BackupTest(unittest.TestCase):
             umask = os.umask(0o022)
             try:
                 tool.main()
+            except SystemExit:
+                self.assertEqual(first, "signal")
             finally:
                 os.umask(umask)
+        self.assertFalse(trial.exists())
         return errors.getvalue(), asked, settings.read_text()
 
     @unittest.skipUnless(os.geteuid() == 0, "acts for another user")
@@ -664,6 +705,16 @@ class BackupTest(unittest.TestCase):
         errors, asked, settings = self.begin("--to", place, first=1)
         self.assertIn("no timer was switched on", errors)
         self.assertEqual(settings, before[2])
+        # The first backup runs with the new settings, and those of the nightly one are not touched meanwhile.
+        self.assertIn(f'NEROFS_BACKUP_DIR="{place}"\n', self.tried[0])
+        self.assertEqual(self.tried[1], before[2])
+        self.assertIn("EnvironmentFile=\nEnvironmentFile=/", self.tried[2])
+        _, asked, settings = self.begin("--to", place, first="signal")
+        self.assertEqual((asked, settings), (["start nerofs-backup.service"], before[2]))
+        self.assertTrue(any("goes on by itself" in line for line in self.said))
+        errors, asked, settings = self.begin("--to", place, full=True)
+        self.assertIn("No space left on device", errors)
+        self.assertEqual((asked, settings), (["start nerofs-backup.service"], before[2]))
         self.assertEqual(asked, ["start nerofs-backup.service"])
         errors, asked, settings = self.begin("--to", place)
         self.assertEqual(errors, "")
