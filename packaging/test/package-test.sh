@@ -435,7 +435,8 @@ done
 kill -HUP "$tool"; kill -TERM "$tool"
 if wait "$tool"; then die "an interrupted backup reported success"; fi
 wait_ready
-[[ -z "$(ls -A "$work/interrupted")" ]] || die "an interrupted backup left files behind"
+# The lock stays for the next one who asks.
+[[ "$(ls -A "$work/interrupted")" == .nerofs-lock ]] || die "an interrupted backup left files behind"
 ok "a hang-up during the copy starts the service again and leaves no partial copy"
 nerofs-backup create --to "$work/interrupted" --service nerofs | head -n 1
 wait_ready
