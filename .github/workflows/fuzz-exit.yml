@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Mohamed-DN and NeroFS contributors
+# Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
+#
+# The fuzz run of a phase exit (T-F2): 24 hours for every target, one core each, at the exit candidate.
+#
+# A hosted job ends after 6 hours, so the run has five parts of 4 h 48 min; each goes on with the
+# inputs that the part before it found. A target that fails in one part runs on in the next ones, and
+# the last job is red. It adds up the time that each target really ran, for the report.
+#
+# A try of the workflow itself: seconds = 30.
+name: fuzz exit
+
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds for each target in each of the five parts"
+        required: false
+        type: number
+        default: 17280
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-exit-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  part-1:
+    uses: ./.github/workflows/fuzz-part.yml
+    with:
+      part: 1
+      seconds: ${{ inputs.seconds }}
+
+  part-2:
+    needs: part-1
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/fuzz-part.yml
+    with:
+      part: 2
+      seconds: ${{ inputs.seconds }}
+
+  part-3:
+    needs: part-2
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/fuzz-part.yml
+    with:
+      part: 3
+      seconds: ${{ inputs.seconds }}
+
+  part-4:
+    needs: part-3
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/fuzz-part.yml
+    with:
+      part: 4
+      seconds: ${{ inputs.seconds }}
+
+  part-5:
+    needs: part-4
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/fuzz-part.yml
+    with:
+      part: 5
+      seconds: ${{ inputs.seconds }}
+
+  total:
+    name: every target ran the whole time
+    needs: [part-1, part-2, part-3, part-4, part-5]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SECONDS_EACH: ${{ inputs.seconds }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: result-*
+          path: ${{ runner.temp }}/results
+      - run: bash scripts/fuzz-total.sh "$RUNNER_TEMP/results" $((SECONDS_EACH * 5)) | tee "$GITHUB_STEP_SUMMARY"
+        shell: bash # with pipefail

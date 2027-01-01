@@ -119,7 +119,7 @@ use crate::model::{self, Call, Model, Op, Outcome, SetAttr, SetTime};
 use crate::vfs::{ApplierMode, FailureCause, Vfs, VfsOptions};
 
 type RealEngine = BatchEngine<RedbBackend>;
-type RealVfs = Vfs<RealEngine, FsDir, NativeData>;
+pub(super) type RealVfs = Vfs<RealEngine, FsDir, NativeData>;
 
 const CHILD_JOURNAL_ENV: &str = "NEROFS_VFS_KILL_CHILD_JOURNAL";
 const CHILD_META_ENV: &str = "NEROFS_VFS_KILL_CHILD_META";
@@ -302,6 +302,15 @@ fn open_with(
     let data = Arc::new(NativeData::open(&layout.data, DATASET, backend).unwrap());
     let v = Vfs::open(Arc::clone(&engine), journal, data, DATASET, clock, options).unwrap();
     (v, engine)
+}
+
+/// A dataset in `root`, made if there is none.
+pub(super) fn open_at(root: &Path, clock: Arc<dyn Clock>, options: VfsOptions) -> RealVfs {
+    let layout = Layout::under(root);
+    if !layout.data.exists() {
+        prepare(&layout);
+    }
+    open_with(&layout, clock, options).0
 }
 
 fn open_real(layout: &Layout, clock: Arc<dyn Clock>, applier: ApplierMode) -> RealVfs {

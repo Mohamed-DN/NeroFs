@@ -25,6 +25,21 @@
 | Pending lease break preserved across `grant_lease` re-request | `state::tests::grant_lease_during_pending_break_preserves_break` | Pass (`nerofs-vfs` 222/222) |
 | `B-P2-09` concurrent multi-thread stress (8 threads × 250 lock/check/unlock cycles) | `state::tests::concurrent_lock_unlock_stress_leaves_clean_state` | Pass (`nerofs-vfs` 222/222) |
 
+The rows above are of 2026-12-20. T-P2 was done on 2027-01-01, in a cloud container:
+
+| Test | Where | Histories | Result |
+|---|---|---|---|
+| `T-P2` 4 clients with 12 calls each (50 in every tenth history), checked for linearizability against the model, and the last state after a close and an open | `vfs::tests::concurrent`, native files, simulated | 20 000 | Pass |
+| The same, object store, plain and encrypted in turn | as above | 20 000 | Pass |
+| The same with redb, `FsDir` and `NativeData` on files | as above | 2 000 | Pass |
+| `B-P2-09` power cut or kill while the 4 clients work (12 050 of them before the end, 10 612 in a call): the state found lies on such an order, after every durable answer | as above | 20 000 | Pass |
+
+Command: `NEROFS_VFS_LINEAR_CASES=20000 NEROFS_VFS_LINEAR_SEED=20270101 cargo test --release -p nerofs-vfs
+--all-features --locked --lib tests::concurrent`. CI runs 1 000 of each and 100 on files at every push, the
+nightly run 20 000. Two defects put in by hand were found in the first history: an overlay emptied before the
+commit, and a durable answer without the sync of the journal. The calls are those of the base model; the clock
+stands still, so times prove nothing about the order.
+
 ## Verification Summary (`nerofs-lab`, 2026-12-20)
 
 - `cargo fmt --all -- --check`: exit 0

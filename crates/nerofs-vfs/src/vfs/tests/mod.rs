@@ -19,6 +19,7 @@
 
 mod beside_checkpoint;
 mod binding;
+mod concurrent;
 mod crash;
 mod damage;
 mod file_ops;

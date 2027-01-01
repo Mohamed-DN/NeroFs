@@ -126,6 +126,13 @@ jobs:
         run: |
           echo "vfs property test: seed $SEED, 100000 sequences"
           NEROFS_VFS_PROPTEST_SEED="$SEED" NEROFS_VFS_PROPTEST_CASES=100000 bash scripts/run-tests.sh 1 --release --locked -p nerofs-vfs vfs_agrees_with_the_model -- --nocapture
+      - name: VFS with four clients at once
+        if: ${{ !cancelled() }} # later harnesses still run after an earlier one fails
+        env:
+          SEED: ${{ steps.seed.outputs.seed }}
+        run: |
+          echo "vfs histories of four clients: seed $SEED, 20000 on each store, 2000 on real files"
+          NEROFS_VFS_LINEAR_SEED="$SEED" NEROFS_VFS_LINEAR_CASES=20000 bash scripts/run-tests.sh 5 --release --locked -p nerofs-vfs vfs::tests::concurrent -- --nocapture
       - name: VFS SIGKILL loop
         if: ${{ !cancelled() }} # later harnesses still run after an earlier one fails
         env:

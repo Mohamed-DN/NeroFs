@@ -596,6 +596,45 @@ fn a_checkpoint_leaves_the_room_of_a_copy() {
     });
 }
 
+/// A small write counts for many times what it takes, until a checkpoint stored it. After that it must
+/// not count any more: the disk would seem to fill, and a write would store everything while all others
+/// wait, again and again.
+#[test]
+fn writes_that_are_stored_take_no_room_from_later_ones() {
+    let s = ObjStack::new(1 << 40, ChunkPolicy::DefaultFastCdc);
+    let disk = Disk::with_room(SimObject::new(), 1 << 30, 200 * MIB);
+    let tier = LocalTier::open(disk.clone(), DATASET, 1 << 40, 4 << 20).unwrap();
+    let data = ObjectData::new(tier, DATASET, None, ChunkPolicy::DefaultFastCdc, 1 << 40);
+    let v = Vfs::open(
+        Arc::clone(&s.engine),
+        s.dir.clone(),
+        Arc::new(data),
+        DATASET,
+        dyn_clock(&s.clock),
+        manual_options(),
+    )
+    .unwrap();
+    let f = v.create(&root(), ROOT, b"f", 0o600).unwrap().ino;
+    let mut rng = SeededRng::new(5);
+    let mut counted = 0;
+    for round in 0..150 {
+        for _ in 0..100 {
+            let before = v.inner.checkpoints.load(Ordering::SeqCst);
+            let (at, block) = (below(&mut rng, 64), noise(&mut rng, 4 * KIB));
+            v.write(&root(), f, at * 4 * KIB, &block, Durability::Volatile)
+                .unwrap();
+            let after = v.inner.checkpoints.load(Ordering::SeqCst);
+            assert_eq!(before, after, "round {round}: a write made a checkpoint");
+            counted += v.inner.data.edit_cost(4 * KIB);
+        }
+        v.checkpoint().unwrap();
+    }
+    let host = disk.host_room().unwrap().unwrap();
+    let left = host.avail_bytes - host.reserve_bytes();
+    println!("{counted} bytes counted once, {left} of {} left", 200 * MIB);
+    v.close().unwrap();
+}
+
 /// A dataset of one file of 64 MiB on a disk of 192 MiB, whose metadata can be set back to an earlier
 /// state while the packs stay.
 struct Crowded {
@@ -815,6 +854,8 @@ fn collections_free_what_overwrites_left_in_a_tier() {
 /// to gain by writing anew what the first still uses.
 #[test]
 fn collections_do_not_fill_a_store_with_copies_of_shared_chunks() {
+    const ROUNDS: u32 = 24;
+    const WRITES: u32 = 512;
     let s = ObjStack::new(128 * MIB, ChunkPolicy::DefaultFastCdc);
     let (v, data) = s.open_with(manual_options()).unwrap();
     let gc = GcPolicy {
@@ -835,8 +876,8 @@ fn collections_do_not_fill_a_store_with_copies_of_shared_chunks() {
     let used = || data.tier().used_bytes().unwrap();
     assert!(used() < 75 * MIB, "{}", used());
     let mut accepted = 0;
-    for _ in 0..12 {
-        for _ in 0..512 {
+    for _ in 0..ROUNDS {
+        for _ in 0..WRITES {
             let off = below(&mut rng, 70 * MIB / 4096) * 4096;
             let bytes = noise(&mut rng, 4096);
             let done = v.write(&root(), files[0], off, &bytes, Durability::LocalDurable);
@@ -847,7 +888,11 @@ fn collections_do_not_fill_a_store_with_copies_of_shared_chunks() {
         v.run_gc(&gc).unwrap();
         assert!(used() <= before, "{} {before}", used());
     }
-    assert!((500..6000).contains(&accepted), "{accepted}");
+    println!("{accepted} accepted, {} used", used());
+    assert!(
+        (500..ROUNDS * WRITES - 100).contains(&accepted),
+        "{accepted}"
+    );
     for (i, part) in bytes.chunks(MIB as usize).enumerate() {
         let got = v.read(&root(), files[1], i as u64 * MIB, 1 << 20).unwrap();
         assert!(got == part, "{i}");

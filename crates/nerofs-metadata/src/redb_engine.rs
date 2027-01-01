@@ -114,7 +114,8 @@ pub struct RedbOptions {
     /// redb alone does not notice a page damaged while it runs.
     pub check_blocks: bool,
     /// Memory for the pages that recovery changes on the view. A file that needs more is
-    /// inconclusive.
+    /// inconclusive. The list of the changes may take as much again; without room for it the open
+    /// reads the file once more.
     pub check_memory_bytes: usize,
     /// Open the file although the check was inconclusive. The operator's explicit decision; it
     /// never overrides a check that failed.
@@ -214,24 +215,27 @@ pub struct RedbBackend {
 /// the rows it wants.
 #[derive(Default)]
 struct Shared {
-    /// Changes when a commit begins and when it ends; odd in between.
+    /// Changes when a commit ends.
     epoch: u64,
-    /// Never set while a commit runs, so it does not keep pages that the commit could free.
+    /// Kept while the next commit runs: the lock of redb is the one under which a commit allocates and
+    /// frees each of its pages, so readers that needed it then would wait for most of the commit. The
+    /// pages that only the state before needs are freed by the commit after it.
     tables: Option<Arc<Tables>>,
 }
 
-/// Ends the sharing for a commit, and allows it again when dropped.
-struct Committing<'a>(&'a RwLock<Shared>);
-
-impl<'a> Committing<'a> {
-    fn begin(shared: &'a RwLock<Shared>) -> Self {
-        let this = Self(shared);
-        this.turn();
-        this
+impl Shared {
+    /// Shares `tables`, taken since `epoch` began, or gives back those that another thread shared
+    /// meanwhile: of two taken while a commit runs only one may hold that commit, and nobody may see it
+    /// come and go. `None` if a commit ended since then. `tables` may then be older than that commit, or
+    /// newer than what is shared now, so they are of no use to anybody.
+    fn offer(shared: &RwLock<Self>, epoch: u64, tables: Arc<Tables>) -> Option<Arc<Tables>> {
+        let mut shared = shared.write().unwrap_or_else(PoisonError::into_inner);
+        (shared.epoch == epoch).then(|| Arc::clone(shared.tables.get_or_insert(tables)))
     }
 
-    fn turn(&self) {
-        let mut shared = self.0.write().unwrap_or_else(PoisonError::into_inner);
+    /// Ends the sharing: the next snapshot opens a transaction of its own.
+    fn end(shared: &RwLock<Self>) {
+        let mut shared = shared.write().unwrap_or_else(PoisonError::into_inner);
         shared.epoch = shared.epoch.wrapping_add(1);
         let tables = shared.tables.take();
         drop(shared);
@@ -239,9 +243,12 @@ impl<'a> Committing<'a> {
     }
 }
 
+/// Ends the sharing when dropped, so that whoever asks after the commit gets its state.
+struct Committing<'a>(&'a RwLock<Shared>);
+
 impl Drop for Committing<'_> {
     fn drop(&mut self) {
-        self.turn();
+        Shared::end(self.0);
     }
 }
 
@@ -315,9 +322,9 @@ pub fn check_closed(dir: &Path, options: &RedbOptions) -> Result<OpenReport> {
     let raw = RawFile::open(&dir.join(FILE_NAME), false).map_err(io)?;
     let health = Arc::new(Health::default());
     let file = CheckedFile::open(raw, Arc::clone(&health), true)?;
-    let checked = check_on_view(&file, &health, options);
+    let checked = check_on_view(&file, &health, options, false);
     file.release();
-    let (mut report, state) = checked?;
+    let (mut report, state, _) = checked?;
     report.rolled_back |= state.is_some() && RollbackNote::new(dir).read() == state;
     Ok(report)
 }
@@ -542,8 +549,8 @@ fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
     let path = dir.join(FILE_NAME);
     let note = RollbackNote::new(dir);
     let open_file = |compacted| -> Result<RedbBackend> {
-        let file = RawFile::open(&path, true).map_err(io)?;
-        let mut backend = open_on(file, options, compacted, Some(&note))?;
+        let file = || RawFile::open(&path, true).map_err(io);
+        let mut backend = open_with_or_without_room(file, options, compacted, Some(&note))?;
         backend.path = Some(path.clone());
         Ok(backend)
     };
@@ -561,20 +568,51 @@ fn open_backend(dir: &Path, options: &RedbOptions) -> Result<RedbBackend> {
     Ok(backend)
 }
 
+/// As [`open_on`]. If the repair that was made in memory finds no room on the file, redb makes its own
+/// there, which takes less: a limit that the file system does not tell must not keep the dataset closed.
+fn open_with_or_without_room<M: Medium>(
+    medium: impl Fn() -> Result<M>,
+    options: &RedbOptions,
+    compacted: Option<Lsn>,
+    note: Option<&RollbackNote>,
+) -> Result<RedbBackend> {
+    let opened = open_on(medium()?, options, compacted, note, true);
+    match opened {
+        Err(e) if lacks_room(&e) => open_on(medium()?, options, compacted, note, false),
+        opened => opened,
+    }
+}
+
+fn lacks_room(e: &Error) -> bool {
+    let mut cause = std::error::Error::source(e);
+    while let Some(e) = cause {
+        if let Some(e) = e.downcast_ref::<std::io::Error>() {
+            return matches!(
+                e.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            );
+        }
+        cause = e.source();
+    }
+    false
+}
+
 /// `compacted` is the applied LSN of a file whose compaction just failed in this process. The commit
 /// it was writing is then no loss: every commit of a compaction holds the same state.
 ///
-/// Without a `note` a rollback stays unknown if the process ends during the repair.
+/// Without a `note` a rollback stays unknown if the process ends during the repair. For `redo` see
+/// [`check_on_view`].
 fn open_on<M: Medium>(
     medium: M,
     options: &RedbOptions,
     compacted: Option<Lsn>,
     note: Option<&RollbackNote>,
+    redo: bool,
 ) -> Result<RedbBackend> {
     let health = Arc::new(Health::default());
     // Locks the file; the lock is kept from here until the engine closes.
     let file = CheckedFile::open(medium, Arc::clone(&health), options.check_blocks)?;
-    let opened = open_locked(&file, &health, options, compacted, note);
+    let opened = open_locked(&file, &health, options, compacted, note, redo);
     match opened {
         Ok((db, stamp, report)) => Ok(RedbBackend {
             db: Some(db),
@@ -601,11 +639,12 @@ fn open_locked<M: Medium>(
     options: &RedbOptions,
     compacted: Option<Lsn>,
     note: Option<&RollbackNote>,
+    redo: bool,
 ) -> Result<(Database, FormatStamp, OpenReport)> {
-    let (mut report, state) = if options.check_integrity_on_open {
-        check_on_view(file, health, options)?
+    let (mut report, state, recovered) = if options.check_integrity_on_open {
+        check_on_view(file, health, options, redo)?
     } else {
-        (OpenReport::default(), None)
+        (OpenReport::default(), None, None)
     };
     // The stamp is the first commit of a file and every later one comes after it. If it was the
     // commit that got lost, there was no state yet: the process stopped while creating the file.
@@ -619,8 +658,12 @@ fn open_locked<M: Medium>(
             note.keep(noted, state.unwrap_or(Lsn::ZERO));
         }
     }
-    // redb recovers the real file as it did the view: every block it reads is the one it read
-    // there, or the engine stops.
+    // redb has recovered and closed the view. The same changes do that for the file, without reading all
+    // of it again. Without them redb recovers the file as it did the view: every block it reads is the
+    // one it read there, or the engine stops.
+    if let Some(view) = recovered {
+        health.guarded(|| view.redo_on_file().map_err(map))?;
+    }
     let (db, stamp) = health.guarded(|| {
         let db = Database::builder()
             .set_cache_size(options.cache_bytes)
@@ -645,22 +688,26 @@ fn open_locked<M: Medium>(
 /// The first view verifies every page before redb trusts any of them. If redb would load the
 /// recorded allocator state at the real open, a second view loads it the same way and compares it
 /// with a rebuilt one; that order matters, because redb may abort the process on a damaged
-/// allocator state.
+/// allocator state. With `redo` the second view is not needed: what comes back as the third value is
+/// the first view, closed with an allocator state made from the verified pages, for
+/// [`CowView::redo_on_file`]. It is `None` if the view did not close well, remembers only a part, or the disk may lack room for it.
 ///
 /// Also returns the applied LSN of the state that redb recovered: `None` if there is no format stamp
 /// yet, or if the check did not come to its end.
+#[expect(clippy::type_complexity, reason = "one caller takes it apart at once")]
 fn check_on_view<M: Medium>(
     file: &Arc<CheckedFile<M>>,
     health: &Health,
     options: &RedbOptions,
-) -> Result<(OpenReport, Option<Lsn>)> {
+    redo: bool,
+) -> Result<(OpenReport, Option<Lsn>, Option<Arc<CowView<M>>>)> {
     if file.known_len() == 0 {
         // A new file: there is nothing to check.
         let new = OpenReport {
             verified: true,
             ..OpenReport::default()
         };
-        return Ok((new, None));
+        return Ok((new, None, None));
     }
     let mut stored = Header::EMPTY;
     if file.known_len() >= stored.0.len() as u64 {
@@ -677,10 +724,14 @@ fn check_on_view<M: Medium>(
         ..OpenReport::default()
     };
 
-    let view = CowView::new(Arc::clone(file), options.check_memory_bytes);
+    let view = if redo {
+        CowView::with_log(Arc::clone(file), options.check_memory_bytes)
+    } else {
+        CowView::new(Arc::clone(file), options.check_memory_bytes)
+    };
     let recovered = run_on_view(&view, health, options, true);
     if inconclusive(view.as_ref())? {
-        return Ok((unverified, None));
+        return Ok((unverified, None, None));
     }
     let (recovered, state) = recovered?;
     let rolled_back = stored.rolled_back(&recovered);
@@ -689,7 +740,7 @@ fn check_on_view<M: Medium>(
     if !stored.unclean() && !stored.in_order() && !same {
         match closed_at_other_slot(file, health, options)? {
             None => {
-                return inconclusive_open(options).map(|()| (unverified, None));
+                return inconclusive_open(options).map(|()| (unverified, None, None));
             }
             Some(true) => {
                 return Err(Error::new(
@@ -700,11 +751,12 @@ fn check_on_view<M: Medium>(
             Some(false) => {}
         }
     }
-    if stored.two_phase() {
+    let closed = (redo && view.can_redo() && closed_well(&view)?).then_some(view);
+    if closed.is_none() && stored.two_phase() {
         let view = CowView::new(Arc::clone(file), options.check_memory_bytes);
         let checked = run_on_view(&view, health, options, false);
         if inconclusive(view.as_ref())? {
-            return Ok((unverified, None));
+            return Ok((unverified, None, None));
         }
         checked?;
     }
@@ -713,7 +765,14 @@ fn check_on_view<M: Medium>(
         rolled_back,
         ..unverified
     };
-    Ok((report, state))
+    Ok((report, state, closed))
+}
+
+/// Whether redb closed the view in good order, so that the next open takes its allocator state.
+fn closed_well<M: Medium>(view: &CowView<M>) -> Result<bool> {
+    let mut header = Header::EMPTY;
+    view.read(0, &mut header.0).map_err(map)?;
+    Ok(!header.unclean() && header.two_phase() && header.in_order())
 }
 
 /// Whether a file may be opened although its check needs more memory than it may use.
@@ -1146,7 +1205,8 @@ impl RedbBackend {
     fn compact(&mut self) -> Result<bool> {
         let health = Arc::clone(&self.health);
         health.guarded(|| {
-            let _committing = Committing::begin(&self.shared);
+            Shared::end(&self.shared);
+            let _committing = Committing(&self.shared);
             let db = self.db.as_mut();
             let db = db.ok_or_else(|| io("the engine is being closed"))?;
             db.compact(CompactionMode::Balanced).map_err(map)
@@ -1196,12 +1256,13 @@ impl Backend for RedbBackend {
 
     fn snapshot(&self) -> Result<RedbSnap> {
         self.health.check()?;
-        let read = self.shared.read().unwrap_or_else(PoisonError::into_inner);
-        let (epoch, kept) = (read.epoch, read.tables.clone());
-        drop(read);
-        let tables = if let Some(tables) = kept {
-            tables
-        } else {
+        let tables = loop {
+            let read = self.shared.read().unwrap_or_else(PoisonError::into_inner);
+            let (epoch, kept) = (read.epoch, read.tables.clone());
+            drop(read);
+            if let Some(tables) = kept {
+                break tables;
+            }
             let tables = self.health.guarded(|| {
                 // Before the transaction begins: a commit between the two makes it look older, no newer.
                 let generation = Arc::clone(&self.generations().current);
@@ -1212,12 +1273,9 @@ impl Backend for RedbBackend {
                     _generation: generation,
                 }))
             })?;
-            let mut shared = self.shared.write().unwrap_or_else(PoisonError::into_inner);
-            // Between commits only, and only the state that was committed when this began.
-            if epoch.is_multiple_of(2) && shared.epoch == epoch && shared.tables.is_none() {
-                shared.tables = Some(Arc::clone(&tables));
+            if let Some(tables) = Shared::offer(&self.shared, epoch, tables) {
+                break tables;
             }
-            tables
         };
         Ok(RedbSnap {
             tables: Some(tables),
@@ -1228,7 +1286,7 @@ impl Backend for RedbBackend {
     fn apply(&self, batch: &Batch, expected: Lsn, lsn: Lsn, mode: Commit) -> Result<()> {
         self.health.guarded(|| {
             self.check_running()?;
-            let _committing = Committing::begin(&self.shared);
+            let _committing = Committing(&self.shared);
             let mut tx = self.db()?.begin_write().map_err(|e| self.stop(e))?;
             tx.set_durability(match mode {
                 Commit::Lazy => Durability::None,
@@ -1285,7 +1343,7 @@ impl Backend for RedbBackend {
     fn protect_checkpoint(&self) -> Result<()> {
         self.health.guarded(|| {
             self.check_running()?;
-            let _committing = Committing::begin(&self.shared);
+            let _committing = Committing(&self.shared);
             let begin = || -> Result<redb::WriteTransaction> {
                 let mut tx = self.db()?.begin_write().map_err(|e| self.stop(e))?;
                 tx.set_durability(Durability::Immediate)
@@ -1319,15 +1377,7 @@ impl Backend for RedbBackend {
         };
         let fs = rustix::fs::statvfs(path).map_err(io)?;
         let file = rustix::fs::stat(path).map_err(io)?;
-        let unlimited = fs.f_files == 0;
-        Ok(Some(HostRoom {
-            total_bytes: fs.f_blocks.saturating_mul(fs.f_frsize),
-            avail_bytes: fs.f_bavail.saturating_mul(fs.f_frsize),
-            block_bytes: fs.f_frsize,
-            total_files: if unlimited { u64::MAX } else { fs.f_files },
-            avail_files: if unlimited { u64::MAX } else { fs.f_favail },
-            device: file.st_dev,
-        }))
+        Ok(Some(crate::checked_backend::host_room(&fs, file.st_dev)))
     }
 
     fn has_older_readers(&self) -> bool {
@@ -1360,6 +1410,7 @@ mod tests {
         open_with_options,
     };
     use crate::batch::{Backend, Batch, Snapshot};
+    use crate::checked_backend::Step;
     use crate::checked_backend::testing::{Faults, FaultyFile};
     use crate::conformance;
     use crate::engine::{
@@ -1525,12 +1576,43 @@ mod tests {
         assert!(!same(&d, &e));
         assert_eq!(e.get(b"k").unwrap().unwrap(), b"2");
 
-        // One taken while a commit runs is not kept: it may be of the state before.
-        let committing = super::Committing::begin(&engine.shared);
-        let f = engine.snapshot().unwrap();
-        assert!(shared().is_none());
-        drop(committing);
-        assert!(!same(&f, &engine.snapshot().unwrap()));
+        // While a commit runs the snapshots go on sharing, one from before it or a new one, but not
+        // after it: that may be the state before.
+        for taken in [true, false] {
+            let committing = super::Committing(&engine.shared);
+            if !taken {
+                super::Shared::end(&engine.shared);
+            }
+            let before = shared();
+            let (f, g) = (engine.snapshot().unwrap(), engine.snapshot().unwrap());
+            assert!(same(&f, &g));
+            assert_eq!(before.is_some(), taken);
+            drop(committing);
+            assert!(shared().is_none());
+            assert!(!same(&f, &engine.snapshot().unwrap()));
+        }
+    }
+
+    /// Of the transactions begun while a commit runs, one may hold it and one not. The one that was begun
+    /// before the last commit ended is refused: it may be the newer one.
+    #[test]
+    fn a_transaction_from_before_the_last_commit_ended_is_not_handed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_backend(dir.path(), &RedbOptions::default()).unwrap();
+        let take = || engine.snapshot().unwrap().tables.take().unwrap();
+        let epoch = || engine.shared.read().unwrap().epoch;
+        let (begun, tables) = (epoch(), take());
+        super::Shared::end(&engine.shared);
+        assert!(super::Shared::offer(&engine.shared, begun, tables).is_none());
+        assert!(engine.shared.read().unwrap().tables.is_none());
+
+        // The first one of an epoch stays.
+        let (now, first) = (epoch(), take());
+        super::Shared::end(&engine.shared);
+        let second = take();
+        assert!(super::Shared::offer(&engine.shared, now, std::sync::Arc::clone(&first)).is_none());
+        let got = super::Shared::offer(&engine.shared, epoch(), first).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&got, &second));
     }
 
     #[test]
@@ -1694,7 +1776,7 @@ mod tests {
     ) -> (super::RedbBackend, std::sync::Arc<Faults>) {
         let (file, faults) = FaultyFile::open(path);
         (
-            super::open_on(file, options, compacted, None).unwrap(),
+            super::open_on(file, options, compacted, None, true).unwrap(),
             faults,
         )
     }
@@ -1931,7 +2013,7 @@ mod tests {
             let (file, faults) = FaultyFile::open(&path);
             faults.lose_write.store(true, Ordering::SeqCst);
             faults.fail_at.store(change, Ordering::SeqCst);
-            match super::open_on(file, &RedbOptions::default(), None, None) {
+            match super::open_on(file, &RedbOptions::default(), None, None, true) {
                 Ok(b) => drop(b),
                 Err(e) => assert_eq!(e.kind(), ErrorKind::Io, "change {change}: {e}"),
             }
@@ -1988,7 +2070,7 @@ mod tests {
                 let change = usize::try_from(1 + rng.next_u64().unwrap() % 30).unwrap();
                 faults.fail_at.store(change, Ordering::SeqCst);
             }
-            let b = match super::open_on(file, &RedbOptions::default(), None, None) {
+            let b = match super::open_on(file, &RedbOptions::default(), None, None, true) {
                 Ok(b) => b,
                 Err(e) => {
                     assert_eq!(e.kind(), ErrorKind::Io, "round {round}: {e}");
@@ -2082,7 +2164,7 @@ mod tests {
             faults.lose_write.store(true, Ordering::SeqCst);
             faults.fail_at.store(change, Ordering::SeqCst);
             let note = super::RollbackNote::new(d.path());
-            match super::open_on(file, &RedbOptions::default(), None, Some(&note)) {
+            match super::open_on(file, &RedbOptions::default(), None, Some(&note), true) {
                 Ok(b) => drop(b),
                 Err(e) => assert_eq!(e.kind(), ErrorKind::Io, "change {change}: {e}"),
             }
@@ -2204,6 +2286,7 @@ mod tests {
                 &RedbOptions::default(),
                 None,
                 Some(&note),
+                true,
             ));
             let e = open(d.path()).unwrap();
             assert!(!e.open_report().rolled_back, "change {change}");
@@ -2452,6 +2535,161 @@ mod tests {
         let e = open_with_options(d.path(), &options).unwrap();
         assert!(!e.open_report().verified);
         assert_eq!(e.read().unwrap().applied_lsn().unwrap(), Lsn::new(1));
+    }
+
+    /// The disk refuses a write in the middle of that repair although it told of room. redb then makes its
+    /// own, and nothing is lost.
+    #[test]
+    fn a_repair_without_room_is_made_by_redb() {
+        let d = tempfile::tempdir().unwrap();
+        fill(d.path(), 400);
+        let (start, path) = (d.path().join(super::FILE_NAME), d.path().join("file"));
+        let mut refused = 0;
+        for change in 1.. {
+            std::fs::copy(&start, &path).unwrap();
+            let opens = std::cell::Cell::new(0);
+            let medium = || {
+                let (file, faults) = FaultyFile::open(&path);
+                if opens.replace(opens.get() + 1) == 0 {
+                    faults.full.store(true, Ordering::SeqCst);
+                    faults.fail_at.store(change, Ordering::SeqCst);
+                }
+                Ok(file)
+            };
+            let options = RedbOptions::default();
+            let b = match super::open_with_or_without_room(medium, &options, None, None) {
+                Ok(b) => b,
+                // A sync or the change of the length failed, not for want of room.
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::Io, "change {change}: {e}");
+                    continue;
+                }
+            };
+            assert_eq!(b.snapshot().unwrap().applied_lsn().unwrap(), Lsn::new(1));
+            if opens.get() == 1 {
+                break;
+            }
+            refused += 1;
+        }
+        println!("{refused} opened at the second try");
+        assert!(refused > 5);
+    }
+
+    /// The machine stops in the middle of that repair: after each of its steps, with all, none or some of
+    /// the pages written since the last sync. The next open finds the newest commit.
+    #[test]
+    fn a_repair_cut_short_by_a_power_cut_loses_nothing() {
+        let mut rng = SeededRng::new(0x6375_7421);
+        for closed in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let path = d.path().join("file");
+            let (engine, _) = faulty_at(&path, &RedbOptions::default(), None);
+            for lsn in 1..=3u8 {
+                let row = |i: u32| (i.to_be_bytes().to_vec(), Some(vec![lsn; 1500]));
+                let batch: Batch = (0..400).map(row).collect();
+                let (from, to) = (Lsn::new(u64::from(lsn) - 1), Lsn::new(lsn.into()));
+                engine.apply(&batch, from, to, Commit::Checkpoint).unwrap();
+            }
+            let mut start = std::fs::read(&path).unwrap();
+            drop(engine);
+            if closed {
+                start = std::fs::read(&path).unwrap();
+            }
+            std::fs::write(&path, &start).unwrap();
+            let steps = {
+                let (medium, _) = FaultyFile::open(&path);
+                let health = std::sync::Arc::new(super::Health::default());
+                let file = super::CheckedFile::open(medium, std::sync::Arc::clone(&health), true);
+                let file = file.unwrap();
+                let options = RedbOptions::default();
+                let (.., view) = super::check_on_view(&file, &health, &options, true).unwrap();
+                file.release();
+                view.expect("a repair to make again").steps()
+            };
+            assert!(steps.len() > 10, "{}", steps.len());
+            for cut in 0..=steps.len() {
+                let synced = steps[..cut].iter().rposition(|s| matches!(s, Step::Sync));
+                for round in 0..4 {
+                    let mut bytes = start.clone();
+                    for (i, step) in steps[..cut].iter().enumerate() {
+                        match step {
+                            Step::Sync => {}
+                            Step::SetLen(len) => bytes.resize(usize::try_from(*len).unwrap(), 0),
+                            Step::Write(at, data) => {
+                                let at = usize::try_from(*at).unwrap();
+                                bytes.resize(bytes.len().max(at + data.len()), 0);
+                                for (n, page) in data.chunks(4096).enumerate() {
+                                    let kept = match round {
+                                        0 => true,
+                                        1 => false,
+                                        _ => rng.next_u64().unwrap().is_multiple_of(2),
+                                    };
+                                    if kept || synced.is_some_and(|s| i < s) {
+                                        let at = at + n * 4096;
+                                        bytes[at..at + page.len()].copy_from_slice(page);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    std::fs::write(&path, &bytes).unwrap();
+                    let (b, _) = faulty_at(&path, &RedbOptions::default(), None);
+                    let case = format!("closed {closed}, step {cut}, round {round}");
+                    let snapshot = b.snapshot().unwrap();
+                    assert_eq!(snapshot.applied_lsn().unwrap(), Lsn::new(3), "{case}");
+                    for i in 0..400u32 {
+                        let row = snapshot.get(&i.to_be_bytes()).unwrap();
+                        assert!(row == Some(vec![3; 1500]), "{case}: row {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A killed process leaves a file that redb must repair. The repair is made once, on the view: the
+    /// file is read whole only for the hashes and for the check.
+    #[test]
+    fn the_open_after_a_crash_reads_the_file_twice() {
+        let d = tempfile::tempdir().unwrap();
+        let killed = d.path().join("killed");
+        {
+            let e = open(d.path()).unwrap();
+            for lsn in 1..=2u8 {
+                let mut w = e.write().unwrap();
+                for i in 0..20_000u32 {
+                    w.put(&i.to_be_bytes(), &[lsn; 512]).unwrap();
+                }
+                w.set_applied_lsn(Lsn::new(lsn.into())).unwrap();
+                w.commit(Commit::Checkpoint).unwrap();
+            }
+            std::fs::copy(d.path().join(super::FILE_NAME), &killed).unwrap();
+        }
+        let len = std::fs::metadata(&killed).unwrap().len();
+        let path = d.path().join("file");
+        let rows = |b: &super::RedbBackend| {
+            let all = (Bound::Unbounded, Bound::Unbounded);
+            b.snapshot()
+                .unwrap()
+                .range(all.0, all.1, usize::MAX)
+                .unwrap()
+        };
+        let open_killed = |options: &RedbOptions| {
+            std::fs::copy(&killed, &path).unwrap();
+            let (b, faults) = faulty_at(&path, options, None);
+            assert!(b.open_report().verified && b.open_report().unclean);
+            (b, faults.bytes_read.load(Ordering::SeqCst))
+        };
+        let (b, read) = open_killed(&RedbOptions::default());
+        println!("{read} bytes read of a file of {len}");
+        assert!(read < len * 9 / 4, "{read} bytes of {len}");
+        let all = rows(&b);
+        assert_eq!(all.len(), 20_000);
+        assert!(all.iter().all(|(_, v)| v == &[2; 512]));
+        drop(b);
+        // And the file that this leaves opens like any other.
+        let (b, _) = faulty_at(&path, &RedbOptions::default(), None);
+        assert!(!b.open_report().unclean);
+        assert!(rows(&b) == all);
     }
 
     #[test]
