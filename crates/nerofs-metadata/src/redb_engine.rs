@@ -215,24 +215,18 @@ pub struct RedbBackend {
 /// the rows it wants.
 #[derive(Default)]
 struct Shared {
-    /// Changes when a commit begins and when it ends; odd in between.
+    /// Changes when a commit ends.
     epoch: u64,
-    /// Never set while a commit runs, so it does not keep pages that the commit could free.
+    /// Kept while the next commit runs: the lock of redb is the one under which a commit allocates and
+    /// frees each of its pages, so readers that needed it then would wait for most of the commit. The
+    /// pages that only the state before needs are freed by the commit after it.
     tables: Option<Arc<Tables>>,
 }
 
-/// Ends the sharing for a commit, and allows it again when dropped.
-struct Committing<'a>(&'a RwLock<Shared>);
-
-impl<'a> Committing<'a> {
-    fn begin(shared: &'a RwLock<Shared>) -> Self {
-        let this = Self(shared);
-        this.turn();
-        this
-    }
-
-    fn turn(&self) {
-        let mut shared = self.0.write().unwrap_or_else(PoisonError::into_inner);
+impl Shared {
+    /// Ends the sharing: the next snapshot opens a transaction of its own.
+    fn end(shared: &RwLock<Self>) {
+        let mut shared = shared.write().unwrap_or_else(PoisonError::into_inner);
         shared.epoch = shared.epoch.wrapping_add(1);
         let tables = shared.tables.take();
         drop(shared);
@@ -240,9 +234,12 @@ impl<'a> Committing<'a> {
     }
 }
 
+/// Ends the sharing when dropped, so that whoever asks after the commit gets its state.
+struct Committing<'a>(&'a RwLock<Shared>);
+
 impl Drop for Committing<'_> {
     fn drop(&mut self) {
-        self.turn();
+        Shared::end(self.0);
     }
 }
 
@@ -1167,7 +1164,8 @@ impl RedbBackend {
     fn compact(&mut self) -> Result<bool> {
         let health = Arc::clone(&self.health);
         health.guarded(|| {
-            let _committing = Committing::begin(&self.shared);
+            Shared::end(&self.shared);
+            let _committing = Committing(&self.shared);
             let db = self.db.as_mut();
             let db = db.ok_or_else(|| io("the engine is being closed"))?;
             db.compact(CompactionMode::Balanced).map_err(map)
@@ -1234,11 +1232,14 @@ impl Backend for RedbBackend {
                 }))
             })?;
             let mut shared = self.shared.write().unwrap_or_else(PoisonError::into_inner);
-            // Between commits only, and only the state that was committed when this began.
-            if epoch.is_multiple_of(2) && shared.epoch == epoch && shared.tables.is_none() {
-                shared.tables = Some(Arc::clone(&tables));
+            if shared.epoch == epoch {
+                // One that another thread stored meanwhile goes first: of two taken while a commit
+                // runs only one may hold that commit, and nobody may see it come and go.
+                Arc::clone(shared.tables.get_or_insert(tables))
+            } else {
+                // A commit ended since this began: it may be of the state before.
+                tables
             }
-            tables
         };
         Ok(RedbSnap {
             tables: Some(tables),
@@ -1249,7 +1250,7 @@ impl Backend for RedbBackend {
     fn apply(&self, batch: &Batch, expected: Lsn, lsn: Lsn, mode: Commit) -> Result<()> {
         self.health.guarded(|| {
             self.check_running()?;
-            let _committing = Committing::begin(&self.shared);
+            let _committing = Committing(&self.shared);
             let mut tx = self.db()?.begin_write().map_err(|e| self.stop(e))?;
             tx.set_durability(match mode {
                 Commit::Lazy => Durability::None,
@@ -1306,7 +1307,7 @@ impl Backend for RedbBackend {
     fn protect_checkpoint(&self) -> Result<()> {
         self.health.guarded(|| {
             self.check_running()?;
-            let _committing = Committing::begin(&self.shared);
+            let _committing = Committing(&self.shared);
             let begin = || -> Result<redb::WriteTransaction> {
                 let mut tx = self.db()?.begin_write().map_err(|e| self.stop(e))?;
                 tx.set_durability(Durability::Immediate)
@@ -1538,12 +1539,21 @@ mod tests {
         assert!(!same(&d, &e));
         assert_eq!(e.get(b"k").unwrap().unwrap(), b"2");
 
-        // One taken while a commit runs is not kept: it may be of the state before.
-        let committing = super::Committing::begin(&engine.shared);
-        let f = engine.snapshot().unwrap();
-        assert!(shared().is_none());
-        drop(committing);
-        assert!(!same(&f, &engine.snapshot().unwrap()));
+        // While a commit runs the snapshots go on sharing, one from before it or a new one, but not
+        // after it: that may be the state before.
+        for taken in [true, false] {
+            let committing = super::Committing(&engine.shared);
+            if !taken {
+                super::Shared::end(&engine.shared);
+            }
+            let before = shared();
+            let (f, g) = (engine.snapshot().unwrap(), engine.snapshot().unwrap());
+            assert!(same(&f, &g));
+            assert_eq!(before.is_some(), taken);
+            drop(committing);
+            assert!(shared().is_none());
+            assert!(!same(&f, &engine.snapshot().unwrap()));
+        }
     }
 
     #[test]
@@ -2467,25 +2477,6 @@ mod tests {
         assert_eq!(e.read().unwrap().applied_lsn().unwrap(), Lsn::new(1));
     }
 
-    #[test]
-    fn a_malformed_applied_lsn_is_corrupt() {
-        let d = tempfile::tempdir().unwrap();
-        drop(open(d.path()).unwrap());
-        {
-            let db = redb::Database::create(d.path().join(super::FILE_NAME)).unwrap();
-            let tx = db.begin_write().unwrap();
-            tx.open_table(META)
-                .unwrap()
-                .insert(super::LSN_KEY, &b"short"[..])
-                .unwrap();
-            tx.commit().unwrap();
-        }
-        let e = open(d.path()).unwrap();
-        let err = e.read().unwrap().applied_lsn().unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Corrupt, "{err}");
-        assert_eq!(e.write().unwrap_err().kind(), ErrorKind::Corrupt);
-    }
-
     /// A killed process leaves a file that redb must repair. The repair is made once, on the view: the
     /// file is read whole only for the hashes and for the check.
     #[test]
@@ -2530,6 +2521,25 @@ mod tests {
         let (b, _) = faulty_at(&path, &RedbOptions::default(), None);
         assert!(!b.open_report().unclean);
         assert!(rows(&b) == all);
+    }
+
+    #[test]
+    fn a_malformed_applied_lsn_is_corrupt() {
+        let d = tempfile::tempdir().unwrap();
+        drop(open(d.path()).unwrap());
+        {
+            let db = redb::Database::create(d.path().join(super::FILE_NAME)).unwrap();
+            let tx = db.begin_write().unwrap();
+            tx.open_table(META)
+                .unwrap()
+                .insert(super::LSN_KEY, &b"short"[..])
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let e = open(d.path()).unwrap();
+        let err = e.read().unwrap().applied_lsn().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Corrupt, "{err}");
+        assert_eq!(e.write().unwrap_err().kind(), ErrorKind::Corrupt);
     }
 
     #[test]
