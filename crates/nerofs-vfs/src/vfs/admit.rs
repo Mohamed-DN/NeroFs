@@ -288,8 +288,12 @@ pub(crate) struct SpaceBudget {
     /// How many checkpoints there had been: each may store more than was admitted, as long as it
     /// fits.
     asked_after: u64,
-    /// Admitted since the stores last held everything logged.
+    /// Admitted, and perhaps not in the figures of the stores yet.
     unsettled: Need,
+    /// The older part of it, up to this record. A checkpoint that stored the record takes it away:
+    /// otherwise small writes, which count for much more than they take, would seem to fill any disk in
+    /// the end, and all writers would wait while everything is stored to count anew.
+    older: Option<(Lsn, Need)>,
     /// For copies that are being written ([`Vfs::hold_space`]). Until a copy is complete, what of
     /// it is written already is counted twice.
     held: Need,
@@ -311,12 +315,34 @@ pub(crate) struct SpaceBudget {
 }
 
 impl SpaceBudget {
-    /// Starts to count anew after a checkpoint.
-    fn see_checkpoints(&mut self, checkpoints: u64) {
+    /// Starts to count anew after a checkpoint. `stored` is the last record that one stored, `last` the
+    /// last that is logged, and everything admitted so far is.
+    fn see_checkpoints(&mut self, checkpoints: u64, stored: Lsn, last: Lsn) {
         if self.checkpoints != checkpoints {
             self.checkpoints = checkpoints;
+            if self.older.is_some_and(|(upto, _)| upto <= stored) {
+                self.older = None;
+            }
+            // Only here, where the lists are counted anew as well: a change whose list was not counted,
+            // because the changes before it did that, stays together with these.
+            if self.older.is_none() {
+                self.older = Some((last, std::mem::take(&mut self.unsettled)));
+            }
             self.start_counting();
         }
+    }
+
+    fn all_unsettled(&self) -> Need {
+        let older = self.older.map_or_else(Need::default, |(_, need)| need);
+        self.unsettled.and(older)
+    }
+
+    /// The stores hold everything that was admitted.
+    fn settled(&mut self) {
+        self.unsettled = Need::default();
+        self.older = None;
+        self.overdraft = 0;
+        self.start_counting();
     }
 
     fn start_counting(&mut self) {
@@ -581,14 +607,17 @@ where
             .lock()
             .map_err(|_| poisoned("space budget"))?;
         let now = self.inner.clock.monotonic();
-        let checkpoints = self.inner.checkpoints.load(Ordering::SeqCst);
+        // Once for each change: all that it counts belongs to one part. And before the stores are asked:
+        // what is taken away here is in the figures they give then.
+        self.see_checkpoints(&mut budget);
+        let checkpoints = budget.checkpoints;
         let fresh = !budget.room.nearly_full()
             && budget.asked_after == checkpoints
             && budget
                 .asked
                 .is_some_and(|at| now.saturating_duration_since(at) < ROOM_AGE);
         if !fresh {
-            budget.room = self.room(&budget, budget.unsettled)?;
+            budget.room = self.room(&budget, budget.all_unsettled())?;
             budget.asked = Some(now);
             budget.asked_after = checkpoints;
         }
@@ -612,7 +641,7 @@ where
         let mut refusable = plain_refusable || (!copies.is_empty() && !must_pass);
         let mut admitted = budget.room.take_leaving(need, spare);
         if !admitted && fresh {
-            budget.room = self.room(&budget, budget.unsettled)?;
+            budget.room = self.room(&budget, budget.all_unsettled())?;
             budget.asked = Some(now);
             admitted = budget.room.take_leaving(need, spare);
         }
@@ -630,7 +659,7 @@ where
         if admitted
             && refusable
             && budget.room.leans_inside()
-            && budget.unsettled.meta > budget.room.meta.reserve / OVERDRAFT_PART
+            && budget.all_unsettled().meta > budget.room.meta.reserve / OVERDRAFT_PART
         {
             admitted = false;
         }
@@ -727,7 +756,7 @@ where
         if disks.minus(need).is_some() || !self.ask_relief() {
             return Ok(false);
         }
-        budget.room = self.room(budget, budget.unsettled)?;
+        budget.room = self.room(budget, budget.all_unsettled())?;
         // Without room for a checkpoint there were only estimates before.
         if budget.room.minus(need).is_none() && !budget.room.exhausted() {
             self.settle_anew(budget)?;
@@ -738,11 +767,18 @@ where
     /// Settles, and asks the stores for the exact figures.
     fn settle_anew(&self, budget: &mut SpaceBudget) -> Result<()> {
         self.settle(budget.room.reserve())?;
-        budget.unsettled = Need::default();
-        budget.overdraft = 0;
-        budget.start_counting();
+        budget.settled();
         budget.room = self.room(budget, Need::default())?;
         Ok(())
+    }
+
+    /// The caller holds the mutation lock.
+    fn see_checkpoints(&self, budget: &mut SpaceBudget) {
+        // In this order: a checkpoint tells its record before it is counted.
+        let checkpoints = self.inner.checkpoints.load(Ordering::SeqCst);
+        let stored = Lsn::new(self.inner.stored_lsn.load(Ordering::SeqCst));
+        let last = Lsn::new(self.inner.last_lsn.load(Ordering::SeqCst));
+        budget.see_checkpoints(checkpoints, stored, last);
     }
 
     /// What `record` makes the engine copy for the newest snapshot. Rows of changes that are not
@@ -753,7 +789,6 @@ where
         if set.newest_live().is_none() {
             return Ok(Copies::default());
         }
-        budget.see_checkpoints(self.inner.checkpoints.load(Ordering::SeqCst));
         let r = self.inner.engine.read()?;
         let crypto = self.inner.crypto.as_deref();
         Copies::of(&r, &set, record, kvs, crypto, |id| {
@@ -787,7 +822,7 @@ where
             total: &self.inner.held_bytes,
             bytes: need.host,
         };
-        budget.room = self.room(&budget, budget.unsettled)?;
+        budget.room = self.room(&budget, budget.all_unsettled())?;
         if self.inner.options.space_admission && !budget.room.take(need) {
             if !budget.room.exhausted() {
                 self.settle_anew(&mut budget)?;
@@ -851,7 +886,6 @@ where
             meta: meta(payload).0,
             rows: meta(payload).1,
         };
-        budget.see_checkpoints(self.inner.checkpoints.load(Ordering::SeqCst));
         // The list of a file cut to `size` is shorter.
         let mut list = |id: InodeId, size: u64| {
             let room = store.chunk_list_room(id, size)?;
@@ -969,7 +1003,7 @@ where
             took: done.saturating_duration_since(now),
             found: budget.room.inside,
         });
-        budget.room = self.room(budget, budget.unsettled)?;
+        budget.room = self.room(budget, budget.all_unsettled())?;
         Ok(())
     }
 
@@ -1014,14 +1048,47 @@ mod tests {
     fn a_checkpoint_starts_the_count_anew() {
         let mut budget = SpaceBudget::default();
         let id = InodeId::ROOT;
-        budget.see_checkpoints(1);
+        let next = |budget: &mut SpaceBudget, n| {
+            budget.see_checkpoints(n, Lsn::ZERO, Lsn::ZERO);
+        };
+        next(&mut budget, 1);
         for _ in 0..2 {
             budget.listed.insert(id, 2);
             budget.copied.insert(id);
-            budget.see_checkpoints(budget.checkpoints);
+            let now = budget.checkpoints;
+            next(&mut budget, now);
             assert_eq!(budget.listed.len(), 1);
-            budget.see_checkpoints(budget.checkpoints + 1);
+            next(&mut budget, now + 1);
             assert!(budget.listed.is_empty() && budget.copied.is_empty());
+        }
+    }
+
+    /// A change counts until a checkpoint stored it, and not longer.
+    #[test]
+    fn what_a_checkpoint_stored_is_no_longer_unsettled() {
+        let log = |log| Need {
+            log,
+            ..Need::default()
+        };
+        let mut budget = SpaceBudget::default();
+        // The checkpoint, the record it stored, the last one that is logged, what was admitted since the
+        // step before, and what still counts.
+        for (n, stored, last, more, counts) in [
+            (0, 0, 10, 1, 1),
+            (1, 5, 20, 10, 11),
+            (1, 5, 30, 100, 111),
+            // The older part goes up to record 20.
+            (2, 19, 40, 1_000, 1_111),
+            (3, 20, 50, 10_000, 11_100),
+            // Not before the next checkpoint, although this one tells more.
+            (3, 50, 60, 100_000, 111_100),
+            (4, 50, 70, 1_000_000, 1_100_000),
+            (5, 70, 70, 0, 0),
+            (6, 70, 70, 0, 0),
+        ] {
+            budget.unsettled = budget.unsettled.and(log(more));
+            budget.see_checkpoints(n, Lsn::new(stored), Lsn::new(last));
+            assert_eq!(budget.all_unsettled().log, counts, "checkpoint {n}");
         }
     }
 

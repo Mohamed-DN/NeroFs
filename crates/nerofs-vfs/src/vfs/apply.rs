@@ -1531,6 +1531,7 @@ where
     st.checkpoint = c;
     st.carved = c;
     retire_applied(inner, st)?;
+    inner.stored_lsn.store(c.get(), Ordering::SeqCst);
     inner.checkpoints.fetch_add(1, Ordering::SeqCst);
     st.checkpoint_waits = false;
     st.bytes_since_checkpoint = 0;

@@ -718,6 +718,8 @@ struct Inner<E, D: JournalDir, S> {
     served: Condvar,
     /// Checkpoints completed since open.
     checkpoints: AtomicU64,
+    /// The last record that a checkpoint stored; told before `checkpoints` counts it.
+    stored_lsn: AtomicU64,
     /// Journal segments retired since open.
     retired_segments: AtomicU64,
     /// Cursors, findings and pacing of scrub and repair (leaf lock, WP-2.5b).
