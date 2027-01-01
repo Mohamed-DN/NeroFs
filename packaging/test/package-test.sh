@@ -130,6 +130,8 @@ data_dir = "/var/lib/nerofs/data/main"
 root_uid = $(id -u nobody)
 root_gid = $(id -g nobody)
 
+[dataset.many_changes]
+
 [[export]]
 name = "share"
 dataset = "main"
@@ -221,7 +223,7 @@ ok "systemd restarts a killed server and nothing is lost"
 
 step "backup"
 refused "is open in a running server" nerofs-backup create --to "$work/backups"
-[[ -z "$(ls -A "$work/backups")" ]] || die "a refused backup left files behind"
+[[ -z "$(ls -A -I .nerofs-lock "$work/backups")" ]] || die "a refused backup left files behind"
 ok "refuses to copy a dataset that is in use"
 output="$(nerofs-backup create --to "$work/backups" --service nerofs)"
 printf '%s\n' "$output"

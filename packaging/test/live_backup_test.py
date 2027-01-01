@@ -488,7 +488,7 @@ class LiveBackupTrial(unittest.TestCase):
             "runpy.run_path(sys.argv[0], run_name='__main__')\n"
         )
         shutil.rmtree(self.finished()[0])
-        for path in self.backups.glob(".nerofs-*"):
+        for path in self.backups.glob(".nerofs-2*"):
             shutil.rmtree(path)
         command = self.create(config)
         child = subprocess.Popen(
@@ -510,7 +510,7 @@ class LiveBackupTrial(unittest.TestCase):
         [backup] = self.finished()
         packs = self.packs(backup)
         self.assertEqual(left, {name: packs[name] for name in left})
-        self.assertEqual([p.name for p in self.backups.iterdir()], [backup.name])
+        self.assertEqual([p.name for p in self.backups.glob("*nerofs-2*")], [backup.name])
         self.no_image()
         self.stop_server()
         self.assertEqual(self.restore(backup, False), self.files)

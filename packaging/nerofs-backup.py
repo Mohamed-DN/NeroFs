@@ -45,9 +45,9 @@ prune    removes old backups. --keep 7d,4w,6m keeps one of each of the last 7 da
          weeks and of the last 6 such months (UTC), for each dataset by itself, and of a day rather one that passed
          its drill. It always keeps the newest backup, the newest that passed for each dataset, and everything newer than
          that. It never touches what it cannot read, what others can change, or a date in the future. It removes NOTHING while
-         the alert many-changes is open or the server does not answer (--without-server), or if a dataset
-         is less than half as large in its newest backup as in an older one (--smaller-is-right): then the old ones may
-         be all that is left. An empty --keep removes nothing.
+         the alert many-changes is open, nobody looks for it ([dataset.many_changes]) or the server does not answer
+         (--without-server), or if a dataset is less than half as large in its newest backup as in an older one
+         (--smaller-is-right, once; it is remembered): then the old ones may be all that is left. An empty --keep removes nothing.
 verify   checks every archive against the checksums in the backup, and that it holds only what a dataset
          can hold. What it or drill finds damaged is noted, and no later backup takes it over.
 drill    restores into a scratch directory and runs `nerofs-server verify-copy` on it: every dataset
@@ -151,8 +151,17 @@ SERVER_PATIENCE = 120
 # the file see it, it takes no room on a full disk, and it goes when the file goes.
 DAMAGED = stat.S_ISVTX
 # Damage that could not be noted beside the backup, for example because its disk is read-only.
-STATE = Path("/var/lib/nerofs-backup")
+# systemd names it for the units; it is the same place.
+STATE = Path(os.environ.get("STATE_DIRECTORY") or "/var/lib/nerofs-backup")
 NOT_NOTED = "damage-not-noted.json"
+# The newest backup that `prune` was told is right although it is much smaller: what is older is no measure any more.
+SMALLER = "smaller-is-right.json"
+# In a directory of backups. A file that only root can open: the directory itself anybody could lock who may read it.
+LOCK = ".nerofs-lock"
+# Seconds. `prune` has the lock while it looks and renames, which is short.
+LOCK_PATIENCE = 300
+# Why the last `prune` removed nothing although it should have. It goes with the next one that passes.
+PRUNE_REFUSED = "prune-refused.json"
 # What a disk says when it does not give something back.
 READ_ERRORS = {
     errno.EIO, errno.EBADMSG, errno.EUCLEAN, errno.ENODATA, errno.EILSEQ, errno.EREMOTEIO,
@@ -202,6 +211,14 @@ class Failure(Exception):
 
 
 STOP_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+
+
+class Refused(Failure):
+    """Old backups stay, because they may be all that is left: `why` is a code for the server, `dataset` the first one."""
+
+    def __init__(self, text, why, dataset):
+        super().__init__(text)
+        self.why, self.dataset = why, dataset
 
 
 def stop(*_):
@@ -1364,28 +1381,48 @@ def set_aside(partial, name):
 
 
 @contextlib.contextmanager
-def backups_stay(parent, alone=False):
-    """While a run reads or links older backups, none of them is removed. `alone`: for the run that removes them."""
+def backups_stay(parent, alone=False, makes=False):
+    """While a run reads or links older backups, none of them is removed. `alone`: for the run that removes
+    them. `makes`: for the one that makes a backup there. In a directory without backups nobody else leaves a file: it
+    may be the empty mount point of a disk that is not there.
+    """
+    fd = None
     try:
-        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except OSError:
+        create = os.O_CREAT if alone or makes or any(parent.glob("nerofs-*")) else 0
+        fd = os.open(parent / LOCK, os.O_RDWR | create | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode) or status.st_uid != os.geteuid() or status.st_mode & 0o077:
+            raise NotOurs(errno.EPERM, "others can change it", str(parent / LOCK))
+        end = time.monotonic() + LOCK_PATIENCE
+        waits = False
+        while True:
+            try:
+                fcntl.flock(fd, (fcntl.LOCK_EX if alone else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as e:
+                if alone:
+                    raise Failure(f"{parent}: another backup, drill or restore works there now; nothing was removed") from e
+                if time.monotonic() > end:
+                    raise Failure(f"{parent}: another run removes old backups there and does not end") from e
+                if not waits:
+                    say(f"waiting until another run has removed old backups from {parent}")
+                waits = True
+                time.sleep(0.2)
+    except OSError as e:
+        # A disk that is read-only or keeps no locks, or another user. Whoever only reads goes on.
+        if fd is not None:
+            os.close(fd)
+            fd = None
         if alone:
-            raise
-        # Whoever may not list it can still read a backup whose name they know.
-        yield None
-        return
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB if alone else fcntl.LOCK_SH)
-        except BlockingIOError as e:
-            raise Failure(f"{parent}: another backup, drill or restore works there now; nothing was removed") from e
-        except OSError as e:
-            # A file system without locks. Whoever only reads goes on.
-            if alone:
-                raise Failure(f"{parent}: this file system keeps no locks, so a backup could be in use: remove old ones by hand") from e
-        yield fd
-    finally:
+            raise Failure(f"{parent / LOCK}: {e.strerror}: a backup could be in use, so nothing was removed") from e
+    except BaseException:
         os.close(fd)
+        raise
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def finished_backups(parent):
@@ -2262,7 +2299,7 @@ def create(args):
     if args.other_disk and same_disk(parent, "/"):
         raise Failure(f"{parent} is on the system disk; is the backup disk mounted?")
     # A live backup goes on from what an interrupted one had copied, and removes that only when it is done.
-    with backups_stay(parent), leftovers(parent, ".nerofs-*.partial", **{"keep": read_log} if args.live else {}) as kept:
+    with backups_stay(parent, makes=True), leftovers(parent, ".nerofs-*.partial", **{"keep": read_log} if args.live else {}) as kept:
         write_backup(args, parent, datasets, size, left_out, kept)
 
 
@@ -2561,6 +2598,7 @@ def write_note(args, now, backups, saved=None, listed=(), unreadable=0):
     }
     note["on"], note["next"] = next_run()
     # How many of them stay, if the nightly backup removes old ones.
+    note["prune_refused"] = prune_refused()
     with contextlib.suppress(argparse.ArgumentTypeError):
         rule = keep_rule(os.environ.get("NEROFS_BACKUP_KEEP", ""))
         note["keep"] = {"days": rule.get("d", 0), "weeks": rule.get("w", 0), "months": rule.get("m", 0)} if rule else None
@@ -2730,31 +2768,85 @@ def kept_by(rule, backups):
 
 def much_smaller(backups):
     """The datasets that are less than half as large in their newest backup as in an older one: as after a loss."""
-    found = []
+    found, accepted = {}, smaller_is_right()
     for name in sorted({name for b in backups for name in b[2]["datasets"]}):
-        sizes = [size_of(b[1], b[2], name) for b in sorted(backups, key=lambda b: b[0]) if name in b[2]["datasets"]]
-        if max(sizes) > SMALL and sizes[-1] < max(sizes) / 2:
-            found.append(name)
+        holding = sorted((b for b in backups if name in b[2]["datasets"]), key=lambda b: b[0])
+        sizes = [size_of(b[1], b[2], name) for b in holding if b[0].timestamp() >= accepted.get(name, 0)]
+        if sizes and max(sizes) > SMALL and sizes[-1] < max(sizes) / 2:
+            found[name] = holding[-1][0].timestamp()
     return found
 
 
-def alert_open(cli):
-    """The datasets where many files were changed at once and nobody has said yet that it was meant; None if nobody knows."""
+def smaller_is_right():
+    """For each dataset that somebody said is right although it is smaller: when the newest backup of then was made."""
+    try:
+        with open_regular(STATE / SMALLER) as f:
+            return {str(name): float(made) for name, made in json.loads(f.read(1 << 20)).items()}
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        return {}
+
+
+def changes_known(cli):
+    """Whether many files were changed at once and nobody has said yet that it was meant: why old backups have to stay
+    (text, code, dataset), or None if they may go; and whether it is worth to ask again."""
+    silent = (
+        "the server does not answer, has not looked for alerts or has a dataset that did not open, so nobody knows whether many "
+        "files were changed at once", "other", None,
+    )
     try:
         answer = json.loads(ask_tool(cli, "status", "--output", "json"))
         datasets, looked = answer["datasets"], answer["alerts_checked_at"]
         now = time.time()
         # Without a look since the start, or for long, no alert means nothing. Nor does it for one that is not open.
         if looked <= now - answer["uptime_seconds"] - 2 or now - looked > ALERTS_TOO_OLD:
-            return None
+            return silent, True
         if any(d["state"] not in ("writable", "read_only") for d in datasets):
-            return None
-        return [d["name"] for d in datasets if any(alert["code"] == "many-changes" for alert in d["alerts"])]
-    except (ValueError, KeyError, TypeError, RecursionError):
-        return None
+            return silent, True
+        for d in datasets:
+            if any(alert["code"] == "many-changes" for alert in d["alerts"]):
+                return (
+                    f"in {d['name']} many files were changed at once, and nobody has said that it was meant (sudo nerofs status). "
+                    "Older backups may be all that is left of them", "many-changes", d["name"],
+                ), False
+        for d in datasets:
+            if d.get("changes_watched") is not True:
+                return (
+                    f"nobody looks whether many files of {d['name']} are changed at once, so the server could not warn: add "
+                    "[dataset.many_changes] to it in the configuration and restart nerofs (docs/OPERATIONS.md, section 5.19)",
+                    "not-watched", d["name"],
+                ), False
+        return None, False
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return silent, True
 
 
 def prune(args):
+    """Removes old backups, and notes for the server when that did not work in a run that nobody watches."""
+    try:
+        prune_directory(args)
+    except (Failure, OSError) as e:
+        if args.yes and not args.dry_run:
+            why, dataset = (e.why, e.dataset) if isinstance(e, Refused) else ("other", None)
+            with contextlib.suppress(OSError):
+                STATE.mkdir(mode=0o755, exist_ok=True)
+                write_file(STATE / PRUNE_REFUSED, json.dumps({"at": int(time.time()), "why": why, "dataset": dataset}) + "\n", 0o600)
+        raise
+    if not args.dry_run:
+        with contextlib.suppress(OSError):
+            (STATE / PRUNE_REFUSED).unlink(missing_ok=True)
+
+
+def prune_refused():
+    """What the last `prune` noted, or None."""
+    try:
+        with open_regular(STATE / PRUNE_REFUSED) as f:
+            noted = json.loads(f.read(4096))
+        return {"at": int(noted["at"]), "why": str(noted["why"]), "dataset": noted["dataset"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def prune_directory(args):
     parent = args.directory.resolve()
     if not parent.is_dir():
         raise Failure(f"{args.directory}: not a directory; is the backup disk mounted?")
@@ -2763,15 +2855,56 @@ def prune(args):
         return
     if not only_ours(parent):
         raise Failure(f"others can change {parent}: remove old backups by hand")
-    # A backup that reads or links them has the same lock, so this waits for nobody and nobody is surprised.
-    with backups_stay(parent, alone=True) as above:
-        remove_old(args, parent, above)
+    agreed = None
+    if args.dry_run or not args.yes:
+        # Nobody waits for a question, so the lock comes after it.
+        agreed, unfinished, stay = old_backups(args, parent, aloud=True)
+        if not agreed and not unfinished:
+            say("there is no old backup to remove")
+            return
+        may_go(args, parent, agreed, unfinished)
+        if args.dry_run:
+            say(f"--dry-run: {len(agreed)} backup(s) would go, {stay} stay")
+            return
+        try:
+            answer = input(f"Remove {len(agreed)} backup(s) for good? Type yes: ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() != "yes":
+            raise Failure("nothing was removed")
+    above = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        with backups_stay(parent, alone=True):
+            going, unfinished, stay = old_backups(args, parent, aloud=agreed is None)
+            if not going and not unfinished:
+                say("there is no old backup to remove")
+                return
+            if agreed is not None and not set(going) <= set(agreed):
+                raise Failure(f"nothing was removed: {parent} has changed since the question; run this again")
+            accepted = may_go(args, parent, going, unfinished)
+            if accepted:
+                STATE.mkdir(mode=0o755, exist_ok=True)
+                write_file(STATE / SMALLER, json.dumps({**smaller_is_right(), **accepted}) + "\n", 0o600)
+            for path in going:
+                # Under another name, a backup that is half removed does not look like one.
+                hidden = parent / f".{path.name}{REMOVING}"
+                if os.path.lexists(hidden):
+                    raise Failure(f"{hidden} is in the way: remove it by hand")
+                os.rename(path.name, hidden.name, src_dir_fd=above, dst_dir_fd=above)
+                unfinished.append(hidden)
+            os.fsync(above)
+        remove_hidden(parent, above, unfinished)
+    finally:
+        os.close(above)
+    usage = shutil.disk_usage(parent)
+    say(f"{len(going)} old backup(s) removed, {stay} stay; {gib(usage.free)} free of {gib(usage.total)}")
 
 
-def remove_old(args, parent, above):
-    """The part of `prune` that nobody else may disturb. `above`: the descriptor of the directory."""
+def old_backups(args, parent, aloud):
+    """Which backups go by the rule, what a run that was cut off left, and how many backups stay."""
     now = datetime.datetime.now(datetime.UTC)
-    backups, untouched = [], []
+    backups = []
+    tell = say if aloud else lambda text: None
     for path in sorted(parent.glob("nerofs-*")):
         try:
             datetime.datetime.strptime(path.name, NAME)
@@ -2785,72 +2918,66 @@ def remove_old(args, parent, above):
                 raise Failure(f"{path}: its date is in the future")
             backups.append((made, path, manifest, proven(path) is not None and not damaged_files(path)))
         except (Failure, OSError) as e:
-            untouched.append((path, str(e)))
-    for path, why in untouched:
-        say(f"{path.name}: not touched: {why}")
+            tell(f"{path.name}: not touched: {e}")
+    args.backups = backups
     reasons = kept_by(args.keep, backups)
-    going = [b[1] for b in backups if b[1] not in reasons]
     for _, path, _, _ in backups:
-        say(f"{path.name}: " + (f"stays ({', '.join(sorted(reasons[path]))})" if path in reasons else "goes"))
-    cut_off = [path for path in sorted(parent.glob(f".nerofs-*{REMOVING}")) if path.is_dir() and not path.is_symlink()]
-    if not going and not cut_off:
-        say("there is no old backup to remove")
-        return
-    if going:
-        if not args.smaller_is_right and (names := much_smaller(backups)):
-            raise Failure(
-                f"nothing was removed: {', '.join(names)} is less than half as large in the newest backup as in an older one. Look "
-                "whether files are missing. If you removed them yourself: the same command with --smaller-is-right"
+        tell(f"{path.name}: " + (f"stays ({', '.join(sorted(reasons[path]))})" if path in reasons else "goes"))
+    unfinished = [path for path in sorted(parent.glob(f".nerofs-*{REMOVING}")) if path.is_dir() and not path.is_symlink()]
+    return [b[1] for b in backups if b[1] not in reasons], unfinished, len(reasons)
+
+
+def may_go(args, parent, going, unfinished):
+    """Refuses to remove anything while older backups may be all that is left. Returns what is accepted as smaller."""
+    # One that was renamed just before a power cut can still be whole.
+    still = f". {', '.join(path.name for path in unfinished)} in {parent} can still be whole too" if unfinished else ""
+    smaller = much_smaller(args.backups)
+    if smaller and not args.smaller_is_right:
+        raise Refused(
+            f"nothing was removed: {', '.join(smaller)} is less than half as large in the newest backup as in an older one{still}. Look "
+            "whether files are missing. If you removed them yourself: the same command with --smaller-is-right, once",
+            "much-smaller", next(iter(smaller)),
+        )
+    if not args.without_server:
+        # Right after a backup with a stop, or after the boot, it may not answer yet.
+        end = time.monotonic() + (SERVER_PATIENCE if args.yes else 0)
+        while True:
+            refusal, again = changes_known(args.cli)
+            if not again or time.monotonic() >= end:
+                break
+            time.sleep(2)
+        if refusal is not None:
+            text, why, dataset = refusal
+            raise Refused(
+                f"nothing was removed: {text}{still}. If you know that all is well: the same command with --without-server", why, dataset
             )
-        if not args.without_server:
-            # Right after a backup with a stop, or after the boot, it may not answer yet.
-            end = time.monotonic() + (SERVER_PATIENCE if args.yes else 0)
-            while (names := alert_open(args.cli)) is None and time.monotonic() < end:
-                time.sleep(2)
-            if names is None:
-                raise Failure(
-                    "nothing was removed: the server does not answer, has not looked for alerts or has a dataset that did not open, "
-                    "so nobody knows whether many files were changed at once. "
-                    "If you know that all is well: the same command with --without-server"
-                )
-            if names:
-                raise Failure(
-                    f"nothing was removed: in {', '.join(names)} many files were changed at once, and nobody has said that it was meant "
-                    "(sudo nerofs status). Older backups may be all that is left of them"
-                )
-    if args.dry_run:
-        say(f"--dry-run: {len(going)} backup(s) would go, {len(reasons)} stay")
-        return
-    if going and not args.yes:
-        try:
-            answer = input(f"Remove {len(going)} backup(s) for good? Type yes: ")
-        except EOFError:
-            answer = ""
-        if answer.strip().lower() != "yes":
-            raise Failure("nothing was removed")
-    free = shutil.disk_usage(parent).free
-    for path in going:
-        # Under another name first: one that is half removed must not look like a backup.
-        hidden = parent / f".{path.name}{REMOVING}"
-        if hidden.exists():
-            raise Failure(f"{hidden} is in the way: remove it by hand")
-        os.rename(path.name, hidden.name, src_dir_fd=above, dst_dir_fd=above)
-        cut_off.append(hidden)
-    os.fsync(above)
+    return smaller
+
+
+def remove_hidden(parent, above, hidden):
+    """Removes what is no backup any more. Others may work in the directory meanwhile."""
     failed = []
-    for path in cut_off:
-        if os.stat(path.name, dir_fd=above, follow_symlinks=False).st_uid != os.geteuid():
-            failed.append(f"{path} belongs to another user")
+    for path in hidden:
+        try:
+            # Another run may be at it.
+            fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=above)
+        except FileNotFoundError:
             continue
         try:
+            if not only_we_write(os.fstat(fd)):
+                failed.append(f"{path}: others can change it")
+                continue
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             shutil.rmtree(path.name, dir_fd=above)
+        except BlockingIOError:
+            continue
         except OSError as e:
             failed.append(f"{path} could not be removed completely: {e.strerror}")
+        finally:
+            os.close(fd)
     os.fsync(above)
     if failed:
         raise Failure("; ".join(failed))
-    usage = shutil.disk_usage(parent)
-    say(f"{len(going)} old backup(s) removed, {len(reasons)} stay; {gib(max(0, usage.free - free))} more room, {gib(usage.free)} free of {gib(usage.total)}")
 
 
 def ask_tool(*command):
@@ -3056,12 +3183,23 @@ def agree(args, datasets, parent):
         "nothing is stopped for it" if args.live
         else f"THE SHARED FOLDERS ARE NOT AVAILABLE during the copy, {'now' if args.once else 'every night and now for the first one'}"
     )
+    # Without that watch the server could not say that the old backups are needed.
+    blind = [d["name"] for d in datasets if "many_changes" not in d]
     if not args.once:
-        kept = sum(args.keep.values())
+        if args.keep and blind:
+            raise Failure(f"nothing was changed: --keep needs the table [dataset.many_changes] for {', '.join(blind)} (docs/OPERATIONS.md, section 5.19)")
+        if args.keep is None:
+            args.keep = {} if blind else keep_rule(KEEP)
         words = [f"{n} {word}" for unit, word in (("d", "days"), ("w", "weeks"), ("m", "months")) if (n := args.keep.get(unit))]
-        say(f"OLD BACKUPS ARE REMOVED: one of each of the last {', '.join(words)} stays (--keep)" if words else "old backups are never removed")
-        if words and not args.live and kept * size > shutil.disk_usage(parent).free:
-            say(f"warning: {kept} backups of this size need {gib(kept * size)}, and {gib(shutil.disk_usage(parent).free)} are free")
+        if words:
+            say(f"OLD BACKUPS ARE REMOVED: one of each of the last {', '.join(words)} stays (--keep)")
+            kept, free = sum(args.keep.values()), shutil.disk_usage(parent).free
+            if not args.live and kept * size > free:
+                say(f"warning: {kept} backups of this size need {gib(kept * size)}, and {gib(free)} are free")
+        else:
+            say("old backups are never removed, so the disk fills up in the end" + (
+                f"; for that, add [dataset.many_changes] to {', '.join(blind)} and say --keep {KEEP} (docs/OPERATIONS.md, section 6.1)" if blind else ""
+            ))
     if not args.yes:
         try:
             answer = input("Start now? Type yes: ")
@@ -4102,7 +4240,7 @@ def main():
     p.add_argument("--live", action="store_true")
     p.add_argument("--yes", action="store_true")
     p.add_argument("--once", action="store_true")
-    p.add_argument("--keep", type=keep_rule, default=keep_rule(KEEP), metavar="RULE")
+    p.add_argument("--keep", type=keep_rule, metavar="RULE")
     drill_options(p)
     p = commands.add_parser("prune")
     p.add_argument("--in", type=filled_path, required=True, dest="directory")

@@ -1123,7 +1123,7 @@ sudo systemctl disable --now nerofs-backup.timer nerofs-backup-check.timer
 sudo rm -f /var/lib/nerofs-backup/status.json
 ```
 
-**Old backups** go by a rule, `NEROFS_BACKUP_KEEP` in `/etc/nerofs/backup.env`. `7d,4w,6m` is what `setup` writes: one of each of the last 7 days that have any, of the last
+**Old backups** go by a rule, `NEROFS_BACKUP_KEEP` in `/etc/nerofs/backup.env`. `7d,4w,6m` is what `setup` writes if every dataset has the table `[dataset.many_changes]` (section 5.19): one of each of the last 7 days that have any, of the last
 4 such weeks and of the last 6 such months, about 17 in all. The nightly backup removes the others after its drill has passed. If the rule is empty, none is ever removed: when the
 disk is full, the next backup is refused and the check fails a day later. By hand:
 
@@ -1134,9 +1134,11 @@ sudo nerofs-backup prune --in /mnt/backup/nerofs --keep 7d,4w,6m
 
 - What always stays: the newest backup, the newest of each dataset that passed its drill, everything newer than that, and what the tool cannot read or others can change. Each dataset counts for itself, so a weekly
   backup with a stop does not go because of the nightly live ones.
-- **Nothing goes when the old backups may be all that is left:** while the alert `many-changes` is open (section 5.19), while the server does not answer, or if a dataset is less than half as large as in an older backup.
-  The command says why and fails, and so does the nightly unit, although its backup is good. Look whether files are missing. If it was you, run the command by hand with `--smaller-is-right`.
+- **Nothing goes when the old backups may be all that is left:** while the alert `many-changes` is open, while nobody looks for it because a dataset has no such table, while the server does not answer, or if a dataset is less than half as large as in an older backup.
+  The command says why and fails, and so does the nightly unit, although its backup is good. Look whether files are missing. If it was you, run the command by hand with `--smaller-is-right`, once: the larger backups from before are then no measure any more.
+  `--without-server` is for a server that is stopped on purpose, or a dataset that you do not want to be watched.
 - It cannot notice an attack that the alert did not see and that left the sizes as they were. The weeks and months are there for that: do not keep only days.
+- After a power cut in the middle, what was half removed is in a hidden directory, `.nerofs-DATE.removing`, and the next run goes on with it. Until then it can still be whole: to have it back, rename it to `nerofs-DATE`.
 - It waits for no other run: while a backup, a drill or a restore works in that directory, it removes nothing.
 
 The tool leaves out a dataset with configuration keys it does not know, because part of such a dataset
