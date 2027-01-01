@@ -224,6 +224,15 @@ struct Shared {
 }
 
 impl Shared {
+    /// Shares `tables`, taken since `epoch` began, or gives back those that another thread shared
+    /// meanwhile: of two taken while a commit runs only one may hold that commit, and nobody may see it
+    /// come and go. `None` if a commit ended since then. `tables` may then be older than that commit, or
+    /// newer than what is shared now, so they are of no use to anybody.
+    fn offer(shared: &RwLock<Self>, epoch: u64, tables: Arc<Tables>) -> Option<Arc<Tables>> {
+        let mut shared = shared.write().unwrap_or_else(PoisonError::into_inner);
+        (shared.epoch == epoch).then(|| Arc::clone(shared.tables.get_or_insert(tables)))
+    }
+
     /// Ends the sharing: the next snapshot opens a transaction of its own.
     fn end(shared: &RwLock<Self>) {
         let mut shared = shared.write().unwrap_or_else(PoisonError::into_inner);
@@ -1215,12 +1224,13 @@ impl Backend for RedbBackend {
 
     fn snapshot(&self) -> Result<RedbSnap> {
         self.health.check()?;
-        let read = self.shared.read().unwrap_or_else(PoisonError::into_inner);
-        let (epoch, kept) = (read.epoch, read.tables.clone());
-        drop(read);
-        let tables = if let Some(tables) = kept {
-            tables
-        } else {
+        let tables = loop {
+            let read = self.shared.read().unwrap_or_else(PoisonError::into_inner);
+            let (epoch, kept) = (read.epoch, read.tables.clone());
+            drop(read);
+            if let Some(tables) = kept {
+                break tables;
+            }
             let tables = self.health.guarded(|| {
                 // Before the transaction begins: a commit between the two makes it look older, no newer.
                 let generation = Arc::clone(&self.generations().current);
@@ -1231,14 +1241,8 @@ impl Backend for RedbBackend {
                     _generation: generation,
                 }))
             })?;
-            let mut shared = self.shared.write().unwrap_or_else(PoisonError::into_inner);
-            if shared.epoch == epoch {
-                // One that another thread stored meanwhile goes first: of two taken while a commit
-                // runs only one may hold that commit, and nobody may see it come and go.
-                Arc::clone(shared.tables.get_or_insert(tables))
-            } else {
-                // A commit ended since this began: it may be of the state before.
-                tables
+            if let Some(tables) = Shared::offer(&self.shared, epoch, tables) {
+                break tables;
             }
         };
         Ok(RedbSnap {
@@ -1554,6 +1558,28 @@ mod tests {
             assert!(shared().is_none());
             assert!(!same(&f, &engine.snapshot().unwrap()));
         }
+    }
+
+    /// Of the transactions begun while a commit runs, one may hold it and one not. The one that was begun
+    /// before the last commit ended is refused: it may be the newer one.
+    #[test]
+    fn a_transaction_from_before_the_last_commit_ended_is_not_handed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_backend(dir.path(), &RedbOptions::default()).unwrap();
+        let take = || engine.snapshot().unwrap().tables.take().unwrap();
+        let epoch = || engine.shared.read().unwrap().epoch;
+        let (begun, tables) = (epoch(), take());
+        super::Shared::end(&engine.shared);
+        assert!(super::Shared::offer(&engine.shared, begun, tables).is_none());
+        assert!(engine.shared.read().unwrap().tables.is_none());
+
+        // The first one of an epoch stays.
+        let (now, first) = (epoch(), take());
+        super::Shared::end(&engine.shared);
+        let second = take();
+        assert!(super::Shared::offer(&engine.shared, now, std::sync::Arc::clone(&first)).is_none());
+        let got = super::Shared::offer(&engine.shared, epoch(), first).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&got, &second));
     }
 
     #[test]
