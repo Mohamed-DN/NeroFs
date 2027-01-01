@@ -1144,7 +1144,8 @@ where
     ///
     /// R-MB3-9 order: `ReadOnly`, `Stale` (directory, then inode), `NotADirectory`,
     /// `PermissionDenied`, name errors, `AlreadyExists`, `PermissionDenied` (w+x),
-    /// `IsADirectory` (target), `TooManyLinks`.
+    /// `IsADirectory` (target), `Stale` (a removed file that only an open handle keeps),
+    /// `TooManyLinks`.
     pub fn link(&self, p: &Principal, ino: InodeId, dir: InodeId, name: &[u8]) -> Result<Attr> {
         let attr = {
             let lock = self.begin()?;
@@ -1195,6 +1196,10 @@ where
                         ErrorKind::IsADirectory,
                         "a directory cannot have a second name",
                     ));
+                }
+                // Only an open handle keeps it: there is no way back to a name (PC-7).
+                if target.nlink == 0 {
+                    return Err(stale(ino));
                 }
                 if target.domain_id != parent.domain_id {
                     return Err(Error::new(

@@ -21,6 +21,7 @@ mod beside_checkpoint;
 mod binding;
 mod crash;
 mod damage;
+mod extended_model;
 mod file_ops;
 mod find;
 mod gc;

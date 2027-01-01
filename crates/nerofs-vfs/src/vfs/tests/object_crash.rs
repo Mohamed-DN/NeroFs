@@ -175,7 +175,7 @@ pub(super) struct ObjStack {
     pub(super) engine: Arc<CrashEngine>,
     packs: SimObject,
     remote: SimRemote,
-    cd: Arc<Countdown>,
+    pub(super) cd: Arc<Countdown>,
     pub(super) clock: Arc<ManualClock>,
     pub(super) crypto: Option<Arc<DatasetCrypto>>,
     /// Keep the journal until its records are drained (`VfsOptions`).
@@ -191,7 +191,7 @@ fn crash_engine(inner: MemEngine, cd: &Arc<Countdown>) -> Arc<CrashEngine> {
     })
 }
 
-fn make_crypto(seed: u64) -> Arc<DatasetCrypto> {
+pub(super) fn make_crypto(seed: u64) -> Arc<DatasetCrypto> {
     let mut rng = SeededRng::new(seed);
     let dk = DatasetKey::random(&mut rng).unwrap();
     let domk = DomainKey::random(&mut rng).unwrap();
@@ -226,7 +226,7 @@ impl ObjStack {
         self.open_as(SemanticProfile::Posix)
     }
 
-    fn open_as(&self, profile: SemanticProfile) -> Result<(ObjVfs, Arc<RemoteBridge>)> {
+    pub(super) fn open_as(&self, profile: SemanticProfile) -> Result<(ObjVfs, Arc<RemoteBridge>)> {
         let packs = CrashPacks {
             inner: self.packs.clone(),
             cd: Arc::clone(&self.cd),

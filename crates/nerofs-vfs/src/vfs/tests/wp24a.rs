@@ -1127,7 +1127,7 @@ fn a_link_to_an_open_unlinked_file_is_refused() {
         .open_handle(&r, f, owner, ShareAccess::READ, ShareMode::ALL)
         .unwrap();
     v.unlink(&r, ROOT, b"a").unwrap();
-    assert_eq!(kind(v.link(&r, f, ROOT, b"b")), ErrorKind::Corrupt);
+    assert_eq!(kind(v.link(&r, f, ROOT, b"b")), ErrorKind::Stale);
     v.close_handle(h).unwrap();
     assert_eq!(kind(v.lookup(&r, ROOT, b"b")), ErrorKind::NotFound);
     assert_eq!(kind(v.getattr(f)), ErrorKind::Stale);
