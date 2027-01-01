@@ -314,7 +314,9 @@ impl Iam {
         };
         c.passwords = passwords;
         by.clone_into(&mut c.by);
-        c.at = m.now;
+        // Never the time of the one before: accepted anew is another mark, also within a second.
+        let before = self.connection().map_or(0, |b| b.at.saturating_add(1));
+        c.at = m.now.max(before);
         store::replace(&self.file, &c)?;
         *lock(&self.connection) = Some(Arc::new(c));
         *lock(&self.trouble) = None;

@@ -471,6 +471,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..forms::Typed::default()
         };
         let account = people.accounts.last().ok_or("no accounts")?;
+        let came = [(7200, "192.0.2.20"), (90_000, "192.0.2.31")].map(|(ago, from)| {
+            nerofs_console::store::Seen {
+                at: v.now - ago,
+                from: from.into(),
+            }
+        });
         let mine = |no_code| forms::Mine {
             shared: Some("NeroID"),
             keys: Some("https://iam.example.org"),
@@ -480,6 +486,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             home: true,
             changing: false,
             no_code,
+            came: &came,
+            now: v.now,
         };
         let goal = nerofs_console::goal::Goal::default();
         let entry = forms::Entry {

@@ -837,13 +837,20 @@ impl Door {
         Ok(ended.filter_map(|(_, s)| s.stay).collect())
     }
 
-    /// The last time that somebody came in as `who` without the code, other than with this session.
+    /// The last times that somebody came in as `who` without the code, the newest first.
+    #[must_use]
+    pub fn came_without_code(&self, who: &Who) -> Vec<Seen> {
+        let inside = lock(&self.inside);
+        let account = inside.store.open_account(&who.name);
+        let n = account.and_then(|a| a.no_code.as_ref());
+        n.map_or_else(Vec::new, |n| n.came.iter().rev().cloned().collect())
+    }
+
+    /// The last time, other than with this session.
     #[must_use]
     pub fn last_without_code(&self, who: &Who) -> Option<Seen> {
-        let inside = lock(&self.inside);
-        let account = inside.store.open_account(&who.name)?;
-        let mut came = account.no_code.as_ref()?.came.iter().rev();
-        came.find(|p| who.weak.as_ref() != Some(*p)).cloned()
+        let mut came = self.came_without_code(who).into_iter();
+        came.find(|p| who.weak.as_ref() != Some(p))
     }
 
     /// The owners whom the shared sign-in alone lets in now.

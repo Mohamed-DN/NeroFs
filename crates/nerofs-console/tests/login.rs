@@ -1110,6 +1110,8 @@ async fn an_owner_who_decided_so_comes_in_without_the_code() {
         seen.contains("Last sign-in without a code") && seen.contains("127.0.0.1"),
         "{seen}"
     );
+    let list = h.get(&mut b, "/me").await.body;
+    assert!(list.contains("Recent sign-ins without a code"), "{list}");
     let own = h.get(&mut b, "/").await.body;
     assert!(!own.contains("Last sign-in without a code"), "{own}");
     // Somebody else's account is as before.

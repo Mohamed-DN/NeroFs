@@ -782,7 +782,7 @@ one owner with a password here: that is the way in when the shared sign-in is do
   the page, or compare and accept the keys again under *Users*, *NeroID*. Turning it off there lets connected people use their password here again.
 - **"Sign-in with NeroID is blocked"**: an owner typed 10 wrong codes of the app after the shared sign-in, or somebody who uses theirs did. Their password here still works, and signing in with it unblocks this way.
 - **An owner who doesn't want to type the code after NeroID**: sign in with your password here, open your own page and turn on *Sign-in without a code*. Whoever controls NeroID can then sign in here as you, so do this only if NeroID asks
-  for a passkey or a second factor. What gives access to others or shows file names still asks for password and code. First try once that your password works here while NeroID is down. The overview shows the last sign-in of this kind: if it
+  for a passkey or a second factor. What gives access to others or shows file names still asks for password and code. First do two things: try once that your password works here while NeroID is down, and turn on the notices of NeroID (`neroid-notice`) and wait until one has really arrived. A used recovery kit or an added passkey is the early sign that somebody took NeroID. The overview shows the last sign-in of this kind: if it
   wasn't you, turn this off on your own page, which also ends those sessions, and look at NeroID.
   After a copy of `/var/lib/nerofs-console` was put back, this may be on again though it had been turned off. Before you start the page:
 

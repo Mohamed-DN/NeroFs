@@ -73,8 +73,8 @@ pub struct Seen {
     pub from: String,
 }
 
-/// So many of them are kept: the newest is often one's own.
-const CAME: usize = 2;
+/// So many of them are kept: the newest are often one's own.
+const CAME: usize = 5;
 
 /// Somebody at a shared sign-in. Both together, and nothing else, say who it is: names and addresses change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1142,13 +1142,16 @@ mod tests {
         assert!(s.account("Ada").unwrap().no_code.is_none());
         s.link("Ada", Some(link), entry(2)).unwrap();
         s.set_no_code("Ada", Some("m".into()), entry(2)).unwrap();
-        for at in 3..6 {
+        for at in 3..9 {
             s.came_without_code("Ada", entry(at)).unwrap();
         }
         drop(s);
         let mut s = Store::open(d.path()).unwrap();
         let came = &s.account("Ada").unwrap().no_code.as_ref().unwrap().came;
-        assert_eq!(came.iter().map(|p| p.at).collect::<Vec<_>>(), [4, 5]);
+        assert_eq!(
+            came.iter().map(|p| p.at).collect::<Vec<_>>(),
+            [4, 5, 6, 7, 8]
+        );
         assert_eq!(s.ask_code(9).unwrap(), 1);
         assert_eq!(s.ask_code(9).unwrap(), 0);
         drop(s);

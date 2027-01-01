@@ -1279,6 +1279,7 @@ impl Site {
             role: who.role,
             weak: who.weak.is_some(),
         };
+        let came = self.door.came_without_code(who);
         let mine = forms::Mine {
             shared: self.shared(v).map(|iam| iam.login.name.as_str()),
             keys: self
@@ -1292,6 +1293,8 @@ impl Site {
             home: !v.moment.public,
             changing: path == "/me/password",
             no_code: who.no_code,
+            came: &came,
+            now: v.moment.now,
         };
         page(
             status,

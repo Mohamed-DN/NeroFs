@@ -18,7 +18,7 @@ use crate::pages::{
     MARK, Me, OFFERED, Page, beside, called, command, document, info, leading, role, shell,
 };
 use crate::secret::{AppSecret, MIN_PASSWORD};
-use crate::store::Invitation;
+use crate::store::{Invitation, Seen};
 use crate::text::{Lang, Theme, Words};
 
 /// What went wrong with the last form, in words for whoever filled it in.
@@ -643,6 +643,10 @@ pub struct Mine<'a> {
     pub changing: bool,
     /// Whether the shared sign-in alone lets this owner in.
     pub no_code: bool,
+    /// When and from where it last did, the newest first.
+    pub came: &'a [Seen],
+    /// Now.
+    pub now: Time,
 }
 
 /// Coming in through the shared sign-in without the code of the app. What it costs stands in sight.
@@ -658,6 +662,10 @@ fn no_code(w: &Words, mine: &Mine<'_>) -> Html {
         @if on {
             p { (w.t("Attivo", "On")) }
             p { strong { (called(w, w.t(concat!("Chi controlla ", login!(), " può entrare qui come te."), concat!("Whoever controls ", login!(), " can sign in here as you.")))) } }
+            @if !mine.came.is_empty() {
+                p { (w.t("Ultimi accessi senza codice", "Recent sign-ins without a code")) ":" }
+                ul.inside { @for p in mine.came { li { (w.moment(p.at, mine.now)) ", " (p.from) } } }
+            }
             form method="post" action="/me/no-code/off" {
                 @let off = w.t("Disattiva", "Turn off");
                 (beside(html! { button type="submit" aria-label={ (off) ": " (title) } { (off) } }, info(w, "no-code-off", off, w.t("Chiude anche le sessioni iniziate senza codice. Al prossimo accesso il codice è di nuovo richiesto.", "Also ends the sessions that began without a code. The next sign-in asks for the code again."))))
