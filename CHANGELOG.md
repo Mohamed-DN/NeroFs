@@ -786,3 +786,4 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   `nerofs-backup` writes this into its note, and `GET /v1/overview` gives it as `backups` and each dataset's `places.native`.
 - 2027-01-01 — **Changed** (web console): shorter and calmer texts on every page in both languages. What an action takes away stays in sight: turning off sign-in with NeroID says that
   users without a NeroFS password can no longer sign in. A late backup on the overview names the disk only if it is missing or full.
+- 2027-01-01 — **Measured** (SMB bridge): `save-speed.sh` shows how fast a phone can save, with NeroFS on the disk and in memory. Nothing is confirmed from memory: ADR-0024.
