@@ -211,19 +211,20 @@ pub(crate) fn beside(what: Html, i: Html) -> Html {
     html! { div.beside { (what) (i) } }
 }
 
-/// The sign for a state: a shape for each, so that nobody has to tell colours apart.
+/// The sign for a state: a shape for each, so that nobody has to tell colours apart. Drawn for NeroFS, from no icon set:
+/// one thread that passes over and under itself, and a gap where it goes under.
 pub(crate) fn sign(kind: &str) -> Html {
     let inside = match kind {
-        "good" => {
-            r#"<circle cx="12" cy="12" r="8.5"/><circle class="in" cx="12" cy="12" r="3.5"/>"#
-        }
+        "good" => r#"<path d="M16.8 4.7A8.8 8.8 0 1 0 20 8.4M7.8 11.8l3.7 3.9L21 4.2"/>"#,
         "warning" => {
-            r#"<path d="M12 3.2 21.5 20h-19z"/><path class="line" d="M12 10v4.6M12 17v.6"/>"#
+            r#"<path d="M13.6 2.6L4.2 18.3c-.5.9.1 1.9 1.1 1.9h13.7c1 0 1.6-1 1.1-1.9L15 9.6M12 11.2v2.9M12 16.7v.1"/>"#
         }
         "urgent" => {
-            r#"<path class="full" d="M8 2.5h8L21.5 8v8L16 21.5H8L2.5 16V8z"/><path class="line" d="M12 7v6M12 16.2v.6"/>"#
+            r#"<path class="full" d="M4.8 4.6h8.6a2 2 0 0 1 1.4.6l4 4a2 2 0 0 1 .6 1.4v8.6a2.4 2.4 0 0 1-2.4 2.4H4.8A2.4 2.4 0 0 1 2.4 19.2V7a2.4 2.4 0 0 1 2.4-2.4zM8.43 8.93L10.90 11.40L13.37 8.93A1.2 1.2 0 0 1 15.07 10.63L12.60 13.10L15.07 15.57A1.2 1.2 0 0 1 13.37 17.27L10.90 14.80L8.43 17.27A1.2 1.2 0 0 1 6.73 15.57L9.20 13.10L6.73 10.63A1.2 1.2 0 0 1 8.43 8.93Z"/><path d="M17.8 6.2L21 3"/>"#
         }
-        _ => r#"<circle class="dash" cx="12" cy="12" r="8.5"/>"#,
+        _ => {
+            r#"<path d="M5.9 5.9a8.6 8.6 0 0 1 3.3-2M14.8 3.9a8.6 8.6 0 0 1 3.3 2M20.4 10.2a8.6 8.6 0 0 1 0 3.6M18.1 18.1a8.6 8.6 0 0 1-3.3 2M9.2 20.1a8.6 8.6 0 0 1-3.3-2M3.6 13.8a8.6 8.6 0 0 1 0-3.6"/>"#
+        }
     };
     html! { svg class={ "sign " (kind) } viewBox="0 0 24 24" aria-hidden="true" { (Html::from_already_escaped_const(inside)) } }
 }

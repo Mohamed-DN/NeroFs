@@ -8,4 +8,4 @@ and unknown-license code may inform behavior only.
 
 | Component | Version | License | Files | Reuse category |
 |---|---|---|---|---|
-| Familjen Grotesk (font, latin subset as published by Fontsource 5.3.1, unchanged) | 5.3.1 | OFL-1.1, Copyright 2021 The Familjen Grotesk Project Authors | `crates/nerofs-console/assets/familjen.woff2`, license in `OFL-FamiljenGrotesk.txt` beside it | asset, not code |
+| Familjen Grotesk (font, latin subset as published by Fontsource 5.3.1; changed: ascent 1230 to 1164 and descent -270 to -336 in `hhea` and `OS/2`, so that text stands in the middle of a button; the letters are as they were) | 5.3.1 | OFL-1.1, Copyright 2021 The Familjen Grotesk Project Authors | `crates/nerofs-console/assets/familjen.woff2`, license in `OFL-FamiljenGrotesk.txt` beside it | asset, not code |
