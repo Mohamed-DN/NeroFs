@@ -126,14 +126,19 @@ fn room_for(b: &Backups) -> Option<u64> {
         .filter(|n| *n < 365)
 }
 
-/// What to do about a backup that is late, or cannot come.
+/// What to do about a backup that is late, or cannot come; `None` if only the log can tell.
+pub(crate) fn remedy<'w>(w: &'w Words, known: Option<&Backups>) -> Option<&'w str> {
+    match known.filter(|b| b.disk.is_some()) {
+        None => Some(w.t("Controlla che il disco di backup sia collegato e acceso. Non eliminare i backup esistenti.", "Check that the backup disk is connected and powered on. Don't delete existing backups.")),
+        Some(b) if room_for(b) == Some(0) => Some(w.t("Libera spazio sul disco di backup: elimina i backup meno recenti, ma conserva l'ultimo verificato di ogni contenuto.", "Free up space on the backup disk: delete older backups, but keep the last verified one of each content.")),
+        Some(_) => None,
+    }
+}
+
 fn advice(w: &Words, known: Option<&Backups>) -> Html {
     html! {
-        @match known.filter(|b| b.disk.is_some()) {
-            None => { (w.t("Controlla che il disco di backup sia collegato e acceso. Non eliminare i backup esistenti.", "Check that the backup disk is connected and powered on. Don't delete existing backups.")) }
-            Some(b) if room_for(b) == Some(0) => { (w.t("Libera spazio sul disco di backup: elimina i backup meno recenti, ma conserva l'ultimo verificato di ogni contenuto.", "Free up space on the backup disk: delete older backups, but keep the last verified one of each content.")) }
-            Some(_) => { (w.t("Per vedere il motivo:", "To see why:")) " " (command("sudo journalctl -u nerofs-backup -n 30")) }
-        }
+        @if let Some(what) = remedy(w, known) { (what) }
+        @else { (w.t("Per vedere il motivo:", "To see why:")) " " (command("sudo journalctl -u nerofs-backup -n 30")) }
     }
 }
 

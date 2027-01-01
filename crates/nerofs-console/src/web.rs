@@ -374,14 +374,14 @@ impl Visit {
             Denied::NotFresh => (StatusCode::FORBIDDEN, w.t(concat!(login!(), " non ha verificato di nuovo la tua identità. Esci anche da ", login!(), " e riprova."), concat!(login!(), " didn't verify your identity again. Sign out of ", login!(), " too and try again."))),
             Denied::OnlyLocal => (StatusCode::FORBIDDEN, w.t(concat!("Hai effettuato l'accesso con ", login!(), ". Per questa operazione esci e accedi con la password di ", files!(), "."), concat!("You signed in with ", login!(), ". For this action, sign out and sign in with your ", files!(), " password."))),
             Denied::NoRole => (StatusCode::FORBIDDEN, w.t(concat!("Il tuo account ", login!(), " non ha un ruolo per questa console. Contatta un amministratore di ", login!(), "."), concat!("Your ", login!(), " account has no role for this console. Contact a ", login!(), " administrator."))),
-            Denied::NameTaken => (StatusCode::CONFLICT, w.t(concat!("Esiste già un utente con il tuo nome. Se sei tu, accedi con la password di ", files!(), ", poi connetti ", login!(), " da Il mio account."), concat!("A user with your name already exists. If that's you, sign in with your ", files!(), " password, then connect ", login!(), " in My account."))),
-            Denied::Closed => (StatusCode::FORBIDDEN, w.t("Il tuo accesso è stato reimpostato: usa il codice di reimpostazione. Se non ce l'hai, chiedilo a un proprietario.", "Your sign-in was reset: use the reset code. If you don't have it, ask an owner.")),
+            Denied::NameTaken => (StatusCode::CONFLICT, w.t(concat!("Esiste già un utente con il tuo nome. Se sei tu, accedi con la password di ", files!(), ", poi connetti ", login!(), " in «Il mio account»."), concat!("A user with your name already exists. If that's you, sign in with your ", files!(), " password, then connect ", login!(), " in “My account”."))),
+            Denied::Closed => (StatusCode::FORBIDDEN, w.t("Il tuo accesso è stato reimpostato. Usa il codice di reimpostazione o chiedilo a un proprietario.", "Your sign-in was reset. Use the reset code, or ask an owner for it.")),
             Denied::NewKey => (StatusCode::BAD_GATEWAY, w.t(concat!(login!(), " usa una nuova chiave di firma. Un proprietario deve prima verificarla, accedendo con la password di ", files!(), "."), concat!(login!(), " is using a new signing key. An owner has to verify it first, signed in with the ", files!(), " password."))),
             Denied::NotValid => (StatusCode::BAD_REQUEST, w.t("Tentativo scaduto. Ricomincia da qui.", "This attempt has expired. Start again here.")),
             Denied::Away => (StatusCode::BAD_GATEWAY, w.t(concat!(login!(), " non risponde. Se hai una password di ", files!(), ", puoi usarla."), concat!(login!(), " isn't responding. If you have a ", files!(), " password, you can use it."))),
-            Denied::Refused(Refusal::NoPassword) => (StatusCode::CONFLICT, w.t(concat!("Serve prima una password di ", files!(), ". Un amministratore può crearla con un invito allo stesso nome."), concat!("A ", files!(), " password is required first. An administrator can create one with an invitation for the same name."))),
+            Denied::Refused(Refusal::NoPassword) => (StatusCode::CONFLICT, w.t(concat!("Serve prima una password di ", files!(), ". Un proprietario può crearla con un invito allo stesso nome."), concat!("A ", files!(), " password is required first. An owner can create one with an invitation for the same name."))),
             Denied::Refused(Refusal::Linked) => (StatusCode::CONFLICT, w.t("L'account è già connesso a un altro utente.", "This account is already connected to another user.")),
-            Denied::NotForOneself => (StatusCode::FORBIDDEN, w.t("Per il tuo account serve un altro proprietario. Se non ce n'è un altro, si fa dal server: guida, capitolo 5.8.", "For your own account another owner is required. If there isn't one, do it on the server: guide, section 5.8.")),
+            Denied::NotForOneself => (StatusCode::FORBIDDEN, w.t("Per il tuo account serve un altro proprietario. Se non c'è, procedi dal server come indicato nel capitolo 5.8 della guida.", "For your own account, you need another owner. If there isn't one, do it on the server as shown in section 5.8 of the guide.")),
             Denied::NotAllowed => (StatusCode::FORBIDDEN, w.t("Solo un proprietario può farlo.", "Only an owner can do this.")),
             Denied::NoInvitation => (StatusCode::FORBIDDEN, w.t("Invito non valido: già usato, scaduto o codice errato. Controlla il codice o richiedi un nuovo invito.", "Invalid invitation: already used, expired, or incorrect code. Check the code or request a new invitation.")),
             Denied::NoKeys(NoKeys::Unreachable) => (StatusCode::BAD_GATEWAY, w.t(concat!("Impossibile raggiungere ", login!(), ". Controlla che sia attivo, che l'indirizzo nella configurazione sia corretto e che il firewall del server consenta la connessione. Nessuna modifica apportata."), concat!("Couldn't reach ", login!(), ". Check that it is on, that the address in the configuration is correct and that the server's firewall allows the connection. No changes were made."))),
@@ -389,7 +389,7 @@ impl Visit {
             Denied::NoKeys(NoKeys::Answer) => (StatusCode::BAD_GATEWAY, w.t(concat!("Risposta di ", login!(), " non valida. Il motivo è nel log del server. Nessuna modifica apportata."), concat!("Invalid response from ", login!(), ". The reason is in the server log. No changes were made."))),
             Denied::NoKeys(NoKeys::Files) => (StatusCode::BAD_GATEWAY, w.t(concat!("Il file del client secret di ", login!(), " o quello dei certificati non è utilizzabile. Il motivo è nel log del server. Correggilo e riavvia la console."), concat!("The ", login!(), " client secret file or the certificates file can't be used. The reason is in the server log. Fix it and restart the console."))),
             Denied::NotProved => (StatusCode::FORBIDDEN, w.t("Password o codice di verifica errati. Ogni codice vale una sola volta: se l'hai appena usato, aspetta il prossimo.", "Incorrect password or verification code. Each code works once: if you just used it, wait for the next one.")),
-            Denied::Easy => (StatusCode::BAD_REQUEST, w.t("Password troppo comune. Scegline una senza il tuo nome, anni o parole comuni: consigliate quattro o cinque parole casuali.", "This password is too common. Choose one without your name, years or common words: use four or five random words.")),
+            Denied::Easy => (StatusCode::BAD_REQUEST, w.t("Password troppo comune. Usa quattro o cinque parole casuali, senza il tuo nome, anni o parole comuni.", "This password is too common. Use four or five random words, without your name, years or common words.")),
             Denied::Differ => (StatusCode::BAD_REQUEST, w.t("Le due password non corrispondono.", "The two passwords don't match.")),
             Denied::Password => (StatusCode::BAD_REQUEST, w.t("La password deve contenere almeno 12 caratteri.", "The password must have at least 12 characters.")),
             Denied::Name => (StatusCode::BAD_REQUEST, w.t("Inserisci un nome. Per «Solo spazio personale» seleziona anche lo spazio.", "Enter a name. For “Personal space only” select the space too.")),
@@ -398,7 +398,7 @@ impl Visit {
             Denied::Refused(Refusal::LastOwner) => (StatusCode::CONFLICT, w.t("È l'unico proprietario. Assegna prima il ruolo a un altro utente.", "This is the only owner. Assign the role to another user first.")),
             Denied::Refused(Refusal::Full) => (StatusCode::CONFLICT, w.t("Numero massimo di utenti raggiunto.", "Maximum number of users reached.")),
             Denied::NotNoted => (StatusCode::INTERNAL_SERVER_ERROR, w.t("Operazione completata, ma non registrata nel registro attività. Il motivo è nel log del server.", "Done, but not recorded in the audit log. The reason is in the server log.")),
-            Denied::Refused(Refusal::Disk(_)) | Denied::Failed => (StatusCode::INTERNAL_SERVER_ERROR, w.t("Impossibile salvare. Riprova; se il problema persiste, il motivo è nel log del server.", "Couldn't save. Try again; if the problem continues, the reason is in the server log.")),
+            Denied::Refused(Refusal::Disk(_)) | Denied::Failed => (StatusCode::INTERNAL_SERVER_ERROR, w.t("Impossibile salvare. Riprova. Se il problema persiste, controlla il log del server.", "Couldn't save. Try again. If the problem continues, check the server log.")),
         };
         (status, called(w, text))
     }
@@ -407,11 +407,11 @@ impl Visit {
     fn trouble(&self, t: Trouble) -> String {
         let w = &self.words;
         let text = match t {
-            Trouble::NewKey => w.t(concat!(login!(), " usa una chiave di firma non accettata: l'accesso da lì è bloccato. Rileggi le chiavi e confrontale."), concat!(login!(), " is using a signing key that hasn't been accepted: sign-in from there is blocked. Read the keys again and compare them.")),
-            Trouble::Secret => w.t(concat!(login!(), " rifiuta questa console: l'accesso da lì è bloccato. Di solito il client secret è errato: controlla il suo file sul server."), concat!(login!(), " rejects this console: sign-in from there is blocked. Usually the client secret is incorrect: check its file on the server.")),
+            Trouble::NewKey => w.t(concat!(login!(), " usa una chiave di firma non accettata, quindi nessuno può usarlo per accedere. Rileggi le chiavi e confrontale."), concat!(login!(), " is using a signing key that hasn't been accepted, so no one can sign in with it. Read the keys again and compare them.")),
+            Trouble::Secret => w.t(concat!(login!(), " rifiuta questa console, quindi nessuno può usarlo per accedere. Di solito il client secret è errato. Controlla il suo file sul server."), concat!(login!(), " rejects this console, so no one can sign in with it. Usually the client secret is incorrect. Check its file on the server.")),
             Trouble::Files => w.t(concat!(login!(), " non disponibile: il file del client secret o quello dei certificati manca o non è leggibile. Il motivo è nel log del server. Correggilo e riavvia la console."), concat!(login!(), " is unavailable: the client secret file or the certificates file is missing or unreadable. The reason is in the server log. Fix it and restart the console.")),
-            Trouble::Damaged => w.t(concat!(login!(), " non attivo: il file login.json, con le chiavi accettate, non è leggibile. Chi accede solo da lì non può entrare. Il file non è stato modificato: ripristina una copia valida e riavvia la console, oppure leggi e accetta di nuovo le chiavi."), concat!(login!(), " is off: the file login.json, with the accepted keys, can't be read. Users who sign in only that way can't get in. The file was not changed: restore a valid copy and restart the console, or read and accept the keys again.")),
-            Trouble::Silent => w.t(concat!(login!(), " non ha risposto all'ultimo controllo. Se il problema persiste, le sessioni aperte da lì si chiudono dopo 15 minuti."), concat!(login!(), " didn't respond to the last check. If the problem continues, sessions opened that way end after 15 minutes.")),
+            Trouble::Damaged => w.t(concat!(login!(), " non attivo. Impossibile leggere login.json, il file delle chiavi accettate. Chi accede solo con ", login!(), " non può entrare nella console. Il file non è stato modificato. Ripristina una copia valida e riavvia la console, oppure leggi e accetta di nuovo le chiavi."), concat!(login!(), " is off. Couldn't read login.json, the file with the accepted keys. Users who sign in only with ", login!(), " can't get into the console. The file wasn't changed. Restore a valid copy and restart the console, or read and accept the keys again.")),
+            Trouble::Silent => w.t(concat!(login!(), " non ha risposto all'ultimo controllo. Se il problema persiste, le sessioni aperte in questo modo terminano dopo 15 minuti."), concat!(login!(), " didn't respond to the last check. If the problem continues, sessions opened that way end after 15 minutes.")),
         };
         called(w, text)
     }
@@ -449,7 +449,7 @@ impl Visit {
             forms::message(
                 w,
                 w.t("Password probabilmente compromessa", "Password may be compromised"),
-                w.t("Da Internet sono stati provati molti codici errati con la tua password corretta. Se sei stato tu, non devi fare nulla. Altrimenti cambia la password appena sei a casa: Il mio account, Cambia.", "Many incorrect codes were tried from the internet with your correct password. If it was you, no action is needed. Otherwise change the password as soon as you're at home: My account, Change."),
+                w.t("Da Internet sono stati provati molti codici errati con la tua password corretta. Se non sei stato tu, cambia la password in «Il mio account» appena sei a casa.", "Many incorrect codes were tried from the internet with your correct password. If it wasn't you, change the password in “My account” as soon as you're at home."),
                 Some((goal.link(), w.t("Continua", "Continue"))),
             ),
         )
@@ -489,7 +489,16 @@ impl Visit {
                 w,
                 w.t("Accessibile solo da casa", "Available only at home"),
                 w.t(
-                    concat!("Le versioni precedenti dei tuoi file sono accessibili solo da casa o tramite ", network!(), ", non da Internet."), concat!("Previous versions of your files are available only at home or through ", network!(), ", not from the internet."),
+                    concat!(
+                        "Puoi vedere le versioni precedenti dei tuoi file solo da casa o tramite ",
+                        network!(),
+                        ", non da Internet."
+                    ),
+                    concat!(
+                        "You can see previous versions of your files only at home or through ",
+                        network!(),
+                        ", not from the internet."
+                    ),
                 ),
                 Some(("/", w.t("Torna alla pagina iniziale", "Back to home page"))),
             ),
@@ -505,12 +514,12 @@ impl Visit {
                 w.t("Accessibile solo da casa", "Available only at home"),
                 w.t(
                     concat!(
-                        "Pagina accessibile solo da casa o tramite ",
+                        "Puoi aprire questa pagina solo da casa o tramite ",
                         network!(),
                         ", non da Internet."
                     ),
                     concat!(
-                        "This page is available only at home or through ",
+                        "You can open this page only at home or through ",
                         network!(),
                         ", not from the internet."
                     ),
@@ -527,7 +536,7 @@ impl Visit {
             forms::message(
                 w,
                 w.t("Non trovato", "Not found"),
-                w.t("Elemento inesistente o non di tua proprietà. Gli snapshot più vecchi vengono eliminati nel tempo.", "This item doesn't exist or you don't own it. The oldest snapshots are deleted over time."),
+                w.t("Questo elemento non esiste o non è tuo. Gli snapshot più vecchi vengono eliminati nel tempo.", "This item doesn't exist or isn't yours. The oldest snapshots are deleted over time."),
                 Some(("/past", w.t("Torna a tutti i giorni", "Back to all days"))),
             ),
         )
