@@ -30,6 +30,8 @@
 #   object model crash sweep  100000 x 40    ~3.3 s per 10 000 sequences
 #                              20000 x 300   ~27 s per 10 000 sequences
 #   object / encrypted model    50000        ~4 s and ~3 s per 10 000 sequences
+#   extended operations        10000 x 60    sequences for each plane and setting of encryption
+#                              10000 seeds   crashed on each plane and setting, 2 x 20 000 points
 #   GC SIGKILL campaign          2000 kills  ~20 ms per kill inside GC
 #
 # Job fuzz: every target for 12 minutes, four at once, on a corpus kept from night to night.
@@ -238,6 +240,16 @@ jobs:
           NEROFS_VFS_ENC_PROPTEST_CASES: 50000
           NEROFS_VFS_ENC_CRASH_SEEDS: 20000
         run: bash scripts/run-tests.sh 5 --release --locked -p nerofs-vfs --lib v2_ -- --nocapture
+      - name: extended operations, model sequences and crash sweep on both planes (T-P1, T-C1)
+        if: ${{ !cancelled() }}
+        env:
+          NEROFS_VFS_EXT_PROPTEST_SEED: ${{ steps.seed.outputs.seed }}
+          NEROFS_VFS_EXT_PROPTEST_CASES: 10000
+          NEROFS_VFS_EXT_CRASH_SEED: ${{ steps.seed.outputs.seed }}
+          NEROFS_VFS_EXT_CRASH_POINTS: 10000
+          NEROFS_VFS_EXT_CRASH_OPS: 60
+          NEROFS_VFS_EXT_CRASH_MIN_PER_KIND: 100
+        run: bash scripts/run-tests.sh 2 --release --locked -p nerofs-vfs --lib extended_model -- --nocapture
       - name: remote faults and GC crash points (T-C5, T-C1, T-P5)
         if: ${{ !cancelled() }}
         run: bash scripts/run-tests.sh 14 --release --locked -p nerofs-vfs --lib -- vfs::tests::gc vfs::tests::remote --nocapture

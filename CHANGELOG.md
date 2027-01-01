@@ -780,3 +780,8 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   (format 2). `docs/OPERATIONS.md`, section 6.4.
 - 2026-12-28 — **Fixed** (NFS over TLS): a renewed certificate is told from the one in use by what is in the files, no longer by their times. Two writes within a few milliseconds
   can carry the same time; a look at the files between them would have kept the old certificate until the next renewal or restart.
+- 2027-01-01 — The evidence for the crash, property and semantics criteria of Phase 2
+  (`plan/phase-2/reports/e1-crash.md`, `e1-property.md`, `e3-semantics.md`). Random sequences and crash points now
+  also cover special files, extended attributes, holes, preallocation, open and removed files, ACLs and the switch
+  of the profile, on both data planes, every night. A link to a removed file that is still open is refused as
+  `Stale`, no longer as `Corrupt`. The rules that belong to Phase 2 are marked in `docs/PROTOCOL_COMPATIBILITY.md`.
