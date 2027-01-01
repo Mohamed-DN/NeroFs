@@ -311,33 +311,33 @@ ok "the timer's backup passes its drill, and the check fails without one"
 
 step "the guided start"
 systemctl disable --now nerofs-backup.timer nerofs-backup-check.timer
-truncate -s 2G "$work/second.img"
-mkfs.ext4 -q "$work/second.img"
-mkdir "$work/second"
-mount -o loop "$work/second.img" "$work/second"
+truncate -s 2G "$work/other-disk.img"
+mkfs.ext4 -q "$work/other-disk.img"
+mkdir "$work/other-disk"
+mount -o loop "$work/other-disk.img" "$work/other-disk"
 offered="$(nerofs-backup setup 2>&1)"
-grep -qF " $work/second " <<< "$offered" || die "the second disk is not offered: $offered"
+grep -qF " $work/other-disk " <<< "$offered" || die "the second disk is not offered: $offered"
 ! grep -qF " $mnt " <<< "$offered" || die "its own share is offered: $offered"
 cp -p /etc/nerofs/backup.env "$work/backup.env"
 trial=/run/systemd/system/nerofs-backup.service.d
 mkdir -p "$trial"
 printf '[Service]\nExecStartPre=/bin/false\n' > "$trial/fails.conf"
-refused "the settings are as before" nerofs-backup setup --to "$work/second/nerofs" --yes
+refused "the settings are as before" nerofs-backup setup --to "$work/other-disk/nerofs" --yes
 cmp /etc/nerofs/backup.env "$work/backup.env" || die "a first backup that failed changed the settings"
 [[ "$(ls "$trial")" == fails.conf ]] || die "a first backup that failed left its settings behind"
 rm -r "$trial"
 systemctl daemon-reload
-nerofs-backup setup --to "$work/second/nerofs" --yes --once
+nerofs-backup setup --to "$work/other-disk/nerofs" --yes --once
 ! systemctl is-enabled --quiet nerofs-backup.timer || die "--once switched the timer on"
-grep -qxF "NEROFS_BACKUP_DIR=\"$work/second/nerofs\"" /etc/nerofs/backup.env || die "the settings do not name the new place"
+grep -qxF "NEROFS_BACKUP_DIR=\"$work/other-disk/nerofs\"" /etc/nerofs/backup.env || die "the settings do not name the new place"
 [[ ! -e "$trial" ]] || die "the settings of the first backup are still in /run"
 wait_ready
-nerofs-backup setup --to "$work/second/nerofs" --yes
+nerofs-backup setup --to "$work/other-disk/nerofs" --yes
 systemctl is-enabled --quiet nerofs-backup.timer || die "the nightly backup is not on"
 wait_ready
 same_tree first
 cp -p "$work/backup.env" /etc/nerofs/backup.env
-umount "$work/second"
+umount "$work/other-disk"
 systemctl start nerofs-backup-check.service
 wait_alerts none
 ok "setup leaves the settings alone until the first backup has passed"
