@@ -2948,9 +2948,10 @@ def may_go(args, parent, going, unfinished):
             time.sleep(2)
         if refusal is not None:
             text, why, dataset = refusal
-            raise Refused(
-                f"nothing was removed: {text}{still}. If you know that all is well: the same command with --without-server", why, dataset
-            )
+            # Nobody is told to pass over an alert that is open.
+            well = f"If it was meant: sudo nerofs changes ok {dataset}" if why == "many-changes" \
+                else "If you know that all is well: the same command with --without-server"
+            raise Refused(f"nothing was removed: {text}{still}. {well}", why, dataset)
     return smaller
 
 
