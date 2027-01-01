@@ -3363,8 +3363,10 @@ fn a_backup_has_the_old_versions_too() {
     assert!(out.contains("snapshot monday"), "{out}");
 
     empty_dirs(&lab);
-    let from = std::fs::read_dir(lab.path("good")).unwrap().next();
-    let from = from.unwrap().unwrap().path();
+    // The lock file stays beside the backup, and comes first on some disks.
+    let mut from = std::fs::read_dir(lab.path("good")).unwrap();
+    let from = from.find_map(|e| Some(e.unwrap().path()).filter(|p| p.is_dir()));
+    let from = from.unwrap();
     let config_path = config.to_str().unwrap();
     let from = from.to_str().unwrap();
     let (code, out) = run(&["restore", "--from", from, "--config", config_path]);
