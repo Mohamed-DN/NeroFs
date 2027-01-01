@@ -351,6 +351,10 @@ pub struct DatasetStatus {
     /// The copy of its keys; `None` if it has no keys that the server could copy, or if it is not open.
     #[serde(default)]
     pub key_copy: Option<KeyCopy>,
+    /// Whether somebody looks for many files changed at once (`[dataset.many_changes]`): without it, no alert
+    /// `many-changes` means nothing. `None` if it is not open, and from an older server.
+    #[serde(default)]
+    pub changes_watched: Option<bool>,
 }
 
 /// The copy of the keys of an encrypted dataset. Without it a backup does not open.

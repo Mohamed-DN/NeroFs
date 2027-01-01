@@ -77,6 +77,7 @@ fn answer(path: &str, marco: u128) -> String {
             })
             .to_vec(),
         key_copy: None,
+        changes_watched: None,
     };
     let share = Share {
         name: "secretplans".into(),

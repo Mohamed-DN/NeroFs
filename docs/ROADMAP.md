@@ -2,7 +2,7 @@
 
 > Status: **Accepted** (owner review 2026-11-29/30). Phases follow spec §20. Durations are not
 > estimated until team size is known; each phase ends on its exit criteria, not on a date.
-> Order of the next features, proposed in December 2026: `plan/ROADMAP-REVIEW-2026-12.md`.
+> Order of the next features, proposed in December 2026: `plan/ROADMAP-REVIEW-2026-12.md`; where each point stands is in its section 9.
 > How the work flows, step by step, with review and integrity gates: `EXECUTION_PLAN.md`.
 
 ```mermaid
@@ -31,7 +31,7 @@ Exit criteria:
 - [ ] Owner provides: vision PDF, NeroNet interface docs (needed by Phase 4) — carried forward, not blocking the start of Phase 1
 - [x] Owner provides: lab authorization (needed by M1 A4/A8) (given 2026-11-30)
 
-## Phase 1 — Foundation → Milestone M1 "Durable local core skeleton" (current)
+## Phase 1 — Foundation → Milestone M1 "Durable local core skeleton" (signed off 2026-12-11, tag `phase-1-exit`)
 
 Goal: the smallest testable vertical slice of the storage core, with the safety net (CI, crash
 harness, benchmarks) in place before any protocol exists.
@@ -82,7 +82,10 @@ no Rust toolchain; CI or a lab VM is needed); lab VM authorization for A4 (dm-fl
 Phases 2–7 below carry measurable exit criteria and dependencies (spec §20). Numeric thresholds
 marked "(set in the phase plan)" are fixed before the phase starts, so results cannot be fitted afterwards.
 
-## Phase 2 — Filesystem core
+## Phase 2 — Filesystem core (built, exit open)
+Open for the exit: reports for the crash, property and semantic-profile criteria; a ruling on the missed targets of the time-limited benchmark of
+2026-12-28; the exit crash run and fuzz run; the owner's sign-off and the tag `phase-2-exit`.
+
 Virtual Object Mode plane (chunking, BLAKE3, local tier, one S3 remote driver), state manager
 (byte-range locks, share modes, leases as data structures), semantic profiles, ACL evaluation,
 hard links, symlinks, xattrs, sparse files, quotas, scrub, snapshots (metadata-level).
@@ -100,7 +103,9 @@ Exit criteria:
 - Metadata-level snapshot create/list/delete/restore passes the crash suite; quota counters stay exact after crash recovery.
 - Benchmark baseline (1M small files, sequential and random I/O) published with raw data.
 
-## Phase 3 — Protocols
+## Phase 3 — Protocols (stage 3A in progress)
+NFS over TLS, the command `nerofs`, a web console and the NeroNet adapter exist already, ahead of their phases, and are off by default where they open anything.
+
 Order: network gate and NFSv3 + MOUNT (both delivered) → a usable server (stage 3A) → NFSv4.1 → SMB 3.1.1 → NLM/NSM
 (ADR-0007, amended by ADR-0017). Stages and work packages: `plan/phase-3/PHASE-3-PROPOSAL.md`.
 - **Network gate (before the first listener):** `StaticFabric` (config-only CIDR rules) and deny-by-default listener-to-zone binding (ADR-0008). Until krb5 or NFS-over-TLS exists, NFS listeners are allowed only in zones the admin marks trusted.

@@ -1519,6 +1519,7 @@ impl State {
                 last_job: slot.last_job().map(without_names),
                 alerts: Vec::new(),
                 key_copy: None,
+                changes_watched: Some(dataset.watches_changes()),
             });
         }
         datasets.extend(self.not_open.iter().cloned());
@@ -2651,6 +2652,7 @@ fn not_open(failed: &FailedDataset) -> DatasetStatus {
         last_job: None,
         alerts: Vec::new(),
         key_copy: None,
+        changes_watched: None,
     }
 }
 
@@ -2915,6 +2917,7 @@ mod tests {
                 next_step: "x".to_owned(),
             }],
             key_copy: None,
+            changes_watched: None,
         };
         let mut all = vec![dataset("a", "disk-full"), dataset("b", "disk-low")];
         let before = all.clone();

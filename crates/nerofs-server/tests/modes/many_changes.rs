@@ -242,6 +242,8 @@ fn a_dataset_of_plain_files_only_tells() {
         1,
         "nothing counts changed files on dataset tank",
     );
+    let (_, text) = ask_admin(&lab, "GET", "/v1/status", "");
+    assert!(text.contains("\"changes_watched\":false"), "{text}");
     s.term();
 
     let v = open(&lab, &clock(2 * HOUR, Duration::ZERO), |id| {
@@ -254,6 +256,8 @@ fn a_dataset_of_plain_files_only_tells() {
 
     let config = lab.config("", &[WATCHED, "files = 10\n"].concat(), ADMIN);
     let s = start(&lab, &config);
+    let (_, text) = ask_admin(&lab, "GET", "/v1/status", "");
+    assert!(text.contains("\"changes_watched\":true"), "{text}");
     let mut c = s.client();
     for n in 0..5 {
         c.remove(&format!("f{n}"));

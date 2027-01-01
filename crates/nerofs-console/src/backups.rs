@@ -183,7 +183,10 @@ fn begin(w: &Words, v: &View) -> Html {
 /// The backup disk: whether it is there, and for how many more there is room.
 fn disk(w: &Words, now: Time, b: &Backups, first: bool) -> Html {
     let title = w.t("Disco di backup", "Backup disk");
-    let about = w.t("Stato all'ultimo controllo. I backup meno recenti non vengono eliminati automaticamente. Conserva sempre l'ultimo backup verificato di ogni contenuto.", "Status at the last check. Older backups aren't deleted automatically. Always keep the last verified backup of each content.");
+    let about = w.t(
+        "Stato all'ultimo controllo. Conserva sempre l'ultimo backup verificato di ogni contenuto.",
+        "Status at the last check. Always keep the last verified backup of each content.",
+    );
     let more = room_for(b);
     let open = b
         .unfinished

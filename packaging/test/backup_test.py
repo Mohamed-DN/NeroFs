@@ -8,6 +8,7 @@ Run: python3 packaging/test/backup_test.py
 As root the restore runs as user nobody, as it runs as user nerofs on a real machine.
 """
 
+import datetime
 import errno
 import fcntl
 import hashlib
@@ -17,6 +18,7 @@ import io
 import json
 import os
 import pwd
+import re
 import resource
 import shutil
 import signal
@@ -97,13 +99,14 @@ class BackupTest(unittest.TestCase):
 
     def tool(self, *args):
         return subprocess.run(
-            [sys.executable, str(TOOL), *map(str, args)], capture_output=True, text=True, check=False, timeout=120
+            [sys.executable, str(TOOL), *map(str, args)], capture_output=True, text=True, check=False, timeout=120,
+            stdin=subprocess.DEVNULL, env={**os.environ, "STATE_DIRECTORY": str(self.work / "state")},
         )
 
     def create(self, *args):
         result = self.tool("create", "--to", self.work / "backups", "--config", self.config, *args)
         self.assertEqual(result.returncode, 0, result.stderr)
-        return next((self.work / "backups").iterdir())
+        return next((self.work / "backups").glob("*nerofs-2*"))
 
     def fresh_backup(self):
         """A new backup of "main", without what an earlier case left behind."""
@@ -469,7 +472,7 @@ class BackupTest(unittest.TestCase):
         create = ("create", "--to", self.work / "backups", "--config", self.config, *options)
         # The backup itself is still made.
         self.refused(self.tool(*create, theirs), "name a --workdir that only root can change")
-        backup = next((self.work / "backups").iterdir())
+        backup = next((self.work / "backups").glob("*nerofs-2*"))
         self.assertEqual(self.tool("verify", "--from", backup).returncode, 0)
         drill = ("drill", "--from", backup, *options[1:])
         self.refused(self.tool(*drill, theirs), "name a --workdir that only root can change")
@@ -634,10 +637,11 @@ class BackupTest(unittest.TestCase):
 
     # ---- The first backup ------------------------------------------------------------------------
 
-    def begin(self, *args, devices=None, first=0, answer="yes", units="loaded", ours=True, full=False):
+    def begin(self, *args, devices=None, first=0, answer="yes", units="loaded", ours=True, full=False, running=(), makes=True):
         """Runs `setup` with a systemd of our own. Returns what went wrong, what systemd was asked and the settings.
 
         `first`: how the first backup ends, or "signal" if one comes meanwhile. `full`: no room for the settings.
+        `running`: what the unit says when it is asked, one by one. `makes`: whether a proven backup is there after it.
         """
         tool, asked = load_tool(), []
         settings = self.work / "backup.env"
@@ -645,12 +649,14 @@ class BackupTest(unittest.TestCase):
             settings.write_text("# Mine.\nNEROFS_BACKUP_DIR=\nNEROFS_BACKUP_MAX_AGE_HOURS=30\n")
         really, tool_only_ours, really_write = subprocess.run, tool.only_ours, tool.write_file
         trial = self.work / "run" / "nerofs-backup.service.d"
+        states = list(running)
 
         def run(command, **options):
             if command[0] != "systemctl":
                 return really(command, **options)
             if command[1] == "show":
-                return subprocess.CompletedProcess(command, 0, f"LoadState={units}\nActiveState=inactive\n", "")
+                state = states.pop(0) if states and command[-1] == tool.SERVICE else "inactive"
+                return subprocess.CompletedProcess(command, 0, f"LoadState={units}\nActiveState={state}\n", "")
             if command[1:] == ["daemon-reload"]:
                 return subprocess.CompletedProcess(command, 0)
             asked.append(" ".join(command[1:]))
@@ -659,6 +665,13 @@ class BackupTest(unittest.TestCase):
             self.tried = (trial / "setup.env").read_text(), settings.read_text(), (trial / "setup.conf").read_text()
             if first == "signal":
                 sys.exit(1)
+            if makes and first == 0:
+                to = Path(re.search('NEROFS_BACKUP_DIR="(.*)"', self.tried[0])[1])
+                backup = to / datetime.datetime.now(datetime.UTC).strftime(tool.NAME)
+                backup.mkdir(exist_ok=True)
+                (backup / "manifest.json").write_text("{}")
+                (backup / "drill-passed.json").write_text(json.dumps({
+                    "passed": "2026-01-01T00:00:00+00:00", "manifest_sha256": hashlib.sha256(b"{}").hexdigest()}))
             return subprocess.CompletedProcess(command, first)
 
         def write_file(path, *more):
@@ -712,6 +725,18 @@ class BackupTest(unittest.TestCase):
         _, asked, settings = self.begin("--to", place, first="signal")
         self.assertEqual((asked, settings), (["start nerofs-backup.service"], before[2]))
         self.assertTrue(any("goes on by itself" in line for line in self.said))
+        # It waited for a backup that ran already, or for one that went to another place.
+        for state in ("activating", "active"):
+            errors, asked, settings = self.begin("--to", place, running=["inactive", state])
+            self.assertIn("a backup is running", errors)
+            self.assertEqual((asked, settings), ([], before[2]))
+        errors, asked, settings = self.begin("--to", place, running=["inactive", "inactive", "activating"])
+        self.assertIn("a backup is running", errors)
+        self.assertEqual((asked, settings), ([], before[2]))
+        errors, asked, settings = self.begin("--to", place, makes=False)
+        self.assertIn("no timer was switched on", errors)
+        self.assertTrue(any("there is no new one in" in line for line in self.said) or "there is no new one in" in errors)
+        self.assertEqual((asked, settings), (["start nerofs-backup.service"], before[2]))
         errors, asked, settings = self.begin("--to", place, full=True)
         self.assertIn("No space left on device", errors)
         self.assertEqual((asked, settings), (["start nerofs-backup.service"], before[2]))
@@ -724,7 +749,25 @@ class BackupTest(unittest.TestCase):
             "start --no-block nerofs-backup-check.service",
         ])
         # A yes to one backup is no yes to one every night.
-        errors, asked, _ = self.begin("--to", place, "--once")
+        # Nobody watches the dataset, so the rule would trust a guard that is not there.
+        self.assertIn("NEROFS_BACKUP_KEEP=", settings.splitlines())
+        self.assertTrue(any("never removed" in line and "[dataset.many_changes]" in line for line in self.said))
+        errors, asked, _ = self.begin("--to", place, "--keep", "2d")
+        self.assertIn("--keep needs the table [dataset.many_changes] for main", errors)
+        self.assertEqual(asked, [])
+        self.write_config("main", extra="[dataset.many_changes]\n")
+        errors, asked, settings = self.begin("--to", place)
+        self.assertEqual(errors, "")
+        self.assertIn('NEROFS_BACKUP_KEEP="7d,4w,6m"', settings.splitlines())
+        self.assertTrue(any("OLD BACKUPS ARE REMOVED" in line for line in self.said))
+        # The first run itself removes nothing.
+        self.assertIn("NEROFS_BACKUP_KEEP=", self.tried[0].splitlines())
+        errors, asked, once = self.begin("--to", place, "--once", "--keep", "2d")
+        self.assertEqual(once.count("NEROFS_BACKUP_KEEP"), 1)
+        self.assertIn('NEROFS_BACKUP_KEEP="7d,4w,6m"', once.splitlines())
+        # The first run itself removes nothing.
+        self.assertIn("NEROFS_BACKUP_KEEP=", self.tried[0].splitlines())
+        self.assertFalse(any("REMOVED" in line for line in self.said))
         self.assertEqual(errors, "")
         self.assertEqual(asked, ["start nerofs-backup.service", "start --no-block nerofs-backup-check.service"])
         self.assertFalse(any("every night at" in line or "every night and" in line for line in self.said))
@@ -767,6 +810,307 @@ class BackupTest(unittest.TestCase):
             self.assertIn("others can change", errors)
             self.assertEqual(asked, [])
 
+    # ---- Old backups -----------------------------------------------------------------------------
+
+    def old(self, day, *names, proven=True, size=None):
+        """A backup of that day (at noon, or with a full date), copied from one that the tool made."""
+        if not hasattr(self, "model"):
+            self.write_config("main")
+            self.model = self.work / "model"
+            self.create().rename(self.model)
+        made = datetime.datetime.fromisoformat(day if "T" in day else f"{day}T12:00:00").replace(tzinfo=datetime.UTC)
+        path = self.work / "backups" / made.strftime("nerofs-%Y%m%dT%H%M%SZ")
+        shutil.copytree(self.model, path)
+
+        def change(m):
+            m["created"] = made.isoformat()
+            main = m["datasets"].pop("main")
+            for name in names or ("main",):
+                m["datasets"][name] = {
+                    part: {**entry, "file": f"{name}.{part}.tar", **({"bytes": size} if size and part == "data" else {})}
+                    for part, entry in main.items()
+                }
+        self.change_manifest(path, change)
+        if proven:
+            checksum = hashlib.sha256((path / "manifest.json").read_bytes()).hexdigest()
+            (path / "drill-passed.json").write_text(json.dumps({"passed": made.isoformat(), "manifest_sha256": checksum}))
+        return path
+
+    def server_says(self, *alerts, state="writable", looked=0, text=None, watched=True):
+        """A command `nerofs` that answers like the server; `looked`: so many seconds ago it looked for alerts."""
+        answer = {"version": "1", "uptime_seconds": 5000, "alerts_checked_at": int(time.time()) - looked, "datasets": [
+            {"name": "main", "state": state, "alerts": [{"code": code} for code in alerts]}]}
+        if watched is not None:
+            answer["datasets"][0]["changes_watched"] = watched
+        cli = self.work / "nerofs"
+        (self.work / "answer").write_text(json.dumps(answer) if text is None else text)
+        cli.write_text(f"#!/bin/sh\n[ \"$*\" = 'status --output json' ] && cat {self.work}/answer\n")
+        cli.chmod(0o755)
+
+    def prune(self, keep, *args):
+        if not (self.work / "nerofs").exists():
+            self.server_says()
+        return self.tool("prune", "--in", self.work / "backups", "--keep", keep, "--cli", self.work / "nerofs", *args)
+
+    def left(self):
+        return sorted(path.name[7:15] for path in (self.work / "backups").glob("nerofs-*"))
+
+    def test_old_backups_go_by_day_week_and_month(self):
+        first = datetime.date(2026, 1, 1)
+        for n in range(120):
+            self.old((first + datetime.timedelta(days=n)).isoformat())
+        everything = self.left()
+        result = self.prune("3d,2w,3m", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.left(), everything)
+        # Without an answer nothing goes: stdin is closed or says something else.
+        self.refused(self.prune("3d,2w,3m"), "nothing was removed")
+        self.assertEqual(self.left(), everything)
+        result = self.prune("3d,2w,3m", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # 30 April 2026 is a Thursday; the week before ends on the 26th.
+        self.assertEqual(self.left(), ["20260228", "20260331", "20260426", "20260428", "20260429", "20260430"])
+        self.assertEqual(list((self.work / "backups").glob(".nerofs-2*")), [])
+        # Once more changes nothing, and neither does a long time without any backup.
+        self.assertEqual(self.prune("3d,2w,3m", "--yes").returncode, 0)
+        self.assertEqual(len(self.left()), 6)
+
+    def test_what_is_proven_stands_for_its_day_and_the_newest_always_stays(self):
+        self.old("2026-03-01")
+        good = self.old("2026-03-02T01:00:00")
+        self.old("2026-03-02T05:00:00", proven=False)
+        self.old("2026-03-03")
+        damaged = self.old("2026-03-04")
+        (damaged / "main.data.tar").chmod(0o1600)
+        self.old("2026-03-05", proven=False)
+        self.assertEqual(self.prune("4d", "--yes").returncode, 0)
+        self.assertEqual(self.left(), ["20260302", "20260303", "20260304", "20260305"])
+        self.assertTrue(good.exists())
+        # Those of the 5th and the 4th are newer than the newest proven one, whatever the rule says.
+        self.assertEqual(self.prune("1d,1w", "--yes").returncode, 0)
+        self.assertEqual(self.left(), ["20260303", "20260304", "20260305"])
+
+    def test_without_a_proven_backup_nothing_goes(self):
+        for day in range(1, 6):
+            self.old(f"2026-03-0{day}", proven=False)
+        self.assertEqual(self.prune("1d,1w", "--yes").returncode, 0)
+        self.assertEqual(len(self.left()), 5)
+
+    def test_each_dataset_keeps_its_own_backups(self):
+        """As with a weekly backup with a stop beside nightly live ones: it must not go because of them."""
+        for day in range(1, 10):
+            self.old(f"2026-03-0{day}", "main", *(["photos"] if day in (1, 2) else []))
+        self.assertEqual(self.prune("2d", "--yes").returncode, 0)
+        self.assertEqual(self.left(), ["20260301", "20260302", "20260308", "20260309"])
+
+    def test_what_the_tool_does_not_know_is_never_removed(self):
+        for day in range(1, 5):
+            self.old(f"2026-03-0{day}")
+        place = self.work / "backups"
+        unreadable, newer_tool = self.old("2026-02-01"), self.old("2026-02-02")
+        (unreadable / "manifest.json").write_text("{")
+        self.change_manifest(newer_tool, lambda m: m.update(format=3))
+        others = self.old("2026-02-03")
+        others.chmod(0o777)
+        self.old("2099-01-01")
+        outside = self.work / "outside"
+        outside.mkdir()
+        (outside / "file").write_text("mine")
+        (place / "nerofs-20260204T120000Z").symlink_to(outside)
+        (place / ".nerofs-20260205T120000Z.removing").symlink_to(outside)
+        (place / "nerofs-notes").mkdir()
+        self.assertEqual(self.prune("2d", "--yes").returncode, 0)
+        self.assertEqual(
+            self.left(), ["20260201", "20260202", "20260203", "20260204", "20260303", "20260304", "20990101", "notes"]
+        )
+        self.assertEqual((outside / "file").read_text(), "mine")
+
+    def test_nothing_goes_when_the_old_backups_may_be_all_that_is_left(self):
+        for day in range(1, 5):
+            self.old(f"2026-03-0{day}", size=200 << 20)
+        self.old("2026-03-05", size=90 << 20)
+        self.refused(self.prune("2d", "--yes"), "less than half as large")
+        self.assertEqual(len(self.left()), 5)
+        self.server_says("disk-filling", "many-changes")
+        result = self.prune("2d", "--yes", "--smaller-is-right")
+        self.refused(result, "many files were changed at once")
+        self.assertIn("sudo nerofs changes ok main", result.stderr)
+        self.assertNotIn("--without-server", result.stderr)
+        self.server_says("disk-filling")
+        self.assertEqual(self.prune("2d", "--yes", "--smaller-is-right").returncode, 0)
+        self.assertEqual(self.left(), ["20260304", "20260305"])
+
+    def test_nothing_goes_while_nobody_knows_about_the_alert(self):
+        for day in range(1, 5):
+            self.old(f"2026-03-0{day}")
+        tool = load_tool()
+        for watched in (False, None):
+            # None: a server of before, which cannot say it.
+            self.server_says(watched=watched)
+            self.refused(self.prune("2d", "--yes"), "nobody looks")
+        for why, says in {
+            "no answer": {"text": ""}, "not as expected": {"text": "[]"}, "did not open": {"state": "not_open"},
+            "no look for long": {"looked": 700}, "no look since the start": {"looked": 5100},
+        }.items():
+            self.server_says(**says)
+            with self.subTest(why):
+                self.assertTrue(tool.changes_known(self.work / "nerofs")[1])
+                # Without --yes it does not wait for the server.
+                self.refused(self.prune("2d"), "nobody knows")
+                self.assertEqual(len(self.left()), 4)
+        self.assertEqual(self.prune("2d", "--yes", "--without-server").returncode, 0)
+        self.assertEqual(len(self.left()), 2)
+
+    def test_old_backups_go_only_while_no_other_run_uses_them(self):
+        for day in range(1, 5):
+            self.old(f"2026-03-0{day}")
+        tool, place = load_tool(), self.work / "backups"
+        with tool.backups_stay(place):
+            self.refused(self.prune("2d", "--yes"), "works there now")
+            # Others may read at the same time.
+            self.assertNotIn("works there", self.tool("status", "--in", place).stderr)
+        self.assertEqual(len(self.left()), 4)
+        # Who may only read the directory can hold up nobody, and the file of the lock belongs to us alone.
+        place.chmod(0o755)
+        self.assertEqual(stat.S_IMODE((place / ".nerofs-lock").stat().st_mode), 0o600)
+        fd = os.open(place, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.assertEqual(self.prune("4d", "--yes").returncode, 0)
+        os.close(fd)
+        # A wait for another run has an end and says what it waits for.
+        said = io.StringIO()
+        with (
+            tool.backups_stay(place, alone=True), unittest.mock.patch.object(tool, "LOCK_PATIENCE", 0.5),
+            unittest.mock.patch.object(sys, "stdout", said), unittest.mock.patch.object(sys, "stderr", said),
+            self.assertRaisesRegex(tool.Failure, "does not end"), tool.backups_stay(place),
+        ):
+            pass
+        self.assertIn("waiting until another run", said.getvalue())
+        # Nothing is left in what may be the empty mount point of a disk.
+        empty = self.work / "empty"
+        empty.mkdir()
+        self.tool("status", "--in", empty)
+        self.assertEqual(list(empty.iterdir()), [])
+        # A link in place of the file is not followed.
+        (place / ".nerofs-lock").unlink()
+        (place / ".nerofs-lock").symlink_to(self.work / "elsewhere")
+        self.refused(self.prune("2d", "--yes"), "nothing was removed")
+        self.assertFalse((self.work / "elsewhere").exists())
+        (place / ".nerofs-lock").unlink()
+        place.chmod(0o777)
+        self.refused(self.prune("2d", "--yes"), "others can change")
+        place.chmod(0o700)
+        # Cut off in the middle: what is half gone is no backup any more, and the next run goes on.
+        half = place / ".nerofs-20260301T120000Z.removing"
+        (place / "nerofs-20260301T120000Z").rename(half)
+        (half / "manifest.json").unlink()
+        self.assertEqual(self.prune("3d", "--yes").returncode, 0)
+        self.assertEqual(self.left(), ["20260302", "20260303", "20260304"])
+        self.assertFalse(half.exists())
+
+    def test_smaller_is_right_is_said_once(self):
+        for day in range(1, 5):
+            self.old(f"2026-01-0{day}", size=900 << 20)
+        self.old("2026-02-05", size=400 << 20)
+        self.refused(self.prune("2d,3m", "--yes"), "less than half as large")
+        self.assertEqual(self.prune("2d,3m", "--yes", "--smaller-is-right").returncode, 0)
+        # The large one of January stays by the rule, and is no measure any more.
+        self.old("2026-02-06", size=390 << 20)
+        self.old("2026-02-07", size=390 << 20)
+        self.assertEqual(self.prune("2d,3m", "--yes").returncode, 0)
+        self.assertEqual(self.left(), ["20260104", "20260206", "20260207"])
+        # Another loss is another question.
+        self.old("2026-02-08", size=100 << 20)
+        self.refused(self.prune("2d,3m", "--yes"), "less than half as large")
+        self.assertEqual(len(self.left()), 4)
+
+    def test_what_a_power_cut_left_whole_stays_while_the_alert_is_open(self):
+        for day in range(1, 4):
+            self.old(f"2026-03-0{day}")
+        place = self.work / "backups"
+        hidden = place / ".nerofs-20260301T120000Z.removing"
+        (place / "nerofs-20260301T120000Z").rename(hidden)
+        self.server_says("many-changes")
+        result = self.prune("3d", "--yes")
+        self.refused(result, "many files were changed at once")
+        self.assertIn(hidden.name, result.stderr)
+        self.assertTrue((hidden / "manifest.json").exists())
+        self.server_says()
+        self.assertEqual(self.prune("3d", "--yes").returncode, 0)
+        self.assertFalse(hidden.exists())
+
+    def test_in_the_unit_it_works_only_where_the_run_put_its_backup(self):
+        for day in range(1, 5):
+            last = self.old(f"2026-03-0{day}")
+        runtime = self.work / "runtime"
+        runtime.mkdir()
+        with unittest.mock.patch.dict(os.environ, RUNTIME_DIRECTORY=str(runtime)):
+            for noted in (None, self.work / "other" / last.name, last.parent / "nerofs-20260305T120000Z"):
+                if noted is not None:
+                    (runtime / "proven").write_text(str(noted))
+                result = self.prune("2d", "--yes")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("made no proven backup in", result.stdout + result.stderr)
+                self.assertEqual(len(self.left()), 4)
+            (runtime / "proven").unlink()
+            shutil.rmtree(self.work / "backups")
+            (self.work / "backups").mkdir(mode=0o700)
+            self.write_config("main")
+            made = self.create("--drill", "--owner", "nobody", "--workdir", self.work, "--server", self.server)
+            self.assertEqual((runtime / "proven").read_text(), str(made.resolve()))
+            shutil.rmtree(made)
+            for day in range(1, 5):
+                last = self.old(f"2026-03-0{day}")
+            (runtime / "proven").write_text(str(last))
+            self.assertEqual(self.prune("2d", "--yes").returncode, 0)
+        self.assertEqual(self.left(), ["20260303", "20260304"])
+
+    def test_the_server_hears_why_old_backups_stayed(self):
+        for day in range(1, 5):
+            self.old(f"2026-03-0{day}", size=200 << 20)
+        note = self.work / "note.json"
+
+        def told():
+            self.tool("status", "--in", self.work / "backups", "--note", note, "--owner", "nobody")
+            refused = json.loads(note.read_text())["prune_refused"]
+            if refused is not None:
+                self.assertLess(abs(refused.pop("at") - time.time()), 60)
+            return refused
+
+        self.assertIsNone(told())
+        self.server_says("many-changes")
+        # Whoever types it sees the answer, and a look changes nothing.
+        self.prune("2d")
+        self.prune("2d", "--yes", "--dry-run")
+        self.assertIsNone(told())
+        self.prune("2d", "--yes")
+        self.assertEqual(told(), {"why": "many-changes", "dataset": "main"})
+        self.old("2026-03-05", size=90 << 20)
+        self.prune("2d", "--yes")
+        self.assertEqual(told(), {"why": "much-smaller", "dataset": "main"})
+        (self.work / "backups").chmod(0o777)
+        self.prune("2d", "--yes")
+        (self.work / "backups").chmod(0o700)
+        self.assertEqual(told(), {"why": "other", "dataset": None})
+        self.server_says()
+        self.assertEqual(self.prune("2d", "--yes", "--smaller-is-right").returncode, 0)
+        self.assertIsNone(told())
+
+    def test_the_rule_for_old_backups(self):
+        for rule in ("7", "0d,2w", "7d,7d", "7x", "1d", "-1d", "d", "7d;4w"):
+            with self.subTest(rule):
+                self.assertEqual(self.prune(rule, "--yes").returncode, 2)
+        for _ in range(2):
+            self.old(f"2026-03-0{_ + 1}")
+        result = self.prune("", "--yes")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(self.left()), 2)
+        note = self.work / "note.json"
+        for keep, told in (("7d,4w", {"days": 7, "weeks": 4, "months": 0}), ("", None), ("wrong", None)):
+            with unittest.mock.patch.dict(os.environ, {"NEROFS_BACKUP_KEEP": keep}):
+                self.tool("status", "--in", self.work / "backups", "--note", note, "--owner", "nobody")
+            self.assertEqual(json.loads(note.read_text()).get("keep"), told)
+
     def test_a_dataset_that_could_not_be_saved_is_told_at_once(self):
         """Also while an older backup still has it: something is wrong with it today."""
         self.make_dataset("extra")
@@ -789,7 +1133,7 @@ class BackupTest(unittest.TestCase):
                 self.config.write_text(self.config.read_text().replace('"main"', json.dumps(name)))
                 result = self.tool("create", "--to", self.work / "backups", "--config", self.config)
                 self.refused(result, "dataset name")
-                self.assertEqual(list((self.work / "backups").iterdir()), [])
+                self.assertEqual(list((self.work / "backups").glob("*nerofs-2*")), [])
                 self.assertEqual([p for p in self.work.iterdir() if "escaped" in p.name], [])
         self.write_config("main", "main")
         self.refused(self.tool("create", "--to", self.work / "backups", "--config", self.config), "twice")
@@ -800,7 +1144,7 @@ class BackupTest(unittest.TestCase):
         self.write_config("main", "extra", extra='mode = "object"\nkeys = "disk"\nencryption = true\n')
         result = self.tool("create", "--to", self.work / "backups", "--config", self.config)
         self.refused(result, 'dataset "extra" uses keys, which')
-        backup = next((self.work / "backups").iterdir())
+        backup = next((self.work / "backups").glob("*nerofs-2*"))
         manifest = json.loads((backup / "manifest.json").read_text())
         self.assertEqual((list(manifest["datasets"]), manifest["left_out"]), (["main"], ["extra"]))
         self.refused(self.drill(backup), "it does not hold extra")
@@ -1092,7 +1436,7 @@ class BackupTest(unittest.TestCase):
     def test_the_noted_checksum_of_the_manifest_tells_a_changed_backup(self):
         result = self.tool("create", "--to", self.work / "backups", "--config", self.config)
         noted = next(line.split()[-1] for line in result.stdout.splitlines() if "SHA-256" in line)
-        backup = next((self.work / "backups").iterdir())
+        backup = next((self.work / "backups").glob("*nerofs-2*"))
         for command in (self.drill, self.restore):
             result = command(backup, "--manifest-sha256", noted.upper())
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -1155,7 +1499,7 @@ class BackupTest(unittest.TestCase):
                         "create", "--to", self.work / "backups", "--config", self.config, "--owner", "nobody"
                     )
                     self.refused(result, "main")
-                    self.assertEqual(list((self.work / "backups").iterdir()), [])
+                    self.assertEqual(list((self.work / "backups").glob("*nerofs-2*")), [])
                     place.unlink()
                     aside.rename(place)
 
@@ -1228,7 +1572,7 @@ class BackupTest(unittest.TestCase):
                 make()
                 result = self.tool("create", "--to", self.work / "backups", "--config", self.config, "--orders", orders)
                 self.refused(result, reason)
-                backup = next((self.work / "backups").iterdir())
+                backup = next((self.work / "backups").glob("*nerofs-2*"))
                 self.assertFalse((backup / "neronet-orders.json").exists())
                 result = self.restore(backup, "--orders", self.work / "none" / "orders.json")
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1266,7 +1610,7 @@ class BackupTest(unittest.TestCase):
         (self.directory("main", "data") / "stray").symlink_to("/etc/passwd")
         result = self.tool("create", "--to", self.work / "backups", "--config", self.config)
         self.refused(result, "stray")
-        self.assertEqual(list((self.work / "backups").iterdir()), [])
+        self.assertEqual(list((self.work / "backups").glob("*nerofs-2*")), [])
 
 
 # ---- the live backup -----------------------------------------------------------------------------
@@ -1558,7 +1902,7 @@ class LiveBackupTest(unittest.TestCase):
 
     def cut(self, after, how=signal.SIGTERM):
         """A run that a signal ends before it copies its next pack. Returns what it left."""
-        before = set(self.backups.iterdir())
+        before = set(self.backups.glob("*nerofs-2*"))
 
         def patch(tool):
             real, count = tool.copy_pack, [0]
@@ -1574,7 +1918,7 @@ class LiveBackupTest(unittest.TestCase):
             tool.copy_pack = copy
 
         self.assertEqual(self.patched(patch), 1 if how == signal.SIGTERM else -9, self.said)
-        return sorted(set(self.backups.iterdir()) - before)
+        return sorted(set(self.backups.glob("*nerofs-2*")) - before)
 
     def test_a_live_backup_needs_no_stop_and_restores(self):
         # A server holds the dataset.
@@ -1735,7 +2079,7 @@ class LiveBackupTest(unittest.TestCase):
                     self.rename(done, "nerofs-20200101T000001Z")
             copied = {f"{n:016x}.nfpk" for n in self.copied_by()}
             self.assertEqual(logged & copied, set(), step)
-            self.assertEqual(list(self.backups.glob(".nerofs-*")), [], step)
+            self.assertEqual(list(self.backups.glob(".nerofs-2*")), [], step)
             for backup in self.backups.glob("nerofs-*"):
                 self.assertEqual(self.tool("verify", "--from", backup).returncode, 0, (step, backup))
                 for pack in self.listed(backup).values():
@@ -1756,7 +2100,7 @@ class LiveBackupTest(unittest.TestCase):
             tool.copy_pack = copy
 
         self.assertEqual(self.patched(patch), 9, self.said)
-        [partial] = self.backups.glob(".nerofs-*")
+        [partial] = self.backups.glob(".nerofs-2*")
         self.flip(partial / "main.data" / f"{1:016x}.nfpk")
         kept = (partial / "main.data" / f"{2:016x}.nfpk").stat().st_ino
         partial = self.rename(partial, RECENT)
@@ -1782,7 +2126,7 @@ class LiveBackupTest(unittest.TestCase):
                 self.assertIsNone(self.live(code=1))
                 self.assertIn("image", self.said)
                 self.assertEqual(self.calls(), [["make", "main"], ["release", "main"]])
-                self.assertEqual(list(self.backups.iterdir()), [])
+                self.assertEqual(list(self.backups.glob("*nerofs-2*")), [])
                 self.no_image()
 
     def test_a_pack_replaced_by_a_link_or_a_pipe_is_refused(self):
@@ -1815,7 +2159,7 @@ class LiveBackupTest(unittest.TestCase):
 
                 self.assertEqual(self.patched(patch, "--owner", "nobody"), 1, self.said)
                 self.assertIn("of the image cannot be opened", self.said)
-                self.assertEqual(list(self.backups.iterdir()), [])
+                self.assertEqual(list(self.backups.glob("*nerofs-2*")), [])
                 self.no_image()
             self.assertIsNotNone(self.live("--owner", "nobody"))
             shutil.rmtree(self.backups)
@@ -1831,7 +2175,7 @@ class LiveBackupTest(unittest.TestCase):
 
         self.assertEqual(self.patched(patch), 1, self.said)
         self.assertEqual(self.calls(), [["make", "main"], ["release", "main"]])
-        self.assertEqual(list(self.backups.iterdir()), [])
+        self.assertEqual(list(self.backups.glob("*nerofs-2*")), [])
         self.no_image()
         # While the server is making it, the answer is waited for: only that names the image.
         self.behave(slow=True)
@@ -1843,7 +2187,7 @@ class LiveBackupTest(unittest.TestCase):
         child.communicate(timeout=60)
         self.assertEqual(child.returncode, 1)
         self.assertEqual(self.calls(), [["make", "main"], ["release", "main"]])
-        self.assertEqual(list(self.backups.iterdir()), [])
+        self.assertEqual(list(self.backups.glob("*nerofs-2*")), [])
         self.no_image()
 
     def test_what_is_left_out_and_an_image_that_stays_are_said(self):
@@ -1884,7 +2228,7 @@ class LiveBackupTest(unittest.TestCase):
             tool.copy_image = image
 
         self.assertEqual(self.patched(patch, "--service", "nerofs.service"), 0, self.said)
-        backup = next(self.backups.iterdir())
+        backup = next(self.backups.glob("*nerofs-2*"))
         self.assertEqual(json.loads((backup / "neronet-orders.json").read_text())["spaces"], {})
         self.assertIn("NeroNet made a space during this backup", self.said)
         self.assertEqual(list(runtime.iterdir()), [])
@@ -1952,7 +2296,7 @@ class LiveBackupTest(unittest.TestCase):
             (left / "left").write_text("x")
         result = self.tool("create", "--to", self.backups, "--config", self.config)
         self.assertEqual(result.returncode, 0, result.stderr)
-        backup = next(self.backups.iterdir())
+        backup = next(self.backups.glob("*nerofs-2*"))
         self.assertEqual(json.loads((backup / "manifest.json").read_text())["format"], 1)
         for part in ("metadata", "data"):
             with tarfile.open(backup / f"main.{part}.tar") as archive:
@@ -1993,7 +2337,7 @@ class LiveBackupTest(unittest.TestCase):
                 self.behave(odd=odd)
                 self.assertIsNone(self.live("--owner", "nobody", code=1))
                 self.assertIn(why, self.said)
-                self.assertEqual(list(self.backups.iterdir()), [])
+                self.assertEqual(list(self.backups.glob("*nerofs-2*")), [])
                 shutil.rmtree(self.work / "live" / "elsewhere", ignore_errors=True)
         (self.directory("main", "data") / ".nerofs-dataset").write_text(DATASET + "\n" * 5000)
         self.behave()
@@ -2117,7 +2461,7 @@ class LiveBackupTest(unittest.TestCase):
         self.assertIn("goes on from there", self.said)
         # The second night gets one further, and there is still one place with the work.
         [partial] = self.cut(1)
-        self.assertEqual([p.name for p in self.backups.iterdir()], [partial.name])
+        self.assertEqual([p.name for p in self.backups.glob("*nerofs-2*")], [partial.name])
         self.assertEqual(len(load_tool().read_log(partial)), 2)
         self.assertEqual(self.checked(), [1])
         read = self.work / "read"
@@ -2137,7 +2481,7 @@ class LiveBackupTest(unittest.TestCase):
         # The first was read back in the second night, the second is read now. No pack is read every night.
         self.assertEqual(read.read_text().split(), [f"{2:016x}.nfpk"])
         self.assertEqual(self.checked(), [2, 3])
-        [backup] = self.backups.iterdir()
+        [backup] = self.backups.glob("*nerofs-2*")
         self.assert_restores(backup)
 
     def test_where_no_link_works_the_work_goes_on_too(self):
@@ -2170,17 +2514,17 @@ class LiveBackupTest(unittest.TestCase):
         [backup] = self.backups.glob("nerofs-*")
         self.assertEqual(json.loads((backup / "manifest.json").read_text())["left_out"], ["main"])
         self.assertEqual(self.tool("verify", "--from", backup).returncode, 0)
-        [rest] = self.backups.glob(".nerofs-*")
+        [rest] = self.backups.glob(".nerofs-2*")
         self.assertEqual({p.name for p in rest.iterdir()}, {"main.data", "packs.log"})
         self.assertEqual(self.copied_by(), [3])
-        self.assertEqual(list(self.backups.glob(".nerofs-*")), [])
+        self.assertEqual(list(self.backups.glob(".nerofs-2*")), [])
 
     def test_what_is_left_goes_in_the_end(self):
         old = time.strftime(".nerofs-%Y%m%dT%H%M%SZ.partial", time.gmtime(time.time() - 31 * 86400))
         [partial] = self.cut(2)
         self.rename(partial, old)
         self.assertEqual(self.copied_by(), [1, 2, 3])
-        self.assertEqual(list(self.backups.glob(".nerofs-*")), [])
+        self.assertEqual(list(self.backups.glob(".nerofs-2*")), [])
         # Of a dataset that is not configured any more: with the next backup that ends well.
         shutil.rmtree(self.backups)
         self.backups.mkdir(mode=0o700)
@@ -2218,7 +2562,7 @@ class LiveBackupTest(unittest.TestCase):
     def test_what_proves_a_backup_is_read_from_the_disk(self):
         self.live()
         self.tool("create", "--to", self.backups, "--config", self.config)
-        for backup in sorted(self.backups.iterdir()):
+        for backup in sorted(self.backups.glob("*nerofs-2*")):
             tool, dropped = load_tool(), set()
 
             def advise(fd, start, size, what, dropped=dropped):
@@ -2305,7 +2649,7 @@ class LiveBackupTest(unittest.TestCase):
 
     def test_damage_that_cannot_be_noted_beside_the_backup_waits(self):
         self.live("--drill", "--owner", "nobody", "--workdir", self.work)
-        first = next(self.backups.iterdir())
+        first = next(self.backups.glob("*nerofs-2*"))
         self.flip(self.stored(first, 3))
         state = self.work / "state"
 
@@ -2347,7 +2691,7 @@ class LiveBackupTest(unittest.TestCase):
         # The next backup notes it first, and takes over only the rest.
         self.set_read_times(first, 1, 2, 3)
         self.assertEqual(child(None, False), 0, self.said)
-        [second] = set(self.backups.iterdir()) - {first}
+        [second] = set(self.backups.glob("*nerofs-2*")) - {first}
         self.assertFalse((state / "damage-not-noted.json").exists())
         self.assertEqual(self.proofs(first), [False])
         self.assertEqual(self.tool("verify", "--from", second).returncode, 0)
@@ -2556,7 +2900,7 @@ class LiveBackupTest(unittest.TestCase):
             tool.DataCopy.write_list = stopped
 
         self.assertEqual(self.patched(patch, "--workdir", self.work), 1, self.said)
-        [partial] = self.backups.glob(".nerofs-*")
+        [partial] = self.backups.glob(".nerofs-2*")
         self.assertIn("has it whole", self.said)
         lines = [json.loads(line) for line in (partial / "packs.log").read_text().splitlines()]
         self.assertNotIn("read", [line for line in lines if line["name"] == pack.name][-1])

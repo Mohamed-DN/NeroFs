@@ -1027,7 +1027,7 @@ Without `--service` the tool never stops anything: it refuses a dataset that a s
 Before it stops the service the tool checks that the copy fits on the backup disk. `--other-disk` also refuses a
 directory on the system disk or on the disk of a dataset, which is what you get when the backup disk is not mounted.
 
-Every backup is complete (also a live one, section 6.4: any other can be deleted), and the tool never deletes old ones. A backup contains
+Every backup is complete (also a live one, section 6.4: any other can be deleted), and the tool deletes old ones only if you say how many stay (section 6.1). A backup contains
 all your files unencrypted (those of an encrypted dataset stay encrypted) and the keys that sign NFS handles; it is readable
 by root only. Keep it that way where you copy it.
 
@@ -1087,11 +1087,11 @@ The disk must be connected, formatted with ext4 or XFS, mounted, and in `/etc/fs
 that is stored on the same physical disk as the data does not count, and the command cannot see that from inside: look on the host.
 It checks that the disk is another one than those of the system and the data, that nobody but root can change the directory, that there is room for a backup and
 its drill, and that each encrypted dataset has its key copy (section 6.2). Then it says that the shares are away during the copy, and asks. With `yes` it makes the
-first backup with its drill, and only if that one passed it writes `/etc/nerofs/backup.env` and **turns the timers on**. Whatever
+first backup with its drill, and only if that one passed it writes `/etc/nerofs/backup.env` with the rule for old backups (`--keep`, below) and **turns the timers on**. That first run removes no old backup. Whatever
 happens before, a failed check, a backup that did not pass, a full disk, Ctrl-C or a power cut, the settings are as before, so a nightly backup that was on goes on to its old place.
-After Ctrl-C a backup that has begun goes on by itself; `sudo systemctl stop nerofs-backup` ends it and starts the server again.
+While a backup runs, `setup` refuses. After Ctrl-C a backup that has begun goes on by itself, and removes no older one; `sudo systemctl stop nerofs-backup` ends it and starts the server again.
 `--live` is for datasets in object mode (section 6.4), `--workdir DIR` names the place of the drill, `--yes` does not ask. `--once` makes only the first
-backup with its drill and leaves the timers as they are; after 26 hours NeroFS then says that the backup is late, which is so. If a nightly backup was on already, it goes to the new place from then on.
+backup with its drill and leaves the timers as they are, and the rule for old backups; after 26 hours NeroFS then says that the backup is late, which is so. If a nightly backup was on already, it goes to the new place from then on.
 
 The Backups page of the web console shows the same steps to whoever has no backup yet, and later the backups there are, the room on the disk and when the next one comes.
 It reads what the last run or check wrote in `/var/lib/nerofs-backup/status.json`, so it can be up to 12 hours old, and it starts and deletes nothing.
@@ -1124,8 +1124,23 @@ sudo systemctl disable --now nerofs-backup.timer nerofs-backup-check.timer
 sudo rm -f /var/lib/nerofs-backup/status.json
 ```
 
-Old backups are not deleted. When the disk is full, the next backup is refused and the check fails a day later: delete old
-ones yourself, never the newest that passed. If one of your datasets was left out of that one, keep the newest that passed and holds it too.
+**Old backups** go by a rule, `NEROFS_BACKUP_KEEP` in `/etc/nerofs/backup.env`. `7d,4w,6m` is what `setup` writes if every dataset has the table `[dataset.many_changes]` (section 5.19): one of each of the last 7 days that have any, of the last
+4 such weeks and of the last 6 such months, about 17 in all. The nightly backup removes the others after its drill has passed. If the rule is empty, none is ever removed: when the
+disk is full, the next backup is refused and the check fails a day later. By hand:
+
+```sh
+sudo nerofs-backup prune --in /mnt/backup/nerofs --keep 7d,4w,6m --dry-run    # says what would go, and why the others stay
+sudo nerofs-backup prune --in /mnt/backup/nerofs --keep 7d,4w,6m
+```
+
+- What always stays: the newest backup, the newest of each dataset that passed its drill, everything newer than that, and what the tool cannot read or others can change. Each dataset counts for itself, so a weekly
+  backup with a stop does not go because of the nightly live ones.
+- **Nothing goes when the old backups may be all that is left:** while the alert `many-changes` is open, while nobody looks for it because a dataset has no such table, while the server does not answer, or if a dataset is less than half as large as in an older backup.
+  The command says why and fails, and so does the nightly unit, although its backup is good. Look whether files are missing. If it was you, run the command by hand with `--smaller-is-right`, once: the larger backups from before are then no measure any more.
+  `--without-server` is for a server that is stopped on purpose, or a dataset that you do not want to be watched.
+- It cannot notice an attack that the alert did not see and that left the sizes as they were. The weeks and months are there for that: do not keep only days.
+- After a power cut in the middle, what was half removed is in a hidden directory, `.nerofs-DATE.removing`, and the next run goes on with it. Until then it can still be whole: to have it back, rename it to `nerofs-DATE`.
+- It waits for no other run: while a backup, a drill or a restore works in that directory, it removes nothing.
 
 The tool leaves out a dataset with configuration keys it does not know, because part of such a dataset
 could be somewhere it does not look. It saves the other datasets, names the one it left out and fails.
@@ -1301,7 +1316,7 @@ What it does not do:
 - A space that NeroNet makes while the images are made is in the backup, but after a restore NeroNet does not know it as
   its own (the record of the orders is saved just before the images, so that it never names a space that the backup does
   not have). The log says when that happened.
-- It deletes no old backups. Delete whole backup directories yourself.
+- It deletes old backups only by the rule of section 6.1. A file that several backups share goes with the last of them.
 - It is no protection against what destroys the disk, and **none against malware**: a backup disk that stays mounted can be
   emptied by anything that runs as root on this machine. Keep a copy that is not connected.
 - A tool of an older version refuses such a backup (`backup format 2`).

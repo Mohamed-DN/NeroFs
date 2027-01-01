@@ -131,6 +131,8 @@ data_dir = "/var/lib/nerofs/data/main"
 root_uid = $(id -u nobody)
 root_gid = $(id -g nobody)
 
+[dataset.many_changes]
+
 [[export]]
 name = "share"
 dataset = "main"
@@ -222,7 +224,7 @@ ok "systemd restarts a killed server and nothing is lost"
 
 step "backup"
 refused "is open in a running server" nerofs-backup create --to "$work/backups"
-[[ -z "$(ls -A "$work/backups")" ]] || die "a refused backup left files behind"
+[[ -z "$(ls -A -I .nerofs-lock "$work/backups")" ]] || die "a refused backup left files behind"
 ok "refuses to copy a dataset that is in use"
 output="$(nerofs-backup create --to "$work/backups" --service nerofs)"
 printf '%s\n' "$output"
@@ -301,6 +303,27 @@ wait_alerts backup-late
 systemctl start nerofs-backup-check.service
 wait_alerts none
 same_tree first
+# Three older ones, and a rule: after the next backup one of them stays, the one of yesterday.
+python3 - "$work/disk" <<'PY'
+import datetime, hashlib, json, pathlib, shutil, sys
+place = pathlib.Path(sys.argv[1])
+[model] = place.glob("nerofs-*")
+for days in (1, 2, 3):
+    made = datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)
+    copy = place / made.strftime("nerofs-%Y%m%dT%H%M%SZ")
+    shutil.copytree(model, copy)
+    manifest = json.loads((copy / "manifest.json").read_text())
+    manifest["created"] = made.isoformat()
+    (copy / "manifest.json").write_text(json.dumps(manifest))
+    proof = {"passed": made.isoformat(), "manifest_sha256": hashlib.sha256((copy / "manifest.json").read_bytes()).hexdigest()}
+    (copy / "drill-passed.json").write_text(json.dumps(proof))
+PY
+sed -i "s|^NEROFS_BACKUP_KEEP=.*|NEROFS_BACKUP_KEEP=2d|" /etc/nerofs/backup.env
+systemctl start nerofs-backup.service || { journalctl -u nerofs-backup --no-pager -n 40; die "the backup unit failed with a rule for old backups"; }
+[[ "$(find "$work/disk" -maxdepth 1 -name 'nerofs-*' | wc -l)" == 2 ]] || { ls -A "$work/disk"; die "the rule for old backups was not followed"; }
+grep -q '"keep": {"days": 2, "weeks": 0, "months": 0}' /var/lib/nerofs-backup/status.json || die "the note does not tell the rule"
+sed -i "s|^NEROFS_BACKUP_KEEP=.*|NEROFS_BACKUP_KEEP=|" /etc/nerofs/backup.env
+wait_ready
 systemctl enable --now nerofs-backup.timer nerofs-backup-check.timer
 # The timer may begin at once with a backup that it missed, and until that ends nobody knows the next time.
 for (( i = 0; i < 20; i++ )); do
@@ -412,7 +435,8 @@ done
 kill -HUP "$tool"; kill -TERM "$tool"
 if wait "$tool"; then die "an interrupted backup reported success"; fi
 wait_ready
-[[ -z "$(ls -A "$work/interrupted")" ]] || die "an interrupted backup left files behind"
+# The lock stays for the next one who asks.
+[[ "$(ls -A "$work/interrupted")" == .nerofs-lock ]] || die "an interrupted backup left files behind"
 ok "a hang-up during the copy starts the service again and leaves no partial copy"
 nerofs-backup create --to "$work/interrupted" --service nerofs | head -n 1
 wait_ready
@@ -516,7 +540,8 @@ systemctl restart nerofs
 wait_ready
 mkdir "$work/two"
 nerofs-backup create --to "$work/two" --service nerofs --drill --workdir "$work"
-both="$(find "$work/two" -mindepth 1 -maxdepth 1)"
+# Directories only: the lock file stays beside the backups.
+both="$(find "$work/two" -mindepth 1 -maxdepth 1 -type d)"
 systemctl stop nerofs
 mv /var/lib/nerofs/metadata/extra "$work/extra-metadata"
 start_service
@@ -529,7 +554,7 @@ ok "the other dataset is served, and the damaged one is reported"
 refused 'dataset "extra" was not backed up' \
     nerofs-backup create --to "$work/two" --service nerofs --drill --workdir "$work"
 wait_ready
-partial="$(find "$work/two" -mindepth 1 -maxdepth 1 -newer "$both/manifest.json" ! -path "$both")"
+partial="$(find "$work/two" -mindepth 1 -maxdepth 1 -type d -newer "$both/manifest.json" ! -path "$both")"
 [[ -s "$partial/main.data.tar" && -e "$partial/drill-passed.json" ]] || die "the other dataset was not saved"
 refused "does not hold extra" nerofs-backup status --in "$work/two"
 ok "a backup saves the other dataset and says which one is missing"

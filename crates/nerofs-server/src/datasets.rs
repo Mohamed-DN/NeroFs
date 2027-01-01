@@ -1595,6 +1595,10 @@ pub trait AdminDataset: Send + Sync + 'static {
         let _ = keep;
         Ok(None)
     }
+    /// Whether it is watched for many files changed at once.
+    fn watches_changes(&self) -> bool {
+        false
+    }
     /// Up to `limit` entries of the folder at `path` in snapshot `id`, after the one that `after` came with,
     /// and what to give as `after` for more.
     ///
@@ -1987,6 +1991,10 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
             }
             done
         })
+    }
+
+    fn watches_changes(&self) -> bool {
+        self.changes.is_some()
     }
 
     fn changes_ok(&self, keep: bool) -> Result<Option<Ended>> {

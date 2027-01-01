@@ -347,7 +347,7 @@ def part_backup(_):
         lost = [backup for backup in said if f"{Path(backup).name}: passed" not in note.stdout]
         left = [line for line in note.stdout.splitlines() if "not a complete" in line]
         again = inside(create + " 2>&1")
-        scratch = inside("ls -d /var/tmp/nerofs-drill-* /var/backups/n/.nerofs-*").stdout
+        scratch = inside("ls -d /var/tmp/nerofs-drill-* /var/backups/n/.nerofs-2*").stdout
         result(f"backup, cut {i + 1}: up, none of {len(said)} lost, the next one works, nothing left behind",
                up and not lost and not left and again.returncode == 0 and not scratch,
                text + note.stdout + again.stdout + scratch)

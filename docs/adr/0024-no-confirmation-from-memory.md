@@ -28,6 +28,16 @@ one machine, the network simulated). NeroFS on a disk in memory is faster than a
 
 This is a hint for other disks, not a promise. Enterprise SSDs confirm a write faster than the disk of a rented machine, which makes the gain smaller.
 
+The same on two mirrored SSDs of a server at home (2027-01-01, the disk in two rounds, the network simulated again):
+
+| Save | NeroFS on the disk | NeroFS in memory |
+|---|---|---|
+| video of 67 MiB, Wi-Fi | 2.68 and 2.72 s | 2.61 s |
+| video of 67 MiB, 5G | 14.60 and 14.50 s | 14.41 s |
+| 20 photos of 3 MiB, Wi-Fi | 3.50 and 3.63 s | 2.71 s |
+
+There a video gains a tenth of a second from any buffer, and a photo about 40 ms. The longest single wait for the disk was 0.55 s.
+
 ## Options considered
 1. *As it is.* A confirmed file survives a power cut.
 2. *A buffer in NeroFS that confirms at once.* At best what the table shows: nothing to notice on 5G, about half a second for a video on Wi-Fi, a third of the
