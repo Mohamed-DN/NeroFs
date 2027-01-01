@@ -1,0 +1,38 @@
+{
+  "benchmark": "phase2-nfs-lookup",
+  "client_cpus": [
+    4,
+    5,
+    6,
+    7
+  ],
+  "client_sha256": "91caaa4ce01b9c7d8b9d51e59b29909b2043aa308cefa1b78b8a1b1fbc3bff04",
+  "max_busy_cores": 0.5,
+  "nerofs_commit": "309ba3ecb67f0d050d743e6b57d644de6ee759af",
+  "nerofs_commit_source": "git",
+  "nerofs_tree_dirty": "false",
+  "network": "loopback",
+  "port": 20490,
+  "publishable": true,
+  "schema": 1,
+  "server_commit": "309ba3ecb67f0d050d743e6b57d644de6ee759af",
+  "server_cpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "server_sha256": "9ac36767cf18736fe95d83e8452a67cf47501a43d3a8cae3c5201159b6a05374",
+  "settings": {
+    "dirs": 10000,
+    "files": 1000000,
+    "looks": [
+      12,
+      20,
+      30,
+      40
+    ],
+    "secs": 3
+  },
+  "target": 0.85
+}

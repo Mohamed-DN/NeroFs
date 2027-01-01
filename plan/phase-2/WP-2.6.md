@@ -193,7 +193,11 @@ result. It showed what the harness had to change, and what the measured run shou
   shorter cadence that `T-B5` names as its remedy. The effect has to be measured on the lab.
 - On the object plane, ops/s of `rand-write-4k` is only the journal's speed: 1,024 writes were acknowledged in 0.13
   to 1.7 s and applied in 11 s more. Only the sustained rate may be quoted.
-- `drain` and `key-roll` have not run on the lab yet.
+- `drain` and `key-roll-openbao` have not run on the lab yet.
+
+Done: measured run on the lab (2026-12-28, `309ba3ec`, 148 of 148 jobs), see `reports/bench-2.6/report.md`. Missed: `T-B4`
+create with 32 threads, and on the encrypted object store `T-B5` engine open and, narrowly, open and replay. Each
+needs a repair with a new measurement or a ruling (§9, point 2).
 
 1. **Trial run** (`--profile smoke`, about 36 minutes estimated) in a lab window that is open anyway,
    on any commit that has this branch. It checks the harness; its numbers are never published.
