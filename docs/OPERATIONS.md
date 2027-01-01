@@ -1089,7 +1089,8 @@ It checks that the disk is another one than those of the system and the data, th
 its drill, and that each encrypted dataset has its key copy (section 6.2). Then it says that the shares are away during the copy, and asks. With `yes` it writes
 `/etc/nerofs/backup.env`, makes the first backup with its drill, and **turns the timers on only if that one passed**. If a check fails, or you do not say `yes`, it has changed nothing; if the
 backup fails, the settings are as before, so a nightly backup that was on goes on to its old place.
-`--live` is for datasets in object mode (section 6.4), `--workdir DIR` names the place of the drill, `--yes` does not ask.
+`--live` is for datasets in object mode (section 6.4), `--workdir DIR` names the place of the drill, `--yes` does not ask. `--once` makes only the first
+backup with its drill and leaves the timers as they are; after 26 hours NeroFS then says that the backup is late, which is so.
 
 The Backups page of the web console shows the same steps to whoever has no backup yet, and later the backups there are, the room on the disk and when the next one comes.
 It reads what the last run or check wrote in `/var/lib/nerofs-backup/status.json`, so it can be up to 12 hours old, and it starts and deletes nothing.

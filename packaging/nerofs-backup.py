@@ -2805,6 +2805,11 @@ def setup(args):
             f"the backup did not pass: the settings are as before, and no timer was switched on. Why: journalctl -u {SERVICE} -n 30. "
             "Then run this command again"
         )
+    if args.once:
+        subprocess.run(["systemctl", "start", "--no-block", CHECK_TIMER.replace(".timer", ".service")], check=False)
+        say("the first backup passed its drill; the timers are as before")
+        say(f"for one every night: sudo systemctl enable --now {TIMER} {CHECK_TIMER}")
+        return
     if subprocess.run(["systemctl", "enable", "--now", TIMER, CHECK_TIMER], check=False).returncode != 0:
         raise Failure(f"the first backup passed, but {TIMER} could not be switched on")
     # The note of the run was written before the timer was on.
@@ -2825,10 +2830,10 @@ def agree(args, datasets, parent):
         say(f"warning: {text}")
     if problems:
         raise Failure("nothing was changed:\n  - " + "\n  - ".join(problems))
-    say(f"{len(datasets)} dataset(s), {gib(size)}, every night at 02:00 to {parent}")
+    say(f"{len(datasets)} dataset(s), {gib(size)}, {'once, now,' if args.once else 'every night at 02:00'} to {parent}")
     say(
         "nothing is stopped for it" if args.live
-        else "THE SHARED FOLDERS ARE NOT AVAILABLE during the copy, every night and now for the first one"
+        else f"THE SHARED FOLDERS ARE NOT AVAILABLE during the copy, {'now' if args.once else 'every night and now for the first one'}"
     )
     if not args.yes:
         try:
@@ -3869,6 +3874,7 @@ def main():
     p.add_argument("--config", **config)
     p.add_argument("--live", action="store_true")
     p.add_argument("--yes", action="store_true")
+    p.add_argument("--once", action="store_true")
     drill_options(p)
     p = commands.add_parser("status")
     p.add_argument("--in", type=filled_path, required=True, dest="directory")

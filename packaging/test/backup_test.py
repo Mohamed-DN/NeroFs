@@ -672,6 +672,12 @@ class BackupTest(unittest.TestCase):
             "enable --now nerofs-backup.timer nerofs-backup-check.timer",
             "start --no-block nerofs-backup-check.service",
         ])
+        # A yes to one backup is no yes to one every night.
+        errors, asked, _ = self.begin("--to", place, "--once")
+        self.assertEqual(errors, "")
+        self.assertEqual(asked, ["start nerofs-backup.service", "start --no-block nerofs-backup-check.service"])
+        self.assertFalse(any("every night at" in line or "every night and" in line for line in self.said))
+        errors, asked, settings = self.begin("--to", place)
         self.assertEqual(settings.count("NEROFS_BACKUP_DIR="), 1)
         for line in ("# Mine.", "NEROFS_BACKUP_MAX_AGE_HOURS=30", f'NEROFS_BACKUP_DIR="{place}"', "NEROFS_BACKUP_LIVE="):
             self.assertIn(line, settings.splitlines())
