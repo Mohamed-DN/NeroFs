@@ -784,3 +784,4 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   the nightly one on only if that one passed; with `--once` it leaves that as it is. `docs/OPERATIONS.md`, section 6.1.
 - 2027-01-01 — **New** (web console): the Backups page lists every backup with its state and size, the room on the backup disk, and when the next one comes, and shows the steps to the first one while there is none.
   `nerofs-backup` writes this into its note, and `GET /v1/overview` gives it as `backups` and each dataset's `places.native`.
+- 2027-01-01 — **Measured** (SMB bridge): `save-speed.sh` shows how fast a phone can save, with NeroFS on the disk and in memory. Nothing is confirmed from memory: ADR-0024.
