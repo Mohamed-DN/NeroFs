@@ -1,0 +1,21 @@
+{
+  "benchmark": "phase2-baseline",
+  "nerofs_commit": "309ba3ecb67f0d050d743e6b57d644de6ee759af",
+  "nerofs_commit_source": "git",
+  "nerofs_tree_dirty": "false",
+  "platform": "virtual machine; hypervisor cache mode not verified",
+  "profile": "timed",
+  "publishable": true,
+  "schema": 1,
+  "settings": {
+    "dirs": 10000,
+    "domains": 4096,
+    "drain_mib": 4096,
+    "files": 1000000,
+    "gc_mib": 2048,
+    "runs": 6,
+    "secs": 30,
+    "size_mib": 16384
+  },
+  "time_limited": true
+}

@@ -1,0 +1,7 @@
+holder,domains,run,seconds,rewrapped_keys,destroy_confirmed
+local,4096,1,0.084886,4096,false
+local,4096,2,0.083104,4096,false
+local,4096,3,0.089753,4096,false
+local,4096,4,0.083089,4096,false
+local,4096,5,0.086723,4096,false
+local,4096,6,0.083218,4096,false

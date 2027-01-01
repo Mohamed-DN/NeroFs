@@ -4,3 +4,7 @@
 # A made-up marker number in `quota_values_are_never_stored_in_the_clear`: the test searches the
 # stored bytes for it to prove that quota values are encrypted.
 9b98941ba8bc9097678c24f949bc2f0690683ae5:crates/nerofs-vfs/src/vfs/tests/wp25a_limits.rs:generic-api-key:623
+
+# The SHA-256 of the program `key_roll_bench` in the state of the benchmark harness: it says which
+# binaries were measured. The rule takes it for a key because of the program's name.
+cbf6a58c8cd874aa435f973822c20fd77b0337d6:plan/phase-2/reports/bench-2.6/raw/state.json:generic-api-key:1337
