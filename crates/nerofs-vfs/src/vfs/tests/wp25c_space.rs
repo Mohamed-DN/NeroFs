@@ -11,6 +11,7 @@
 //! them with `--test-threads 1`.
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -119,6 +120,47 @@ impl Disk {
         let left = v.inner.engine.host_room().unwrap().unwrap().avail_bytes;
         assert_eq!(left, 0, "the disk is not full");
         other
+    }
+}
+
+/// redb writes more when it closes a file than when it opens one. What the check repaired and closed in
+/// memory is done to the file only with room for it: on a disk that something else filled the metadata
+/// must still open, after a clean end and after a kill.
+#[test]
+fn metadata_opens_without_a_free_byte() {
+    let Some(base) = small_dir() else { return };
+    for closed in [true, false] {
+        let disk = Disk::new(&base);
+        let (v, files) = disk.filled(30);
+        if closed {
+            v.close().unwrap();
+        } else {
+            // What a killed process leaves.
+            let at = disk.tmp.path().join(redb_engine::FILE_NAME);
+            let bytes = std::fs::read(&at).unwrap();
+            drop(v);
+            // Without the holes the file takes more room.
+            let file = std::fs::File::create(&at).unwrap();
+            file.set_len(bytes.len() as u64).unwrap();
+            for (block, n) in bytes.chunks(4096).zip(0u64..) {
+                if block.iter().any(|&b| b != 0) {
+                    FileExt::write_all_at(&file, block, n * 4096).unwrap();
+                }
+            }
+        }
+        let other = disk.tmp.path().join("other");
+        let mut file = std::fs::File::create(&other).unwrap();
+        while std::io::Write::write_all(&mut file, &[1; 4096]).is_ok() {}
+        drop(file);
+        let engine = redb_engine::open(disk.tmp.path()).unwrap();
+        assert!(engine.open_report().verified);
+        drop(engine);
+        std::fs::remove_file(other).unwrap();
+        let v = disk.open();
+        for n in [0, files - 1] {
+            v.lookup(&root(), ROOT, &name(n)).unwrap();
+        }
+        v.close().unwrap();
     }
 }
 

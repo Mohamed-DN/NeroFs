@@ -19,6 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
+use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,6 +27,7 @@ use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
 
+use nerofs_core::space::HostRoom;
 use nerofs_core::{Error, ErrorKind, Result};
 use redb::{BackendError, StorageBackend};
 
@@ -38,6 +40,8 @@ pub(crate) const BLOCK: usize = 4096;
 const BLOCK_U64: u64 = 4096;
 /// Bytes hashed per read while seeding, and the largest scrub step (WP-2.5b §6.4).
 const CHUNK: usize = 4 * 1024 * 1024;
+/// Most threads that hash the file while it is opened. Each needs a buffer of [`CHUNK`].
+const SEED_THREADS: usize = 4;
 
 type BlockHash = [u8; 16];
 type IoResult<T> = std::result::Result<T, BackendError>;
@@ -138,6 +142,25 @@ pub(crate) trait Medium: StorageBackend {
     /// file does not grow. All of them if that is not known.
     fn unbacked_bytes(&self, end: u64) -> u64 {
         end
+    }
+
+    /// The file system of the file, if that is known.
+    fn room(&self) -> Option<HostRoom> {
+        None
+    }
+}
+
+/// The figures of the file system `device`.
+#[cfg(target_os = "linux")]
+pub(crate) const fn host_room(fs: &rustix::fs::StatVfs, device: u64) -> HostRoom {
+    let unlimited = fs.f_files == 0;
+    HostRoom {
+        total_bytes: fs.f_blocks.saturating_mul(fs.f_frsize),
+        avail_bytes: fs.f_bavail.saturating_mul(fs.f_frsize),
+        block_bytes: fs.f_frsize,
+        total_files: if unlimited { u64::MAX } else { fs.f_files },
+        avail_files: if unlimited { u64::MAX } else { fs.f_favail },
+        device,
     }
 }
 
@@ -257,22 +280,62 @@ impl<M: Medium> CheckedFile<M> {
 
     fn seed(&self) -> IoResult<()> {
         let len = self.medium.len()?;
-        let mut hashes = Vec::new();
-        if self.enforce {
-            hashes.reserve_exact(index(len.div_ceil(BLOCK_U64)));
-            let mut buf = vec![0u8; CHUNK.min(index(len))];
-            let mut at = 0u64;
-            while at < len {
-                let n = buf.len().min(index(len - at));
-                self.medium.read(at, &mut buf[..n])?;
-                hashes.extend(buf[..n].chunks(BLOCK).map(hash_block));
-                at += n as u64;
-            }
-        }
+        let hashes = if self.enforce {
+            self.hash_all(len)?
+        } else {
+            Vec::new()
+        };
         let mut table = self.table_mut();
         table.len = len;
         table.hashes = hashes;
         Ok(())
+    }
+
+    /// The hash of every block. Several threads take turns in reading, from the start of the file to its
+    /// end, and hash side by side.
+    fn hash_all(&self, len: u64) -> IoResult<Vec<BlockHash>> {
+        let mut hashes = vec![BlockHash::default(); index(len.div_ceil(BLOCK_U64))];
+        let threads = std::thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .min(SEED_THREADS)
+            .min(index(len.div_ceil(CHUNK as u64)));
+        // What is left to read, and the first error.
+        let left = Mutex::new((hashes.chunks_mut(CHUNK / BLOCK).zip(0u64..), Ok(())));
+        let work = || {
+            let mut buf = vec![0u8; CHUNK.min(index(len))];
+            loop {
+                let (slots, n) = {
+                    let mut left = lock(&left);
+                    if left.1.is_err() {
+                        return;
+                    }
+                    let Some((slots, chunk)) = left.0.next() else {
+                        return;
+                    };
+                    let at = chunk * CHUNK as u64;
+                    let n = buf.len().min(index(len - at));
+                    if let Err(e) = self.medium.read(at, &mut buf[..n]) {
+                        left.1 = Err(e);
+                        return;
+                    }
+                    (slots, n)
+                };
+                for (slot, data) in slots.iter_mut().zip(buf[..n].chunks(BLOCK)) {
+                    *slot = hash_block(data);
+                }
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..threads {
+                // Without one of them the others do its part.
+                let _ = std::thread::Builder::new()
+                    .name("nerofs-meta-hash".to_owned())
+                    .spawn_scoped(s, work);
+            }
+            work();
+        });
+        let (_, read) = left.into_inner().unwrap_or_else(PoisonError::into_inner);
+        read.map(|()| hashes)
     }
 
     /// Length of the file as NeroFS left it.
@@ -797,6 +860,21 @@ struct ViewState {
     /// Bytes of the file that are still visible; shrinking hides the rest for good.
     base_len: u64,
     blocks: BTreeMap<u64, Box<[u8; BLOCK]>>,
+    /// What was done to the view, in order; `None` if it is not kept.
+    log: Option<Log>,
+}
+
+/// Every change of a view and every sync between them.
+#[derive(Default)]
+struct Log {
+    steps: Vec<Step>,
+    bytes: usize,
+}
+
+enum Step {
+    Write(u64, Box<[u8]>),
+    SetLen(u64),
+    Sync,
 }
 
 impl<M> fmt::Debug for CowView<M> {
@@ -818,9 +896,62 @@ impl<M: Medium> CowView<M> {
                 len,
                 base_len: len,
                 blocks: BTreeMap::new(),
+                log: None,
             }),
             over_limit: AtomicBool::new(false),
         })
+    }
+
+    /// As [`Self::new`], but the view remembers its changes for [`Self::redo_on_file`]. They take at most
+    /// as much memory again.
+    pub(crate) fn with_log(base: Arc<CheckedFile<M>>, limit_bytes: usize) -> Arc<Self> {
+        let view = Self::new(base, limit_bytes);
+        lock(&view.state).log = Some(Log::default());
+        view
+    }
+
+    fn note(&self, state: &mut ViewState, step: Step) {
+        let Some(log) = &mut state.log else {
+            return;
+        };
+        if let Step::Write(_, data) = &step {
+            log.bytes = log.bytes.saturating_add(data.len());
+        }
+        if log.bytes.div_ceil(BLOCK) > self.limit {
+            state.log = None;
+        } else {
+            log.steps.push(step);
+        }
+    }
+
+    /// Whether the view remembers all its changes, and the file system surely has room for them. redb
+    /// writes more when it closes a file than when it opens one, and with a full disk a dataset must
+    /// still open.
+    pub(crate) fn can_redo(&self) -> bool {
+        let state = lock(&self.state);
+        let (Some(log), Some(room)) = (&state.log, self.base.medium.room()) else {
+            return false;
+        };
+        // Each write may go to a hole of the file.
+        let most = room.reserve_bytes().saturating_add(log.bytes as u64);
+        room.avail_bytes >= most
+    }
+
+    /// Does to the file what was done to the view: the same writes, changes of length and syncs in the
+    /// same order, so a crash in the middle leaves what it would leave had redb worked on the file.
+    /// Returns `false`, having changed nothing, if the view did not remember all of it.
+    pub(crate) fn redo_on_file(&self) -> IoResult<bool> {
+        let Some(log) = lock(&self.state).log.take() else {
+            return Ok(false);
+        };
+        for step in log.steps {
+            match step {
+                Step::Write(offset, data) => self.base.write(offset, &data)?,
+                Step::SetLen(len) => self.base.set_len(len)?,
+                Step::Sync => self.base.sync_data()?,
+            }
+        }
+        Ok(true)
     }
 
     /// Whether a change was refused because of the limit: the check then says nothing.
@@ -890,6 +1021,7 @@ impl<M: Medium> CowView<M> {
             at = 0;
             block += 1;
         }
+        self.note(&mut state, Step::Write(offset, data.into()));
         Ok(())
     }
 
@@ -906,6 +1038,7 @@ impl<M: Medium> CowView<M> {
             }
         }
         state.len = new;
+        self.note(&mut state, Step::SetLen(new));
     }
 }
 
@@ -929,6 +1062,7 @@ impl<M: Medium> StorageBackend for ViewBackend<M> {
     }
 
     fn sync_data(&self) -> IoResult<()> {
+        self.0.note(&mut lock(&self.0.state), Step::Sync);
         Ok(())
     }
 
@@ -952,6 +1086,7 @@ mod raw {
     use redb::backends::FileBackend;
 
     use super::{IoResult, Medium};
+    use nerofs_core::space::HostRoom;
 
     /// redb's file backend, but with a sync that is issued once.
     #[derive(Debug)]
@@ -1005,6 +1140,13 @@ mod raw {
         #[cfg(not(target_os = "linux"))]
         fn uncache(&self, _offset: u64, _len: u64) -> bool {
             false
+        }
+
+        #[cfg(target_os = "linux")]
+        fn room(&self) -> Option<HostRoom> {
+            let fs = rustix::fs::fstatvfs(&self.file).ok()?;
+            let file = rustix::fs::fstat(&self.file).ok()?;
+            Some(super::host_room(&fs, file.st_dev))
         }
 
         // Every access of the backend names its offset, so moving the one of the file is no harm.
@@ -1102,8 +1244,9 @@ pub(crate) mod testing {
     use std::ops::Bound;
     use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+    use nerofs_core::space::HostRoom;
     use redb::{BackendError, StorageBackend};
 
     use super::{IoResult, Medium, RawFile};
@@ -1123,6 +1266,12 @@ pub(crate) mod testing {
         pub(crate) panic_on_read: AtomicBool,
         /// The next this many reads return one flipped bit.
         pub(crate) flip_reads: AtomicUsize,
+        /// Reads that begin here or behind it fail, if it is not zero.
+        pub(crate) bad_from: AtomicU64,
+        /// What is free on the disk; 0 stands for plenty. Only told: writes do not fail.
+        pub(crate) avail: AtomicU64,
+        /// Bytes read so far.
+        pub(crate) bytes_read: AtomicU64,
         pub(crate) syncs: AtomicUsize,
         writes: AtomicUsize,
         resizes: AtomicUsize,
@@ -1149,6 +1298,15 @@ pub(crate) mod testing {
     }
 
     impl FaultyFile {
+        pub(crate) const ROOM: HostRoom = HostRoom {
+            total_bytes: 1 << 40,
+            avail_bytes: 1 << 39,
+            block_bytes: 4096,
+            total_files: u64::MAX,
+            avail_files: u64::MAX,
+            device: 1,
+        };
+
         pub(crate) fn open(path: &Path) -> (Self, Arc<Faults>) {
             let faults = Arc::new(Faults::default());
             let file = Self {
@@ -1163,6 +1321,18 @@ pub(crate) mod testing {
         fn uncache(&self, _offset: u64, _len: u64) -> bool {
             true
         }
+
+        fn room(&self) -> Option<HostRoom> {
+            let avail = self.faults.avail.load(Ordering::SeqCst);
+            Some(HostRoom {
+                avail_bytes: if avail == 0 {
+                    Self::ROOM.avail_bytes
+                } else {
+                    avail
+                },
+                ..Self::ROOM
+            })
+        }
     }
 
     impl StorageBackend for FaultyFile {
@@ -1175,6 +1345,13 @@ pub(crate) mod testing {
                 !self.faults.panic_on_read.load(Ordering::SeqCst),
                 "injected panic"
             );
+            let bad_from = self.faults.bad_from.load(Ordering::SeqCst);
+            if bad_from != 0 && offset >= bad_from {
+                return Err(BackendError::from(io::Error::other("injected read error")));
+            }
+            self.faults
+                .bytes_read
+                .fetch_add(out.len() as u64, Ordering::SeqCst);
             self.file.read(offset, out)?;
             let flip = self
                 .faults
@@ -1247,7 +1424,10 @@ mod tests {
     use redb::StorageBackend;
 
     use super::testing::{Faults, FaultyFile};
-    use super::{BLOCK, BLOCK_U64, CheckedBackend, CheckedFile, CowView, Health, Medium, Upkeep};
+    use super::{
+        BLOCK, BLOCK_U64, CHUNK, CheckedBackend, CheckedFile, CowView, Health, Medium, Upkeep,
+        ViewBackend,
+    };
     use crate::engine::{MetaScrubFault, MetaScrubOutcome};
 
     type File = Arc<CheckedFile<FaultyFile>>;
@@ -1568,6 +1748,90 @@ mod tests {
         assert!(!v.over_limit());
         assert!(v.write(2 * BLOCK_U64, &[1u8]).is_err());
         assert!(v.over_limit());
+    }
+
+    /// Every block gets its own hash, whichever thread made it, and one that cannot be read stops the
+    /// opening.
+    #[test]
+    fn a_large_file_is_hashed_by_several_threads() {
+        let mut content = vec![0u8; 5 * CHUNK + BLOCK + 100];
+        for (block, n) in content.chunks_mut(BLOCK).zip(1u32..) {
+            block[..4].copy_from_slice(&n.to_le_bytes());
+        }
+        let r = rig(&content);
+        assert_eq!(
+            r.faults.bytes_read.load(Ordering::SeqCst),
+            content.len() as u64
+        );
+        let hashes: Vec<_> = content.chunks(BLOCK).map(super::hash_block).collect();
+        assert_eq!(r.file.table().hashes, hashes);
+
+        r.file.release();
+        for bad_from in [1, CHUNK, 5 * CHUNK] {
+            let (medium, faults) = FaultyFile::open(&r.path());
+            faults.bad_from.store(bad_from as u64, Ordering::SeqCst);
+            let e = CheckedFile::open(medium, Arc::new(Health::default()), true).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Io, "{bad_from}: {e}");
+        }
+    }
+
+    #[test]
+    fn what_was_done_to_a_view_can_be_done_to_the_file() {
+        let mut rng = SeededRng::new(0x7265_646f);
+        for round in 0..50 {
+            let r = rig(&vec![7u8; 6 * BLOCK]);
+            let view = CowView::with_log(Arc::clone(&r.file), 64 * BLOCK);
+            let backend = ViewBackend(Arc::clone(&view));
+            let (mut syncs, mut len) = (0, 6 * BLOCK);
+            for _ in 0..below(&mut rng, 12) {
+                match below(&mut rng, 4) {
+                    0 => {
+                        len = below(&mut rng, 10 * BLOCK);
+                        backend.set_len(len as u64).unwrap();
+                    }
+                    1 => {
+                        backend.sync_data().unwrap();
+                        syncs += 1;
+                    }
+                    _ if len > 0 => {
+                        let at = below(&mut rng, len);
+                        let n = 1 + below(&mut rng, (len - at).min(2 * BLOCK));
+                        let data = vec![u8::try_from(below(&mut rng, 256)).unwrap(); n];
+                        backend.write(at as u64, &data).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            let mut want = vec![0u8; len];
+            view.read(0, &mut want).unwrap();
+            assert_eq!(r.faults.changes(), 0, "round {round}");
+            assert!(view.redo_on_file().unwrap());
+            assert!(std::fs::read(r.path()).unwrap() == want, "round {round}");
+            assert_eq!(r.faults.syncs.load(Ordering::SeqCst), syncs);
+            // Only once: the view says no more what the file holds.
+            assert!(!view.can_redo());
+            assert!(!view.redo_on_file().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_view_forgets_its_changes_when_they_take_too_much_memory() {
+        let r = rig(&[7u8; 2 * BLOCK]);
+        let view = CowView::with_log(Arc::clone(&r.file), 2 * BLOCK);
+        for _ in 0..2 {
+            view.write(0, &[1u8; BLOCK]).unwrap();
+        }
+        // Nor without room on the disk for all of it beside the reserve.
+        let needed = FaultyFile::ROOM.reserve_bytes() + 2 * BLOCK_U64;
+        for (avail, can) in [(needed - 1, false), (needed, true)] {
+            r.faults.avail.store(avail, Ordering::SeqCst);
+            assert_eq!(view.can_redo(), can);
+        }
+        view.write(0, &[1u8]).unwrap();
+        assert!(!view.over_limit());
+        assert!(!view.can_redo());
+        assert!(!view.redo_on_file().unwrap());
+        assert_eq!(r.faults.changes(), 0);
     }
 
     /// The lock is taken before the check and ends with `close`, as with redb's own backend.

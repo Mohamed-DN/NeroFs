@@ -114,7 +114,8 @@ pub struct RedbOptions {
     /// redb alone does not notice a page damaged while it runs.
     pub check_blocks: bool,
     /// Memory for the pages that recovery changes on the view. A file that needs more is
-    /// inconclusive.
+    /// inconclusive. The list of the changes may take as much again; without room for it the open
+    /// reads the file once more.
     pub check_memory_bytes: usize,
     /// Open the file although the check was inconclusive. The operator's explicit decision; it
     /// never overrides a check that failed.
@@ -315,9 +316,9 @@ pub fn check_closed(dir: &Path, options: &RedbOptions) -> Result<OpenReport> {
     let raw = RawFile::open(&dir.join(FILE_NAME), false).map_err(io)?;
     let health = Arc::new(Health::default());
     let file = CheckedFile::open(raw, Arc::clone(&health), true)?;
-    let checked = check_on_view(&file, &health, options);
+    let checked = check_on_view(&file, &health, options, false);
     file.release();
-    let (mut report, state) = checked?;
+    let (mut report, state, _) = checked?;
     report.rolled_back |= state.is_some() && RollbackNote::new(dir).read() == state;
     Ok(report)
 }
@@ -602,10 +603,10 @@ fn open_locked<M: Medium>(
     compacted: Option<Lsn>,
     note: Option<&RollbackNote>,
 ) -> Result<(Database, FormatStamp, OpenReport)> {
-    let (mut report, state) = if options.check_integrity_on_open {
-        check_on_view(file, health, options)?
+    let (mut report, state, recovered) = if options.check_integrity_on_open {
+        check_on_view(file, health, options, true)?
     } else {
-        (OpenReport::default(), None)
+        (OpenReport::default(), None, None)
     };
     // The stamp is the first commit of a file and every later one comes after it. If it was the
     // commit that got lost, there was no state yet: the process stopped while creating the file.
@@ -619,8 +620,12 @@ fn open_locked<M: Medium>(
             note.keep(noted, state.unwrap_or(Lsn::ZERO));
         }
     }
-    // redb recovers the real file as it did the view: every block it reads is the one it read
-    // there, or the engine stops.
+    // redb has recovered and closed the view. The same changes do that for the file, without reading all
+    // of it again. Without them redb recovers the file as it did the view: every block it reads is the
+    // one it read there, or the engine stops.
+    if let Some(view) = recovered {
+        health.guarded(|| view.redo_on_file().map_err(map))?;
+    }
     let (db, stamp) = health.guarded(|| {
         let db = Database::builder()
             .set_cache_size(options.cache_bytes)
@@ -645,22 +650,26 @@ fn open_locked<M: Medium>(
 /// The first view verifies every page before redb trusts any of them. If redb would load the
 /// recorded allocator state at the real open, a second view loads it the same way and compares it
 /// with a rebuilt one; that order matters, because redb may abort the process on a damaged
-/// allocator state.
+/// allocator state. With `redo` the second view is not needed: what comes back as the third value is
+/// the first view, closed with an allocator state made from the verified pages, for
+/// [`CowView::redo_on_file`]. It is `None` if the view did not close well, remembers only a part, or the disk may lack room for it.
 ///
 /// Also returns the applied LSN of the state that redb recovered: `None` if there is no format stamp
 /// yet, or if the check did not come to its end.
+#[expect(clippy::type_complexity, reason = "one caller takes it apart at once")]
 fn check_on_view<M: Medium>(
     file: &Arc<CheckedFile<M>>,
     health: &Health,
     options: &RedbOptions,
-) -> Result<(OpenReport, Option<Lsn>)> {
+    redo: bool,
+) -> Result<(OpenReport, Option<Lsn>, Option<Arc<CowView<M>>>)> {
     if file.known_len() == 0 {
         // A new file: there is nothing to check.
         let new = OpenReport {
             verified: true,
             ..OpenReport::default()
         };
-        return Ok((new, None));
+        return Ok((new, None, None));
     }
     let mut stored = Header::EMPTY;
     if file.known_len() >= stored.0.len() as u64 {
@@ -677,10 +686,14 @@ fn check_on_view<M: Medium>(
         ..OpenReport::default()
     };
 
-    let view = CowView::new(Arc::clone(file), options.check_memory_bytes);
+    let view = if redo {
+        CowView::with_log(Arc::clone(file), options.check_memory_bytes)
+    } else {
+        CowView::new(Arc::clone(file), options.check_memory_bytes)
+    };
     let recovered = run_on_view(&view, health, options, true);
     if inconclusive(view.as_ref())? {
-        return Ok((unverified, None));
+        return Ok((unverified, None, None));
     }
     let (recovered, state) = recovered?;
     let rolled_back = stored.rolled_back(&recovered);
@@ -689,7 +702,7 @@ fn check_on_view<M: Medium>(
     if !stored.unclean() && !stored.in_order() && !same {
         match closed_at_other_slot(file, health, options)? {
             None => {
-                return inconclusive_open(options).map(|()| (unverified, None));
+                return inconclusive_open(options).map(|()| (unverified, None, None));
             }
             Some(true) => {
                 return Err(Error::new(
@@ -700,11 +713,12 @@ fn check_on_view<M: Medium>(
             Some(false) => {}
         }
     }
-    if stored.two_phase() {
+    let closed = (redo && view.can_redo() && closed_well(&view)?).then_some(view);
+    if closed.is_none() && stored.two_phase() {
         let view = CowView::new(Arc::clone(file), options.check_memory_bytes);
         let checked = run_on_view(&view, health, options, false);
         if inconclusive(view.as_ref())? {
-            return Ok((unverified, None));
+            return Ok((unverified, None, None));
         }
         checked?;
     }
@@ -713,7 +727,14 @@ fn check_on_view<M: Medium>(
         rolled_back,
         ..unverified
     };
-    Ok((report, state))
+    Ok((report, state, closed))
+}
+
+/// Whether redb closed the view in good order, so that the next open takes its allocator state.
+fn closed_well<M: Medium>(view: &CowView<M>) -> Result<bool> {
+    let mut header = Header::EMPTY;
+    view.read(0, &mut header.0).map_err(map)?;
+    Ok(!header.unclean() && header.two_phase() && header.in_order())
 }
 
 /// Whether a file may be opened although its check needs more memory than it may use.
@@ -1319,15 +1340,7 @@ impl Backend for RedbBackend {
         };
         let fs = rustix::fs::statvfs(path).map_err(io)?;
         let file = rustix::fs::stat(path).map_err(io)?;
-        let unlimited = fs.f_files == 0;
-        Ok(Some(HostRoom {
-            total_bytes: fs.f_blocks.saturating_mul(fs.f_frsize),
-            avail_bytes: fs.f_bavail.saturating_mul(fs.f_frsize),
-            block_bytes: fs.f_frsize,
-            total_files: if unlimited { u64::MAX } else { fs.f_files },
-            avail_files: if unlimited { u64::MAX } else { fs.f_favail },
-            device: file.st_dev,
-        }))
+        Ok(Some(crate::checked_backend::host_room(&fs, file.st_dev)))
     }
 
     fn has_older_readers(&self) -> bool {
@@ -2471,6 +2484,52 @@ mod tests {
         let err = e.read().unwrap().applied_lsn().unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Corrupt, "{err}");
         assert_eq!(e.write().unwrap_err().kind(), ErrorKind::Corrupt);
+    }
+
+    /// A killed process leaves a file that redb must repair. The repair is made once, on the view: the
+    /// file is read whole only for the hashes and for the check.
+    #[test]
+    fn the_open_after_a_crash_reads_the_file_twice() {
+        let d = tempfile::tempdir().unwrap();
+        let killed = d.path().join("killed");
+        {
+            let e = open(d.path()).unwrap();
+            for lsn in 1..=2u8 {
+                let mut w = e.write().unwrap();
+                for i in 0..20_000u32 {
+                    w.put(&i.to_be_bytes(), &[lsn; 512]).unwrap();
+                }
+                w.set_applied_lsn(Lsn::new(lsn.into())).unwrap();
+                w.commit(Commit::Checkpoint).unwrap();
+            }
+            std::fs::copy(d.path().join(super::FILE_NAME), &killed).unwrap();
+        }
+        let len = std::fs::metadata(&killed).unwrap().len();
+        let path = d.path().join("file");
+        let rows = |b: &super::RedbBackend| {
+            let all = (Bound::Unbounded, Bound::Unbounded);
+            b.snapshot()
+                .unwrap()
+                .range(all.0, all.1, usize::MAX)
+                .unwrap()
+        };
+        let open_killed = |options: &RedbOptions| {
+            std::fs::copy(&killed, &path).unwrap();
+            let (b, faults) = faulty_at(&path, options, None);
+            assert!(b.open_report().verified && b.open_report().unclean);
+            (b, faults.bytes_read.load(Ordering::SeqCst))
+        };
+        let (b, read) = open_killed(&RedbOptions::default());
+        println!("{read} bytes read of a file of {len}");
+        assert!(read < len * 9 / 4, "{read} bytes of {len}");
+        let all = rows(&b);
+        assert_eq!(all.len(), 20_000);
+        assert!(all.iter().all(|(_, v)| v == &[2; 512]));
+        drop(b);
+        // And the file that this leaves opens like any other.
+        let (b, _) = faulty_at(&path, &RedbOptions::default(), None);
+        assert!(!b.open_report().unclean);
+        assert!(rows(&b) == all);
     }
 
     #[test]
