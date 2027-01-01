@@ -6,6 +6,9 @@
 # restarting server instead of failing. "nolock": NeroFS has no NFS lock service.
 # "nosymfollow": whoever can write to the dataset over NFS could put a link in place of a directory that
 # Samba uses, and lead it out of the share.
+# "write=eager": the kernel passes on what a client saves at once. Otherwise it collects, and the client then waits
+# for all of it together, whenever somebody looks at the file or the memory for it is full. What is safe does not
+# change: NeroFS confirms a file as saved on the disk when the client closes it or asks for it, as before.
 
 [Unit]
 Description=NeroFS export for the SMB bridge
@@ -18,5 +21,5 @@ After=nerofs.service nerosmb-firewall.service nerosmb-wait.service network.targe
 What=127.0.0.1:/bridge
 Where=/var/lib/nerosmb/share
 Type=nfs
-Options=vers=3,proto=tcp,nolock,hard,port=2049,mountport=2049,nosuid,nodev,noexec,nosymfollow,actimeo=1
+Options=vers=3,proto=tcp,nolock,hard,port=2049,mountport=2049,nosuid,nodev,noexec,nosymfollow,actimeo=1,write=eager
 TimeoutSec=60
