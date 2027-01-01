@@ -349,13 +349,13 @@ fn a_late_backup_is_called_late_and_missed_nights_are_counted_in_sight() {
     };
     let seen = copies(&late);
     assert!(
-        seen.contains(">overdue<") && seen.contains("2 missed backups"),
+        seen.contains(">overdue<") && seen.contains("2 nights without a verified backup"),
         "{seen}"
     );
     // Nights that nobody knows about may be missing, so nothing is promised.
     let seen = copies(&fine);
     assert!(
-        !seen.contains(">overdue<") && !seen.contains("missed"),
+        !seen.contains(">overdue<") && !seen.contains("without a verified"),
         "{seen}"
     );
     let files = pages::Files::default();
@@ -433,7 +433,7 @@ fn a_backup_is_good_only_if_it_was_restored_and_nothing_in_it_is_damaged() {
                 damaged_before: 1,
                 ..made(NOW)
             },
-            "With damaged files",
+            "Damaged originals",
         ),
     ] {
         let seen = found(
@@ -482,6 +482,32 @@ fn a_backup_is_good_only_if_it_was_restored_and_nothing_in_it_is_damaged() {
     assert!(
         seen.contains("<h1>Automatic backup off") && !seen.contains("on schedule"),
         "{seen}"
+    );
+    // What to do about a late one depends on what is known of the disk.
+    let mut late = good("a");
+    late.backup.max_age = Some(DAY);
+    late.backup.proven = Some(NOW - 3 * DAY);
+    let why = |b: &Backups| found(late.clone(), b.clone());
+    let seen = why(&all);
+    assert!(
+        typed(&seen).contains("journalctl") && !seen.contains("is connected"),
+        "{seen}"
+    );
+    let full = Some(Room {
+        total: 9 * GB,
+        free: GB,
+    });
+    let seen = why(&Backups {
+        disk: full,
+        ..all.clone()
+    });
+    assert!(seen.contains("Free up space"), "{seen}");
+    assert!(
+        why(&Backups {
+            disk: None,
+            ..all.clone()
+        })
+        .contains("is connected")
     );
     // How much room a live one takes nobody can tell before.
     let live = Backups {
@@ -565,7 +591,9 @@ fn what_a_choice_gives_or_takes_is_in_sight() {
 fn a_copy_is_offered_for_commands_and_invitations_and_not_for_secrets() {
     let v = view(vec![good("a")]);
     let page = backups::page(&words(), &me(Role::Owner), &v).into_string();
-    assert!(typed(&page).contains("<code data-copy>sudo nerofs-backup status --in DISK</code>"));
+    assert!(
+        typed(&page).contains("<code data-copy>sudo nerofs-backup status --in DISK/nerofs</code>")
+    );
     let (owner, code) = (me(Role::Owner), "ABCDE-FGHJK");
     let page =
         forms::invited(&words(), &owner, "nero", "nero.local", "Sara", code, None).into_string();

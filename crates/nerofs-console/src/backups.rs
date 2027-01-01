@@ -33,7 +33,7 @@ pub fn page(w: &Words, me: &Me, v: &View) -> Html {
     let title = html! {
         h1 {
             @match (behind, v.datasets.len()) {
-                (_, 0) => { (w.t("Nessun dato di cui fare il backup", "No data to back up")) }
+                (_, 0) => { (w.t("Nessun dato da salvare", "No data to back up")) }
                 (0, n) if unknown == n => { (w.t("Nessun backup verificato", "No verified backup")) }
                 (0, _) if unknown > 0 => { (w.t("Manca un backup verificato", "A verified backup is missing")) }
                 (0, _) if lost => { (w.t("Disco di backup non trovato", "Backup disk not found")) }
@@ -47,8 +47,8 @@ pub fn page(w: &Words, me: &Me, v: &View) -> Html {
     };
     let head = html! {
         (title)
+        @if behind > 0 || (calm && lost) { p { (advice(w, known)) } }
         @if let Some(b) = known { (next(w, v.now, b, first, calm && off && !lost)) }
-        @if behind > 0 || (calm && lost) { p { (w.t("Controlla che il disco di backup sia connesso e acceso. Non eliminare i backup esistenti.", "Check that the backup disk is connected and on. Don't delete existing backups.")) } }
     };
     let body = html! {
         @if first { (begin(w, v)) }
@@ -58,15 +58,15 @@ pub fn page(w: &Words, me: &Me, v: &View) -> Html {
                 div.top {
                     h2 { (d.name) }
                     @let last = w.t("Ultimo backup verificato", "Last verified backup");
-                    @let about = w.t("Sono inclusi solo i backup che il server ha riaperto e verificato. Quadrato: notte con backup. Punto arancione: notte senza backup. Le notti senza dati non compaiono.", "Only backups that the server reopened and verified are included. Square: night with a backup. Orange dot: night without one. Nights with no data are not shown.");
+                    @let about = w.t("Sono inclusi solo i backup ripristinati per prova con esito positivo. Quadrato: notte con backup verificato. Punto arancione: notte senza. Le notti senza informazioni non compaiono.", "Only backups that passed a test restore are included. Square: night with a verified backup. Orange dot: night without one. Nights with no information aren't shown.");
                     (beside(html! { p { @if let Some(at) = d.backup.proven { (value(last, &w.moment(at, v.now))) @if is_behind(d, v.now) { ", " strong { (w.t("in ritardo", "overdue")) } } } @else { strong { (w.t("nessun backup verificato", "no verified backup")) } } } }, info(w, &format!("last-{id}"), last, about)))
                 }
                 @if !d.backup.nights.is_empty() {
                     @let missed = d.backup.nights.iter().filter(|n| !n.1).count();
                     ol.nights {
                         @for (night, made) in &d.backup.nights {
-                            li class=(if *made { "made" } else { "missed" }) title=(format!("{}: {}", w.day(*night, v.now), if *made { w.t("salvato e verificato", "saved and verified") } else { w.t("nessun backup", "no backup") })) {
-                                span.hidden { (w.day(*night, v.now)) " " (if *made { w.t("completato", "completed") } else { w.t("non eseguito", "missed") }) }
+                            li class=(if *made { "made" } else { "missed" }) title=(format!("{}: {}", w.day(*night, v.now), if *made { w.t("backup verificato", "verified backup") } else { w.t("nessun backup verificato", "no verified backup") })) {
+                                span.hidden { (w.day(*night, v.now)) " " (if *made { w.t("backup verificato", "verified backup") } else { w.t("nessun backup verificato", "no verified backup") }) }
                             }
                         }
                     }
@@ -74,8 +74,8 @@ pub fn page(w: &Words, me: &Me, v: &View) -> Html {
                         span { (w.day(d.backup.nights.first().map_or(v.now, |n| n.0), v.now)) }
                         span { (w.day(d.backup.nights.last().map_or(v.now, |n| n.0), v.now)) }
                     }
-                    @if missed == 1 { p.missing { (w.t("1 backup non eseguito", "1 missed backup")) } }
-                    @else if missed > 1 { p.missing { (missed) " " (w.t("backup non eseguiti", "missed backups")) } }
+                    @if missed == 1 { p.missing { (w.t("1 notte senza backup verificato", "1 night without a verified backup")) } }
+                    @else if missed > 1 { p.missing { (missed) " " (w.t("notti senza backup verificato", "nights without a verified backup")) } }
                 }
             }
         }
@@ -83,10 +83,11 @@ pub fn page(w: &Words, me: &Me, v: &View) -> Html {
         section {
             details { summary { (w.t("Ripristino", "Restore")) }
             p.lead { (w.t(
-                "Il ripristino di un backup sostituisce tutti i dati, non un singolo file. I dati successivi al backup non sono inclusi. Si esegue dal terminale del server.", "Restoring a backup replaces all data, not a single file. Data added after the backup isn't included. It's done in the server's terminal.",
+                "Il ripristino riguarda tutti i dati, non un singolo file. Le modifiche successive al backup non sono incluse. Si esegue dal terminale del server.", "Restoring covers all data, not a single file. Changes made after the backup aren't included. Run it in the server's terminal.",
             )) }
             ol.steps {
-                li { (w.t("Visualizza i backup disponibili:", "View the available backups:")) " " (command(&format!("sudo nerofs-backup status --in {}", w.t("DISCO", "DISK")))) }
+                li { (w.t("Visualizza i backup disponibili:", "View the available backups:")) " " (command(&format!("sudo nerofs-backup status --in {}", place(w)))) " " (replace(w)) }
+                li { (w.t("Disconnetti tutti i dispositivi, poi arresta il servizio:", "Disconnect all devices, then stop the service:")) " " (command("sudo systemctl stop nerofs")) }
                 li { (w.t("Sposta i dati attuali in un'altra posizione, senza eliminarli.", "Move the current data to another location, without deleting it.")) }
                 li { (w.t("Ripristina il backup. I comandi esatti sono nella guida, capitolo 7.", "Restore the backup. The exact commands are in the guide, section 7.")) }
             } }
@@ -101,6 +102,39 @@ pub fn page(w: &Words, me: &Me, v: &View) -> Html {
         w.t("Backup", "Backups"),
         body,
     )
+}
+
+/// Where `nerofs-backup setup` puts them, with a word for the disk that is to be replaced.
+fn place(w: &Words) -> &str {
+    w.t("DISCO/nerofs", "DISK/nerofs")
+}
+
+fn replace(w: &Words) -> &str {
+    w.t(
+        "Sostituisci DISCO con il percorso del disco.",
+        "Replace DISK with the path of the disk.",
+    )
+}
+
+/// For how many more there is room, if that is known.
+fn room_for(b: &Backups) -> Option<u64> {
+    // One with a stop takes as much room as the one before. What a live one takes nobody knows before.
+    b.disk
+        .zip(b.made.first().filter(|m| !m.live && m.size > 0))
+        .map(|(room, last)| room.free / last.size)
+        // For a year and more it says nothing that helps.
+        .filter(|n| *n < 365)
+}
+
+/// What to do about a backup that is late, or cannot come.
+fn advice(w: &Words, known: Option<&Backups>) -> Html {
+    html! {
+        @match known.filter(|b| b.disk.is_some()) {
+            None => { (w.t("Controlla che il disco di backup sia collegato e acceso. Non eliminare i backup esistenti.", "Check that the backup disk is connected and powered on. Don't delete existing backups.")) }
+            Some(b) if room_for(b) == Some(0) => { (w.t("Libera spazio sul disco di backup.", "Free up space on the backup disk.")) }
+            Some(_) => { (w.t("Per vedere il motivo:", "To see why:")) " " (command("sudo journalctl -u nerofs-backup -n 30")) }
+        }
+    }
 }
 
 /// When the next one comes, under the title.
@@ -122,7 +156,7 @@ fn next(w: &Words, now: Time, b: &Backups, first: bool, titled: bool) -> Html {
 /// What is left to do until the first backup.
 fn begin(w: &Words, v: &View) -> Html {
     let title = w.t("Attiva il backup", "Turn on backups");
-    let about = w.t("Il comando verifica il disco, crea il primo backup, lo prova ripristinandolo in una cartella temporanea e attiva quello notturno. Se una verifica non riesce, non modifica nulla.", "The command checks the disk, makes the first backup, tests it by restoring it to a temporary folder, and turns on the nightly one. If a check fails, it changes nothing.");
+    let about = w.t("Il comando controlla il disco e chiede conferma. Poi crea il primo backup e lo ripristina per prova in una cartella temporanea. Il backup notturno si attiva solo se la prova riesce.", "The command checks the disk and asks for confirmation. It then creates the first backup and restores it to a temporary folder as a test. The nightly backup turns on only if the test succeeds.");
     let seen = v.backups.as_ref().is_some_and(|b| b.disk.is_some());
     let keys: Vec<&str> = v
         .datasets
@@ -137,10 +171,10 @@ fn begin(w: &Words, v: &View) -> Html {
         section {
             (beside(html! { h2 { (title) } }, info(w, "begin", title, about)))
             ol.steps {
-                @if !seen { li { (w.t("Collega un disco diverso da quelli del sistema e dei dati, e montalo. In una macchina virtuale, aggiungi un disco virtuale che si trovi su un altro disco fisico.", "Connect a disk other than those of the system and the data, and mount it. In a virtual machine, add a virtual disk that is stored on another physical disk.")) } }
-                @if !keys.is_empty() { li { (w.t("Crea e verifica la copia delle chiavi: senza, il backup dei dati cifrati non si apre. Guida, capitolo 6.2.", "Create and check the key copy: without it, a backup of encrypted data doesn't open. Guide, section 6.2.")) " " (keys.join(", ")) } }
+                @if !seen { li { (w.t("Collega un disco diverso da quelli del sistema e dei dati, formattato in ext4 o XFS, con montaggio automatico all'avvio. La formattazione elimina i dati presenti sul disco. In una macchina virtuale, aggiungi un disco virtuale che si trovi su un altro disco fisico.", "Connect a disk other than those of the system and the data, formatted as ext4 or XFS and mounted automatically at startup. Formatting deletes the data on the disk. In a virtual machine, add a virtual disk that is stored on another physical disk.")) } }
+                @if !keys.is_empty() { li { (w.t("Crea e verifica la copia delle chiavi: senza, i backup dei dati cifrati non si possono ripristinare. Guida, capitolo 6.2.", "Create and check the key copy. Without it, backups of encrypted data can't be restored. Guide, section 6.2.")) " " (keys.join(", ")) } }
                 li { (w.t("Visualizza i dischi disponibili:", "View the available disks:")) " " (command("sudo nerofs-backup setup")) }
-                li { (w.t("Crea il primo backup. Durante la copia le cartelle condivise non sono disponibili.", "Make the first backup. The shared folders are unavailable during the copy.")) " " (command(&format!("sudo nerofs-backup setup --to {}/nerofs", w.t("DISCO", "DISK")))) }
+                li { (w.t("Crea il primo backup. Le cartelle condivise non sono disponibili durante la copia, ora e ogni notte dalle 02:00.", "Create the first backup. The shared folders are unavailable during the copy, now and every night from 02:00.")) " " (command(&format!("sudo nerofs-backup setup --to {}", place(w)))) " " (replace(w)) }
             }
         }
     }
@@ -149,14 +183,8 @@ fn begin(w: &Words, v: &View) -> Html {
 /// The backup disk: whether it is there, and for how many more there is room.
 fn disk(w: &Words, now: Time, b: &Backups, first: bool) -> Html {
     let title = w.t("Disco di backup", "Backup disk");
-    let about = w.t("Stato all'ultimo controllo. I backup meno recenti non vengono eliminati automaticamente. Non eliminare mai l'ultimo verificato.", "State at the last check. Older backups aren't deleted automatically. Never delete the last verified one.");
-    // One with a stop takes as much room as the one before. What a live one takes nobody knows before.
-    let more = b
-        .disk
-        .zip(b.made.first().filter(|m| !m.live && m.size > 0))
-        .map(|(room, last)| room.free / last.size)
-        // For a year and more it says nothing that helps.
-        .filter(|n| *n < 365);
+    let about = w.t("Stato all'ultimo controllo. I backup meno recenti non vengono eliminati automaticamente. Conserva sempre l'ultimo backup verificato di ogni contenuto.", "Status at the last check. Older backups aren't deleted automatically. Always keep the last verified backup of each content.");
+    let more = room_for(b);
     let open = b
         .unfinished
         .filter(|begun| b.made.first().is_none_or(|m| *begun > m.at));
@@ -166,7 +194,7 @@ fn disk(w: &Words, now: Time, b: &Backups, first: bool) -> Html {
             @if let Some(room) = b.disk {
                 @let share = percent(room.used(), room.total);
                 svg.gauge.big class=[(more == Some(0) || share >= 90.0).then_some("near")] aria-hidden="true" { rect.rail width="100%" height="100%" {} rect.used width=(at(share)) height="100%" {} }
-                p { (w.size(room.free)) " " (w.t("liberi di", "free of")) " " (w.size(room.total)) }
+                p { (w.size(room.free)) " " (w.t("liberi su", "free of")) " " (w.size(room.total)) }
                 @match more {
                     Some(0) => { p.missing { (w.t("Spazio insufficiente per il prossimo backup", "Not enough space for the next backup")) } }
                     Some(1) => { p { (w.t("Spazio per 1 altro backup", "Space for 1 more backup")) } }
@@ -177,7 +205,7 @@ fn disk(w: &Words, now: Time, b: &Backups, first: bool) -> Html {
             @if let Some(begun) = open { p { (w.t("Backup non completato, avviato", "Backup not completed, started")) " " (w.moment(begun, now)) } }
             @if b.unreadable > 0 {
                 @let what = w.t("Backup illeggibili", "Unreadable backups");
-                (beside(html! { p.missing { (what) ": " (w.count(b.unreadable)) } }, info(w, "unreadable", what, w.t("Questi backup sono incompleti o danneggiati e non sono nell'elenco. Crea un nuovo backup e verifica il disco prima di eliminarli.", "These backups are incomplete or damaged and aren't in the list. Make a new backup and check the disk before you delete them."))))
+                (beside(html! { p.missing { (what) ": " (w.count(b.unreadable)) } }, info(w, "unreadable", what, w.t("Questi backup sono incompleti o danneggiati e non sono nell'elenco. Crea un nuovo backup e verifica il disco prima di eliminarli.", "These backups are incomplete or damaged and aren't in the list. Create a new backup and check the disk before you delete them."))))
             }
             p.note { (w.t("Ultimo controllo:", "Last check:")) " " (w.moment(b.checked, now)) }
         } }
@@ -187,14 +215,14 @@ fn disk(w: &Words, now: Time, b: &Backups, first: bool) -> Html {
 /// Every backup there is, the newest first.
 fn list(w: &Words, v: &View, b: &Backups) -> Html {
     let title = w.t("Backup disponibili", "Available backups");
-    let about = w.t("Verificato: ripristinato una volta per prova, con esito positivo. Live: creato senza interrompere il servizio; i backup live condividono i dati invariati, quindi insieme occupano meno della somma.", "Verified: restored once as a test, successfully. Live: made without interrupting the service; live backups share unchanged data, so together they take less than the sum.");
+    let about = w.t("Verificato: ripristinato per prova con esito positivo. Non verificato: prova non eseguita o non riuscita. Danneggiato: file danneggiati sul disco di backup. Originali danneggiati: file già danneggiati sul server al momento del backup. A caldo: creato senza interrompere il servizio; questi backup condividono i dati invariati, quindi insieme occupano meno della somma.", "Verified: passed a test restore. Not verified: not tested, or the test failed. Damaged: files damaged on the backup disk. Damaged originals: files that were already damaged on the server at the time of the backup. Live: created without interrupting the service; these backups share unchanged data, so together they take less space than the sum.");
     let (near, far) = b.made.split_at(b.made.len().min(SHOWN));
     let several = v.datasets.len() > 1;
     let table = |rows: &[Made]| {
-        html! { table {
+        html! { table.backups {
             thead { tr { th { (w.t("Data", "Date")) } @if several { th { (w.t("Contenuto", "Content")) } } th { (w.t("Stato", "Status")) } th.n { (w.t("Dimensione", "Size")) } } }
             tbody { @for m in rows { tr {
-                th scope="row" { (w.moment(m.at, v.now)) @if m.live { " " span.live { "live" } } }
+                th scope="row" { (w.moment(m.at, v.now)) @if m.live { " " span.live { (w.t("a caldo", "live")) } } }
                 @if several { td { @if m.datasets.is_empty() { (w.t("altri dati", "other data")) } @else { (m.datasets.join(", ")) } } }
                 td { (state(w, m)) }
                 td.n { (w.size(m.size)) }
@@ -215,7 +243,7 @@ fn state(w: &Words, m: &Made) -> Html {
     let (kind, text) = if m.damaged > 0 {
         ("warning", w.t("Danneggiato", "Damaged"))
     } else if m.damaged_before > 0 {
-        ("warning", w.t("Con file danneggiati", "With damaged files"))
+        ("warning", w.t("Originali danneggiati", "Damaged originals"))
     } else if m.proven {
         ("good", w.t("Verificato", "Verified"))
     } else {

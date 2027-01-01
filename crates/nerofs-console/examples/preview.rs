@@ -263,7 +263,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 backup: Backup {
                     proven: Some(NOW - 55_680),
                     max_age: Some(2 * DAY),
-                    nights: nights(&[17]),
+                    nights: nights(&[2, 17]),
                 },
                 keys: None,
                 problems: vec![],

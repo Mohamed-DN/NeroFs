@@ -614,13 +614,13 @@ class BackupTest(unittest.TestCase):
 
     # ---- The first backup ------------------------------------------------------------------------
 
-    def begin(self, *args, devices=None, first=0, answer="yes", units="loaded"):
+    def begin(self, *args, devices=None, first=0, answer="yes", units="loaded", ours=True):
         """Runs `setup` with a systemd of our own. Returns what went wrong, what systemd was asked and the settings."""
         tool, asked = load_tool(), []
         settings = self.work / "backup.env"
         if not settings.exists():
             settings.write_text("# Mine.\nNEROFS_BACKUP_DIR=\nNEROFS_BACKUP_MAX_AGE_HOURS=30\n")
-        really = subprocess.run
+        really, tool_only_ours = subprocess.run, tool.only_ours
 
         def run(command, **options):
             if command[0] != "systemctl":
@@ -638,7 +638,7 @@ class BackupTest(unittest.TestCase):
             unittest.mock.patch.object(tool, "SETTINGS", settings),
             unittest.mock.patch.object(tool, "devices_of", devices),
             unittest.mock.patch.object(tool, "same_disk", lambda a, b: devices(a) == devices(b)),
-            unittest.mock.patch.object(tool, "only_ours", lambda path: True),
+            unittest.mock.patch.object(tool, "only_ours", lambda path: True if ours else tool_only_ours(path)),
             unittest.mock.patch.object(tool.os, "geteuid", lambda: 0),
             unittest.mock.patch.object(tool.subprocess, "run", run),
             unittest.mock.patch.object(tool, "show", self.said.append),
@@ -662,7 +662,8 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(before[1], [])
         self.assertIn("NEROFS_BACKUP_DIR=\n", before[2])
         errors, asked, settings = self.begin("--to", place, first=1)
-        self.assertIn("the nightly one was not switched on", errors)
+        self.assertIn("no timer was switched on", errors)
+        self.assertEqual(settings, before[2])
         self.assertEqual(asked, ["start nerofs-backup.service"])
         errors, asked, settings = self.begin("--to", place)
         self.assertEqual(errors, "")
@@ -699,7 +700,15 @@ class BackupTest(unittest.TestCase):
         self.assertIn("system disk", self.begin("--to", missing / "nerofs", devices=lambda path: {"a"})[0])
         self.assertEqual(list(missing.iterdir()), [])
         strange = self.work / "backups" / "a$(id)"
-        self.assertIn("choose a directory", self.begin("--to", strange)[0])
+        for answer in ("yes", "no"):
+            self.assertIn("choose a directory", self.begin("--to", strange, answer=answer)[0])
+            self.assertFalse(strange.exists())
+        # In a directory like /tmp anybody could add what looks like a newer backup.
+        for mode in (0o1777, 0o777, 0o1775):
+            place.chmod(mode)
+            errors, asked, settings = self.begin("--to", place, ours=None)
+            self.assertIn("others can change", errors)
+            self.assertEqual(asked, [])
 
     def test_a_dataset_that_could_not_be_saved_is_told_at_once(self):
         """Also while an older backup still has it: something is wrong with it today."""

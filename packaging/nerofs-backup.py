@@ -2707,7 +2707,8 @@ def check_place(args, datasets, parent):
             problems.append(text)
     if kind in UNFIT:
         problems.append(f"{parent} is on a disk formatted as {kind}: format it with ext4 or XFS, which deletes what is on it")
-    if not only_ours(parent):
+    # On the way to it a directory like /tmp will do. In the directory itself nobody else may add a backup.
+    if not only_ours(parent) or os.stat(parent).st_mode & 0o022:
         problems.append(f"others can change {parent}: sudo chown root: '{parent}' && sudo chmod 0700 '{parent}'")
     fixed = target is None or ask_tool("findmnt", "--fstab", "--noheadings", "--output", "TARGET", "--mountpoint", target)
     if not fixed:
@@ -2738,11 +2739,16 @@ def check_place(args, datasets, parent):
     return problems, warnings, size
 
 
+def check_name(path):
+    """Refuses a name that the file of the settings could not hold, or that means something else in there."""
+    if not re.fullmatch(r"[\w/.+:@ -]*", str(path)):
+        raise Failure(f"{str(path)!r}: choose a directory whose name has only letters, digits, spaces and . _ + : @ -")
+
+
 def save_settings(path, settings):
     """Writes settings into the file of the nightly backup and leaves the rest of it alone."""
-    for name, value in settings.items():
-        if not re.fullmatch(r"[\w/.+:@ -]*", value):
-            raise Failure(f"{value!r}: choose a directory whose name has only letters, digits, spaces and . _ + : @ -")
+    for value in settings.values():
+        check_name(value)
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
     lines = [line for line in lines if line.split("=")[0].strip() not in settings]
     lines += [f'{name}="{value}"' if value else f"{name}=" for name, value in settings.items()]
@@ -2782,6 +2788,7 @@ def setup(args):
             with contextlib.suppress(OSError):
                 parent.rmdir()
         raise
+    before = (SETTINGS.read_text(encoding="utf-8"), stat.S_IMODE(SETTINGS.stat().st_mode)) if SETTINGS.exists() else None
     save_settings(SETTINGS, {
         "NEROFS_BACKUP_DIR": str(parent),
         "NEROFS_BACKUP_WORKDIR": str(scratch_parent(args.workdir)),
@@ -2789,8 +2796,13 @@ def setup(args):
     })
     say(f"the first backup and its drill: this can take long. In another terminal: journalctl -fu {SERVICE}")
     if subprocess.run(["systemctl", "start", SERVICE], check=False).returncode != 0:
+        # A nightly one that was on already goes on to its old place.
+        if before is None:
+            SETTINGS.unlink()
+        else:
+            write_file(SETTINGS, *before)
         raise Failure(
-            f"the first backup did not pass, so the nightly one was not switched on. Why: journalctl -u {SERVICE} -n 30. "
+            f"the backup did not pass: the settings are as before, and no timer was switched on. Why: journalctl -u {SERVICE} -n 30. "
             "Then run this command again"
         )
     if subprocess.run(["systemctl", "enable", "--now", TIMER, CHECK_TIMER], check=False).returncode != 0:
@@ -2802,6 +2814,8 @@ def setup(args):
 
 def agree(args, datasets, parent):
     """Checks everything and asks. Until this returns, nothing was changed."""
+    for path in (parent, scratch_parent(args.workdir)):
+        check_name(path)
     find_server(args.server)
     for unit in (SERVICE, TIMER, CHECK_TIMER):
         if unit_state(unit).get("LoadState") != "loaded":

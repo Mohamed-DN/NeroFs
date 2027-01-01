@@ -360,8 +360,8 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 ("Backup in ritardo", "Backup overdue"),
                 ("", ""),
                 (
-                    "Controlla che il disco di backup sia connesso e acceso. Non eliminare i backup esistenti.",
-                    "Check that the backup disk is connected and on. Don't delete existing backups.",
+                    "Controlla che il disco di backup sia collegato e acceso. Non eliminare i backup esistenti.",
+                    "Check that the backup disk is connected and powered on. Don't delete existing backups.",
                 ),
             );
             let last = d.backup.proven.map_or_else(
@@ -1018,7 +1018,7 @@ pub fn today(w: &Words, me: &Me, v: &View, aside: &[Aside], home: bool) -> Html 
         }
         @if !v.datasets.is_empty() {
             @let how = w.t("Spazio usato, ultimi 30 giorni", "Space used, last 30 days");
-            (beside(html! { p.key { (how) } }, info(w, "cloth", how, w.t("Ogni colore è lo spazio usato da un utente negli ultimi 30 giorni. I fili sciolti indicano una notte senza backup.", "Each color is the space used by one user over the last 30 days. Loose threads mark a night without a backup."))))
+            (beside(html! { p.key { (how) } }, info(w, "cloth", how, w.t("Ogni colore è lo spazio usato da un utente negli ultimi 30 giorni. I fili sciolti indicano una notte senza backup verificato.", "Each color is the space used by one user over the last 30 days. Loose threads mark a night without a verified backup."))))
         }
     };
     shell(

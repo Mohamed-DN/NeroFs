@@ -182,7 +182,7 @@ each is a word that is pressed and counts at once, kept in a cookie that holds o
 
 A page says little by itself. What explains something stands in a bubble behind a small "i", one for a group: a tap, the mouse or the keyboard opens it, Escape or a tap elsewhere closes it, and it
 works without the script (the popover of HTML). A state is its value alone, such as a date, with an "i" that says what it is; whoever cannot see it hears
-the whole words. What is wrong is named in two or three words, such as "3 missed backups", and all well needs none. Errors, warnings that are true now, the next step, and what an action gives or takes away stay in sight.
+the whole words. What is wrong is named in a few words, such as "3 nights without a verified backup", and all well needs none. Errors, warnings that are true now, the next step, and what an action gives or takes away stay in sight.
 
 The words are those of enterprise products, one term for one thing and the same in all Nero consoles, in Italian and in English: *Users*, *Permissions*, *Audit log*, *History*, *Previous versions*, *Restore*, *Revoke*, *Snooze*.
 A title is a noun, a button a verb, a state one or two words. A term never says more than the page knows: a server that does not know of a backup says *No backup detected*, not that there is none.

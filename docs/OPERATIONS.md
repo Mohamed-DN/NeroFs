@@ -1087,7 +1087,8 @@ The disk must be connected, formatted with ext4 or XFS, mounted, and in `/etc/fs
 that is stored on the same physical disk as the data does not count, and the command cannot see that from inside: look on the host.
 It checks that the disk is another one than those of the system and the data, that nobody but root can change the directory, that there is room for a backup and
 its drill, and that each encrypted dataset has its key copy (section 6.2). Then it says that the shares are away during the copy, and asks. With `yes` it writes
-`/etc/nerofs/backup.env`, makes the first backup with its drill, and **turns the timers on only if that one passed**. If a check fails it has changed nothing.
+`/etc/nerofs/backup.env`, makes the first backup with its drill, and **turns the timers on only if that one passed**. If a check fails, or you do not say `yes`, it has changed nothing; if the
+backup fails, the settings are as before, so a nightly backup that was on goes on to its old place.
 `--live` is for datasets in object mode (section 6.4), `--workdir DIR` names the place of the drill, `--yes` does not ask.
 
 The Backups page of the web console shows the same steps to whoever has no backup yet, and later the backups there are, the room on the disk and when the next one comes.
