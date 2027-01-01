@@ -1564,7 +1564,7 @@ impl Site {
                     "/" => pages::today(w, &me, &view, &self.door.aside(), !v.moment.public),
                     "/space" => pages::space(w, &me, &view),
                     "/shares" => pages::shares(w, &me, &view),
-                    _ => pages::copies(w, &me, &view),
+                    _ => crate::backups::page(w, &me, &view),
                 };
                 page(StatusCode::OK, html)
             }

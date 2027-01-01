@@ -13,6 +13,7 @@ use nerofs_api::audit::Audited;
 use nerofs_console::aside::Aside;
 use nerofs_console::audit::Question;
 use nerofs_console::auth::People;
+use nerofs_console::backups;
 use nerofs_console::forms::{self, Typed};
 use nerofs_console::goal::Goal;
 use nerofs_console::model::*;
@@ -72,6 +73,7 @@ fn good(name: &str) -> Dataset {
             max_age: Some(2 * DAY),
             nights: vec![],
         },
+        keys: None,
         problems: vec![],
         counted: true,
         people: Some(vec![]),
@@ -86,6 +88,7 @@ fn view(datasets: Vec<Dataset>) -> View {
         now: NOW,
         alerts_checked_at: Some(NOW - 5),
         started_at: Some(NOW - 3600),
+        backups: None,
         spaces: vec![],
         datasets,
         shares: vec![],
@@ -342,17 +345,17 @@ fn a_late_backup_is_called_late_and_missed_nights_are_counted_in_sight() {
         files: 1,
     }]);
     let copies = |d: &Dataset| {
-        in_sight(&pages::copies(&words(), &me(Role::Owner), &view(vec![d.clone()])).into_string())
+        in_sight(&backups::page(&words(), &me(Role::Owner), &view(vec![d.clone()])).into_string())
     };
     let seen = copies(&late);
     assert!(
-        seen.contains(">overdue<") && seen.contains("2 missed backups"),
+        seen.contains(">overdue<") && seen.contains("2 nights without a verified backup"),
         "{seen}"
     );
     // Nights that nobody knows about may be missing, so nothing is promised.
     let seen = copies(&fine);
     assert!(
-        !seen.contains(">overdue<") && !seen.contains("missed"),
+        !seen.contains(">overdue<") && !seen.contains("without a verified"),
         "{seen}"
     );
     let files = pages::Files::default();
@@ -368,6 +371,192 @@ fn a_late_backup_is_called_late_and_missed_nights_are_counted_in_sight() {
         own.contains(">overdue<") && !own.contains("sign good"),
         "{own}"
     );
+}
+
+fn made(at: Time) -> Made {
+    Made {
+        at,
+        proven: true,
+        live: false,
+        size: 100 * GB,
+        datasets: vec!["a".into()],
+        damaged: 0,
+        damaged_before: 0,
+    }
+}
+
+/// The page of the backups with what the last check found, in sight.
+fn found(d: Dataset, b: Backups) -> String {
+    let mut v = view(vec![d]);
+    v.backups = Some(b);
+    in_sight(&backups::page(&words(), &me(Role::Owner), &v).into_string())
+}
+
+#[test]
+fn a_backup_is_good_only_if_it_was_restored_and_nothing_in_it_is_damaged() {
+    let all = Backups {
+        checked: NOW - 60,
+        disk: Some(Room {
+            total: 1000 * GB,
+            free: 250 * GB,
+        }),
+        nightly: Some(true),
+        next: Some(NOW + DAY),
+        made: vec![made(NOW - 60)],
+        ..Backups::default()
+    };
+    let seen = found(good("a"), all.clone());
+    for text in [
+        "Verified",
+        "Next backup: tomorrow",
+        "Space for 2 more backups",
+    ] {
+        assert!(seen.contains(text), "{text}: {seen}");
+    }
+    for (bad, text) in [
+        (
+            Made {
+                proven: false,
+                ..made(NOW)
+            },
+            "Not verified",
+        ),
+        (
+            Made {
+                damaged: 1,
+                ..made(NOW)
+            },
+            "Damaged",
+        ),
+        (
+            Made {
+                damaged_before: 1,
+                ..made(NOW)
+            },
+            "Damaged originals",
+        ),
+    ] {
+        let seen = found(
+            good("a"),
+            Backups {
+                made: vec![bad],
+                ..all.clone()
+            },
+        );
+        assert!(seen.contains(text) && !seen.contains("Verified"), "{seen}");
+        assert!(!seen.contains("sign good"), "{seen}");
+    }
+    // No room, a disk that is away, a time that is over, and a timer that is off.
+    let short = Backups {
+        disk: Some(Room {
+            total: 1000 * GB,
+            free: 99 * GB,
+        }),
+        ..all.clone()
+    };
+    assert!(found(good("a"), short).contains("Not enough space for the next backup"));
+    let away = Backups {
+        disk: None,
+        made: vec![],
+        ..all.clone()
+    };
+    assert!({
+        let seen = found(good("a"), away);
+        seen.contains("Backup disk not found") && !seen.contains("on schedule")
+    });
+    let over = Backups {
+        next: Some(NOW - 1),
+        ..all.clone()
+    };
+    let seen = found(good("a"), over);
+    assert!(
+        seen.contains("Automatic backup on") && !seen.contains("Next backup"),
+        "{seen}"
+    );
+    let off = Backups {
+        nightly: Some(false),
+        next: None,
+        ..all.clone()
+    };
+    let seen = found(good("a"), off);
+    assert!(
+        seen.contains("<h1>Automatic backup off") && !seen.contains("on schedule"),
+        "{seen}"
+    );
+    // What to do about a late one depends on what is known of the disk.
+    let mut late = good("a");
+    late.backup.max_age = Some(DAY);
+    late.backup.proven = Some(NOW - 3 * DAY);
+    let why = |b: &Backups| found(late.clone(), b.clone());
+    let seen = why(&all);
+    assert!(
+        typed(&seen).contains("journalctl") && !seen.contains("is connected"),
+        "{seen}"
+    );
+    let full = Some(Room {
+        total: 9 * GB,
+        free: GB,
+    });
+    let seen = why(&Backups {
+        disk: full,
+        ..all.clone()
+    });
+    assert!(
+        seen.contains("Free up space")
+            && seen.contains("keep the last verified one of each content"),
+        "{seen}"
+    );
+    assert!(
+        why(&Backups {
+            disk: None,
+            ..all.clone()
+        })
+        .contains("is connected")
+    );
+    // How much room a live one takes nobody can tell before.
+    let live = Backups {
+        made: vec![Made {
+            live: true,
+            ..made(NOW)
+        }],
+        ..all
+    };
+    let seen = found(good("a"), live);
+    assert!(
+        seen.contains("live") && !seen.contains("more backup"),
+        "{seen}"
+    );
+}
+
+#[test]
+fn whoever_has_no_backup_sees_the_way_to_the_first_one() {
+    let mut d = good("a");
+    d.backup.proven = None;
+    let page = |d: &Dataset| {
+        let v = view(vec![d.clone()]);
+        typed(&backups::page(&words(), &me(Role::Owner), &v).into_string())
+    };
+    let seen = page(&d);
+    assert!(
+        seen.contains("sudo nerofs-backup setup --to DISK/nerofs"),
+        "{seen}"
+    );
+    assert!(!seen.contains("key copy"), "{seen}");
+    // Encrypted data: a copy that nobody has tried with a root key from elsewhere is not enough.
+    for (copied, root_shown, asks) in [
+        (Some(false), false, true),
+        (None, true, true),
+        (Some(true), false, true),
+        (Some(true), true, false),
+    ] {
+        d.keys = Some(Keys { copied, root_shown });
+        assert_eq!(
+            page(&d).contains("key copy"),
+            asks,
+            "{copied:?} {root_shown}"
+        );
+    }
+    assert!(!page(&good("a")).contains("backup setup"));
 }
 
 /// A page with its commands in one piece, without the marks that say where a line may break.
@@ -405,8 +594,10 @@ fn what_a_choice_gives_or_takes_is_in_sight() {
 #[test]
 fn a_copy_is_offered_for_commands_and_invitations_and_not_for_secrets() {
     let v = view(vec![good("a")]);
-    let page = pages::copies(&words(), &me(Role::Owner), &v).into_string();
-    assert!(typed(&page).contains("<code data-copy>sudo nerofs-backup status --in DISK</code>"));
+    let page = backups::page(&words(), &me(Role::Owner), &v).into_string();
+    assert!(
+        typed(&page).contains("<code data-copy>sudo nerofs-backup status --in DISK/nerofs</code>")
+    );
     let (owner, code) = (me(Role::Owner), "ABCDE-FGHJK");
     let page =
         forms::invited(&words(), &owner, "nero", "nero.local", "Sara", code, None).into_string();

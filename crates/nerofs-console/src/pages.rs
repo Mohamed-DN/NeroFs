@@ -360,8 +360,8 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 ("Backup in ritardo", "Backup overdue"),
                 ("", ""),
                 (
-                    "Controlla che il disco di backup sia connesso e acceso. Non eliminare i backup esistenti.",
-                    "Check that the backup disk is connected and on. Don't delete existing backups.",
+                    "Controlla che il disco di backup sia collegato e acceso. Non eliminare i backup esistenti.",
+                    "Check that the backup disk is connected and powered on. Don't delete existing backups.",
                 ),
             );
             let last = d.backup.proven.map_or_else(
@@ -401,8 +401,8 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
                 "Unless a backup exists elsewhere, a disk failure means all data is lost.",
             ),
             (
-                "Attiva il backup notturno: guida, capitolo 6.",
-                "Turn on the nightly backup: guide, section 6.",
+                "Segui i passaggi nella pagina Backup.",
+                "Follow the steps on the Backups page.",
             ),
         ),
         "snapshots-stopped" => texts(
@@ -1018,7 +1018,7 @@ pub fn today(w: &Words, me: &Me, v: &View, aside: &[Aside], home: bool) -> Html 
         }
         @if !v.datasets.is_empty() {
             @let how = w.t("Spazio usato, ultimi 30 giorni", "Space used, last 30 days");
-            (beside(html! { p.key { (how) } }, info(w, "cloth", how, w.t("Ogni colore è lo spazio usato da un utente negli ultimi 30 giorni. I fili sciolti indicano una notte senza backup.", "Each color is the space used by one user over the last 30 days. Loose threads mark a night without a backup."))))
+            (beside(html! { p.key { (how) } }, info(w, "cloth", how, w.t("Ogni colore è lo spazio usato da un utente negli ultimi 30 giorni. I fili sciolti indicano una notte senza backup verificato.", "Each color is the space used by one user over the last 30 days. Loose threads mark a night without a verified backup."))))
         }
     };
     shell(
@@ -1096,7 +1096,7 @@ fn state(w: &Words, v: &View, d: &Dataset) -> String {
         .join(", ")
 }
 
-fn percent(part: u64, whole: u64) -> f64 {
+pub(crate) fn percent(part: u64, whole: u64) -> f64 {
     #[allow(clippy::cast_precision_loss, reason = "a position on a scale")]
     let p = if whole == 0 {
         0.0
@@ -1106,7 +1106,7 @@ fn percent(part: u64, whole: u64) -> f64 {
     p.clamp(0.0, 100.0)
 }
 
-fn at(p: f64) -> String {
+pub(crate) fn at(p: f64) -> String {
     format!("{p:.2}%")
 }
 
@@ -1371,89 +1371,13 @@ fn rail(arrives: bool) -> Html {
 }
 
 /// Whether the newest proven backup is older than allowed.
-fn is_behind(d: &Dataset, now: Time) -> bool {
+pub(crate) fn is_behind(d: &Dataset, now: Time) -> bool {
     let alert = d
         .alerts
         .iter()
         .any(|a| matches!(a.code.as_str(), "backup-late" | "backup-incomplete"));
     let old = |at: Time| d.backup.max_age.is_some_and(|max| now - at > max);
     alert || d.backup.proven.is_some_and(old)
-}
-
-/// Backups: how old the newest is, and night by night.
-#[must_use]
-pub fn copies(w: &Words, me: &Me, v: &View) -> Html {
-    let behind = v.datasets.iter().filter(|d| is_behind(d, v.now)).count();
-    let unknown = v
-        .datasets
-        .iter()
-        .filter(|d| d.backup.proven.is_none())
-        .count();
-    let title = html! {
-        h1 {
-            @match (behind, v.datasets.len()) {
-                (_, 0) => { (w.t("Nessun dato di cui fare il backup", "No data to back up")) }
-                (0, n) if unknown == n => { (w.t("Nessun backup verificato", "No verified backup")) }
-                (0, _) if unknown > 0 => { (w.t("Manca un backup verificato", "A verified backup is missing")) }
-                (0, _) => { (w.t("Backup regolari", "Backups on schedule")) }
-                (1, 1) => { (w.t("Backup in ritardo", "Backup overdue")) }
-                (1, _) => { (w.t("1 backup in ritardo", "1 backup overdue")) }
-                (n, _) => { (n) " " (w.t("backup in ritardo", "backups overdue")) }
-            }
-        }
-    };
-    let head = html! {
-        (title)
-        @if behind > 0 { p { (w.t("Controlla che il disco di backup sia connesso e acceso. Non eliminare i backup esistenti.", "Check that the backup disk is connected and on. Don't delete existing backups.")) } }
-    };
-    let body = html! {
-        @for (id, d) in v.datasets.iter().enumerate() {
-            section {
-                div.top {
-                    h2 { (d.name) }
-                    @let last = w.t("Ultimo backup verificato", "Last verified backup");
-                    @let about = w.t("Sono inclusi solo i backup che il server ha riaperto e verificato. Quadrato: notte con backup. Punto arancione: notte senza backup. Le notti senza dati non compaiono.", "Only backups that the server reopened and verified are included. Square: night with a backup. Orange dot: night without one. Nights with no data are not shown.");
-                    (beside(html! { p { @if let Some(at) = d.backup.proven { (value(last, &w.moment(at, v.now))) @if is_behind(d, v.now) { ", " strong { (w.t("in ritardo", "overdue")) } } } @else { strong { (w.t("nessun backup verificato", "no verified backup")) } } } }, info(w, &format!("last-{id}"), last, about)))
-                }
-                @if !d.backup.nights.is_empty() {
-                    @let missed = d.backup.nights.iter().filter(|n| !n.1).count();
-                    ol.nights {
-                        @for (night, made) in &d.backup.nights {
-                            li class=(if *made { "made" } else { "missed" }) title=(format!("{}: {}", w.day(*night, v.now), if *made { w.t("salvato e verificato", "saved and verified") } else { w.t("nessun backup", "no backup") })) {
-                                span.hidden { (w.day(*night, v.now)) " " (if *made { w.t("completato", "completed") } else { w.t("non eseguito", "missed") }) }
-                            }
-                        }
-                    }
-                    div.axis aria-hidden="true" {
-                        span { (w.day(d.backup.nights.first().map_or(v.now, |n| n.0), v.now)) }
-                        span { (w.day(d.backup.nights.last().map_or(v.now, |n| n.0), v.now)) }
-                    }
-                    @if missed == 1 { p.missing { (w.t("1 backup non eseguito", "1 missed backup")) } }
-                    @else if missed > 1 { p.missing { (missed) " " (w.t("backup non eseguiti", "missed backups")) } }
-                }
-            }
-        }
-        section {
-            details { summary { (w.t("Ripristino", "Restore")) }
-            p.lead { (w.t(
-                "Il ripristino di un backup sostituisce tutti i dati, non un singolo file. I dati successivi al backup non sono inclusi. Si esegue dal terminale del server.", "Restoring a backup replaces all data, not a single file. Data added after the backup isn't included. It's done in the server's terminal.",
-            )) }
-            ol.steps {
-                li { (w.t("Visualizza i backup disponibili:", "View the available backups:")) " " (command(&format!("sudo nerofs-backup status --in {}", w.t("DISCO", "DISK")))) }
-                li { (w.t("Sposta i dati attuali in un'altra posizione, senza eliminarli.", "Move the current data to another location, without deleting it.")) }
-                li { (w.t("Ripristina il backup. I comandi esatti sono nella guida, capitolo 7.", "Restore the backup. The exact commands are in the guide, section 7.")) }
-            } }
-        }
-    };
-    shell(
-        w,
-        me,
-        &v.server,
-        Page::Copies,
-        head,
-        w.t("Backup", "Backups"),
-        body,
-    )
 }
 
 pub(crate) fn role(w: &Words, r: Role) -> &str {

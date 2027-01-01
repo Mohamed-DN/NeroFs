@@ -565,6 +565,208 @@ class BackupTest(unittest.TestCase):
         backup.rename(self.work / "gone")
         self.assertEqual(check(1), (None, {}))
 
+    def test_the_note_lists_the_backups_for_the_console(self):
+        note = self.work / "note.json"
+
+        def told():
+            self.tool("status", "--in", self.work / "backups", "--note", note, "--owner", "nobody")
+            return json.loads(note.read_text())
+
+        (self.work / "backups").rename(self.work / "away")
+        found = told()
+        self.assertEqual((found["disk"], found["backups"], found["unreadable"]), (None, [], 0))
+        (self.work / "away").rename(self.work / "backups")
+        backup = self.create()
+        found = told()
+        [one] = found["backups"]
+        self.assertEqual((one["proven"], one["live"], one["datasets"], one["damaged"]), (0, False, ["main"], 0))
+        self.assertGreater(one["size"], 0)
+        self.assertLess(abs(one["made"] - time.time()), 60)
+        self.assertGreater(found["disk"]["total"], found["disk"]["free"])
+        self.assertEqual(self.drill(backup).returncode, 0)
+        self.assertGreater(told()["backups"][0]["proven"], 0)
+        # One that is damaged, one that is not complete, and one that is being made.
+        (backup / "main.data.tar").chmod(0o1600)
+        (self.work / "backups" / "nerofs-20200101T000000Z").mkdir()
+        (self.work / "backups" / ".nerofs-20200102T000000Z.partial").mkdir()
+        found = told()
+        self.assertEqual((found["backups"][0]["damaged"], found["unreadable"]), (1, 1))
+        self.assertEqual(found["unfinished"], 1577923200)
+        # One with a date in the future is not shown as the newest.
+        future = self.work / "backups" / "nerofs-20990101T000000Z"
+        shutil.copytree(backup, future)
+        self.change_manifest(future, lambda m: m.update(created="2099-01-01T00:00:00+00:00"))
+        self.assertEqual([b["made"] for b in told()["backups"]], [one["made"]])
+
+    def test_the_time_of_the_next_backup_comes_from_systemd(self):
+        tool = load_tool()
+        for answer, expected in (
+            (("ActiveState=active\n", "t 1767232800000000\n"), (True, 1767232800)),
+            (("ActiveState=active\n", "t 18446744073709551615\n"), (True, None)),
+            (("ActiveState=active\n", "t 0\n"), (True, None)),
+            (("ActiveState=active\n", ""), (True, None)),
+            (("ActiveState=inactive\n", "t 1767232800000000\n"), (False, None)),
+            (("", ""), (None, None)),
+        ):
+            done = [subprocess.CompletedProcess([], 0, text, "") for text in answer]
+            with self.subTest(answer), unittest.mock.patch.object(tool.subprocess, "run", side_effect=done):
+                self.assertEqual(tool.next_run(), expected)
+        with unittest.mock.patch.object(tool.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(tool.next_run(), (None, None))
+
+    def test_no_mount_of_another_machine_is_offered_as_a_disk(self):
+        tool = load_tool()
+        mounts = [
+            {"target": str(self.work / name), "fstype": kind, "options": options}
+            for name, kind, options in (
+                ("good", "ext4", "rw"), ("share", "nfs4", "rw"), ("nas", "cifs", "rw"), ("old", "ext4", "ro,noatime"),
+                ("stick", "vfat", "rw"), ("host", "fuse.sshfs", "rw"),
+            )
+        ]
+        for mount in mounts:
+            Path(mount["target"]).mkdir()
+        with (
+            unittest.mock.patch.object(tool, "ask_tool", lambda *command: json.dumps({"filesystems": mounts})),
+            unittest.mock.patch.object(tool, "devices_of", lambda path: set()),
+            unittest.mock.patch.object(tool, "same_disk", lambda a, b: False),
+        ):
+            self.assertEqual([place[0] for place in tool.possible_places([])], [str(self.work / "good")])
+
+    # ---- The first backup ------------------------------------------------------------------------
+
+    def begin(self, *args, devices=None, first=0, answer="yes", units="loaded", ours=True, full=False):
+        """Runs `setup` with a systemd of our own. Returns what went wrong, what systemd was asked and the settings.
+
+        `first`: how the first backup ends, or "signal" if one comes meanwhile. `full`: no room for the settings.
+        """
+        tool, asked = load_tool(), []
+        settings = self.work / "backup.env"
+        if not settings.exists():
+            settings.write_text("# Mine.\nNEROFS_BACKUP_DIR=\nNEROFS_BACKUP_MAX_AGE_HOURS=30\n")
+        really, tool_only_ours, really_write = subprocess.run, tool.only_ours, tool.write_file
+        trial = self.work / "run" / "nerofs-backup.service.d"
+
+        def run(command, **options):
+            if command[0] != "systemctl":
+                return really(command, **options)
+            if command[1] == "show":
+                return subprocess.CompletedProcess(command, 0, f"LoadState={units}\nActiveState=inactive\n", "")
+            if command[1:] == ["daemon-reload"]:
+                return subprocess.CompletedProcess(command, 0)
+            asked.append(" ".join(command[1:]))
+            if command[1:] != ["start", tool.SERVICE]:
+                return subprocess.CompletedProcess(command, 0)
+            self.tried = (trial / "setup.env").read_text(), settings.read_text(), (trial / "setup.conf").read_text()
+            if first == "signal":
+                sys.exit(1)
+            return subprocess.CompletedProcess(command, first)
+
+        def write_file(path, *more):
+            if full and path == settings:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return really_write(path, *more)
+
+        devices = devices or (lambda path: {"b"} if "backups" in str(path) else {"a"})
+        argv = ["nerofs-backup", "setup", "--config", str(self.config), "--owner", "nobody",
+                "--server", str(self.server), "--workdir", str(self.work), *map(str, args)]
+        self.said = []
+        with (
+            unittest.mock.patch.object(tool, "SETTINGS", settings),
+            unittest.mock.patch.object(tool, "TRIAL", trial),
+            unittest.mock.patch.object(tool, "write_file", write_file),
+            unittest.mock.patch.object(tool, "devices_of", devices),
+            unittest.mock.patch.object(tool, "same_disk", lambda a, b: devices(a) == devices(b)),
+            unittest.mock.patch.object(tool, "only_ours", lambda path: True if ours else tool_only_ours(path)),
+            unittest.mock.patch.object(tool.os, "geteuid", lambda: 0),
+            unittest.mock.patch.object(tool.subprocess, "run", run),
+            unittest.mock.patch.object(tool, "show", self.said.append),
+            unittest.mock.patch("builtins.input", lambda question: answer),
+            unittest.mock.patch.object(sys, "argv", argv),
+            unittest.mock.patch.object(sys, "stderr", io.StringIO()) as errors,
+        ):
+            # It is this process that gets the narrow rights for new files.
+            umask = os.umask(0o022)
+            try:
+                tool.main()
+            except SystemExit:
+                self.assertEqual(first, "signal")
+            finally:
+                os.umask(umask)
+        self.assertFalse(trial.exists())
+        return errors.getvalue(), asked, settings.read_text()
+
+    @unittest.skipUnless(os.geteuid() == 0, "acts for another user")
+    def test_the_nightly_backup_is_on_only_after_the_first_one_passed(self):
+        place = self.work / "backups" / "nerofs"
+        before = self.begin("--to", place, answer="no")
+        self.assertIn("nothing was changed", before[0])
+        self.assertEqual(before[1], [])
+        self.assertIn("NEROFS_BACKUP_DIR=\n", before[2])
+        errors, asked, settings = self.begin("--to", place, first=1)
+        self.assertIn("no timer was switched on", errors)
+        self.assertEqual(settings, before[2])
+        # The first backup runs with the new settings, and those of the nightly one are not touched meanwhile.
+        self.assertIn(f'NEROFS_BACKUP_DIR="{place}"\n', self.tried[0])
+        self.assertEqual(self.tried[1], before[2])
+        self.assertIn("EnvironmentFile=\nEnvironmentFile=/", self.tried[2])
+        _, asked, settings = self.begin("--to", place, first="signal")
+        self.assertEqual((asked, settings), (["start nerofs-backup.service"], before[2]))
+        self.assertTrue(any("goes on by itself" in line for line in self.said))
+        errors, asked, settings = self.begin("--to", place, full=True)
+        self.assertIn("No space left on device", errors)
+        self.assertEqual((asked, settings), (["start nerofs-backup.service"], before[2]))
+        self.assertEqual(asked, ["start nerofs-backup.service"])
+        errors, asked, settings = self.begin("--to", place)
+        self.assertEqual(errors, "")
+        self.assertEqual(asked, [
+            "start nerofs-backup.service",
+            "enable --now nerofs-backup.timer nerofs-backup-check.timer",
+            "start --no-block nerofs-backup-check.service",
+        ])
+        # A yes to one backup is no yes to one every night.
+        errors, asked, _ = self.begin("--to", place, "--once")
+        self.assertEqual(errors, "")
+        self.assertEqual(asked, ["start nerofs-backup.service", "start --no-block nerofs-backup-check.service"])
+        self.assertFalse(any("every night at" in line or "every night and" in line for line in self.said))
+        errors, asked, settings = self.begin("--to", place)
+        self.assertEqual(settings.count("NEROFS_BACKUP_DIR="), 1)
+        for line in ("# Mine.", "NEROFS_BACKUP_MAX_AGE_HOURS=30", f'NEROFS_BACKUP_DIR="{place}"', "NEROFS_BACKUP_LIVE="):
+            self.assertIn(line, settings.splitlines())
+        self.assertEqual(stat.S_IMODE(place.stat().st_mode), 0o700)
+        self.assertTrue(any("NOT AVAILABLE" in line for line in self.said))
+
+    @unittest.skipUnless(os.geteuid() == 0, "acts for another user")
+    def test_a_place_that_does_not_fit_changes_nothing(self):
+        place = self.work / "backups"
+        for devices, more, why in (
+            (lambda path: {"a"}, (), "same disk as the system"),
+            (lambda path: {"s"} if str(path) == "/" else {"a"}, (), 'same disk as dataset "main"'),
+            (None, ("--live",), "native mode"),
+            (None, ("--workdir", self.work / "none"), "not a directory"),
+        ):
+            with self.subTest(why):
+                errors, asked, settings = self.begin("--to", place, *more, devices=devices)
+                self.assertIn(why, errors)
+                self.assertEqual(asked, [])
+                self.assertIn("NEROFS_BACKUP_DIR=\n", settings)
+        errors, asked, _ = self.begin("--to", place, units="not-found")
+        self.assertIn("no such systemd unit", errors)
+        # A disk that is not mounted: nothing is made in the place where it should be.
+        missing = self.work / "disk"
+        missing.mkdir()
+        self.assertIn("system disk", self.begin("--to", missing / "nerofs", devices=lambda path: {"a"})[0])
+        self.assertEqual(list(missing.iterdir()), [])
+        strange = self.work / "backups" / "a$(id)"
+        for answer in ("yes", "no"):
+            self.assertIn("choose a directory", self.begin("--to", strange, answer=answer)[0])
+            self.assertFalse(strange.exists())
+        # In a directory like /tmp anybody could add what looks like a newer backup.
+        for mode in (0o1777, 0o777, 0o1775):
+            place.chmod(mode)
+            errors, asked, settings = self.begin("--to", place, ours=None)
+            self.assertIn("others can change", errors)
+            self.assertEqual(asked, [])
+
     def test_a_dataset_that_could_not_be_saved_is_told_at_once(self):
         """Also while an older backup still has it: something is wrong with it today."""
         self.make_dataset("extra")

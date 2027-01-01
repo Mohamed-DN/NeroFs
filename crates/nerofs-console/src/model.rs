@@ -26,6 +26,8 @@ pub struct View {
     pub datasets: Vec<Dataset>,
     /// What it offers on the network.
     pub shares: Vec<Share>,
+    /// The backups that were found; `None` if nobody looks for them, and from an older server.
+    pub backups: Option<Backups>,
     /// The file spaces, also empty and closed ones. A closed one can have the name of an open one.
     pub spaces: Vec<SpaceName>,
 }
@@ -51,6 +53,8 @@ pub struct Dataset {
     pub collects: bool,
     /// The backup.
     pub backup: Backup,
+    /// The copy of its keys; `None` if it has none that could be copied.
+    pub keys: Option<Keys>,
     /// Why it takes no changes, in the words of the server.
     pub problems: Vec<Problem>,
     /// Whether the server counts who uses how much.
@@ -132,6 +136,15 @@ impl Room {
     }
 }
 
+/// The copy of the keys of an encrypted dataset. Without it, and without the root key, no backup opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keys {
+    /// Whether there is a good one; `None` while nobody knows.
+    pub copied: Option<bool>,
+    /// Whether a root key that is kept elsewhere ever opened it.
+    pub root_shown: bool,
+}
+
 /// What is known about the backup of a dataset.
 #[derive(Debug, Clone, Default)]
 pub struct Backup {
@@ -142,6 +155,46 @@ pub struct Backup {
     /// Those of the last nights of which it is known, the oldest first: when each began, and whether a proven
     /// backup was made.
     pub nights: Vec<(Time, bool)>,
+}
+
+/// The backups on the backup disk, as the last check found them.
+#[derive(Debug, Clone, Default)]
+pub struct Backups {
+    /// When that was.
+    pub checked: Time,
+    /// The backup disk; `None` if it was not there.
+    pub disk: Option<Room>,
+    /// Whether one is made every night; `None` if nobody knows.
+    pub nightly: Option<bool>,
+    /// When the next one begins.
+    pub next: Option<Time>,
+    /// When the one began that was not finished then.
+    pub unfinished: Option<Time>,
+    /// How many directories are no complete backup.
+    pub unreadable: u64,
+    /// The newest first.
+    pub made: Vec<Made>,
+    /// How many older ones there are beside these.
+    pub older: u64,
+}
+
+/// One backup.
+#[derive(Debug, Clone, Default)]
+pub struct Made {
+    /// When it was made.
+    pub at: Time,
+    /// Whether it was restored once and found good.
+    pub proven: bool,
+    /// Whether the server went on working meanwhile.
+    pub live: bool,
+    /// How large all of it is.
+    pub size: u64,
+    /// The datasets in it.
+    pub datasets: Vec<String>,
+    /// Files that were found damaged on the backup disk.
+    pub damaged: u64,
+    /// Files that were damaged on the server already.
+    pub damaged_before: u64,
 }
 
 /// One person and their files.

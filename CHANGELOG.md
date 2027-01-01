@@ -780,3 +780,7 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   (format 2). `docs/OPERATIONS.md`, section 6.4.
 - 2026-12-28 — **Fixed** (NFS over TLS): a renewed certificate is told from the one in use by what is in the files, no longer by their times. Two writes within a few milliseconds
   can carry the same time; a look at the files between them would have kept the old certificate until the next renewal or restart.
+- 2027-01-01 — **New** (`nerofs-backup setup`): the way to the first backup in one command. It names the disks that fit, checks the place, asks, makes the first backup with its drill, and turns
+  the nightly one on only if that one passed; with `--once` it leaves that as it is. `docs/OPERATIONS.md`, section 6.1.
+- 2027-01-01 — **New** (web console): the Backups page lists every backup with its state and size, the room on the backup disk, and when the next one comes, and shows the steps to the first one while there is none.
+  `nerofs-backup` writes this into its note, and `GET /v1/overview` gives it as `backups` and each dataset's `places.native`.
