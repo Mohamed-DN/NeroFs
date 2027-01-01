@@ -2622,7 +2622,7 @@ mod tests {
                                     let kept = match round {
                                         0 => true,
                                         1 => false,
-                                        _ => rng.next_u64().unwrap() % 2 == 0,
+                                        _ => rng.next_u64().unwrap().is_multiple_of(2),
                                     };
                                     if kept || synced.is_some_and(|s| i < s) {
                                         let at = at + n * 4096;
