@@ -1,6 +1,6 @@
 # WP-3-AUDIT: who opened, changed or deleted what
 
-Status: design read by security on 26 December 2026; the file (`nerofs-journal::chain`), the events (`nerofs-core::audit`), the recorder (`nerofs-server::audit`) and its hook in NFS (`nerofs-nfs::recorded`) are built; command and page are not. Closes `TM-AC-06` and `TM-MC-06` for NFS as far as section 8 says. Basis: ADR-0014 D6 (names in the
+Status: design read by security on 26 December 2026; the file (`nerofs-journal::chain`), the events (`nerofs-core::audit`), the recorder (`nerofs-server::audit`) and its hook in NFS (`nerofs-nfs::recorded`) are built, and so are the command `nerofs audit` and the page of the web console. Closes `TM-AC-06` and `TM-MC-06` for NFS as far as section 8 says. Basis: ADR-0014 D6 (names in the
 audit record go with the erased domain), `SECURITY_ARCHITECTURE.md` section 7.
 
 ## 1. What people get

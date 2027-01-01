@@ -125,6 +125,25 @@ Agreed in outline with the NeroNet work on 2026-12-22. NeroFS keeps working with
 - Whether Samba on a Mac is good enough for long Time Machine use.
 - Memory and speed of object mode on a Raspberry Pi.
 
+## 9. Where each point stands (2027-01-01)
+
+Read in the code at `621a2992`. "Built" says that the code is on `main`, not that it is switched on.
+
+| Point | State |
+|---|---|
+| 1, 2, 4, 7, 8, 9 | Built. 4 needs object mode; 9 only warns on native datasets, which have no snapshots |
+| 5 | One file back by command and web page. No `.snapshots` folder, no "Previous Versions" in Windows |
+| 6 | Built, through NeroNet. No message straight to a phone without it |
+| 12 | Encryption and the S3 tier are built. No copy elsewhere that can be restored alone |
+| 20 | Search by name in one's own old versions only |
+| 3 | A guide is drafted, not tested |
+| 10, 11, 13 to 19, 21 to 23 | Not started; for 14, arm64 packages exist |
+| 24 | The iPhone app is postponed by the owner |
+
+Open and in no point above: checksums for native data, a limit for people who have none of their own (`nerofs quota set --user` and the limit of each space exist), Kerberos (S-03), deleting a space, recovery targets (B-OWN-07), a security contact (B-OWN-18).
+
+Proposed next: removal of old backups; 12; one file straight from a backup; object mode out of Experimental; the limit for people without one; 10 with 3; 11; 15; 16.
+
 ## Sources
 
 1. https://forums.truenas.com/c/features/12/l/votes
