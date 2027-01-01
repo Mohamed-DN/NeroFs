@@ -243,7 +243,7 @@ fn a_share_can_be_mounted_as_the_page_says() {
     let page = pages::shares(&words(), &me(Role::Viewer), &v).into_string();
     assert!(!typed(&page).contains("mount -t"), "nobody can reach it");
     // The SMB bridge may let them in, which this page does not know.
-    assert!(page.contains("Other devices (NFS)"));
+    assert!(page.contains("Other devices") && page.contains("<strong>NFS</strong>"));
 }
 
 #[test]
@@ -654,8 +654,8 @@ fn the_warning_of_a_silent_console_comes_before_the_page() {
     assert!(page.find("id=\"stale\"").unwrap() < page.find("<header").unwrap());
 }
 
-/// The inside of the opened line of the log for these deeds of Marco.
-fn opened(folders: [&str; 4]) -> String {
+/// The log with these deeds of Marco.
+fn log(folders: &[&str]) -> String {
     let events: Vec<String> = folders
         .iter()
         .enumerate()
@@ -685,7 +685,7 @@ fn opened(folders: [&str; 4]) -> String {
         known: &known,
         past: false,
     };
-    let page = trail
+    trail
         .events(
             &Question::default(),
             &dataset,
@@ -693,7 +693,12 @@ fn opened(folders: [&str; 4]) -> String {
             &found,
             false,
         )
-        .into_string();
+        .into_string()
+}
+
+/// The inside of the opened line of the log for these deeds.
+fn opened(folders: [&str; 4]) -> String {
+    let page = log(&folders);
     let (_, inside) = page.split_once("</summary>").unwrap();
     inside.split_once("</details>").unwrap().0.to_owned()
 }
@@ -714,6 +719,22 @@ fn an_opened_line_of_the_log_says_only_what_differs() {
     let lines = opened(["Old", "Old", "Old", "New"]);
     assert!(lines.contains(">Old<") && lines.contains(">New<"));
     assert!(!lines.contains("192.168.1.21"));
+}
+
+#[test]
+fn a_day_is_named_once_and_each_line_has_its_folder_and_address() {
+    let page = log(&["Old", "New"]);
+    assert_eq!(page.matches("<h2>").count(), 1, "{page}");
+    assert_eq!(page.matches("class=\"line\"").count(), 2);
+    for folder in ["Old", "New"] {
+        let cell = format!("<span class=\"folder\"><bdi>{folder}</bdi></span>");
+        assert_eq!(page.matches(&cell).count(), 1, "{page}");
+    }
+    assert_eq!(page.matches("<bdi>192.168.1.21</bdi>").count(), 2);
+    // A group says both once, on the line that opens it.
+    let page = log(&["Old"; 4]);
+    let (line, _) = page.split_once("</summary>").unwrap();
+    assert!(line.contains("<bdi>Old</bdi>") && line.contains("<bdi>192.168.1.21</bdi>"));
 }
 
 #[test]

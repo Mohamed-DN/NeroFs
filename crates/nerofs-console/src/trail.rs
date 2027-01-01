@@ -208,14 +208,12 @@ impl Trail<'_> {
             input type="hidden" name="what" value=(q.what.word());
             @if let Some(uid) = q.uid { input type="hidden" name="uid" value=(uid); }
             label for="name" { (w.t("Nome", "Name")) }
-            div.ask {
-                input #name type="search" name="name" value=(q.name) maxlength="200" autocomplete="off";
-                button.go type="submit" { (w.t("Cerca", "Search")) }
-            }
+            input #name type="search" name="name" value=(q.name) maxlength="200" autocomplete="off";
             div.choices {
                 label { (w.t("Quando", "When")) select name="days" { @for d in DAYS { option value=(d) selected[d == q.days] { (span(d)) } } } }
                 @if all.len() > 1 { label { (w.t("Posizione", "Location")) select name="dataset" { @for d in all { option value=(d.name) selected[d.name == q.dataset] { (d.name) } } } } }
             }
+            button.go type="submit" { (w.t("Cerca", "Search")) }
         } }
     }
 
@@ -233,18 +231,38 @@ impl Trail<'_> {
                 _ => runs.push((day, vec![e])),
             }
         }
-        let last = runs.len();
+        // The page may end in the middle of its last run.
+        let cut = |run: &Vec<&AuditEntry>| {
+            found.next.is_some() && runs.last().is_some_and(|(_, last)| std::ptr::eq(last, run))
+        };
         html! { ol.trail {
-            @for (i, (day, run)) in runs.iter().enumerate() {
-                @if i.checked_sub(1).and_then(|b| runs.get(b)).is_none_or(|(d, _)| d != day) { li.day { h2 { (day) } } }
-                @match run.as_slice() {
-                    [first, .., oldest] if run.len() >= MANY && names(first.kind) => li {
-                        // The page may end in the middle of them.
-                        (self.many(q, first, oldest, run, i + 1 == last && found.next.is_some()))
-                    },
-                    _ => @for e in run { li { (self.one(q, e, None)) } },
-                }
-            }
+            @for of_day in runs.chunk_by(|a, b| a.0 == b.0) { li {
+                @if let Some((day, _)) = of_day.first() { h2 { (day) } }
+                ol { @for (_, run) in of_day {
+                    @match run.as_slice() {
+                        [first, .., oldest] if run.len() >= MANY && names(first.kind) => li {
+                            (self.many(q, first, oldest, run, cut(run)))
+                        },
+                        _ => @for e in run { li { (self.one(q, e, None)) } },
+                    }
+                } }
+            } }
+        } }
+    }
+
+    /// One line: when, what, in which folder, from which address. What is not known leaves no gap.
+    fn line(
+        &self,
+        when: &Html,
+        what: &Html,
+        folder: Option<&Html>,
+        e: Option<&AuditEntry>,
+    ) -> Html {
+        html! { div.line {
+            (when) " "
+            div.what { (what) }
+            @if let Some(f) = folder { " " span.folder { (f) } }
+            @if let Some(a) = e.and_then(|e| e.address.as_ref()) { " " span.address { span.hidden { (self.w.t("da", "from")) " " } bdi { (shown(a.as_bytes())) } } }
         } }
     }
 
@@ -260,13 +278,15 @@ impl Trail<'_> {
         let n = w.count(u64::try_from(run.len()).unwrap_or(u64::MAX));
         let folder = one_folder(run);
         html! { details {
-            summary { div {
-                strong { (self.who(q, newest, false)) " " (self.verb(newest)) " " (n) @if open { " " (w.t("o più", "or more")) } " " (self.things(newest.kind)) }
-                span {
-                    @if let Some(f) = &folder { bdi { (f) } @if newest.address.is_some() || newest.caller.is_some() { ", " } }
-                    (self.from(newest))
-                }
-            } (self.time(newest, Some(oldest))) }
+            summary { (self.line(
+                &self.time(newest, Some(oldest)),
+                &html! {
+                    strong { (self.who(q, newest, false)) " " (self.verb(newest)) " " (n) @if open { " " (w.t("o più", "or more")) } " " (self.things(newest.kind)) }
+                    (self.also(newest))
+                },
+                folder.as_ref().map(|f| html! { bdi { (f) } }).as_ref(),
+                Some(newest),
+            )) }
             // The summary cannot hold a link, and the lines do not name anybody again.
             @if let Some(uid) = newest.uid.filter(|u| q.uid != Some(*u)) { p.only { a href=(Question { uid: Some(uid), before: None, ..q.clone() }.link()) { (w.t("Solo", "Only")) " " bdi { (self.person(uid)) } } } }
             ol { @for e in run { li { (self.one(q, e, Some(folder.as_deref()))) } } }
@@ -312,12 +332,11 @@ impl Trail<'_> {
     }
 
     /// From where, and what else is known of who it was.
-    fn from(&self, e: &AuditEntry) -> Html {
+    fn also(&self, e: &AuditEntry) -> Html {
         let w = self.w;
         html! {
-            @if let Some(a) = &e.address { (w.t("da", "from")) " " bdi { (shown(a.as_bytes())) } }
-            @if let Some(c) = e.caller.as_ref().filter(|_| e.uid.is_some()) { @if e.address.is_some() { ", " } bdi { (shown(c.as_bytes())) } }
-            @if let Some(c) = e.claimed_uid { @if e.address.is_some() || e.caller.is_some() { ", " } (w.t("identità dichiarata dal dispositivo:", "identity reported by the device:")) " " bdi { (self.person(c)) } }
+            @if let Some(c) = e.caller.as_ref().filter(|_| e.uid.is_some()) { span { bdi { (shown(c.as_bytes())) } } }
+            @if let Some(c) = e.claimed_uid { span { (w.t("Identità dichiarata dal dispositivo:", "Identity reported by the device:")) " " bdi { (self.person(c)) } } }
         }
     }
 
@@ -423,22 +442,21 @@ impl Trail<'_> {
             @if let Some(to) = to { @if e.kind == AuditKind::Linked { ": " } @else { " " (w.t("in", "to")) " " } @if wide { @match place(to) { Some(p) => bdi { @if let Some(f) = p.folder.filter(|f| f != "/") { (f) " / " } (p.name) }, None => (self.name(to)) } } @else { (self.name(to)) } }
             @if let Some(with) = with { " " (w.t("con", "with")) " " (self.name(with)) }
         };
-        html! {
-            div {
-                @if let Some(shared) = group {
-                    strong { (what) }
-                    @if let Some(p) = place(it).filter(|p| shared.is_none() || p.folder.as_deref() != shared) { span { @match p.folder { Some(f) => bdi { (f) }, None => (w.t("cartella sconosciuta", "unknown folder")) } } }
-                } @else {
-                    strong { (self.who(q, e, true)) " " (self.verb(e)) " " @if folder { (w.t("la cartella", "the folder")) " " } (what) }
-                    span {
-                        @if let Some(p) = place(it) { @match p.folder { Some(f) => bdi { (f) }, None => (w.t("cartella sconosciuta", "unknown folder")) } @if e.address.is_some() || e.caller.is_some() || e.claimed_uid.is_some() { ", " } }
-                        (self.from(e))
-                    }
-                }
-                @if !details.is_empty() { span { bdi { (details.join(", ")) } } }
-            }
-            (self.time(e, None))
-        }
+        // Below a group only what differs from it is said again.
+        let folder_of = place(it)
+            .filter(|p| group.is_none_or(|shared| shared.is_none() || p.folder.as_deref() != shared))
+            .map(|p| html! { @match p.folder { Some(f) => bdi { (f) }, None => (w.t("cartella sconosciuta", "unknown folder")) } });
+        let text = html! {
+            strong { @if group.is_none() { (self.who(q, e, true)) " " (self.verb(e)) " " @if folder { (w.t("la cartella", "the folder")) " " } } (what) }
+            @if group.is_none() { (self.also(e)) }
+            @if !details.is_empty() { span { bdi { (details.join(", ")) } } }
+        };
+        self.line(
+            &self.time(e, None),
+            &text,
+            folder_of.as_ref(),
+            group.is_none().then_some(e),
+        )
     }
 
     /// Deeds with different things that the server only counted.
@@ -466,16 +484,14 @@ impl Trail<'_> {
                 "Many events, perhaps by several users: only the number is shown.",
             )
         };
-        html! {
-            div {
+        let text = html! {
                 strong { (self.who(q, e, true)) " " (verb) " " @if calls { (w.t("più file", "several files")) ", " (n) " " (w.t("volte", "times")) } @else { (n) " " (self.things(e.kind)) } }
-                @if e.address.is_some() { span { (self.from(e)) } }
+                (self.also(e))
                 span { (more) }
                 @if place(&e.path).is_some() || place(&e.to_path).is_some() { span { (w.t("Primo:", "First:")) " " (self.name(&e.path)) ". " (w.t("Ultimo:", "Last:")) " " (self.name(&e.to_path)) "." } }
                 @if let Some(at) = e.since { span { (w.t("Inizio:", "Start:")) " " (w.moment(at, self.now)) } }
-            }
-            (self.time(e, None))
-        }
+        };
+        self.line(&self.time(e, None), &text, None, Some(e))
     }
 
     /// Events that are not about a file.
@@ -546,16 +562,14 @@ impl Trail<'_> {
         };
         // Such a name is what this console said, and no user of the file server.
         let caller = e.caller.as_deref().map(|c| shown(c.as_bytes()));
-        html! {
-            div {
+        let text = html! {
                 strong { (what) }
                 @if e.kind == AuditKind::RecordRead && e.uid.is_none() { @if let Some(c) = &caller { span { (w.t("da questa console, per", "from this console, for")) " " bdi { (c) } } } }
-                @else if e.uid.is_some() || caller.is_some() || e.address.is_some() { span { @if let Some(uid) = e.uid { bdi { (self.person(uid)) } " " } @else if let Some(c) = &caller { bdi { (c) } " " } (self.from(e)) } }
+                @else { @if let Some(uid) = e.uid { span { bdi { (self.person(uid)) } } } @else if let Some(c) = &caller { span { bdi { (c) } } } (self.also(e)) }
                 @if let Some(at) = e.since { span { @if e.kind == AuditKind::Started { (w.t("Ultimo evento precedente:", "Last event before:")) } @else { (w.t("Inizio:", "Start:")) } " " (w.moment(at, self.now)) } }
                 @if let Some(t) = text.filter(|_| e.kind != AuditKind::Started) { span lang="en" { bdi { (t) } } }
-            }
-            (self.time(e, None))
-        }
+        };
+        self.line(&self.time(e, None), &text, None, Some(e))
     }
 
     /// The server said no.

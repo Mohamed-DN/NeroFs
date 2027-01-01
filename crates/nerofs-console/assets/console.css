@@ -92,10 +92,13 @@ thead th { border: 0; color: var(--soft); font-size: .875rem; padding-bottom: 8p
 .rail { fill: var(--rule); } .used { fill: var(--ink); } .near .used { fill: var(--dot); } .near + span { font-weight: 700; }
 
 /* From where a share is reached: a thread that arrives, or ends before. */
-.arrivals li { display: grid; grid-template-columns: minmax(0, 1fr) 140px minmax(0, 1.4fr); gap: 28px; align-items: center; padding: 16px 0; border-top: 1px solid var(--rule); }
-.arrivals strong, .arrivals span { display: block; } .arrivals span { color: var(--soft); }
+.arrivals li { display: grid; grid-template-columns: minmax(0, 1.1fr) 84px minmax(0, 1.5fr); gap: 20px; align-items: center; min-height: 32px; padding: 4px 0; } .arrivals :is(.from, .to) { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; }
+.arrivals span { color: var(--soft); }
 .rail-line { width: calc(100% - 4px); height: 24px; overflow: visible; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; } .rail-line circle { fill: currentColor; stroke: none; } .stop .rail-line { color: var(--soft); }
-.connect { margin-top: 10px; }
+.shares .head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 20px 32px; max-width: 1040px; } .shares .head .beside { width: auto; } .shares .head .button { min-height: 40px; padding: 8px 16px; }
+.shares .body { margin-top: 44px; gap: 0; } .shares .body > section { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 0 28px; align-content: start; padding: 20px 0 16px; border-top: 1px solid var(--rule); } .shares .top { display: block; margin: 0; } .shares .top p { font-size: 1rem; overflow-wrap: anywhere; } .shares section > :not(.top) { grid-column: 2; } .shares .top { grid-row: 1 / 4; }
+/* The links stand on the left of the opener; what it opens takes the whole width below. */
+.links { display: flow-root; margin-top: 6px; font-size: 1rem; } .links .also { float: left; margin: 0 22px 0 0; gap: 0 22px; } .links a, .links summary { color: var(--soft); white-space: nowrap; } .links :is(a, summary):hover { color: var(--ink); } .links .also a { padding: 6px 0; } .links details p { clear: left; }
 
 .nights { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 3px; margin-top: 8px; }
 .nights li { height: 28px; background: color-mix(in srgb, var(--soft) 75%, var(--ground)); }
@@ -135,11 +138,14 @@ nav.way :is(a, span) { display: inline-block; padding: 6px 0; } nav.way [aria-cu
 
 /* Who did what: the day on the left, sentences beside it. */
 nav.kinds { display: flex; flex-wrap: wrap; gap: 0 22px; margin: 0 0 18px; } nav.kinds a { padding: 10px 0; }
-.trail { border-top: 1px solid var(--rule); margin-top: 18px; } .trail > li { padding: 14px 0; border-bottom: 1px solid var(--rule); } .trail > .day { padding: 30px 0 8px; } .trail > .day:first-child { padding-top: 18px; } .day h2::first-letter { text-transform: uppercase; }
-.trail li:not(.day):not(:has(> details)), .trail summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 24px; align-items: baseline; } .trail strong { display: block; font-weight: 400; } .trail strong bdi { font-weight: 700; } .trail strong bdi:first-child, .trail strong bdi a { font-weight: 400; }
-.trail bdi { overflow-wrap: anywhere; } .trail div > span, .trail .when { color: var(--soft); } .trail div > span { display: block; } .when { font-variant-numeric: tabular-nums; white-space: nowrap; }
-.trail details li strong bdi:first-child { font-weight: 700; } .only { margin: 10px 0 0 22px; } .only a { display: inline-block; padding: 11px 0; margin: -6px 0; }
-.trail details > ol { margin: 10px 0 0 22px; } .trail details li { padding: 10px 0; border-top: 1px solid var(--rule); } .trail summary { text-decoration: none; color: var(--ink); } .trail summary strong { text-decoration: underline; text-decoration-color: var(--soft); text-underline-offset: 4px; }
+.trail { margin-top: 18px; } .trail > li { display: grid; grid-template-columns: 130px minmax(0, 1fr); border-top: 1px solid var(--rule); } .trail h2 { font-size: 1.0625rem; letter-spacing: 0; padding: 11px 12px 11px 0; } .trail h2::first-letter { text-transform: uppercase; }
+.trail > li > ol > li { padding: 10px 0; } .trail li li + li { border-top: 1px solid var(--rule); }
+.line { display: grid; grid-template-columns: 104px minmax(0, 1fr) 170px 130px; gap: 4px 16px; align-items: baseline; } .line > .what:last-child { grid-column: 2 / -1; } .line > .what:has(+ .address) { grid-column: 2 / 4; } .line > .address { text-align: right; }
+.trail strong { display: block; font-weight: 400; } .trail strong bdi { font-weight: 700; } .trail strong bdi:first-child, .trail strong bdi a { font-weight: 400; }
+.trail bdi { overflow-wrap: anywhere; } .line > span, .what > span { color: var(--soft); } .what > span { display: block; } .when, .address { font-variant-numeric: tabular-nums; }
+.trail details li strong bdi:first-child { font-weight: 700; } .only { margin: 10px 0 0 120px; } .only a { display: inline-block; padding: 11px 0; margin: -6px 0; }
+.trail details > ol { margin-top: 10px; } .trail details li { padding: 8px 0; border-top: 1px solid var(--rule); } .trail summary { list-style: none; padding: 0; text-decoration: none; color: var(--ink); } .trail summary::-webkit-details-marker { display: none; } .trail summary strong { text-decoration: underline; text-decoration-color: var(--soft); text-underline-offset: 4px; } .trail summary strong::before { content: "\25B8" / ""; display: inline-block; width: 1.1em; color: var(--soft); } .trail details[open] > summary strong::before { content: "\25BE" / ""; } .trail + .lead { margin-top: 22px; }
+.record .body { margin-top: 36px; gap: 28px; } .record .find { max-width: none; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; } .record .find > label { margin: 0; } .record .find > input[type="search"] { flex: 1 1 200px; max-width: 330px; width: auto; margin: 0; } .record .choices { display: contents; } .record .choices label { display: flex; align-items: center; gap: 10px; margin: 0 0 0 16px; } .record .find button { margin: 0 0 0 8px; }
 .choices { display: flex; flex-wrap: wrap; gap: 14px 24px; } .choices label { width: auto; } pre { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Who may open a folder. */
@@ -186,6 +192,10 @@ details { width: 100%; } section > details:first-child > summary { font-size: 1.
 @media (max-width: 1099px) {
   .today main { display: block; } .today .head { max-width: 640px; } .today .body { margin-top: 48px; } .today .head .looked { padding-top: 26px; }
 }
+@media (max-width: 899px) {
+  .shares .body > section { display: block; } .arrivals { margin-top: 8px; }
+  .line { grid-template-columns: 104px minmax(0, 1fr); } .line > :is(.what, .folder, .address), .line > .what:is(:last-child, :has(+ .address)) { grid-column: 2; text-align: left; }
+}
 @media (max-width: 699px) {
   /* The menu at the bottom does not hide what the keyboard has reached. */
   html { scroll-padding-bottom: 96px; }
@@ -208,6 +218,9 @@ details { width: 100%; } section > details:first-child > summary { font-size: 1.
   table:not(.rights) thead { display: none; } table:not(.rights) tr { display: grid; grid-template-columns: 1fr auto; padding: 14px 0; border-top: 1px solid var(--rule); }
   table:not(.rights) :is(th, td) { border: 0; padding: 0; width: auto; } td.meter { grid-column: 1 / -1; margin-top: 8px; } .files { grid-column: 1 / -1; text-align: left; color: var(--soft); } .unit { display: inline; }
   .arrivals li { grid-template-columns: 1fr; gap: 4px; } .rail-line { width: 110px; }
+  .shares .body { margin-top: 28px; gap: 0; } .arrivals li { padding: 8px 0; gap: 0; } .links { margin-top: 2px; } .links .also a { padding: 11px 0; } .links summary { margin: 0; } .shares .head .button { min-height: 44px; }
+  .record .body { margin-top: 28px; gap: 28px; } .record .find { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px 12px; } .record .find > :is(label, input[type="search"]) { grid-column: 1 / -1; width: 100%; max-width: none; } .record .choices label { display: grid; gap: 6px; margin: 4px 0 0; } .record .find button { justify-self: start; align-self: end; margin: 0; }
+  .trail > li { display: block; } .trail h2 { padding: 16px 0 4px; } .line { grid-template-columns: 52px minmax(0, 1fr); gap: 2px 12px; } .only { margin-left: 64px; }
   .nights { gap: 2px; } .nights .missed::after { width: 6px; height: 6px; left: calc(50% - 3px); top: 11px; }
   .accounts li, .may li { grid-template-columns: 1fr; gap: 6px; } .accounts .act { justify-self: start; }
   .rights thead { display: none; } .rights tr { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 12px 0; border-top: 1px solid var(--rule); }

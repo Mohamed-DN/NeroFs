@@ -1663,14 +1663,14 @@ async fn an_owner_sees_who_did_what_only_after_password_and_code() {
         text.contains(">Anna (1000)</a></bdi> deleted <bdi>"),
         "{text}"
     );
-    assert!(text.contains("from <bdi>192.168.1.20</bdi>"));
+    assert!(text.contains("from </span><bdi>192.168.1.20</bdi>"));
     // What is gone comes first, not the file that took its place.
     assert!(
         text.contains(
             ">Marco (1001)</a></bdi> replaced <bdi>conti.ods</bdi> with <bdi>.tmp1</bdi>"
         )
     );
-    assert!(text.contains("identity reported by the device: <bdi>user 0</bdi>"));
+    assert!(text.contains("Identity reported by the device: <bdi>user 0</bdi>"));
     assert!(text.contains("user 4242") && text.contains("name no longer stored"));
     assert!(text.contains("before=7"), "older ones");
 

@@ -1305,15 +1305,20 @@ pub fn shares(w: &Words, me: &Me, v: &View) -> Html {
         h1 { (w.t("Cartelle condivise", "Shared folders")) }
     };
     let head = beside(title, info(w, "shares", w.t("Cartelle condivise", "Shared folders"), w.t(concat!("Solo per Linux e Mac, con NFS. Ogni dispositivo dichiara la propria identità, tranne quelli riconosciuti da ", network!(), ". iPhone e Windows usano il bridge SMB e non compaiono qui."), concat!("Only for Linux and Mac, with NFS. Each device declares its own identity, except those recognized by ", network!(), ". iPhone and Windows use the SMB bridge and aren't shown here."))));
+    let head = html! {
+        (head)
+        @if me.role == Role::Owner { p.doors { a.button.quiet href="/permissions" { (w.t("Autorizzazioni", "Permissions")) } " " a.button.quiet href="/story" { (w.t("Cronologia", "History")) } " " a.button.quiet href="/record" { (w.t("Registro attività", "Audit log")) } } }
+    };
     let body = html! {
-    @if me.role == Role::Owner { p.doors { a.button.quiet href="/permissions" { (w.t("Autorizzazioni", "Permissions")) } " " a.button.quiet href="/story" { (w.t("Cronologia", "History")) } " " a.button.quiet href="/record" { (w.t("Registro attività", "Audit log")) } } }
     @for s in &v.shares { (share(w, me, v, s)) }
-    section { ul.arrivals { li.stop {
-                       div.from { strong { (w.t("Altri dispositivi (NFS)", "Other devices (NFS)")) } }
-                       (rail(false))
-                       div.to { strong { (w.t("Accesso negato", "Access denied")) } }
-                   }
-                } }
+        section {
+            div.top { h2 { (w.t("Altri dispositivi", "Other devices")) } }
+            ul.arrivals { li.stop {
+                div.from { strong { "NFS" } }
+                (rail(false))
+                div.to { strong { (w.t("Accesso negato", "Access denied")) } }
+            } }
+        }
     };
     shell(
         w,
@@ -1356,21 +1361,23 @@ fn share(w: &Words, me: &Me, v: &View, s: &Share) -> Html {
                     }
                 }
                 }
+            @if s.all_squash {
+                p.note { (w.t("Tutti gli utenti sono trattati come un unico account. Le autorizzazioni tra utenti non si applicano.", "All users are treated as a single account. Permissions between users don't apply.")) }
+            } @else if !s.root_squash {
+                p.note.bad { (w.t("L'amministratore di ogni dispositivo può leggere e modificare i file di tutti gli utenti.", "The administrator of each device can read and change all users' files.")) }
+            }
+            div.links {
+            @if me.role == Role::Owner { p.also {
+                @let place = Place::typed(&s.dataset, &s.path);
+                a href=(place.address("/story")) aria-label={ (w.t("Cronologia", "History")) ": " (s.name) } { (w.t("Cronologia", "History")) }
+                a href=(place.link()) aria-label={ (w.t("Autorizzazioni", "Permissions")) ": " (s.name) } { (w.t("Autorizzazioni", "Permissions")) }
+            } }
             @if let Some(port) = s.from.iter().find_map(|z| z.port) {
                 details.connect {
                     summary { (w.t("Da Linux", "From Linux")) }
                     p { (command(&format!("sudo mount -t nfs -o vers=3,proto=tcp,nolock,port={port},mountport={port} {}:/{} /mnt", v.server, s.name))) }
                 }
             }
-            @if me.role == Role::Owner { p.also {
-                @let place = Place::typed(&s.dataset, &s.path);
-                a href=(place.address("/story")) aria-label={ (w.t("Cronologia", "History")) ": " (s.name) } { (w.t("Cronologia", "History")) }
-                a href=(place.link()) aria-label={ (w.t("Autorizzazioni", "Permissions")) ": " (s.name) } { (w.t("Autorizzazioni", "Permissions")) }
-            } }
-            @if s.all_squash {
-                p.note { (w.t("Tutti gli utenti sono trattati come un unico account. Le autorizzazioni tra utenti non si applicano.", "All users are treated as a single account. Permissions between users don't apply.")) }
-            } @else if !s.root_squash {
-                p.note.bad { (w.t("L'amministratore di ogni dispositivo può leggere e modificare i file di tutti gli utenti.", "The administrator of each device can read and change all users' files.")) }
             }
         }
     }

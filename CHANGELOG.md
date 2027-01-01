@@ -790,3 +790,4 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2027-01-01 — **Fixed** (`nerofs-backup`): very rarely a request to stop was lost, and the backup went on to its end. The signal now comes once more.
 - 2027-01-01 — **New** (web console): an owner can decide, for their own account only, that NeroID is enough to sign in, without the code of the app. Off by default. What gives access or shows file names still asks for
   password and code, and the overview shows the last sign-in of this kind. `nerofs-console ask-code` turns it off for everybody. ADR-0022, `docs/OPERATIONS.md` section 5.13.
+- 2027-01-01 — **Changed** (web console): "Shared folders" and "Audit log" show more on one screen. Each folder is one block with its networks on single lines. The log has the day in a column of its own, and one line for each event with time, event, folder and address. No function is gone.
