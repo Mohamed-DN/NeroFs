@@ -344,6 +344,15 @@ nerofs-backup setup --to "$work/other-disk/nerofs" --yes
 systemctl is-enabled --quiet nerofs-backup.timer || die "the nightly backup is not on"
 wait_ready
 same_tree first
+# A timer whose hour comes now would look for the backups on the disk that is taken away here.
+systemctl disable --now nerofs-backup.timer nerofs-backup-check.timer
+for unit in nerofs-backup nerofs-backup-check; do
+    for (( i = 0; i < 120; i++ )); do
+        [[ "$(systemctl show --property=ActiveState --value "$unit.service")" == activating ]] || break
+        sleep 1
+    done
+    (( i < 120 )) || die "$unit does not end"
+done
 cp -p "$work/backup.env" /etc/nerofs/backup.env
 umount "$work/other-disk"
 systemctl start nerofs-backup-check.service
@@ -647,6 +656,8 @@ same_tree first
 ok "a package upgrade keeps the configuration and leaves the restart to the operator (same server code)"
 
 step "remove and purge"
+systemctl enable --now nerofs-backup.timer
+systemctl is-active --quiet nerofs-backup.timer || die "the backup timer does not run"
 apt-get remove -y nerofs
 ! systemctl is-active --quiet nerofs-backup.timer || die "remove left the backup timer running"
 [[ ! -e /var/lib/nerofs-backup ]] || die "remove left the note about the backups"

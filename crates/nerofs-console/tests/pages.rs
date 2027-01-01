@@ -513,6 +513,21 @@ fn a_backup_is_good_only_if_it_was_restored_and_nothing_in_it_is_damaged() {
         })
         .contains("is connected")
     );
+    // The overview says the same.
+    late.alerts = vec![alert("backup-late", Severity::Warning)];
+    for (disk, text) in [
+        (None, "is connected"),
+        (full, "Free up space"),
+        (all.disk, "in the backup log"),
+    ] {
+        let mut v = view(vec![late.clone()]);
+        v.backups = Some(Backups {
+            disk,
+            ..all.clone()
+        });
+        let page = pages::today(&words(), &me(Role::Owner), &v, &[], true).into_string();
+        assert!(page.contains(text), "{text}: {page}");
+    }
     // How much room a live one takes nobody can tell before.
     let live = Backups {
         made: vec![Made {

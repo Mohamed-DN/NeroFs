@@ -2576,6 +2576,39 @@ class LiveBackupTest(unittest.TestCase):
 
         self.assertEqual(self.patched(large), 0, self.said)
 
+    def test_a_signal_while_python_clears_away_is_not_lost(self):
+        program = """
+import importlib.machinery, importlib.util, os, signal, sys, time
+loader = importlib.machinery.SourceFileLoader("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(importlib.util.spec_from_loader("tool", loader))
+loader.exec_module(tool)
+class Gone:
+    def __del__(self):
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0)
+tool.heed_signals()
+try:
+    gone = Gone()
+    del gone
+    if sys.argv[2] == "busy":
+        handlers = {s: signal.signal(s, signal.SIG_IGN) for s in tool.STOP_SIGNALS}
+        time.sleep(0.2)
+        print("whole", flush=True)
+        for s, handler in handlers.items():
+            signal.signal(s, handler)
+        os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(20)
+    print("went on")
+finally:
+    time.sleep(0.1)
+    print("cleaned up")
+"""
+        for how, said in (("idle", "cleaned up\n"), ("busy", "whole\ncleaned up\n")):
+            ended = subprocess.run(
+                [sys.executable, "-B", "-c", program, str(TOOL), how], capture_output=True, text=True, timeout=60
+            )
+            self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (1, said, ""))
+
     def test_a_signal_beside_the_commands_leaves_no_image(self):
         for verb in ("make", "release"):
             def patch(tool, verb=verb):

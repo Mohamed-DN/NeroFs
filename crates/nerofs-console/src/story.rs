@@ -364,7 +364,7 @@ impl Telling<'_> {
     #[must_use]
     pub const fn about(&self) -> &'static str {
         self.w.t(
-            "Altezza: numero di modifiche. Punto arancione: almeno dieci file eliminati. Tratteggio: giorno senza dati. Ogni giorno arriva fino allo snapshot successivo.", "Height: number of changes. Orange dot: at least ten files deleted. Dashed: day with no data. Each day runs up to the next snapshot.",
+            "Altezza: numero di modifiche.\nPunto arancione: almeno dieci file eliminati.\nTratteggio: giorno senza dati.\nOgni giorno arriva fino allo snapshot successivo.", "Height: number of changes.\nOrange dot: at least ten files deleted.\nDashed: day with no data.\nEach day runs up to the next snapshot.",
         )
     }
 
@@ -394,7 +394,7 @@ impl Telling<'_> {
         let since = w.from(day.taken_at, self.now);
         let title = w.t("Modifiche", "Changes");
         let about = w.t(
-            "Un file spostato o rinominato resta lo stesso file: compare come spostato, non come eliminato. Il ripristino crea una copia della versione precedente accanto a quella attuale, senza sostituire nulla.", "A moved or renamed file is still the same file: it is shown as moved, not deleted. Restoring creates a copy of the previous version beside the current one, without replacing anything.",
+            "Un file spostato o rinominato compare in «Spostati», non in «Eliminati». Se è stato anche modificato, compare in «Modificati». Il ripristino crea una copia della versione precedente accanto a quella attuale, senza sostituire nulla.", "A moved or renamed file appears under “Moved”, not “Deleted”. If its content also changed, it appears under “Changed”. Restoring creates a copy of the previous version beside the current one, without replacing anything.",
         );
         html! { section.since {
             div.top { (beside(html! { h2 { (title) } }, info(w, "since", title, about))) p { (since) } }
@@ -581,7 +581,7 @@ impl View<'_> {
     pub fn off(&self) -> Html {
         let w = self.w;
         self.plain(html! { section {
-            (trail::off_state(w, w.t("Si attiva insieme al registro attività, che registra chi elimina, crea, modifica o rinomina i file.", "It is turned on together with the audit log, which records who deletes, creates, changes or renames files.")))
+            (trail::off_state(w, w.t("Si attiva con il registro attività, che registra chi elimina, crea, modifica o rinomina i file.", "It turns on with the audit log, which records who deletes, creates, changes or renames files.")))
             p.lead { strong { (w.t("Prima di attivarlo, informa gli utenti che le operazioni sui file vengono registrate.", "Before turning it on, tell users that file activity will be recorded.")) } }
             (trail::begin(w))
         } })
@@ -634,7 +634,10 @@ impl View<'_> {
     pub fn refused(&self, to: &Place, e: &ApiError) -> Html {
         let w = self.w;
         let ours = match e.code.as_str() {
-            "no_such_path" => Some(w.t("Cartella vuota.", "Empty folder.")),
+            "no_such_path" => Some(w.t(
+                "Nessuna cartella in questo percorso, né ora né nelle versioni precedenti.",
+                "No folder at this path, now or in previous versions.",
+            )),
             nerofs_api::my::NO_VERSIONS => {
                 Some(w.t("Nessuna versione precedente", "No previous versions"))
             }

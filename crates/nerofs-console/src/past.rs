@@ -136,7 +136,7 @@ impl Past<'_> {
         let title = w.t("Ripristina file", "Restore files");
         let earlier = w.t("Versioni precedenti", "Previous versions");
         let bin = self.files.bin(w, !all.is_empty());
-        let how = w.t("Ripristina un file com'era in un dato giorno, senza sostituire quello attuale. In caso di guasto del disco queste versioni vanno perse.", "Restores a file as it was on a given day, without replacing the current one. If the disk fails, these versions are lost.",
+        let how = w.t("Ripristina un file com'era in un dato giorno, senza sostituire quello attuale. Se il disco si guasta, queste versioni vanno perse.", "Restores a file as it was on a given day, without replacing the current one. If the disk fails, these versions are lost.",
         );
         let gone = w.t("Eliminati di recente", "Recently deleted");
         let top = Way::default();
@@ -150,7 +150,7 @@ impl Past<'_> {
                     h2 { (gone) }
                     @match &kept.gone {
                         Some(hits) => { (self.hits(&Search { share: &kept.share, name: "", hits: Some(hits), day: None }, hits)) },
-                        None => p.lead { (w.t("Dati non disponibili al momento. Riprova tra un minuto.", "Data not available right now. Try again in a minute.")) },
+                        None => p.lead { (w.t("Dati non disponibili. Riprova tra un minuto.", "Data unavailable. Try again in a minute.")) },
                     }
                 }
             }
@@ -168,7 +168,7 @@ impl Past<'_> {
                         Some(story) => {
                             @let telling = self.telling(&kept.share, &top);
                             (beside(heading, info(w, &format!("days-{id}"), earlier, &format!("{how}\n{}", telling.about()))))
-                            p.lead { (w.t("Non è un backup.", "This is not a backup.")) }
+                            p.lead { (w.t("Non è un backup.", "This isn't a backup.")) }
                             (telling.calendar(story, None))
                         },
                     }
@@ -185,7 +185,7 @@ impl Past<'_> {
         let what = w.t("Nome", "Name");
         html! { form.find method="get" action="/past/find" role="search" {
             input type="hidden" name="share" value=(share);
-            (beside(html! { label for=(format!("name-{id}")) { (what) } }, info(w, &format!("find-{id}"), what, w.t("Cerca tra i file attuali, quelli eliminati e le versioni precedenti. I file ripristinati tornano nella posizione originale. Se il nome è già in uso viene aggiunta la data, e nessun file viene sostituito.", "Searches current files, deleted files and previous versions. Restored files return to their original location. If the name is already in use the date is added, and no file is replaced."))))
+            (beside(html! { label for=(format!("name-{id}")) { (what) } }, info(w, &format!("find-{id}"), what, w.t("Cerca tra i file attuali, quelli eliminati e le versioni precedenti. I file ripristinati tornano nella posizione originale. Se il nome è già in uso, viene aggiunta la data. Nessun file viene sostituito.", "Searches current files, deleted files and previous versions. Restored files return to their original location. If the name is already in use, the date is added. No file is replaced."))))
             div.ask {
                 input #(format!("name-{id}")) type="search" name="name" value=(name) minlength=(nerofs_api::my::FIND_LEAST) maxlength="200" autocomplete="off";
                 button.go type="submit" { (w.t("Cerca", "Search")) }
@@ -362,7 +362,7 @@ impl Past<'_> {
                 }
             } }
             @if part || held.next.is_some() { p.note {
-                (w.t("Cartella con molti elementi: ne viene mostrata una parte.", "This folder has many items: only some are shown.")) " "
+                (w.t("Non tutti gli elementi sono mostrati.", "Not all items are shown.")) " "
                 @if let Some(next) = &held.next { a href={ (folder_link(share, &day.id, at)) "&after=" (encoded(next)) } { (w.t("Pagina successiva", "Next page")) } }
             } }
             @if !at.is_top() {
@@ -425,7 +425,7 @@ impl Past<'_> {
                 to = Some((if looked { AGAIN } else { FIRST }, link.as_str()));
                 (
                     w.t("In corso", "In progress"),
-                    html! { p role="status" { (w.t("Una cartella grande può richiedere tempo. L'operazione continua anche se chiudi la pagina.", "A large folder may take a while. The operation continues even if you close the page.")) } },
+                    html! { p role="status" { (w.t("Una cartella grande può richiedere tempo. Il ripristino continua anche se chiudi la pagina.", "A large folder may take a while. The restore continues even if you close the page.")) } },
                 )
             }
             (JobState::Done, Some(r)) => {
@@ -481,20 +481,20 @@ impl Past<'_> {
                 "Per questi file non vengono conservate versioni precedenti.", "Previous versions of these files are not kept.",
             ),
             nerofs_api::my::TOO_MANY => w.t(
-                "Limite orario di ripristini raggiunto. Nessun dato è andato perso. Riprova più tardi.", "Hourly restore limit reached. No data was lost. Try again later.",
+                "Limite orario di ripristini raggiunto. Nessun dato è andato perso.", "Hourly restore limit reached. No data was lost.",
             ),
             nerofs_api::my::TOO_OFTEN => w.t(
                 "Troppe ricerche consecutive.", "Too many searches in a row.",
             ),
             nerofs_api::my::BUSY => w.t(
-                "Il server è occupato con altre versioni precedenti. Riprova tra poco.", "The server is busy with other previous versions. Try again shortly.",
+                "Il server è occupato. Riprova tra poco.", "The server is busy. Try again shortly.",
             ),
             REFUSED => w.t(
-                "La cartella originale non esiste più, o non hai l'autorizzazione per aggiungervi file. Ripristina l'intera cartella: aprila nella versione precedente e usa il pulsante in fondo.", "The original folder no longer exists, or you don't have permission to add files to it. Restore the whole folder: open its previous version and use the button at the bottom.",
+                "La cartella originale non esiste più, o non hai l'autorizzazione per aggiungervi file. Ripristina l'intera cartella: apri la sua versione precedente e scegli «Ripristina tutta la cartella».", "The original folder no longer exists, or you don't have permission to add files to it. Restore the whole folder: open its previous version and choose “Restore whole folder”.",
             ),
             _ => {
                 let ours = w.t(
-                "Il server ha rifiutato l'operazione. Se il motivo non è chiaro, comunica questo messaggio a un proprietario:", "The server rejected the operation. If the reason isn't clear, give this message to an owner:",
+                "Il server ha rifiutato l'operazione. Se il motivo non è chiaro, mostra questo messaggio a un proprietario:", "The server rejected the operation. If the reason isn't clear, show this message to an owner:",
                 );
                 return html! { p { (ours) } p.note lang="en" { (e.message) " " (e.next_step) } };
             }

@@ -1259,7 +1259,7 @@ async fn an_owner_reads_a_story_only_after_password_and_code() {
     assert!(!text.contains('\u{202e}') && !text.contains("<b>"));
     assert!(text.contains("href=\"/record?") && !text.contains("/past/recover"));
     let got = h.get("/story?path=nowhere", &ada).await;
-    assert!(got.status == 404 && got.body.contains("Empty folder."));
+    assert!(got.status == 404 && got.body.contains("No folder at this path"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1189,6 +1189,7 @@ async fn signing_out_gives_the_token_back_and_turning_off_ends_everything() {
     assert_eq!(h.get(&mut b, "/me").await.status, 200);
     // What this does to a block at the shared sign-in stands before the button, not behind an "i".
     let page = h.get(&mut ada, "/people/shared").await.body;
+    assert!(page.contains("Users without a NeroFS password will no longer be able to sign in."));
     assert!(page.contains("<p>Sessions opened that way end at once. Users with a NeroFS password can use it again, even if they are blocked there.</p>"));
     // Nor that a block there leaves the password for the files.
     assert!(page.contains("their file password still works"));
