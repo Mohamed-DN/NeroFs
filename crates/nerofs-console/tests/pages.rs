@@ -501,7 +501,11 @@ fn a_backup_is_good_only_if_it_was_restored_and_nothing_in_it_is_damaged() {
         disk: full,
         ..all.clone()
     });
-    assert!(seen.contains("Free up space"), "{seen}");
+    assert!(
+        seen.contains("Free up space")
+            && seen.contains("keep the last verified one of each content"),
+        "{seen}"
+    );
     assert!(
         why(&Backups {
             disk: None,

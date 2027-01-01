@@ -131,7 +131,7 @@ fn advice(w: &Words, known: Option<&Backups>) -> Html {
     html! {
         @match known.filter(|b| b.disk.is_some()) {
             None => { (w.t("Controlla che il disco di backup sia collegato e acceso. Non eliminare i backup esistenti.", "Check that the backup disk is connected and powered on. Don't delete existing backups.")) }
-            Some(b) if room_for(b) == Some(0) => { (w.t("Libera spazio sul disco di backup.", "Free up space on the backup disk.")) }
+            Some(b) if room_for(b) == Some(0) => { (w.t("Libera spazio sul disco di backup: elimina i backup meno recenti, ma conserva l'ultimo verificato di ogni contenuto.", "Free up space on the backup disk: delete older backups, but keep the last verified one of each content.")) }
             Some(_) => { (w.t("Per vedere il motivo:", "To see why:")) " " (command("sudo journalctl -u nerofs-backup -n 30")) }
         }
     }
