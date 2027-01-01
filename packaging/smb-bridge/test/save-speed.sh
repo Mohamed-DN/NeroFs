@@ -3,9 +3,9 @@
 # Copyright (C) 2026 Mohamed-DN and NeroFS contributors
 # Additional permission under AGPL-3.0 section 7: NeroFS Plugin Exception 1.0 (LICENSE-EXCEPTION.md)
 #
-# For a throwaway test machine only: how fast an iPhone can save, with the kernel sending what it holds at once
-# (write=eager, as the bridge is installed) and late (write=lazy, the kernel's default), and with NeroFS on a disk in
-# memory: no buffer in memory can be faster than that one. It prints numbers and judges nothing.
+# For a throwaway test machine only: how fast an iPhone can save, with NeroFS on a disk in memory and on the disk of
+# the machine. No buffer in memory can be faster than the first. It prints numbers and judges nothing.
+# WRITE_OPTION=lazy|eager|wait tries another way for the kernel to pass on what Samba writes (man nfs, "write=").
 # Usage (root): save-speed.sh PYTHON USERS_FILE
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -20,12 +20,6 @@ stop() {
 start() {
     systemctl reset-failed
     systemctl start nerosmb.service
-}
-mode() { # lazy | eager
-    stop
-    sed -i "s/,write=[a-z]*//; s/^\(Options=.*\)/\1,write=$1/" "$unit"
-    systemctl daemon-reload
-    start
 }
 measure() { # TITLE
     local look
@@ -42,6 +36,10 @@ measure() { # TITLE
 
 # In memory first, while there is nothing to copy.
 stop
+if [[ -n "${WRITE_OPTION:-}" ]]; then
+    sed -i "s/,write=[a-z]*//; s/^\(Options=.*\)/\1,write=$WRITE_OPTION/" "$unit"
+    systemctl daemon-reload
+fi
 systemctl stop nerofs.service
 memory="$(mktemp -d)"
 mount -t tmpfs -o mode=0755,size=75% save-speed "$memory"
@@ -50,19 +48,15 @@ chown --reference="$data" "$memory"
 chmod --reference="$data" "$memory"
 mount --bind "$memory" "$data"
 systemctl start nerofs.service
-for how in lazy eager; do
-    mode "$how"
-    measure "$how, NeroFS on a disk in memory"
-done
+start
+measure "NeroFS on a disk in memory"
 stop
 systemctl stop nerofs.service
 umount "$data" "$memory"
 rmdir "$memory"
 systemctl start nerofs.service
+start
 # Twice, so that a change of the machine's mood shows.
 for turn in 1 2; do
-    for how in lazy eager; do
-        mode "$how"
-        measure "$how, NeroFS on the disk, turn $turn"
-    done
+    measure "NeroFS on the disk, turn $turn"
 done

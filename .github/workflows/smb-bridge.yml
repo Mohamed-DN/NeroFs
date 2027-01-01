@@ -86,6 +86,8 @@ jobs:
 
   speed:
     name: how fast an iPhone can save
+    # It only measures, for ten minutes: started by hand.
+    if: github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
