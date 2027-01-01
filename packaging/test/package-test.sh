@@ -24,7 +24,8 @@ if [[ -e /etc/nerofs || -e /var/lib/nerofs ]] || command -v nerofs-server >/dev/
 fi
 
 port=20490
-work="$(mktemp -d)"
+# Not in /tmp: on Debian 13 that is memory, and no place for a dataset or a backup.
+work="$(mktemp -d -p /var/tmp)"
 chmod 0755 "$work" # user nobody works below it
 mnt="$work/mnt"
 mkdir "$mnt" "$work/backups"
@@ -301,7 +302,14 @@ systemctl start nerofs-backup-check.service
 wait_alerts none
 same_tree first
 systemctl enable --now nerofs-backup.timer nerofs-backup-check.timer
+# The timer may begin at once with a backup that it missed, and until that ends nobody knows the next time.
 for (( i = 0; i < 20; i++ )); do
+    for (( j = 0; j < 120; j++ )); do
+        [[ "$(systemctl show --property=ActiveState --value nerofs-backup.service)" == activating ]] || break
+        sleep 1
+    done
+    # systemd stops a unit that is started more than five times in ten seconds.
+    systemctl reset-failed nerofs-backup-check.service 2>/dev/null || true
     systemctl start nerofs-backup-check.service
     if grep -Eq '"next": [1-9][0-9]{9}[,}]' /var/lib/nerofs-backup/status.json; then break; fi
     sleep 1
