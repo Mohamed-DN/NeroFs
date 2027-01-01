@@ -788,3 +788,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
   users without a NeroFS password can no longer sign in. A late backup on the overview names the disk only if it is missing or full.
 - 2027-01-01 — **Measured** (SMB bridge): `save-speed.sh` shows how fast a phone can save, with NeroFS on the disk and in memory. Nothing is confirmed from memory: ADR-0024.
 - 2027-01-01 — **Fixed** (`nerofs-backup`): very rarely a request to stop was lost, and the backup went on to its end. The signal now comes once more.
+- 2027-01-01 — **New** (web console): an owner can decide, for their own account only, that NeroID is enough to sign in, without the code of the app. Off by default. What gives access or shows file names still asks for
+  password and code, and the overview shows the last sign-in of this kind. `nerofs-console ask-code` turns it off for everybody. ADR-0022, `docs/OPERATIONS.md` section 5.13.

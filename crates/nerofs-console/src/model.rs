@@ -273,6 +273,8 @@ pub struct Account {
     pub sessions: usize,
     /// Only a new access lets them in again.
     pub closed: bool,
+    /// Whether the shared sign-in alone lets this owner in.
+    pub no_code: bool,
 }
 
 /// A way to sign in.
@@ -337,6 +339,12 @@ pub enum Reason {
 pub enum Event {
     /// Somebody signed in.
     SignedIn(Way),
+    /// An owner came in through the shared sign-in without the code of the app.
+    SignedInNoCode,
+    /// An owner allowed that for their own account.
+    NoCodeOn,
+    /// It was turned off for somebody.
+    NoCodeOff(String),
     /// Sign-ins that failed one after the other.
     Failed(u32),
     /// The password was right and the code wrong: a mistyped code, or somebody who knows the password.

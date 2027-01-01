@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::aside::Aside;
-use crate::model::{Entry, Role, Time};
+use crate::model::{Entry, Event, Role, Time};
 use crate::secret::{AppSecret, fingerprint};
 
 /// Most accounts, and most open invitations.
@@ -49,7 +49,32 @@ pub struct Account {
     /// An owner made a new access for them: nothing from before lets them in, until they use one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed: bool,
+    /// They are an owner and come in through the shared sign-in without the code of the app. An older version does
+    /// not know this and asks for the code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_code: Option<NoCode>,
 }
+
+/// An owner who decided that the shared sign-in alone is enough.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoCode {
+    /// What was accepted then. It counts only as long as exactly this does.
+    pub mark: String,
+    /// The last times, the newest last.
+    pub came: Vec<Seen>,
+}
+
+/// When somebody came in, and from where.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seen {
+    /// When.
+    pub at: Time,
+    /// The address of their browser.
+    pub from: String,
+}
+
+/// So many of them are kept: the newest is often one's own.
+const CAME: usize = 2;
 
 /// Somebody at a shared sign-in. Both together, and nothing else, say who it is: names and addresses change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,6 +413,15 @@ impl Store {
             invitations: self.all.invitations.clone(),
         };
         f(&mut next)?;
+        // Decided by an owner with this password, this app and this connection. Another one decides anew.
+        for a in next.accounts.iter_mut().filter(|a| a.no_code.is_some()) {
+            let before = self.account(&a.name);
+            let same = before
+                .is_some_and(|b| b.password == a.password && b.app == a.app && b.link == a.link);
+            if !same || a.role != Role::Owner || a.closed || a.link.is_none() {
+                a.no_code = None;
+            }
+        }
         // An older version would drop what it does not know, so it must not read this.
         if next
             .accounts
@@ -670,6 +704,7 @@ impl Store {
                 last_seen: Some(at),
                 link: Some(link),
                 closed: false,
+                no_code: None,
             });
             Ok(())
         })
@@ -688,6 +723,69 @@ impl Store {
             a.last_seen = Some(at);
             Ok(())
         })
+    }
+
+    /// Whether the owner `name` comes in through the shared sign-in without the code of the app: with the `mark` of what is
+    /// accepted now, or no longer.
+    ///
+    /// # Errors
+    ///
+    /// `Unknown`, `Disk`.
+    pub fn set_no_code(
+        &mut self,
+        name: &str,
+        mark: Option<String>,
+        entry: Entry,
+    ) -> Result<(), Refusal> {
+        self.change(entry, |all| {
+            let mut all = all.accounts.iter_mut();
+            let a = all.find(|a| same(&a.name, name)).ok_or(Refusal::Unknown)?;
+            a.no_code = mark.map(|mark| NoCode { mark, came: vec![] });
+            Ok(())
+        })
+    }
+
+    /// The same for everybody: for how many it was on.
+    ///
+    /// # Errors
+    ///
+    /// `Disk`.
+    pub fn ask_code(&mut self, at: Time) -> Result<usize, Refusal> {
+        let on = self.accounts().iter().filter(|a| a.no_code.is_some());
+        let names: Vec<_> = on.map(|a| a.name.clone()).collect();
+        for name in &names {
+            let entry = Entry {
+                at,
+                who: name.clone(),
+                what: Event::NoCodeOff(name.clone()),
+                from: String::new(),
+            };
+            self.set_no_code(name, None, entry)?;
+        }
+        Ok(names.len())
+    }
+
+    /// Notes that an owner came in like that.
+    ///
+    /// # Errors
+    ///
+    /// `Unknown`, `Disk`.
+    pub fn came_without_code(&mut self, name: &str, entry: Entry) -> Result<Seen, Refusal> {
+        let place = Seen {
+            at: entry.at,
+            from: entry.from.clone(),
+        };
+        let new = place.clone();
+        self.change(entry, |all| {
+            let mut all = all.accounts.iter_mut();
+            let a = all.find(|a| same(&a.name, name)).ok_or(Refusal::Unknown)?;
+            a.last_seen = Some(new.at);
+            let n = a.no_code.as_mut().ok_or(Refusal::Unknown)?;
+            n.came.push(new);
+            n.came.drain(..n.came.len().saturating_sub(CAME));
+            Ok(())
+        })?;
+        Ok(place)
     }
 
     /// Gives somebody another role.
@@ -757,7 +855,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
-    use crate::model::Event;
 
     fn dir() -> tempfile::TempDir {
         tempfile::Builder::new()
@@ -798,6 +895,7 @@ mod tests {
             last_seen: None,
             link: None,
             closed: false,
+            no_code: None,
         }
     }
 
@@ -1029,6 +1127,34 @@ mod tests {
         assert!(s.linked(&link("1")).is_none());
         s.remove("Bob", entry(6)).unwrap();
         assert!(written().contains("\"version\":1"));
+    }
+
+    #[test]
+    fn the_command_asks_every_owner_for_the_code_again() {
+        let d = dir();
+        let mut s = with_owner(d.path());
+        let link = Link {
+            issuer: "i".into(),
+            sub: "1".into(),
+        };
+        // Without a connection there is nothing that could let her in.
+        s.set_no_code("Ada", Some("m".into()), entry(2)).unwrap();
+        assert!(s.account("Ada").unwrap().no_code.is_none());
+        s.link("Ada", Some(link), entry(2)).unwrap();
+        s.set_no_code("Ada", Some("m".into()), entry(2)).unwrap();
+        for at in 3..6 {
+            s.came_without_code("Ada", entry(at)).unwrap();
+        }
+        drop(s);
+        let mut s = Store::open(d.path()).unwrap();
+        let came = &s.account("Ada").unwrap().no_code.as_ref().unwrap().came;
+        assert_eq!(came.iter().map(|p| p.at).collect::<Vec<_>>(), [4, 5]);
+        assert_eq!(s.ask_code(9).unwrap(), 1);
+        assert_eq!(s.ask_code(9).unwrap(), 0);
+        drop(s);
+        let s = Store::open(d.path()).unwrap();
+        assert!(s.account("Ada").unwrap().no_code.is_none());
+        assert!(s.recent().any(|e| e.what == Event::NoCodeOff("Ada".into())));
     }
 
     #[test]

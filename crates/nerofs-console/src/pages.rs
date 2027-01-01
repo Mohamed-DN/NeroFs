@@ -16,6 +16,7 @@ use crate::model::{
 };
 use crate::names::{self, files, login, network};
 use crate::permissions::Place;
+use crate::store::Seen;
 use crate::text::{Lang, Words};
 
 const DAY: i64 = 86_400;
@@ -51,6 +52,8 @@ pub struct Me {
     pub name: String,
     /// Their role.
     pub role: Role,
+    /// Whether they came in without a code of this page, so that it asks more often.
+    pub weak: bool,
 }
 
 /// Where a person finds their files, and those that are gone.
@@ -901,7 +904,7 @@ pub(crate) fn to_do(v: &View) -> Vec<(&Dataset, Alert)> {
 }
 
 /// A button that puts an alert aside or takes it back.
-fn alert_button(w: &Words, to: &str, d: &Dataset, a: &Alert, about: &str) -> Html {
+fn alert_button(w: &Words, to: &str, (d, a): (&Dataset, &Alert), about: &str, prove: bool) -> Html {
     let label = if to == "/alert/back" {
         w.t("Riattiva", "Unsnooze")
     } else {
@@ -910,7 +913,8 @@ fn alert_button(w: &Words, to: &str, d: &Dataset, a: &Alert, about: &str) -> Htm
     let of = w.t("Avviso", "Alert");
     html! { form.aside method="post" action=(to) {
         input type="hidden" name="dataset" value=(d.name);
-        input type="hidden" name="code" value=(a.code);
+        input type="hidden" name="alert" value=(a.code);
+        @if prove { (crate::forms::proof(w)) }
         button type="submit" aria-label={ (label) ". " (of) ": " (about) } { (label) }
     } }
 }
@@ -940,7 +944,14 @@ fn save_first(w: &Words, v: &View) -> Option<String> {
 
 /// The first page: what to do, and the cloth of each dataset. The numbers stand on both.
 #[must_use]
-pub fn today(w: &Words, me: &Me, v: &View, aside: &[Aside], home: bool) -> Html {
+pub fn today(
+    w: &Words,
+    me: &Me,
+    v: &View,
+    aside: &[Aside],
+    home: bool,
+    last: Option<&Seen>,
+) -> Html {
     let waits = |d: &Dataset, a: &Alert| aside.iter().find(|x| x.holds(d, a, v.now));
     let (waiting, list): (Vec<_>, Vec<_>) = to_do(v)
         .into_iter()
@@ -987,7 +998,7 @@ pub fn today(w: &Words, me: &Me, v: &View, aside: &[Aside], home: bool) -> Html 
                             p { (meaning) @if !meaning.is_empty() { " " } (next) }
                             (terminal(w, &typed(w, a), if a.code.starts_with("disk-") { held(w, d).1 } else { String::new() }))
                             @if a.code.starts_with("dataset-") { @for p in &d.problems { p.where { (w.t("Messaggio del server:", "Server message:")) " " span lang="en" { (p.message) ". " (p.next_step) } } } }
-                            @if may && crate::aside::can_wait(a) { (beside(alert_button(w, "/alert/aside", d, a, &title), info(w, &format!("wait-{i}"), &title, &format!("{} {} {}", w.t("Per", "For"), crate::aside::days(&a.code), w.t("giorni al massimo. Riappare prima se la situazione peggiora.", "days at most. It comes back sooner if things get worse."))))) }
+                            @if may && crate::aside::can_wait(a) { @let wait = beside(alert_button(w, "/alert/aside", (d, a), &title, me.weak), info(w, &format!("wait-{i}"), &title, &format!("{} {} {}", w.t("Per", "For"), crate::aside::days(&a.code), w.t("giorni al massimo. Riappare prima se la situazione peggiora.", "days at most. It comes back sooner if things get worse.")))); @if me.weak { details { summary { (w.t("Posticipa", "Snooze")) } (wait) } } @else { (wait) } }
                         }
                     }
                 }
@@ -1004,10 +1015,13 @@ pub fn today(w: &Words, me: &Me, v: &View, aside: &[Aside], home: bool) -> Html 
                         @if v.datasets.len() > 1 { span { (d.name) } }
                         span { (w.until(x.until, v.now)) ", " (w.t("da", "by")) " " (x.by) }
                     }
-                    @if may { (alert_button(w, "/alert/back", d, a, &name)) }
+                    @if may { (alert_button(w, "/alert/back", (d, a), &name, false)) }
                 }
             } } }
         } }
+        @if let Some(p) = last {
+            p { (w.t("Ultimo accesso senza codice:", "Last sign-in without a code:")) " " (w.moment(p.at, v.now)) ", " (p.from) ". " a href="/me#no-code" { (w.t("Non sei stato tu?", "Not you?")) } }
+        }
         div.looked { (looked(w, v)) }
     };
     let colours = cloth::colours(v);
@@ -1553,6 +1567,22 @@ fn event(w: &Words, e: &Event) -> String {
             "{} {}",
             w.t("ha effettuato l'accesso con", "signed in with"),
             way_in(w, *way)
+        ),
+        Event::SignedInNoCode => w
+            .t(
+                concat!("ha effettuato l'accesso con ", login!(), ", senza codice di verifica"), concat!("signed in with ", login!(), ", without a verification code"),
+            )
+            .to_owned(),
+        Event::NoCodeOn => w
+            .t(
+                concat!("ha attivato l'accesso con ", login!(), " senza codice"), concat!("turned on sign-in with ", login!(), " without a code"),
+            )
+            .to_owned(),
+        Event::NoCodeOff(name) => format!(
+            "{}: {name}",
+            w.t(
+                concat!("ha disattivato l'accesso con ", login!(), " senza codice"), concat!("turned off sign-in with ", login!(), " without a code")
+            )
         ),
         Event::Failed(n) => format!(
             "{}: {n} {}",

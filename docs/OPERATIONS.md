@@ -781,6 +781,16 @@ one owner with a password here: that is the way in when the shared sign-in is do
 - **"The file login.json ... can't be read"**: owners come in with their password; connected people who are not owners wait. Put back the copy of `/var/lib/nerofs-console/login.json` and restart
   the page, or compare and accept the keys again under *Users*, *NeroID*. Turning it off there lets connected people use their password here again.
 - **"Sign-in with NeroID is blocked"**: an owner typed 10 wrong codes of the app after the shared sign-in, or somebody who uses theirs did. Their password here still works, and signing in with it unblocks this way.
+- **An owner who doesn't want to type the code after NeroID**: sign in with your password here, open your own page and turn on *Sign-in without a code*. Whoever controls NeroID can then sign in here as you, so do this only if NeroID asks
+  for a passkey or a second factor. What gives access to others or shows file names still asks for password and code. First try once that your password works here while NeroID is down. The overview shows the last sign-in of this kind: if it
+  wasn't you, turn this off on your own page, which also ends those sessions, and look at NeroID.
+  After a copy of `/var/lib/nerofs-console` was put back, this may be on again though it had been turned off. Before you start the page:
+
+  ```sh
+  sudo systemctl stop nerofs-console
+  sudo -u nerofs-console nerofs-console ask-code
+  sudo systemctl start nerofs-console
+  ```
 - **Turn it off** in the page, or remove `[login]`. Whoever came in from there is signed out, and connected people can use their password here again, also those who are blocked there.
 - **An older version** of `nerofs-console` does not start once somebody is connected or came in from there: it could not tell who may come in. Go on with the newer one, or put back the copy of
   `/var/lib/nerofs-console` that you made before.

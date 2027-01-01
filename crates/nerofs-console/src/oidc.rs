@@ -17,6 +17,8 @@ use crate::secret::{self, Failed, fingerprint};
 
 /// Our clock and theirs may differ by so much.
 const TOLERANCE: Time = 60;
+/// How old a proof there may be for somebody who comes in with nothing else.
+const FRESH: Time = 300;
 /// Keys that are kept.
 const MAX_KEYS: usize = 8;
 /// Longest text that is kept of what they say about somebody.
@@ -209,6 +211,13 @@ impl Claims {
     pub fn fresh(&self, asked: Time) -> bool {
         self.proved
             .is_some_and(|at| at >= asked.saturating_sub(TOLERANCE))
+    }
+
+    /// Whether they proved it at most five minutes before they `began`.
+    #[must_use]
+    pub fn recent(&self, began: Time) -> bool {
+        self.proved
+            .is_some_and(|at| at >= began.saturating_sub(FRESH))
     }
 }
 

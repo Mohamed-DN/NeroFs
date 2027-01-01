@@ -14,8 +14,9 @@ use nerofs_console::config::Config;
 use nerofs_console::iam::{Iam, Pace};
 use nerofs_console::model::Role;
 use nerofs_console::source::Source;
+use nerofs_console::store::{self, Store};
+use nerofs_console::tls;
 use nerofs_console::web::{Site, open_public, serve, serve_public};
-use nerofs_console::{store, tls};
 use tokio::signal::unix::{SignalKind, signal};
 
 const USAGE: &str = "\
@@ -24,6 +25,8 @@ nerofs-console [--config FILE] COMMAND
   serve                                      show the page
   invite --role owner|viewer --name NAME     let somebody in, also an owner who lost their password
   invite --role person --uid UID --name NAME the same, for their own space only
+  ask-code                                   ask every owner for the code again after the shared sign-in;
+                                             stop the page first
   fingerprint                                the certificate, to compare at the first visit
 
 FILE is /etc/nerofs/console.toml unless given. Run it as the user that runs the page:
@@ -57,6 +60,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
     match args.remove(0).as_str() {
         "serve" if args.is_empty() => start(Config::load(&config)?),
         "invite" => invite(&Config::load(&config)?, args),
+        "ask-code" if args.is_empty() => ask_code(&Config::load(&config)?),
         "fingerprint" if args.is_empty() => {
             let config = Config::load(&config)?;
             private(&config.state_dir)?;
@@ -86,6 +90,16 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, String> 
 /// not read.
 fn private(dir: &Path) -> Result<(), String> {
     store::check_dir(dir).map_err(|e| format!("{e}\n\n{USAGE}"))
+}
+
+/// For a copy of the directory that was put back: what stood in it may have been turned off since.
+fn ask_code(config: &Config) -> Result<(), String> {
+    private(&config.state_dir)?;
+    let mut store = Store::open(&config.state_dir).map_err(|e| e.to_string())?;
+    let now = jiff::Timestamp::now().as_second();
+    let all = store.ask_code(now).map_err(|e| format!("{e:?}"))?;
+    println!("Turned off for {all} owners. From now on all of them need the code.");
+    Ok(())
 }
 
 fn invite(config: &Config, mut args: Vec<String>) -> Result<(), String> {

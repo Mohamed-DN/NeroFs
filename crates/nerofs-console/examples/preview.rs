@@ -372,6 +372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             last_seen: Some(NOW - 120),
             sessions: 2,
             closed: false,
+            no_code: false,
         },
         Account {
             name: "Marco".into(),
@@ -381,6 +382,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             last_seen: Some(NOW - DAY - 20_000),
             sessions: 1,
             closed: false,
+            no_code: false,
         },
         Account {
             name: "Anna".into(),
@@ -390,6 +392,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             last_seen: Some(NOW - 5 * DAY),
             sessions: 0,
             closed: false,
+            no_code: false,
         },
     ];
     let open = vec![Invitation {
@@ -438,10 +441,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let me = Me {
         name: "Mohamed".into(),
         role: Role::Owner,
+        weak: false,
     };
     let anna = Me {
         name: "Anna".into(),
         role: Role::Person,
+        weak: false,
     };
     for (lang, code) in [(Lang::It, "it"), (Lang::En, "en")] {
         let w = Words {
@@ -466,7 +471,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..forms::Typed::default()
         };
         let account = people.accounts.last().ok_or("no accounts")?;
-        let mine = forms::Mine {
+        let mine = |no_code| forms::Mine {
             shared: Some("NeroID"),
             keys: Some("https://iam.example.org"),
             linked: true,
@@ -474,6 +479,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             local: true,
             home: true,
             changing: false,
+            no_code,
         };
         let goal = nerofs_console::goal::Goal::default();
         let entry = forms::Entry {
@@ -761,8 +767,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("permissions-locked", may.locked(&spot, None)),
             ("permissions-off", may.off()),
             ("permissions-nothing", may.refused(&spot, &nothing)),
-            ("today", pages::today(&w, &me, &v, &[], true)),
-            ("calm", pages::today(&w, &me, &calm, &[], true)),
+            ("today", pages::today(&w, &me, &v, &[], true, None)),
+            ("calm", pages::today(&w, &me, &calm, &[], true, None)),
             ("space", pages::space(&w, &me, &v)),
             ("shares", pages::shares(&w, &me, &v)),
             ("copies-first", backups::page(&w, &me, &none)),
@@ -817,7 +823,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Some(("/", w.t("Torna all'inizio", "Back to the start"))),
                 ),
             ),
-            ("me", forms::account(&w, &me, &v.server, &mine, None)),
+            ("me", forms::account(&w, &me, &v.server, &mine(false), None)),
+            (
+                "me-no-code",
+                forms::account(&w, &me, &v.server, &mine(true), None),
+            ),
+            (
+                "today-weak",
+                pages::today(
+                    &w,
+                    &pages::Me {
+                        weak: true,
+                        ..me.clone()
+                    },
+                    &v,
+                    &[],
+                    true,
+                    Some(&nerofs_console::store::Seen {
+                        at: v.now - 7200,
+                        from: "192.0.2.20".into(),
+                    }),
+                ),
+            ),
             ("sign-in", forms::sign_in(&w, &entry, None)),
         ] {
             std::fs::write(dir.join(format!("{name}-{code}.html")), page.into_string())?;

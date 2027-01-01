@@ -19,7 +19,7 @@ use crate::iam::NoKeys;
 use crate::model::{self, Entry, Event, Reason, Role, Time, Way};
 use crate::oidc::{Claims, Connection, Key};
 use crate::secret::{self, AppSecret, MAX_PASSWORD, MIN_PASSWORD, fingerprint};
-use crate::store::{Account, Invitation, Link, Refusal, Store};
+use crate::store::{Account, Invitation, Link, Refusal, Seen, Store};
 
 /// A session without a request ends after this time.
 const IDLE: Duration = Duration::from_secs(3600);
@@ -144,6 +144,10 @@ pub struct Who {
     pub linked: bool,
     /// Whether the account has a password here.
     pub password: bool,
+    /// Whether the shared sign-in alone lets this owner in.
+    pub no_code: bool,
+    /// When and from where this session began, if it did so without the code of the app. It proves less.
+    pub weak: Option<Seen>,
 }
 
 /// What keeps a session of the shared sign-in going. It has to ask there again and again.
@@ -175,6 +179,17 @@ pub enum Arrived {
     In(String),
     /// This account is an owner's. The shared sign-in alone does not open it: the code of the app has to follow.
     Code(String),
+}
+
+/// What somebody gave besides the word of the shared sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Besides {
+    /// Nothing. Enough for everybody but owners.
+    Nothing,
+    /// The code of the app.
+    Code,
+    /// They proved there just now who they are. Enough for an owner who decided so.
+    Fresh,
 }
 
 /// Somebody who just signed in.
@@ -227,6 +242,8 @@ struct Session {
     public: bool,
     /// `None` after a password here.
     stay: Option<Arc<Stay>>,
+    /// As in [`Who::weak`].
+    weak: Option<Seen>,
     began: Instant,
     seen: Instant,
     /// When they last proved who they are to open the record of who changed what.
@@ -532,6 +549,10 @@ impl Door {
         let entry = m.entry(&by.name, Event::NewPassword);
         inside.store.set_password(&by.name, &stored, hash, entry)?;
         let this = fingerprint(token.as_bytes());
+        if let Some(s) = inside.sessions.get_mut(&this) {
+            // Password and code were right just now.
+            s.weak = None;
+        }
         let ended = inside
             .sessions
             .extract_if(|key, s| s.name == by.name && *key != this)
@@ -626,8 +647,10 @@ impl Door {
         let all = std::mem::take(&mut inside.sessions);
         let stays = |s: &Session| match (&s.stay, inside.store.account(&s.name)) {
             (_, None) => false,
-            (Some(stay), Some(_)) => {
-                same_keys && connection.is_some_and(|c| c.issuer == stay.link.issuer)
+            (Some(stay), Some(a)) => {
+                same_keys
+                    && connection.is_some_and(|c| c.issuer == stay.link.issuer)
+                    && (s.weak.is_none() || inside.no_code(a))
             }
             (None, Some(a)) => !inside.has_to_share(a),
         };
@@ -769,8 +792,77 @@ impl Door {
         Ok(account.name)
     }
 
-    /// Begins a session that lasts as long as the shared sign-in agrees: the token for their cookie. `code`: they
-    /// gave the code of the app, without which no owner comes in.
+    /// Whether this owner needs no code of the app. Never after too many wrong ones.
+    #[must_use]
+    pub fn needs_no_code(&self, link: &Link, mark: &str) -> bool {
+        let inside = lock(&self.inside);
+        let account = inside.store.linked(link);
+        account.is_some_and(|a| inside.may_skip(a, mark))
+    }
+
+    /// Lets the owner `by` come in through the shared sign-in without the code of the app from now on. For
+    /// themselves only, after [`Self::prove`].
+    ///
+    /// # Errors
+    ///
+    /// `NotAllowed`, `OnlyLocal`, `NotValid` if the account is not connected with what is on now, `Refused`.
+    pub fn allow_no_code(&self, by: &Who, m: &Moment) -> Result<(), Denied> {
+        let mut inside = lock(&self.inside);
+        inside.local_owner(by)?;
+        let account = inside.store.open_account(&by.name);
+        let link = account.and_then(|a| a.link.as_ref());
+        let on = inside.shared.as_ref();
+        let on = on.filter(|on| link.is_some_and(|l| l.issuer == on.issuer));
+        let mark = on.and_then(|on| on.mark.clone()).ok_or(Denied::NotValid)?;
+        let entry = m.entry(&by.name, Event::NoCodeOn);
+        Ok(inside.store.set_no_code(&by.name, Some(mark), entry)?)
+    }
+
+    /// Turns that off: everybody for themselves, an owner for anybody. It only takes away, so it asks nothing. The
+    /// sessions that began like that end; what they held is returned, to be given back.
+    ///
+    /// # Errors
+    ///
+    /// `NotAllowed`, `Refused`.
+    pub fn ask_code(&self, by: &Who, name: &str, m: &Moment) -> Result<Vec<Arc<Stay>>, Denied> {
+        let mut inside = lock(&self.inside);
+        if by.name.to_lowercase() != name.to_lowercase() {
+            inside.owner(by)?;
+        }
+        let entry = m.entry(&by.name, Event::NoCodeOff(name.to_owned()));
+        inside.store.set_no_code(name, None, entry)?;
+        let ended = inside
+            .sessions
+            .extract_if(|_, s| s.weak.is_some() && s.name.to_lowercase() == name.to_lowercase());
+        Ok(ended.filter_map(|(_, s)| s.stay).collect())
+    }
+
+    /// The last time that somebody came in as `who` without the code, other than with this session.
+    #[must_use]
+    pub fn last_without_code(&self, who: &Who) -> Option<Seen> {
+        let inside = lock(&self.inside);
+        let account = inside.store.open_account(&who.name)?;
+        let mut came = account.no_code.as_ref()?.came.iter().rev();
+        came.find(|p| who.weak.as_ref() != Some(*p)).cloned()
+    }
+
+    /// The owners whom the shared sign-in alone lets in now.
+    #[must_use]
+    pub fn without_code(&self) -> Vec<String> {
+        let inside = lock(&self.inside);
+        let all = inside.store.accounts().iter();
+        let all = all.filter(|a| inside.no_code(a));
+        all.map(|a| a.name.clone()).collect()
+    }
+
+    /// Whether `name` is an owner.
+    #[must_use]
+    pub fn is_owner(&self, name: &str) -> bool {
+        lock(&self.inside).is_owner(name)
+    }
+
+    /// Begins a session that lasts as long as the shared sign-in agrees: the token for their cookie. No owner comes
+    /// in with `Besides::Nothing`.
     ///
     /// # Errors
     ///
@@ -779,7 +871,7 @@ impl Door {
         &self,
         name: &str,
         stay: Stay,
-        code: bool,
+        besides: Besides,
         m: &Moment,
     ) -> Result<String, Denied> {
         let token = secret::token()?;
@@ -787,12 +879,25 @@ impl Door {
         inside.still(&stay.mark)?;
         let account = inside.store.account(name);
         // Somebody may have become an owner since they were let in.
-        let fits =
-            |a: &Account| a.link.as_ref() == Some(&stay.link) && (code || a.role != Role::Owner);
+        let enough = |a: &Account| match besides {
+            Besides::Nothing => a.role != Role::Owner,
+            Besides::Code => true,
+            Besides::Fresh => inside.may_skip(a, &stay.mark),
+        };
+        let fits = |a: &Account| a.link.as_ref() == Some(&stay.link) && enough(a);
         if !account.is_some_and(fits) {
             return Err(Denied::NotValid);
         }
+        let weak = if besides == Besides::Fresh {
+            let entry = m.entry(name, Event::SignedInNoCode);
+            Some(inside.store.came_without_code(name, entry)?)
+        } else {
+            None
+        };
         inside.begin(name, &token, Some(Arc::new(stay)), m)?;
+        if let Some(s) = inside.sessions.get_mut(&fingerprint(token.as_bytes())) {
+            s.weak = weak;
+        }
         Ok(token)
     }
 
@@ -921,11 +1026,17 @@ impl Door {
             session.seen = m.tick;
         }
         let (name, stay) = (session.name.clone(), session.stay.clone());
+        let weak = session.weak.clone();
         let a = inside.store.open_account(&name)?;
         if stay
             .as_ref()
             .is_some_and(|s| a.link.as_ref() != Some(&s.link))
         {
+            return None;
+        }
+        let no_code = inside.no_code(a);
+        // It rests on that alone.
+        if weak.is_some() && !no_code {
             return None;
         }
         Some(Who {
@@ -935,6 +1046,8 @@ impl Door {
             shared: stay.is_some(),
             linked: a.link.is_some(),
             password: a.password.is_some(),
+            no_code,
+            weak,
         })
     }
 
@@ -1231,6 +1344,7 @@ impl Door {
             last_seen: Some(m.now),
             link: None,
             closed: false,
+            no_code: None,
         };
         let mut inside = lock(&self.inside);
         // An owner may have turned the shared sign-in on since: then a password is no way in any more.
@@ -1283,6 +1397,7 @@ impl Door {
             last_seen: a.last_seen,
             sessions: sessions(&a.name),
             closed: a.closed,
+            no_code: inside.no_code(a),
         });
         let open = inside.store.open_invitations(m.now);
         let open = open.into_iter().map(|i| model::Invitation {
@@ -1370,6 +1485,17 @@ impl Inside {
             return false;
         };
         a.role != Role::Owner && !on.passwords && on.issuer == link.issuer
+    }
+
+    /// Whether the shared sign-in alone lets this owner in: they decided so, and what is accepted is still the same.
+    fn no_code(&self, a: &Account) -> bool {
+        let n = a.no_code.as_ref();
+        n.is_some_and(|n| self.still(&n.mark).is_ok()) && a.role == Role::Owner && !a.closed
+    }
+
+    fn may_skip(&self, a: &Account, mark: &str) -> bool {
+        let wrong = self.wrong_shared.get(&a.name).copied().unwrap_or(0);
+        self.no_code(a) && self.still(mark).is_ok() && wrong < MAX_WRONG_CODES
     }
 
     /// What to tell somebody who has to come in there.
@@ -1528,6 +1654,7 @@ impl Inside {
                 name: name.to_owned(),
                 public: m.public,
                 stay,
+                weak: None,
                 began: m.tick,
                 seen: m.tick,
                 record: None,
@@ -1800,6 +1927,8 @@ mod tests {
                 shared: false,
                 linked: false,
                 password: true,
+                no_code: false,
+                weak: None,
             }
         );
         h.door.remove(&ada, "Bob", &m).unwrap();
@@ -2102,7 +2231,7 @@ mod tests {
             .unwrap();
         let shared = h
             .door
-            .begin_shared("Bea", stay(&link, &c), true, &m)
+            .begin_shared("Bea", stay(&link, &c), Besides::Code, &m)
             .unwrap();
         let bea = h.door.who(&came.token, true, &m).unwrap();
         assert!(h.door.who(&shared, true, &m).is_some());
@@ -2125,7 +2254,9 @@ mod tests {
             assert!(matches!(got, Err(Denied::Closed)), "a new answer, {i}");
             let got = h.door.owner_code(&link, &six, m);
             assert!(matches!(got, Err(Denied::NotValid)), "half way, {i}");
-            let got = h.door.begin_shared("Bea", stay(&link, &c), true, m);
+            let got = h
+                .door
+                .begin_shared("Bea", stay(&link, &c), Besides::Code, m);
             assert!(matches!(got, Err(Denied::Closed)), "nearly in, {i}");
             let got = h.door.welcome(&older, m);
             assert!(matches!(got, Err(Denied::NoInvitation)), "older, {i}");
@@ -2238,11 +2369,13 @@ mod tests {
         h.come(&vera, &m);
         let token = h
             .door
-            .begin_shared("Bea", stay(&link, &c), true, &m)
+            .begin_shared("Bea", stay(&link, &c), Besides::Code, &m)
             .unwrap();
         let bea = h.door.who(&token, true, &m).unwrap();
         assert!(bea.shared && bea.role == Role::Owner);
-        let without = h.door.begin_shared("Bea", stay(&link, &c), false, &m);
+        let without = h
+            .door
+            .begin_shared("Bea", stay(&link, &c), Besides::Nothing, &m);
         assert!(matches!(without, Err(Denied::NotValid)));
         let refused = [
             h.door
@@ -2269,6 +2402,47 @@ mod tests {
     }
 
     #[test]
+    fn coming_in_without_the_code_ends_with_the_password_and_after_wrong_codes() {
+        let (h, c) = (Home::new(), connection(&pair()));
+        let (_, _, link) = connected(&h, &c);
+        let m = h.at(120, "192.168.1.5");
+        let local = h.door.sign_in("Bea", PASSWORD, &h.code("Bea", &m), &m);
+        let local = local.unwrap().token;
+        let who = h.door.who(&local, true, &m).unwrap();
+        let fresh = |m: &Moment| {
+            h.door
+                .begin_shared("Bea", stay(&link, &c), Besides::Fresh, m)
+        };
+        assert!(matches!(fresh(&m), Err(Denied::NotValid)));
+        h.door.allow_no_code(&who, &m).unwrap();
+        assert_eq!(h.door.without_code(), ["Bea"]);
+        let weak = fresh(&m).unwrap();
+        let weak_who = h.door.who(&weak, true, &m).unwrap();
+        assert!(weak_who.weak.is_some() && weak_who.no_code);
+        // From there nobody allows it, also not for themselves.
+        let again = h.door.allow_no_code(&weak_who, &m);
+        assert!(matches!(again, Err(Denied::OnlyLocal)));
+
+        for n in 0..MAX_WRONG_CODES {
+            let m = h.at(120, &format!("192.168.1.{}", 10 + n));
+            assert!(matches!(
+                h.door.owner_code(&link, "0", &m),
+                Err(Denied::Wrong)
+            ));
+        }
+        assert!(!h.door.needs_no_code(&link, &c.mark()));
+        assert!(matches!(fresh(&m), Err(Denied::NotValid)));
+
+        // Another password: whoever had this one decided it.
+        let m = h.at(180, "192.168.1.5");
+        let new = [PASSWORD, &h.code("Bea", &m), "another long enough one"];
+        h.door.change_password(&who, &local, new, &m).unwrap();
+        assert!(h.door.without_code().is_empty());
+        assert!(h.door.who(&weak, true, &m).is_none());
+        assert!(h.door.who(&local, true, &m).is_some());
+    }
+
+    #[test]
     fn an_answer_on_its_way_counts_only_for_what_is_still_accepted() {
         let (h, c) = (Home::new(), connection(&pair()));
         let (_, claims, link) = connected(&h, &c);
@@ -2278,7 +2452,9 @@ mod tests {
             h.door.sharing(now);
             let came = h.door.arrive(&claims, &c.issuer, &c.mark(), &m);
             assert!(matches!(came, Err(Denied::NotValid)));
-            let began = h.door.begin_shared("Bea", stay(&link, &c), true, &m);
+            let began = h
+                .door
+                .begin_shared("Bea", stay(&link, &c), Besides::Code, &m);
             assert!(matches!(began, Err(Denied::NotValid)));
             let stays = h.door.stays(&link, Role::Viewer, &c.mark(), &m);
             assert!(matches!(stays, Err(Denied::NotValid)));
@@ -2292,7 +2468,7 @@ mod tests {
         }
         h.door.sharing(Some(&c));
         h.door
-            .begin_shared("Bea", stay(&link, &c), true, &m)
+            .begin_shared("Bea", stay(&link, &c), Besides::Code, &m)
             .unwrap();
     }
 }

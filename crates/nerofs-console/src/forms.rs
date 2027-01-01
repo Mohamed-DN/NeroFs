@@ -584,7 +584,13 @@ pub fn person(
         @if a.sessions > 0 { form method="post" action="/people/sessions" {
             (name())
             h2 { (w.t("Sessioni attive", "Active sessions")) ": " (a.sessions) }
+            @if me.weak && a.role == Role::Owner && a.name != me.name { (confirm(w, "sure-sessions")) }
             button type="submit" { (w.t("Disconnetti tutte le sessioni", "Sign out of all sessions")) }
+        } }
+        @if a.no_code && a.name != me.name { form method="post" action="/people/no-code/off" {
+            (name())
+            h2 { (w.t("Accesso senza codice", "Sign-in without a code")) }
+            button type="submit" { (w.t("Disattiva", "Turn off")) }
         } }
         @if a.name != me.name && (a.closed || a.ways.contains(&Way::PasswordAndCode)) { details open[a.closed] { summary { @if a.closed { (w.t("Accesso da reimpostare", "Sign-in reset pending")) } @else { (w.t("Reimposta accesso", "Reset sign-in")) } }
         form method="post" action="/people/again" {
@@ -635,6 +641,42 @@ pub struct Mine<'a> {
     pub home: bool,
     /// Whether they are changing it and something went wrong.
     pub changing: bool,
+    /// Whether the shared sign-in alone lets this owner in.
+    pub no_code: bool,
+}
+
+/// Coming in through the shared sign-in without the code of the app. What it costs stands in sight.
+fn no_code(w: &Words, mine: &Mine<'_>) -> Html {
+    let title = w.t("Accesso senza codice", "Sign-in without a code");
+    let on = mine.no_code;
+    let what = called(w, w.t(
+        concat!("Accedi a ", files!(), " solo con ", login!(), ". Per dare accesso ad altri o vedere i nomi dei file servono sempre password e codice. Si disattiva da solo se cambi password, app di autenticazione o collegamento con ", login!(), "."),
+        concat!("Sign in to ", files!(), " with ", login!(), " only. Giving others access or seeing file names always takes your password and code. It turns off by itself if you change your password, your authenticator app or the connection with ", login!(), "."),
+    ));
+    html! { section #no-code {
+        (beside(html! { h2 { (title) } }, info(w, "no-code-info", title, &what)))
+        @if on {
+            p { (w.t("Attivo", "On")) }
+            p { strong { (called(w, w.t(concat!("Chi controlla ", login!(), " può entrare qui come te."), concat!("Whoever controls ", login!(), " can sign in here as you.")))) } }
+            form method="post" action="/me/no-code/off" {
+                @let off = w.t("Disattiva", "Turn off");
+                (beside(html! { button type="submit" aria-label={ (off) ": " (title) } { (off) } }, info(w, "no-code-off", off, w.t("Chiude anche le sessioni iniziate senza codice. Al prossimo accesso il codice è di nuovo richiesto.", "Also ends the sessions that began without a code. The next sign-in asks for the code again."))))
+            }
+        } @else if mine.local && mine.home {
+            p { (w.t("Non attivo", "Off")) }
+            details { summary { (w.t("Attiva", "Turn on")) }
+            form method="post" action="/me/no-code/on" {
+                p { strong { (called(w, w.t(concat!("Chi controlla ", login!(), " potrà entrare qui come te."), concat!("Whoever controls ", login!(), " will be able to sign in here as you.")))) } }
+                p { (called(w, w.t(concat!("Attivalo solo se ", login!(), " chiede una passkey o un secondo fattore."), concat!("Turn it on only if ", login!(), " asks for a passkey or a second factor.")))) }
+                (proof(w))
+                button type="submit" aria-label={ (w.t("Attiva", "Turn on")) ": " (title) } { (w.t("Attiva", "Turn on")) }
+            }
+            }
+        } @else {
+            p { (w.t("Non attivo", "Off")) }
+            p { (w.t(concat!("Per attivarlo accedi prima con la password di ", files!(), "."), concat!("To turn it on, sign in with your ", files!(), " password first."))) }
+        }
+    } }
 }
 
 /// One's own account.
@@ -675,6 +717,9 @@ pub fn account(w: &Words, me: &Me, server: &str, mine: &Mine<'_>, t: Trouble<'_>
                     button type="submit" { (called(w, w.t(concat!("Connetti ", login!()), concat!("Connect ", login!())))) }
                 }
             }
+        }
+        @if me.role == Role::Owner && (mine.no_code || mine.shared.is_some() && mine.linked) {
+            (no_code(w, mine))
         }
         @if let Some(keys) = mine.keys {
             @let title = called(w, w.t(concat!("Passkey di ", login!()), concat!(login!(), " passkeys")));

@@ -33,7 +33,7 @@ use nerofs_api::story::Story;
 
 use crate::aside::Aside;
 use crate::audit::{Question, Record};
-use crate::auth::{Arrived, Came, Denied, Door, Moment, Stay, Who, place};
+use crate::auth::{Arrived, Besides, Came, Denied, Door, Moment, Stay, Who, place};
 use crate::config::Config;
 use crate::forms::{self, Entry, Typed};
 use crate::goal::Goal;
@@ -102,6 +102,70 @@ const POLICY: &str = "default-src 'none'; style-src 'self'; script-src 'self'; f
 
 type Reply = Response<Full<Bytes>>;
 type Form = HashMap<String, String>;
+
+/// What an action asks of somebody who is signed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asks {
+    /// Password and a new code, each time. Being signed in proves nothing here.
+    Proof,
+    /// The same, of whoever came in without the code of the app. `/people/sessions` only for another owner.
+    ProofIfWeak,
+    /// Nothing: it only takes away, or only concerns their own browser or their own files.
+    Nothing,
+    /// It is for whoever is not signed in yet, and has its own rules.
+    Entrance,
+}
+
+/// Something that the page does.
+#[derive(Debug, Clone, Copy)]
+pub struct Action {
+    /// Where its form goes.
+    pub path: &'static str,
+    /// Whether it works at home only. Old versions and the record see to that themselves.
+    pub home: bool,
+    /// What it asks.
+    pub asks: Asks,
+}
+
+const fn action(path: &'static str, home: bool, asks: Asks) -> Action {
+    Action { path, home, asks }
+}
+
+/// Everything that the page does. What does not stand here is answered like a page that does not exist, so nobody adds
+/// something without deciding what it asks.
+pub const ACTIONS: &[Action] = &[
+    action("/sign-in", false, Asks::Entrance),
+    action("/sign-in/language", false, Asks::Entrance),
+    action("/welcome", true, Asks::Entrance),
+    action("/join", true, Asks::Entrance),
+    action("/oidc/code", true, Asks::Entrance),
+    action("/people/invite", true, Asks::Proof),
+    action("/people/role", true, Asks::Proof),
+    action("/people/again", true, Asks::Proof),
+    action("/people/remove", true, Asks::Proof),
+    action("/people/shared/look", true, Asks::Nothing),
+    action("/people/shared/on", true, Asks::Proof),
+    action("/people/shared/off", true, Asks::Proof),
+    action("/people/no-code/off", true, Asks::Nothing),
+    action("/people/sessions", false, Asks::ProofIfWeak),
+    action("/people/cancel", false, Asks::Nothing),
+    action("/me/connect", true, Asks::Proof),
+    action("/me/disconnect", true, Asks::Proof),
+    action("/me/password", true, Asks::Proof),
+    action("/me/no-code/on", true, Asks::Proof),
+    action("/me/no-code/off", false, Asks::Nothing),
+    action("/me/sessions", false, Asks::Nothing),
+    action("/me/colours", false, Asks::Nothing),
+    action("/me/language", false, Asks::Nothing),
+    action("/sign-out", false, Asks::Nothing),
+    action("/alert/aside", true, Asks::ProofIfWeak),
+    action("/alert/back", true, Asks::Nothing),
+    action("/record/open", false, Asks::Proof),
+    action("/story/open", false, Asks::Proof),
+    action("/permissions/open", false, Asks::Proof),
+    action("/past/recover", false, Asks::Nothing),
+    action("/past/find/recover", false, Asks::Nothing),
+];
 
 /// Everything a request needs.
 pub struct Site {
@@ -759,6 +823,9 @@ impl Site {
         } else {
             drop(self.door.sharing(iam.connection().as_deref()));
         }
+        for name in self.door.without_code() {
+            tracing::info!("{name} signs in through the shared sign-in without a code");
+        }
         self.iam = Some(Arc::new(iam));
         self
     }
@@ -942,7 +1009,10 @@ impl Site {
     fn set_out(iam: &Iam, purpose: Purpose, m: &Moment) -> Result<(String, String), Denied> {
         let c = iam.connection().ok_or(Denied::Away)?;
         let secrets = Secrets::new()?;
-        let again = matches!(purpose, Purpose::Connect { .. });
+        let again = match &purpose {
+            Purpose::SignIn { again, .. } => *again,
+            Purpose::Connect { .. } => true,
+        };
         let to = secrets.address(&c, &iam.login.back(), again);
         let token = iam.remember(Attempt::Away(purpose, secrets), m.from)?;
         Ok((to, token))
@@ -959,7 +1029,12 @@ impl Site {
                 goal.through("/oidc/start")
             ));
         }
-        match Self::set_out(iam, Purpose::SignIn(goal.clone()), &v.moment) {
+        let purpose = Purpose::SignIn {
+            goal: goal.clone(),
+            began: v.moment.now,
+            again: false,
+        };
+        match Self::set_out(iam, purpose, &v.moment) {
             Ok((to, token)) => with_attempt(go(&to), Some(&token)),
             Err(d) => self.back(v, &d, goal),
         }
@@ -976,7 +1051,7 @@ impl Site {
             return self.back(v, &Denied::NotValid, &Goal::default());
         };
         let goal = match &purpose {
-            Purpose::SignIn(goal) => goal.clone(),
+            Purpose::SignIn { goal, .. } => goal.clone(),
             Purpose::Connect { .. } => Goal::default(),
         };
         let Some(q) = fields(query) else {
@@ -1053,11 +1128,36 @@ impl Site {
             good,
         );
         match purpose {
-            Purpose::SignIn(goal) => {
+            Purpose::SignIn { goal, began, again } => {
                 let arrived = apart(move || door.arrive(&theirs, &issuer, &accepted, &m)).await?;
-                if let Arrived::In(name) = arrived {
-                    let html = forms::onward(w, goal.link(), w.t("Accesso eseguito", "Signed in"));
-                    return self.begin(v, name, stay, false, html).await;
+                let html = forms::onward(w, goal.link(), w.t("Accesso eseguito", "Signed in"));
+                let name = match arrived {
+                    Arrived::In(name) => {
+                        return self.begin(v, name, stay, Besides::Nothing, html).await;
+                    }
+                    Arrived::Code(name) => name,
+                };
+                let (door, of, now) = (Arc::clone(&self.door), link.clone(), mark.clone());
+                if apart(move || Ok(door.needs_no_code(&of, &now))).await? {
+                    let fresh = if again {
+                        claims.fresh(began)
+                    } else {
+                        claims.recent(began)
+                    };
+                    if fresh {
+                        return self.begin(v, name, stay, Besides::Fresh, html).await;
+                    }
+                    // An open browser is not enough: once more, and then the code.
+                    if !again {
+                        let purpose = Purpose::SignIn {
+                            goal,
+                            began: m.now,
+                            again: true,
+                        };
+                        let (to, token) = Self::set_out(iam, purpose, &m)?;
+                        iam.forget(refresh);
+                        return Ok(with_attempt(go(&to), Some(&token)));
+                    }
                 }
                 let html = forms::owner_code(w, self.server(), &iam.login.name, &goal, None);
                 let attempt = Attempt::Code {
@@ -1083,7 +1183,7 @@ impl Site {
                 let name = done.await?;
                 let html = forms::connected(w, &iam.login.name, &claims.name);
                 if let Some(name) = name {
-                    return self.begin(v, name, stay, false, html).await;
+                    return self.begin(v, name, stay, Besides::Nothing, html).await;
                 }
                 iam.forget(refresh);
                 Ok(with_attempt(page(StatusCode::OK, html), None))
@@ -1091,17 +1191,17 @@ impl Site {
         }
     }
 
-    /// Begins a session of the shared sign-in, and shows `html`. `code`: they gave the code of the app.
+    /// Begins a session of the shared sign-in, and shows `html`.
     async fn begin(
         &self,
         v: &Visit,
         name: String,
         stay: crate::auth::Stay,
-        code: bool,
+        besides: Besides,
         html: Html,
     ) -> Result<Reply, Denied> {
         let (m, door) = (v.moment, Arc::clone(&self.door));
-        let token = apart(move || door.begin_shared(&name, stay, code, &m)).await?;
+        let token = apart(move || door.begin_shared(&name, stay, besides, &m)).await?;
         let r = with_attempt(page(StatusCode::OK, html), None);
         Ok(with_cookie(r, Some(&token)))
     }
@@ -1131,7 +1231,7 @@ impl Site {
                 let stay = Iam::stay(link, mark, nonce, refresh.clone(), good);
                 let w = &v.words;
                 let html = forms::onward(w, goal.link(), w.t("Accesso eseguito", "Signed in"));
-                match self.begin(v, name, stay, true, html).await {
+                match self.begin(v, name, stay, Besides::Code, html).await {
                     Ok(r) => return r,
                     Err(d) => {
                         iam.forget(refresh);
@@ -1177,6 +1277,7 @@ impl Site {
         let me = Me {
             name: who.name.clone(),
             role: who.role,
+            weak: who.weak.is_some(),
         };
         let mine = forms::Mine {
             shared: self.shared(v).map(|iam| iam.login.name.as_str()),
@@ -1190,6 +1291,7 @@ impl Site {
             local: !who.shared,
             home: !v.moment.public,
             changing: path == "/me/password",
+            no_code: who.no_code,
         };
         page(
             status,
@@ -1326,6 +1428,7 @@ impl Site {
         let me = Me {
             name: who.name.clone(),
             role: who.role,
+            weak: who.weak.is_some(),
         };
         let (status, text) = d.map_or((StatusCode::OK, None), |d| {
             let (status, text) = v.why(d);
@@ -1474,6 +1577,7 @@ impl Site {
         let me = Me {
             name: who.name.clone(),
             role: who.role,
+            weak: who.weak.is_some(),
         };
         let seen = |all: bool| who.role != Role::Person || !all;
         // Nothing begins with a link.
@@ -1570,7 +1674,14 @@ impl Site {
                 }
                 let view = self.with_names(&who, &view);
                 let html = match path {
-                    "/" => pages::today(w, &me, &view, &self.door.aside(), !v.moment.public),
+                    "/" => pages::today(
+                        w,
+                        &me,
+                        &view,
+                        &self.door.aside(),
+                        !v.moment.public,
+                        self.door.last_without_code(&who).as_ref(),
+                    ),
                     "/space" => pages::space(w, &me, &view),
                     "/shares" => pages::shares(w, &me, &view),
                     _ => crate::backups::page(w, &me, &view),
@@ -1966,14 +2077,19 @@ impl Site {
     }
 
     /// Puts an alert aside, or takes it back. Only one that the server has now: it says how bad it is.
-    async fn set_aside(&self, path: &str, who: &Who, form: &Form, m: Moment) -> Result<(), Denied> {
+    /// Whoever came in without the code of the app gives it here, or they could hide what is wrong.
+    async fn set_aside(&self, v: &Visit, path: &str, who: &Who, form: &Form) -> Result<(), Denied> {
+        let m = v.moment;
         let (door, by) = (Arc::clone(&self.door), who.clone());
         let (dataset, code) = (
             field(form, "dataset").to_owned(),
-            field(form, "code").to_owned(),
+            field(form, "alert").to_owned(),
         );
         if path == "/alert/back" {
             return apart(move || door.take_back(&by, (&dataset, &code), &m)).await;
+        }
+        if who.weak.is_some() {
+            self.prove(v, who, form).await?;
         }
         let gone = || Denied::Refused(Refusal::Unknown);
         let view = self.source.view().await.map_err(|_| gone())?;
@@ -1988,26 +2104,8 @@ impl Site {
 
     async fn act(&self, v: &Visit, path: &str, form: Form) -> Reply {
         let (w, m, door) = (&v.words, v.moment, Arc::clone(&self.door));
-        if v.moment.public
-            && matches!(
-                path,
-                "/welcome"
-                    | "/join"
-                    | "/oidc/code"
-                    | "/me/connect"
-                    | "/me/disconnect"
-                    | "/me/password"
-                    | "/people/invite"
-                    | "/people/role"
-                    | "/people/again"
-                    | "/people/remove"
-                    | "/people/shared/look"
-                    | "/people/shared/on"
-                    | "/people/shared/off"
-                    | "/alert/aside"
-                    | "/alert/back"
-            )
-        {
+        let action = ACTIONS.iter().find(|a| a.path == path);
+        if v.moment.public && action.is_some_and(|a| a.home) {
             return v.only_home();
         }
         let goal = Goal::read(field(&form, "to"));
@@ -2067,7 +2165,11 @@ impl Site {
         let me = Me {
             name: who.name.clone(),
             role: who.role,
+            weak: who.weak.is_some(),
         };
+        if action.is_none() {
+            return v.missing();
+        }
         let name = field(&form, "name").to_owned();
         let (by, about) = (who.clone(), name.clone());
         let ending = match path {
@@ -2100,7 +2202,7 @@ impl Site {
                 return self.permissions(v, &who, &me, to, Some(&form)).await;
             }
             "/alert/aside" | "/alert/back" => {
-                return match self.set_aside(path, &who, &form, m).await {
+                return match self.set_aside(v, path, &who, &form).await {
                     Ok(()) => go("/"),
                     Err(d) => v.refused(&d),
                 };
@@ -2108,6 +2210,32 @@ impl Site {
             "/me/connect" => return self.connect(v, &who, &form).await,
             "/me/disconnect" => return self.disconnect(v, &who, &form).await,
             "/me/password" => return self.change_password(v, &who, &form).await,
+            "/me/no-code/on" => {
+                let done = match self.prove(v, &who, &form).await {
+                    Ok(()) => apart(move || door.allow_no_code(&by, &m)).await,
+                    Err(d) => Err(d),
+                };
+                return match done {
+                    Ok(()) => go("/me#no-code"),
+                    Err(d) => {
+                        let (status, text) = v.why(&d);
+                        self.mine(v, &who, "/me", status, Some(&text))
+                    }
+                };
+            }
+            "/me/no-code/off" => {
+                let own = who.name.clone();
+                return match apart(move || door.ask_code(&by, &own, &m)).await {
+                    Ok(ended) => {
+                        self.give_back(ended);
+                        go("/me#no-code")
+                    }
+                    Err(d) => v.refused(&d),
+                };
+            }
+            "/people/no-code/off" => apart(move || door.ask_code(&by, &about, &m))
+                .await
+                .map(|ended| self.give_back(ended)),
             "/people/shared/look" | "/people/shared/on" | "/people/shared/off" => {
                 return self.set_shared(v, &who, path, &form).await;
             }
@@ -2205,7 +2333,24 @@ impl Site {
                 }
                 Err(d) => Err(d),
             },
-            "/people/sessions" => apart(move || door.end_sessions(&by, &about, &m)).await,
+            "/people/sessions" => {
+                // Otherwise whoever took over the shared sign-in could throw an owner out again and again.
+                let (again, whose) = (Arc::clone(&door), about.clone());
+                let weak = who.weak.is_some() && who.name.to_lowercase() != about.to_lowercase();
+                let sure = if weak
+                    && apart(move || Ok(again.is_owner(&whose)))
+                        .await
+                        .unwrap_or(true)
+                {
+                    self.prove(v, &who, &form).await
+                } else {
+                    Ok(())
+                };
+                match sure {
+                    Ok(()) => apart(move || door.end_sessions(&by, &about, &m)).await,
+                    Err(d) => Err(d),
+                }
+            }
             "/people/remove" if field(&form, "sure") == "yes" => {
                 match self.ready(v, &who, &about, None, &form).await {
                     Ok(()) => apart(move || door.remove(&by, &about, &m)).await,

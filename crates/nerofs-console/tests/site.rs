@@ -1895,16 +1895,16 @@ async fn an_owner_puts_an_alert_aside_and_takes_it_back_at_home_only() {
     let ada = h.owner().await;
     let vera = h.invited("Vera", Role::Viewer, None).await;
     let page = h.get("/", &ada).await.body;
-    let form = "dataset=family&code=backup-unknown";
+    let form = "dataset=family&alert=backup-unknown";
     let button = "action=\"/alert/aside\"";
     assert!(page.contains(button), "{page}");
     assert!(!h.get("/", &vera).await.body.contains(button));
     assert_eq!(h.post("/alert/aside", &vera, form).await.status, 403);
     // One that cannot wait, one that is not there.
     for other in [
-        "dataset=family&code=audit-damaged",
-        "dataset=family&code=disk-low",
-        "dataset=x&code=backup-unknown",
+        "dataset=family&alert=audit-damaged",
+        "dataset=family&alert=disk-low",
+        "dataset=x&alert=backup-unknown",
     ] {
         h.post("/alert/aside", &ada, other).await;
         assert_eq!(h.get("/", &ada).await.body, page, "{other}");

@@ -123,7 +123,14 @@ impl std::fmt::Display for Silence {
 #[derive(Clone)]
 pub enum Purpose {
     /// Somebody wants to come in, and to open this page. It stays here: they are not told of it there.
-    SignIn(Goal),
+    SignIn {
+        /// The page.
+        goal: Goal,
+        /// When they began, in seconds.
+        began: i64,
+        /// Whether they were sent there once more, to prove again who they are.
+        again: bool,
+    },
     /// Somebody who is signed in connects their account.
     Connect {
         /// The token of their session.

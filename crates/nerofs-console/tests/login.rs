@@ -30,7 +30,7 @@ use nerofs_console::iam::{Iam, Pace};
 use nerofs_console::model::Role;
 use nerofs_console::source::Source;
 use nerofs_console::store::leave_invitation;
-use nerofs_console::web::{Arrival, Site};
+use nerofs_console::web::{ACTIONS, Arrival, Asks, Site};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use serde_json::{Value, json};
@@ -1053,6 +1053,235 @@ async fn an_owner_needs_the_code_of_the_app_too_and_nothing_there_changes_that()
     assert_eq!(h.get(&mut bea, "/me").await.location, "/sign-in?to=%2Fme");
     assert_eq!(h.get(&mut b, "/me").await.status, 200);
     assert_eq!(h.get(&mut b, "/people").await.status, 403);
+}
+
+/// Bea, an owner with a password here, connected, in the browser in which she connected.
+async fn bea(h: &Home) -> Browser {
+    let mut bea = h.local("Bea", Role::Owner, None).await;
+    h.iam.is("s-bea", "bea", &[VIEWER]);
+    let form = proof(&bea, 0);
+    let r = h.post(&mut bea, "/me/connect", &form).await;
+    let to = r.body.split("content=\"0;url=").nth(1).unwrap();
+    let to = to.split('"').next().unwrap().replace("&amp;", "&");
+    let back = h.iam.signs_in(&to);
+    assert_eq!(h.get(&mut bea, &back).await.status, 200);
+    bea
+}
+
+/// The same, and she decided to come in without the code.
+async fn bea_without_code(h: &Home) -> Browser {
+    let mut bea = bea(h).await;
+    let form = proof(&bea, 1);
+    let r = h.post(&mut bea, "/me/no-code/on", &form).await;
+    assert_eq!(
+        (r.status, r.location.as_str()),
+        (303, "/me#no-code"),
+        "{}",
+        r.body
+    );
+    bea
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_who_decided_so_comes_in_without_the_code() {
+    let h = Home::new(CALM).await;
+    let _ada = h.on(false).await;
+    let mut local = bea(&h).await;
+    // Off until she says so, and without password and code she does not.
+    let r = h.post(&mut local, "/me/no-code/on", "").await;
+    assert_eq!(r.status, 403);
+    let mut b = Browser::default();
+    assert!(h.through(&mut b).await.body.contains("/oidc/code"));
+    let form = proof(&local, 1);
+    let r = h.post(&mut local, "/me/no-code/on", &form).await;
+    assert_eq!(r.status, 303, "{}", r.body);
+    let mut b = Browser::default();
+    let r = h.through(&mut b).await;
+    assert!(
+        r.status == 200 && !b.session.is_empty() && !r.body.contains("/oidc/code"),
+        "{}",
+        r.body
+    );
+    assert_eq!(h.get(&mut b, "/people").await.status, 200);
+    assert!(h.log().contains("signed_in_no_code"));
+    // She sees it in her other session, and in this one only what was not this one.
+    let seen = h.get(&mut local, "/").await.body;
+    assert!(
+        seen.contains("Last sign-in without a code") && seen.contains("127.0.0.1"),
+        "{seen}"
+    );
+    let own = h.get(&mut b, "/").await.body;
+    assert!(!own.contains("Last sign-in without a code"), "{own}");
+    // Somebody else's account is as before.
+    h.iam.is("s-1", "carl", &[VIEWER]);
+    let mut carl = Browser::default();
+    h.through(&mut carl).await;
+    assert_eq!(h.get(&mut carl, "/people").await.status, 403);
+    // Off needs nothing, and ends what began like that, here her own session.
+    let r = h.post(&mut b, "/me/no-code/off", "").await;
+    assert_eq!(r.status, 303);
+    assert_eq!(h.get(&mut b, "/people").await.status, 303);
+    assert_eq!(h.get(&mut local, "/people").await.status, 200);
+    h.iam.is("s-bea", "bea", &[VIEWER]);
+    assert!(h.through(&mut b).await.body.contains("/oidc/code"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_browser_there_is_not_enough_for_an_owner_without_the_code() {
+    let h = Home::new(CALM).await;
+    let _ada = h.on(false).await;
+    let _bea = bea_without_code(&h).await;
+    // At the edge: five minutes are recent, a little more is not. Nor is it if nothing is said.
+    for (said, in_at_once) in [
+        (json!(now() - 290), true),
+        (json!(now() - 330), false),
+        (Value::Null, false),
+    ] {
+        h.iam.mood(Mood::Says("auth_time", said));
+        let mut b = Browser::default();
+        let r = h.through(&mut b).await;
+        assert_eq!(!b.session.is_empty(), in_at_once, "{}", r.body);
+        if in_at_once {
+            continue;
+        }
+        assert_eq!(r.status, 303);
+        assert!(r.location.contains("prompt=login"), "{}", r.location);
+        // The question may be taken out of the address on the way: only what is signed counts.
+        let back = h.iam.signs_in(&r.location);
+        let r = h.get(&mut b, &back).await;
+        assert!(r.body.contains("/oidc/code") && b.session.is_empty());
+        // Somebody who did prove it again is in.
+        let mut b = Browser::default();
+        let r = h.through(&mut b).await;
+        h.iam.mood(Mood::Good);
+        let back = h.iam.signs_in(&r.location);
+        h.get(&mut b, &back).await;
+        assert_eq!(h.get(&mut b, "/people").await.status, 200);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn coming_in_without_the_code_ends_with_what_it_rested_on() {
+    for what in ["off and on", "disconnected", "turned off", "restarted"] {
+        let mut h = Home::new(CALM).await;
+        let mut ada = h.on(false).await;
+        let mut bea = bea_without_code(&h).await;
+        let mut b = Browser::default();
+        h.through(&mut b).await;
+        assert_eq!(h.get(&mut b, "/people").await.status, 200);
+        match what {
+            "off and on" => {
+                // The same keys, accepted anew.
+                let r = h.turn_on(&mut ada, 1, false).await;
+                assert_eq!(r.status, 303, "{}", r.body);
+            }
+            "disconnected" => {
+                let form = format!("name=Bea&{}", proof(&ada, 1));
+                let r = h.post(&mut ada, "/people/again", &form).await;
+                assert_eq!(r.status, 200, "{}", r.body);
+            }
+            "turned off" => {
+                let r = h.post(&mut ada, "/people/no-code/off", "name=Bea").await;
+                assert_eq!(r.status, 303, "{}", r.body);
+                assert_eq!(h.get(&mut bea, "/people").await.status, 200);
+            }
+            _ => {
+                // It is a decision, so it stays after a restart.
+                h = h.restarted("nerofs");
+                let mut b = Browser::default();
+                h.through(&mut b).await;
+                assert_eq!(h.get(&mut b, "/people").await.status, 200);
+                continue;
+            }
+        }
+        assert_eq!(h.get(&mut b, "/people").await.status, 303, "{what}");
+        let mut b = Browser::default();
+        h.through(&mut b).await;
+        assert!(b.session.is_empty(), "{what}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_code_nothing_that_lasts_is_done_without_a_proof() {
+    let h = Home::new(CALM).await;
+    let _ada = h.on(false).await;
+    let _bea = bea_without_code(&h).await;
+    h.iam.is("s-1", "carl", &[VIEWER]);
+    h.through(&mut Browser::default()).await;
+    h.iam.is("s-bea", "bea", &[VIEWER]);
+    let mut b = Browser::default();
+    h.through(&mut b).await;
+    assert_eq!(h.get(&mut b, "/people").await.status, 200);
+    let state = || {
+        ["accounts.json", "login.json", "aside.json"]
+            .map(|f| std::fs::read(h.dir.path().join(f)).ok())
+    };
+    let before = state();
+    for a in ACTIONS {
+        let about = match a.path {
+            "/people/sessions" => "Ada",
+            "/people/invite" => "Dora",
+            _ => "carl",
+        };
+        if !matches!(a.asks, Asks::Proof | Asks::ProofIfWeak) {
+            continue;
+        }
+        let form = format!(
+            "name={about}&role=person&uid=1001&sure=yes&same=yes&mark=x&new=another+long+one&again=another+long+one&dataset=family&alert=backup-unknown"
+        );
+        for proof in ["", "&password=wrong+wrong+wrong&code=000000"] {
+            let r = h.post(&mut b, a.path, &format!("{form}{proof}")).await;
+            // What is not set up here is a page that does not exist, or says so.
+            let set_up = !matches!(a.path, "/record/open" | "/story/open" | "/permissions/open");
+            assert!(
+                !set_up || matches!(r.status, 400 | 403 | 409 | 429),
+                "{}: {} {}",
+                a.path,
+                r.status,
+                r.body
+            );
+        }
+        assert!(state() == before, "{} changed something", a.path);
+    }
+    assert!(!h.log().contains("sessions_ended"));
+    // What only takes away works.
+    let r = h.post(&mut b, "/people/sessions", "name=carl").await;
+    assert_eq!(r.status, 303, "{}", r.body);
+    // What is not in the list does not exist.
+    assert_eq!(h.post(&mut b, "/people/erase", "").await.status, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_allows_it_for_somebody_else_or_from_the_shared_sign_in() {
+    let h = Home::new(CALM).await;
+    let mut ada = h.on(false).await;
+    let bea = bea(&h).await;
+    // Ada is not connected.
+    let form = format!("name=Bea&{}", proof(&ada, 1));
+    let r = h.post(&mut ada, "/me/no-code/on", &form).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    let mut b = Browser::default();
+    h.through(&mut b).await;
+    let r = h
+        .post(&mut b, "/oidc/code", &format!("code={}", app(&bea.key, 1)))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = h.post(&mut b, "/me/no-code/on", "").await;
+    assert_eq!(r.status, 403);
+    let accounts = std::fs::read_to_string(h.dir.path().join("accounts.json")).unwrap();
+    assert!(!accounts.contains("no_code"), "{accounts}");
+    // Nor does it exist at the public door.
+    let form = Some("");
+    let r = h
+        .send(
+            &mut b,
+            Arrival::Public,
+            "nerofs.example.org",
+            "/me/no-code/on",
+            form,
+        )
+        .await;
+    assert_ne!(r.status, 303, "{}", r.location);
 }
 
 #[tokio::test(flavor = "multi_thread")]

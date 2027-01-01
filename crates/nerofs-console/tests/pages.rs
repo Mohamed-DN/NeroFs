@@ -41,6 +41,7 @@ fn me(role: Role) -> Me {
     Me {
         name: "Ada".into(),
         role,
+        weak: false,
     }
 }
 
@@ -96,7 +97,7 @@ fn view(datasets: Vec<Dataset>) -> View {
 }
 
 fn today(datasets: Vec<Dataset>) -> String {
-    pages::today(&words(), &me(Role::Owner), &view(datasets), &[], true).into_string()
+    pages::today(&words(), &me(Role::Owner), &view(datasets), &[], true, None).into_string()
 }
 
 #[test]
@@ -133,7 +134,7 @@ fn nothing_to_do_is_said_only_if_it_is_so() {
     }
     let mut v = view(vec![good("a")]);
     v.alerts_checked_at = Some(NOW - 500);
-    let page = pages::today(&words(), &me(Role::Owner), &v, &[], true).into_string();
+    let page = pages::today(&words(), &me(Role::Owner), &v, &[], true, None).into_string();
     assert!(page.contains("Unknown status"), "{page}");
 }
 
@@ -525,7 +526,7 @@ fn a_backup_is_good_only_if_it_was_restored_and_nothing_in_it_is_damaged() {
             disk,
             ..all.clone()
         });
-        let page = pages::today(&words(), &me(Role::Owner), &v, &[], true).into_string();
+        let page = pages::today(&words(), &me(Role::Owner), &v, &[], true, None).into_string();
         assert!(page.contains(text), "{text}: {page}");
     }
     // How much room a live one takes nobody can tell before.
@@ -725,6 +726,7 @@ fn links_that_read_the_same_are_named_apart() {
         last_seen: None,
         sessions: 0,
         closed: false,
+        no_code: false,
     };
     let people = People {
         accounts: vec![account],
@@ -795,6 +797,7 @@ fn an_alert_that_waits_comes_back_when_it_is_worse_or_its_time_is_over() {
             &view(vec![d.clone()]),
             std::slice::from_ref(&aside),
             home,
+            None,
         )
         .into_string()
     };

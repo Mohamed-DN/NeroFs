@@ -102,6 +102,17 @@ nothing changes. It is OpenID Connect with a code and PKCE, and needs a client w
   The same holds if `login.json`, which says what an owner accepted, cannot be read: the shared sign-in is off, connected people who are not owners stay out, also with a password here, and the file
   stays as it is until an owner accepts the keys again or turns it off.
   For the same reason only an owner with a password session makes or removes owners, and who becomes one signs in again. After 10 wrong codes this way is closed for that account until they sign in with the password.
+- **An owner can decide that the shared sign-in alone is enough** (1 January 2027). The project owner does not want a second code after a passkey. The price is clear and stands beside the
+  button: whoever controls the shared sign-in then comes in here as that owner. So it is off by default, each owner decides only for their own account, from a session with a password here, with password and a new code. The page
+  cannot see how somebody proved who they are there, so it says to turn this on only where a passkey or a second factor is asked for.
+  - *Just now.* What the other side signs (`auth_time`) is at most five minutes old when the sign-in begins. Otherwise it is asked once more with `prompt=login`, and if that brings nothing newer, the code is asked for.
+  - *It ends by itself* with another password, app, role or connection, a new access, and whenever an owner accepts keys anew. The sessions that rest on it end at the next request. The store sees to this in one place.
+  - *Such a session proves less.* Everything that gives access or shows file names asks for password and code each time, as for everybody. Two things ask only such a session: putting an alert aside, which could hide that something is
+    wrong, and ending the sessions of another owner. `ACTIONS` in `web.rs` lists everything that the page does and what it asks; what is not in it does not exist, and a test goes through all of it. A button that erases, restores or handles keys or
+    backups, if there is ever one, asks each time and only takes a session with a password here.
+  - *It is seen.* The log has an entry of its own, and the overview of that owner shows when and from where somebody last came in like that. Before other people keep their files here, the notice has to leave the machine too.
+  - *A copy that was put back* may have it on though it was turned off since. The page can't know, so `nerofs-console ask-code` turns it off for everybody, and the journal names at each start for whom it is on.
+  - *One machine now, several later.* The decision stands in `accounts.json` with the account. Nothing new lives only in memory, except which session began like that, and that ends with the session.
 - **Accounts meet only while signed in to both.** Somebody new gets an account of their own. If the name exists here, they are refused and told to sign in as before and connect the two on
   their own page, with password and code. There they prove again who they are (`prompt=login`, and an `auth_time` that is not older than the question), so that
   nobody connects a session that somebody else left open, and the page says with whom they were connected. Neither a name nor an e-mail address ever connects them. What is stored is the `sub`, which is never given to somebody else.
