@@ -300,6 +300,27 @@ wait_alerts backup-late
 systemctl start nerofs-backup-check.service
 wait_alerts none
 same_tree first
+# Three older ones, and a rule: after the next backup one of them stays, the one of yesterday.
+python3 - "$work/disk" <<'PY'
+import datetime, hashlib, json, pathlib, shutil, sys
+place = pathlib.Path(sys.argv[1])
+[model] = place.glob("nerofs-*")
+for days in (1, 2, 3):
+    made = datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=days)
+    copy = place / made.strftime("nerofs-%Y%m%dT%H%M%SZ")
+    shutil.copytree(model, copy)
+    manifest = json.loads((copy / "manifest.json").read_text())
+    manifest["created"] = made.isoformat()
+    (copy / "manifest.json").write_text(json.dumps(manifest))
+    proof = {"passed": made.isoformat(), "manifest_sha256": hashlib.sha256((copy / "manifest.json").read_bytes()).hexdigest()}
+    (copy / "drill-passed.json").write_text(json.dumps(proof))
+PY
+sed -i "s|^NEROFS_BACKUP_KEEP=.*|NEROFS_BACKUP_KEEP=2d|" /etc/nerofs/backup.env
+systemctl start nerofs-backup.service || { journalctl -u nerofs-backup --no-pager -n 40; die "the backup unit failed with a rule for old backups"; }
+[[ "$(find "$work/disk" -maxdepth 1 -name 'nerofs-*' | wc -l)" == 2 ]] || { ls -A "$work/disk"; die "the rule for old backups was not followed"; }
+grep -q '"keep": {"days": 2, "weeks": 0, "months": 0}' /var/lib/nerofs-backup/status.json || die "the note does not tell the rule"
+sed -i "s|^NEROFS_BACKUP_KEEP=.*|NEROFS_BACKUP_KEEP=|" /etc/nerofs/backup.env
+wait_ready
 systemctl enable --now nerofs-backup.timer nerofs-backup-check.timer
 ok "the timer's backup passes its drill, and the check fails without one"
 

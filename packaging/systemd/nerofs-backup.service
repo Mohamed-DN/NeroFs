@@ -18,8 +18,12 @@ RuntimeDirectory=nerofs-backup
 StateDirectory=nerofs-backup
 # Empty unless backup.env says --live: then nothing is stopped, whatever --service names.
 Environment=NEROFS_BACKUP_LIVE=
+# Empty unless backup.env says how many old backups to keep: then none is removed.
+Environment=NEROFS_BACKUP_KEEP=
 EnvironmentFile=/etc/nerofs/backup.env
 ExecStart=/usr/sbin/nerofs-backup create --to ${NEROFS_BACKUP_DIR} --service nerofs.service --other-disk --drill --workdir ${NEROFS_BACKUP_WORKDIR} $NEROFS_BACKUP_LIVE
+# Only after a backup that passed its drill.
+ExecStart=/usr/sbin/nerofs-backup prune --in ${NEROFS_BACKUP_DIR} --keep ${NEROFS_BACKUP_KEEP} --yes
 # Only when the tool was killed before it could start the server again.
 ExecStopPost=/bin/sh -c 'if [ -e /run/nerofs-backup/stopped ]; then systemctl reset-failed nerofs.service; systemctl start --no-block nerofs.service; fi'
 # Whatever came out of it, the server hears it now and not only at the next check. A server that was
