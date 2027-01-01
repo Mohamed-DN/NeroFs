@@ -10,7 +10,7 @@
 Where the numbers come from:
 
 - **Nightly**: GitHub run `53124242422` of 2027-01-01 at `480604ea`, base seed 20819000000, all four jobs green.
-  The nightly run was green on every day from 2026-12-22 to 2027-01-01. Later commits up to `621a2992` change
+  Every scheduled run from 2026-12-23 to 2027-01-01 passed, ten of ten. Later commits up to `621a2992` change
   documents only.
 - **Here**: commit `4232b1525676`, cloud container with 4 cores, release build.
 
