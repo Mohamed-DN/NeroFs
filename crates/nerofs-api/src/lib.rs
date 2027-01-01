@@ -465,6 +465,12 @@ pub struct Quota {
     pub files_used: u64,
     /// `None` without a limit.
     pub files_limit: Option<u64>,
+    /// The limit that holds because this user has none of their own (`[dataset.default_limits]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_default: Option<Bytes>,
+    /// The same for files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_default: Option<u64>,
 }
 
 /// `GET /v1/datasets/{name}/quotas`.

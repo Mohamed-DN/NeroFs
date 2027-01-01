@@ -32,6 +32,7 @@ use crate::audit::AuditSettings;
 use crate::conn::{AcceptedConnection, HandlerFuture, HandlerRegistry, ProtocolHandler};
 use crate::datasets::{AdminDataset, FailedDataset, OpenDataset, open_each};
 use crate::hardening::dirty_files_per_dataset;
+use crate::limits::Rules;
 use crate::metrics::HealthSource;
 use crate::spaces::Spaces;
 use crate::storage::StorageServices;
@@ -328,6 +329,7 @@ impl NfsStack {
                 } else if let Some(dir) = state_dir {
                     crate::many_changes::not_watched(&cfg.name, open.id(), dir);
                 }
+                open.limit_users(Rules::new(config, cfg));
                 Ok(open)
             },
         )?;

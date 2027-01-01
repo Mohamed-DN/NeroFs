@@ -209,7 +209,7 @@ DATASET_KEYS = {
     "gc_interval_secs", "gc_grace_secs", "drain_interval_secs",
 }
 # Tables of a dataset. They say what a running server does by itself, so a drill needs none of them.
-DATASET_TABLES = {"many_changes", "scrub", "snapshots"}
+DATASET_TABLES = {"default_limits", "many_changes", "scrub", "snapshots"}
 
 
 class Failure(Exception):

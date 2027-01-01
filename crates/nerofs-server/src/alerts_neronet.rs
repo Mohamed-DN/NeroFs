@@ -1396,6 +1396,8 @@ mod tests {
             AlertCode::DamageRepaired,
             AlertCode::StoreUnreachable,
             AlertCode::ManyChanges,
+            AlertCode::LimitNear,
+            AlertCode::LimitGap,
         ];
         let names: Vec<_> = (0..60).map(|n| format!("set-{n}")).collect();
         let mut setting = Setting {

@@ -1733,6 +1733,15 @@ impl State {
     fn start_job(&self, caller: &Caller, slot: &Arc<Slot>, action: JobAction) -> Answer<Job> {
         if action == JobAction::QuotaOff {
             self.not_for_spaces(caller, slot)?;
+            if slot.dataset.has_default_limits() {
+                return Err(caller.refuse(
+                    StatusCode::CONFLICT,
+                    "has_default_limits",
+                    "this dataset has limits for everybody, which hold only while it is counted what people use",
+                    "Remove the table [dataset.default_limits] from the server's configuration first, then: sudo systemctl \
+                     restart nerofs",
+                ));
+            }
         }
         let busy = Self::busy_permit(caller, slot)?;
         let on = slot
@@ -2567,6 +2576,18 @@ fn told(code: AlertCode, since: i64, dataset: &str, about: Option<&Facts>) -> ne
                 (message, next_step) = told;
             }
         }
+        AlertCode::LimitNear => {
+            let limits = about.and_then(|f| f.limits.as_ref());
+            if let Some(told) = limits.and_then(|l| l.explain_near(dataset)) {
+                (message, next_step) = told;
+            }
+        }
+        AlertCode::LimitGap => {
+            let limits = about.and_then(|f| f.limits.as_ref());
+            if let Some(told) = limits.and_then(|l| l.explain_gap(dataset)) {
+                (message, next_step) = told;
+            }
+        }
         AlertCode::KeyCopyFailed => {
             let copy = about.and_then(|f| f.key_copy.as_ref());
             if let Some(KeyCopyState::Failing(why)) = copy.map(|k| &k.state) {
@@ -2715,6 +2736,8 @@ fn from_status(s: QuotaStatus) -> Quota {
         space_limit: s.limits.bytes.map(Bytes),
         files_used: s.usage.inodes,
         files_limit: s.limits.inodes,
+        space_default: s.default.bytes.map(Bytes),
+        files_default: s.default.inodes,
     }
 }
 
@@ -2779,6 +2802,7 @@ mod tests {
             snapshots: snapshots.cloned(),
             key_copy: None,
             audit: None,
+            limits: None,
             many_changes: None,
             disks: None,
         };

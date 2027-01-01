@@ -44,6 +44,8 @@ fn answer(path: &str, marco: u128) -> String {
         space_limit: None,
         files_used: 3,
         files_limit: None,
+        space_default: None,
+        files_default: None,
     };
     if path.ends_with("/quotas") {
         let quotas = vec![

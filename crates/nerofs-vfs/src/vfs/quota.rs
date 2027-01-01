@@ -10,7 +10,7 @@
 //! rows (`ADR-0014` D9): the length of a sealed attribute row gives its charge, and symlink
 //! targets are not charged.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::atomic::Ordering;
 
@@ -565,7 +565,8 @@ pub(crate) fn usage_after<R: ReadTxn>(
 }
 
 /// Puts `rec` into the form it is logged in: wrapped with its usage rows if accounting is on in
-/// `r` and it changes a counter.
+/// `r` and it changes a counter. `defaults` is for a change that somebody asks for; what the server
+/// finishes by itself at the open needs none.
 ///
 /// # Errors
 ///
@@ -574,6 +575,7 @@ pub(crate) fn count<R: ReadTxn>(
     r: &R,
     rec: Record,
     crypto: Option<&DatasetCrypto>,
+    defaults: Option<&UserDefaults>,
 ) -> Result<Record> {
     if !is_counting(r)? {
         return Ok(rec);
@@ -582,7 +584,8 @@ pub(crate) fn count<R: ReadTxn>(
         if delta.bytes <= 0 && delta.inodes <= 0 {
             return Ok(());
         }
-        stored_limits(r, subject, crypto)?.check(after, delta)
+        let own = stored_limits(r, subject, crypto)?;
+        with_default(own, default_for(defaults, subject, own)).check(after, delta)
     })?;
     Ok(match rows {
         Some(rows) => Record::Charged {
@@ -618,6 +621,39 @@ pub(crate) fn rebuild_kvs<R: ReadTxn>(
     Ok(out)
 }
 
+/// The limits of every user who has none of their own. They belong to the configuration and are stored
+/// nowhere: a limit is asked when a change is accepted, never when it is replayed, so they can differ after
+/// every restart.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserDefaults {
+    /// Space and inodes, each on its own: a user can have an own limit for one and the default for the other.
+    pub limits: QuotaLimits,
+    /// Users they do not hold for, because many people write as that one user.
+    pub shared: BTreeSet<u32>,
+}
+
+/// The part of `defaults` that holds for `subject`, whose own limits are `own`.
+fn default_for(
+    defaults: Option<&UserDefaults>,
+    subject: QuotaSubject,
+    own: QuotaLimits,
+) -> QuotaLimits {
+    match (defaults, subject) {
+        (Some(d), QuotaSubject::User(uid)) if uid != 0 && !d.shared.contains(&uid) => QuotaLimits {
+            bytes: d.limits.bytes.filter(|_| own.bytes.is_none()),
+            inodes: d.limits.inodes.filter(|_| own.inodes.is_none()),
+        },
+        _ => QuotaLimits::default(),
+    }
+}
+
+fn with_default(own: QuotaLimits, default: QuotaLimits) -> QuotaLimits {
+    QuotaLimits {
+        bytes: own.bytes.or(default.bytes),
+        inodes: own.inodes.or(default.inodes),
+    }
+}
+
 /// Counters and limits of one subject.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QuotaStatus {
@@ -625,8 +661,18 @@ pub struct QuotaStatus {
     pub subject: QuotaSubject,
     /// What it uses now.
     pub usage: QuotaUsage,
-    /// Its limits; both `None` if it has none.
+    /// Its own limits; both `None` if it has none.
     pub limits: QuotaLimits,
+    /// What [`UserDefaults`] adds where it has no limit of its own.
+    pub default: QuotaLimits,
+}
+
+impl QuotaStatus {
+    /// The limits that hold: its own, and the default where it has none.
+    #[must_use]
+    pub fn in_force(&self) -> QuotaLimits {
+        with_default(self.limits, self.default)
+    }
 }
 
 impl<E, D, S> Vfs<E, D, S>
@@ -689,6 +735,18 @@ where
         Ok(())
     }
 
+    /// Gives every user without own limits those of `defaults`, until the dataset is closed. They hold only
+    /// while accounting is on. Only the first call counts.
+    pub fn set_user_defaults(&self, defaults: UserDefaults) {
+        let _ = self.inner.user_defaults.set(defaults);
+    }
+
+    /// See [`Self::set_user_defaults`].
+    #[must_use]
+    pub fn user_defaults(&self) -> Option<&UserDefaults> {
+        self.inner.user_defaults.get()
+    }
+
     /// Sets the limits of `subject`; limits with both fields `None` remove them. A limit below
     /// the current usage is allowed: the subject can shrink but not grow. Durable on return.
     ///
@@ -722,10 +780,12 @@ where
         self.require_quota_accounting()?;
         let crypto = self.inner.crypto.as_deref();
         self.with_view(|v| {
+            let limits = stored_limits(v, subject, crypto)?;
             Ok(QuotaStatus {
                 subject,
                 usage: stored_usage(v, subject, crypto)?,
-                limits: stored_limits(v, subject, crypto)?,
+                limits,
+                default: default_for(self.user_defaults(), subject, limits),
             })
         })
     }
@@ -763,6 +823,7 @@ where
                         subject,
                         usage: QuotaUsage::default(),
                         limits: QuotaLimits::default(),
+                        default: QuotaLimits::default(),
                     });
                     let plain = open_row(&key, raw, crypto)?;
                     match row {
@@ -771,7 +832,11 @@ where
                     }
                 }
             }
-            Ok(found.into_values().take(limit).collect())
+            let mut found: Vec<_> = found.into_values().take(limit).collect();
+            for q in &mut found {
+                q.default = default_for(self.user_defaults(), q.subject, q.limits);
+            }
+            Ok(found)
         })
     }
 
@@ -801,6 +866,13 @@ where
         if !self.quota_accounting() {
             return Ok(record);
         }
-        self.with_view(|v| count(v, record, self.inner.crypto.as_deref()))
+        self.with_view(|v| {
+            count(
+                v,
+                record,
+                self.inner.crypto.as_deref(),
+                self.user_defaults(),
+            )
+        })
     }
 }

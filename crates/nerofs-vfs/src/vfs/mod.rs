@@ -77,7 +77,7 @@ use std::collections::BTreeSet;
 use std::error::Error as _;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -117,7 +117,7 @@ pub use nerofs_metadata::snapshot::{
     HoldMode, SnapshotOrigin, SnapshotRecord, SnapshotRoot, SnapshotState,
 };
 pub use profile::{CasefoldCollision, ProfilePreflightReport};
-pub use quota::{QuotaMismatch, QuotaStatus};
+pub use quota::{QuotaMismatch, QuotaStatus, UserDefaults};
 pub use recover::{PathVersion, RecoverRequest, Recovered};
 pub use restore::{RestoreError, RestoreOptions, RestoreReport};
 pub use schedule::{
@@ -654,6 +654,8 @@ struct Inner<E, D: JournalDir, S> {
     profile: AtomicU8,
     /// Quota accounting is on (`INCOMPAT_QUOTA`, `WP-2.5a`); changes under the mutation lock.
     quota: AtomicBool,
+    /// See [`Vfs::set_user_defaults`].
+    user_defaults: OnceLock<UserDefaults>,
     /// The applier's [`ApplierState::snapshots`], for admission: it cannot wait for the applier.
     snapshots: RwLock<SnapshotSet>,
     /// Space admission (OQ-5).

@@ -328,7 +328,7 @@ impl Source {
                         name: name(names, uid),
                         uid,
                         space: number(q.space_used.0),
-                        limit: q.space_limit.map(|l| number(l.0)),
+                        limit: q.space_limit.or(q.space_default).map(|l| number(l.0)),
                         files: q.files_used,
                     }
                 })
@@ -667,6 +667,8 @@ mod tests {
             space_limit: limit.map(Size),
             files_used: 0,
             files_limit: None,
+            space_default: None,
+            files_default: None,
         };
         let got = Source::people(
             &s.names,

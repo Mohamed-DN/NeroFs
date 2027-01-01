@@ -109,6 +109,15 @@ pub trait HealthSource: Send + Sync + 'static {
     fn id(&self) -> DatasetId;
     /// The state now, or `None` once the dataset is closed.
     fn sample(&self) -> Option<DatasetSample>;
+    /// Who is near a limit; `None` once the dataset is closed. Unlike the others it can wait for a lock or the
+    /// disk, so it is asked on a thread of its own, and seldom.
+    ///
+    /// # Errors
+    ///
+    /// Reading the limits failed.
+    fn limits(&self) -> nerofs_core::Result<Option<crate::LimitsSample>> {
+        Ok(None)
+    }
 }
 
 const ALL_CAUSES: [FailureCause; 5] = [

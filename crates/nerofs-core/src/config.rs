@@ -538,6 +538,9 @@ pub struct DatasetConfig {
     /// The alert when one user deletes or rewrites many old files at once (without this table nothing is counted).
     #[serde(default)]
     pub many_changes: Option<ManyChangesConfig>,
+    /// The limits of every user who has none of their own (without this table such a user has none).
+    #[serde(default)]
+    pub default_limits: Option<DefaultLimitsConfig>,
 }
 
 /// A `[dataset.scrub]` table: the check of the stored data (`plan/phase-3/WP-3-SCRUB.md`).
@@ -627,6 +630,19 @@ impl Default for ManyChangesConfig {
             files_a_day: DEFAULT_MANY_CHANGES_A_DAY,
         }
     }
+}
+
+/// `[dataset.default_limits]`: what each user may use who has no limit of their own
+/// (`plan/phase-3/WP-3-LIMITS.md`). At least one of the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultLimitsConfig {
+    /// Space, in GiB.
+    #[serde(default)]
+    pub space_gib: Option<u64>,
+    /// Files, folders and links.
+    #[serde(default)]
+    pub files: Option<u64>,
 }
 
 /// How a dataset stores file data.
@@ -1249,6 +1265,7 @@ impl Config {
         validate_storage_options(self)?;
         validate_scrub(self)?;
         validate_many_changes(&self.datasets)?;
+        validate_default_limits(self)?;
         validate_exports(&self.exports, &self.zones, &self.datasets)?;
         validate_spaces(self)?;
         validate_audit(self)?;
@@ -1861,6 +1878,41 @@ fn validate_many_changes(datasets: &[DatasetConfig]) -> Result<(), ConfigError> 
     Ok(())
 }
 
+/// Rules of `[dataset.default_limits]`.
+fn validate_default_limits(config: &Config) -> Result<(), ConfigError> {
+    for d in &config.datasets {
+        let Some(limits) = &d.default_limits else {
+            continue;
+        };
+        let fail = |why: String| {
+            Err(ConfigError::new(format!(
+                "dataset \"{}\" [dataset.default_limits]: {why}",
+                d.name
+            )))
+        };
+        let holds_spaces = |s: &SpacesConfig| s.dataset == d.name;
+        if config.spaces.as_ref().is_some_and(holds_spaces) {
+            return fail(
+                "this dataset holds the spaces of [spaces], and each has a limit already. Remove the table"
+                    .to_owned(),
+            );
+        }
+        match (limits.space_gib, limits.files) {
+            (None, None) => {
+                return fail("give space_gib, files or both, or remove the table".to_owned());
+            }
+            (Some(n), _) if !(1..=MAX_LOCAL_CAPACITY_GIB).contains(&n) => {
+                return fail(format!("space_gib must be 1 to {MAX_LOCAL_CAPACITY_GIB}"));
+            }
+            (_, Some(0)) => {
+                return fail("files must be 1 or more".to_owned());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Rules of the storage keys of each `[[dataset]]`: which need object mode, and references.
 fn validate_storage_options(config: &Config) -> Result<(), ConfigError> {
     for d in &config.datasets {
@@ -2397,6 +2449,11 @@ mod tests {
             "dataset = \"people\"",
             "dataset = \"nobody\"",
             "unknown dataset",
+        );
+        refused(
+            "data_dir = \"/s/d\"\n",
+            "data_dir = \"/s/d\"\n[dataset.default_limits]\nfiles = 5\n",
+            "each has a limit already",
         );
         // Nobody else gets at the spaces, and no other export takes one of their names.
         refused(
@@ -3431,6 +3488,35 @@ cidrs = [\"{cidr}\"]
         ] {
             let e = Config::from_toml_str(&storage_config(&extra)).unwrap_err();
             assert!(e.message().contains(want), "{extra:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn default_limits_need_a_number_and_no_spaces() {
+        let none = Config::from_toml_str(&storage_config("")).unwrap();
+        assert_eq!(none.datasets[0].default_limits, None);
+        let with = |keys: &str| {
+            Config::from_toml_str(&storage_config(&format!(
+                "[dataset.default_limits]\n{keys}\n"
+            )))
+        };
+        let limits = |space_gib, files| Some(super::DefaultLimitsConfig { space_gib, files });
+        for (keys, want) in [
+            ("space_gib = 100", limits(Some(100), None)),
+            ("files = 1", limits(None, Some(1))),
+            ("space_gib = 1\nfiles = 5", limits(Some(1), Some(5))),
+        ] {
+            assert_eq!(with(keys).unwrap().datasets[0].default_limits, want);
+        }
+        for (keys, want) in [
+            ("", "give space_gib, files or both"),
+            ("space_gib = 0", "space_gib must be 1 to"),
+            ("space_gib = 1048577", "space_gib must be 1 to"),
+            ("files = 0", "files must be 1 or more"),
+            ("space = 5", "unknown field"),
+        ] {
+            let e = with(keys).unwrap_err();
+            assert!(e.message().contains(want), "{keys}: {e}");
         }
     }
 

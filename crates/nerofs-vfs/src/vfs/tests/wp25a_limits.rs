@@ -43,9 +43,10 @@ use crate::record::{self, Record};
 use crate::state::{LockOwner, ProtocolKind, ShareAccess, ShareMode};
 use crate::vfs::apply::{apply_kvs, check_preconditions};
 use crate::vfs::overlay::Kv;
-use crate::vfs::quota::{all_stored_usage, stored_limits, usage_kv};
+use crate::vfs::quota::{all_stored_usage, has_limits, stored_limits, usage_kv};
 use crate::vfs::{
-    ApplierMode, FailureCause, SemanticProfile, SetAttr, SetXattrFlags, Vfs, VfsOptions,
+    ApplierMode, FailureCause, SemanticProfile, SetAttr, SetXattrFlags, UserDefaults, Vfs,
+    VfsOptions,
 };
 use QuotaSubject::{Dataset, Group, User};
 
@@ -204,6 +205,122 @@ fn sec_quota_enforce() {
             v.close().unwrap();
         }
     }
+}
+
+fn defaults(limits: QuotaLimits, shared: &[u32]) -> UserDefaults {
+    UserDefaults {
+        limits,
+        shared: shared.iter().copied().collect(),
+    }
+}
+
+/// A user without own limits has the default, to the byte; an own limit wins in both directions, each
+/// field on its own, and nobody else has the default.
+#[test]
+fn a_user_without_a_limit_has_the_default() {
+    for crypto in [None, Some(make_crypto(33))] {
+        let s = Stack::new();
+        let v = counting(&s, crypto.clone());
+        let both = QuotaLimits {
+            bytes: Some(100),
+            inodes: Some(3),
+        };
+        v.set_user_defaults(defaults(both, &[50]));
+        // Only the first call counts.
+        v.set_user_defaults(defaults(bytes(1), &[]));
+
+        let ann = who(10, 20);
+        let f = v.create(&ann, ROOT, b"f", 0o666).unwrap().ino;
+        v.write(&ann, f, 0, &[1; 100], VOLATILE).unwrap();
+        refused(&v, "a byte more", || v.write(&ann, f, 100, b"x", VOLATILE));
+        refused(&v, "by root", || v.write(&root(), f, 100, b"x", VOLATILE));
+        let of = |uid| v.quota(User(uid)).unwrap();
+        assert_eq!(
+            (of(10).limits, of(10).default),
+            (QuotaLimits::default(), both)
+        );
+        assert_eq!(of(10).in_force(), both);
+
+        // More for the space, and the files stay as they are; then less than the default.
+        v.set_quota(User(10), bytes(200)).unwrap();
+        v.write(&ann, f, 100, &[1; 100], VOLATILE).unwrap();
+        refused(&v, "own limit", || v.write(&ann, f, 200, b"x", VOLATILE));
+        assert_eq!((of(10).limits, of(10).default), (bytes(200), inodes(3)));
+        v.create(&ann, ROOT, b"2", 0o600).unwrap();
+        v.create(&ann, ROOT, b"3", 0o600).unwrap();
+        refused(&v, "a file more", || v.create(&ann, ROOT, b"4", 0o600));
+        v.set_quota(User(10), bytes(20)).unwrap();
+        refused(&v, "grow", || v.write(&ann, f, 200, b"x", VOLATILE));
+        v.setattr(&ann, f, size(20)).unwrap();
+        // Without it the default is back.
+        v.set_quota(User(10), QuotaLimits::default()).unwrap();
+        v.setattr(&ann, f, size(100)).unwrap();
+        refused(&v, "default again", || v.setattr(&ann, f, size(101)));
+
+        // Root and a user that many people share have none; neither has a group or the dataset.
+        for uid in [0, 50] {
+            let many = who(uid, 20);
+            for name in [b"a", b"b", b"c", b"d"] {
+                let name = [&name[..], uid.to_string().as_bytes()].concat();
+                let big = v.create(&many, ROOT, &name, 0o666).unwrap().ino;
+                v.write(&many, big, 0, &[1; 200], VOLATILE).unwrap();
+            }
+            assert_eq!(of(uid).in_force(), QuotaLimits::default());
+        }
+        assert!(usage(&v, Group(20)).bytes > 1000);
+
+        // Taking over a file counts for the new owner.
+        let theirs = v.create(&who(50, 20), ROOT, b"theirs", 0o666).unwrap().ino;
+        v.write(&root(), theirs, 0, &[1; 101], VOLATILE).unwrap();
+        refused(&v, "chown", || v.setattr(&root(), theirs, give(11, 20)));
+        v.setattr(&root(), theirs, size(100)).unwrap();
+        v.setattr(&root(), theirs, give(11, 20)).unwrap();
+
+        let listed = v.list_quotas(None, 100).unwrap();
+        for q in listed {
+            assert_eq!(q, v.quota(q.subject).unwrap());
+        }
+        // Nothing of it is stored.
+        assert!(!v.with_view(|r| has_limits(r)).unwrap());
+        v.close().unwrap();
+
+        // After a restart with less, what is there stays and only shrinks.
+        let v = s.open(options(crypto)).unwrap();
+        v.write(&ann, f, 100, b"x", VOLATILE).unwrap();
+        v.close().unwrap();
+    }
+}
+
+/// A smaller default after a restart deletes nothing; the changes of before are replayed although they
+/// would be refused now.
+#[test]
+fn another_default_after_a_crash_refuses_no_replay() {
+    let mut s = Native::new(0x9a07_d000, false);
+    let v = s.open();
+    let open = SetAttr {
+        mode: Some(0o777),
+        ..SetAttr::default()
+    };
+    v.setattr(&root(), ROOT, open).unwrap();
+    v.set_quota_accounting(true).unwrap();
+    v.set_user_defaults(defaults(bytes(1000), &[]));
+    v.checkpoint().unwrap();
+    let ann = who(10, 20);
+    let f = v.create(&ann, ROOT, b"f", 0o666).unwrap().ino;
+    v.write(&ann, f, 0, &[1; 1000], Durability::LocalDurable)
+        .unwrap();
+    v.sync().unwrap();
+    drop(v);
+    s.crash(true, &mut SeededRng::new(1));
+    let v = s.open();
+    v.set_user_defaults(defaults(bytes(10), &[]));
+    assert_eq!(v.quota(User(10)).unwrap().usage.bytes, 1000);
+    assert_eq!(v.verify_quotas().unwrap(), []);
+    let more = v.write(&ann, f, 1000, b"x", VOLATILE);
+    assert_eq!(kind(more), ErrorKind::QuotaExceeded);
+    v.write(&ann, f, 0, &[2; 1000], VOLATILE).unwrap();
+    v.setattr(&ann, f, size(900)).unwrap();
+    v.close().unwrap();
 }
 
 /// Records of WP-2.4c are counted and refused like the plain ones.
@@ -808,9 +925,10 @@ fn random_operations_under_limits_agree_with_the_model_on_objects() {
 }
 
 /// T-P1 with counters and limits: the VFS refuses exactly the operations the rules refuse, and
-/// after every step each subject's counters are the model's.
+/// after every step each subject's counters are the model's. In half of the cases users without a limit
+/// have a default, another one after each crash.
 fn model_run<P: Plane>(cases: u64, ops: u64) {
-    let (mut refusals, mut done) = (0u64, 0u64);
+    let (mut refusals, mut by_default, mut done) = (0u64, 0u64, 0u64);
     for case in 0..cases {
         let seed = 0x9a07_b000 + case;
         let mut rng = SeededRng::new(seed);
@@ -820,6 +938,23 @@ fn model_run<P: Plane>(cases: u64, ops: u64) {
         let mut m = Model::new(&*clock);
         v.set_quota_accounting(true).unwrap();
         let mut limits: Vec<(QuotaSubject, QuotaLimits)> = Vec::new();
+        let draw = |rng: &mut SeededRng, m: &Model| {
+            let r = rng.next_u64().unwrap();
+            let users: Vec<_> = model_usage(m).into_keys().collect();
+            let shared = match users[((r >> 32) as usize) % users.len()] {
+                User(uid) => vec![uid],
+                _ => Vec::new(),
+            };
+            let limits = QuotaLimits {
+                bytes: (r & 3 != 0).then_some(u128::from(r >> 8 & 0x7ff)),
+                inodes: (r & 3 != 1).then_some(r >> 24 & 3),
+            };
+            defaults(limits, &shared)
+        };
+        let mut given = (case % 4 >= 2).then(|| draw(&mut rng, &m));
+        if let Some(d) = &given {
+            v.set_user_defaults(d.clone());
+        }
         for step in 0..ops {
             let r = rng.next_u64().unwrap();
             let ctx = format!("seed {seed} step {step}");
@@ -844,7 +979,28 @@ fn model_run<P: Plane>(cases: u64, ops: u64) {
             let want = model::apply(&mut next, &call, &*clock);
             let (before, after) = (model_usage(&m), model_usage(&next));
             let got = run_vfs(&v, &call);
-            if !matches!(want, Outcome::Err(_)) && over(&before, &after, &limits) {
+            let mut hold = limits.clone();
+            if let Some(d) = &given {
+                for subject in after.keys() {
+                    let User(uid) = *subject else { continue };
+                    if uid == 0 || d.shared.contains(&uid) {
+                        continue;
+                    }
+                    let own = limits.iter().find(|(s, _)| s == subject);
+                    let own = own.map_or_else(QuotaLimits::default, |(_, l)| *l);
+                    let limit = QuotaLimits {
+                        bytes: own.bytes.or(d.limits.bytes),
+                        inodes: own.inodes.or(d.limits.inodes),
+                    };
+                    by_default += u64::from(
+                        !matches!(want, Outcome::Err(_))
+                            && over(&before, &after, &[(*subject, limit)])
+                            && !over(&before, &after, &limits),
+                    );
+                    hold.push((*subject, limit));
+                }
+            }
+            if !matches!(want, Outcome::Err(_)) && over(&before, &after, &hold) {
                 refusals += 1;
                 assert_eq!(
                     got,
@@ -876,6 +1032,10 @@ fn model_run<P: Plane>(cases: u64, ops: u64) {
                     drop(v);
                     s.crash(r & 1 == 0, &mut rng);
                     v = s.open();
+                    given = given.map(|_| draw(&mut rng, &m));
+                    if let Some(d) = &given {
+                        v.set_user_defaults(d.clone());
+                    }
                     let next = InodeId::new(v.next_inode_id().unwrap()).unwrap();
                     assert!(m.set_next_inode(next));
                 }
@@ -896,8 +1056,14 @@ fn model_run<P: Plane>(cases: u64, ops: u64) {
             );
         }
     }
-    println!("quota model: {done} operations, {refusals} refused by a limit");
+    println!(
+        "quota model: {done} operations, {refusals} refused by a limit, {by_default} only by the default"
+    );
     assert!(refusals > cases / 10, "too few refusals: {refusals}");
+    assert!(
+        by_default > cases / 10,
+        "too few by the default: {by_default}"
+    );
 }
 
 /// The mixed crash workload of `crash_random_workload` with accounting on: after every recovery

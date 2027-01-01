@@ -55,7 +55,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use crate::state::{StateConfig, StateManager};
 
@@ -880,7 +880,7 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
                     }
                 }
             }
-            let counted = quota::count(&engine.read()?, rec.clone(), crypto);
+            let counted = quota::count(&engine.read()?, rec.clone(), crypto, None);
             let rec = match counted {
                 // With nothing left to replay, damaged counters do not keep the dataset closed:
                 // they are rebuilt from the inodes. (A row version of a newer NeroFS cannot be
@@ -890,7 +890,7 @@ fn reclaim_orphans<E: MetadataEngine, D: JournalDir, S: DataStore>(
                     if !recount_usage(engine, journal, data, crypto)? {
                         continue;
                     }
-                    quota::count(&engine.read()?, rec, crypto)?
+                    quota::count(&engine.read()?, rec, crypto, None)?
                 }
                 counted => counted?,
             };
@@ -1594,6 +1594,7 @@ where
             options,
             profile: AtomicU8::new(active_profile.as_u8()),
             quota: AtomicBool::new(quota),
+            user_defaults: OnceLock::new(),
             snapshots: RwLock::new(snapshots.clone()),
             space: Mutex::default(),
             crypto,
@@ -1802,6 +1803,7 @@ where
             options,
             profile: AtomicU8::new(active_profile.as_u8()),
             quota: AtomicBool::new(quota),
+            user_defaults: OnceLock::new(),
             snapshots: RwLock::new(snapshots.clone()),
             space: Mutex::default(),
             crypto,

@@ -71,6 +71,7 @@ use nerofs_vfs::{
 use crate::audit::{AuditSettings, Names, Recorder};
 use crate::backup_image::{Images, Released};
 use crate::key_copies::{self, KeyCopyShown};
+use crate::limits::{LimitsSample, Rules};
 use crate::maintenance::{Maintenance, Schedule};
 use crate::many_changes::{Change, Ended, Folders, Keeper, ManyChanges, Watching};
 use crate::metrics::{DatasetSample, HealthSource};
@@ -123,6 +124,8 @@ pub struct OpenDataset {
     audit: Option<Arc<Recorder>>,
     /// Whether many old files are changed at once, if somebody wants to know.
     changes: Option<Watching>,
+    /// What holds for its users; `None` for offline commands.
+    limits: Option<Arc<Rules>>,
     encrypted: bool,
     /// Keeps other processes out of the directories while anything uses the dataset.
     locks: Arc<DirLocks>,
@@ -1066,6 +1069,7 @@ impl OpenDataset {
             scrub,
             audit: None,
             changes: None,
+            limits: None,
             encrypted: cfg.encrypted(),
             locks,
             images,
@@ -1108,6 +1112,31 @@ impl OpenDataset {
         };
         self.changes = Some(watching.map_err(|e| with_dataset(&self.name, e))?);
         Ok(())
+    }
+
+    /// Gives the users the limits of `rules`, and turns the counting on for that. If that fails the dataset is
+    /// served all the same: somebody must be able to delete files. An alert tells, and the next look tries again.
+    pub(crate) fn limit_users(&mut self, rules: Rules) {
+        if let Some(defaults) = &rules.defaults {
+            let counts = match &self.plane {
+                Plane::Native(vfs) => {
+                    vfs.set_user_defaults(defaults.clone());
+                    count_for_default(vfs)
+                }
+                Plane::Object(vfs) => {
+                    vfs.set_user_defaults(defaults.clone());
+                    count_for_default(vfs)
+                }
+            };
+            if let Err(e) = counts {
+                tracing::error!(
+                    dataset = %self.name,
+                    error = %e,
+                    "what people use cannot be counted, so the default limits do not hold"
+                );
+            }
+        }
+        self.limits = Some(Arc::new(rules));
     }
 
     fn changes(&self) -> Option<Arc<ManyChanges>> {
@@ -1305,6 +1334,7 @@ impl OpenDataset {
                 store: None,
                 audit: self.audit.clone(),
                 changes: self.changes(),
+                limits: self.limits.clone(),
                 collects: None,
             }),
             Plane::Object(vfs) => Arc::new(RealHealth {
@@ -1317,6 +1347,7 @@ impl OpenDataset {
                 store: self.store.clone(),
                 audit: self.audit.clone(),
                 changes: self.changes(),
+                limits: self.limits.clone(),
             }),
         }
     }
@@ -1371,6 +1402,9 @@ impl OpenDataset {
         }
         // Waits for its thread.
         drop(self.changes.take());
+        if let Some(l) = self.limits.take() {
+            l.stop();
+        }
         // After them: what they still do belongs into it. Before the dataset: it asks for names.
         if let Some(a) = self.audit.take() {
             a.stop();
@@ -1394,6 +1428,14 @@ fn close<S: DataStore + 'static>(name: &str, vfs: Arc<AnyVfs<S>>) -> Result<()> 
             ),
         )),
     }
+}
+
+/// Limits hold only while what people use is counted. The first time everything is counted, and changes wait.
+fn count_for_default<S: DataStore + 'static>(vfs: &AnyVfs<S>) -> Result<()> {
+    if vfs.quota_accounting() {
+        return Ok(());
+    }
+    vfs.set_quota_accounting(true)
 }
 
 /// Names shown when a profile switch is refused.
@@ -1435,6 +1477,7 @@ struct RealHealth<S: DataStore + 'static> {
     store: Option<Arc<StoreAnswers>>,
     audit: Option<Arc<Recorder>>,
     changes: Option<Arc<ManyChanges>>,
+    limits: Option<Arc<Rules>>,
 }
 
 impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
@@ -1465,6 +1508,25 @@ impl<S: DataStore + 'static> HealthSource for RealHealth<S> {
             audit: self.audit.as_ref().map(|a| a.sample()),
             many_changes: self.changes.as_ref().map(|c| c.sample()),
         })
+    }
+
+    fn limits(&self) -> Result<Option<LimitsSample>> {
+        let Some(rules) = &self.limits else {
+            return Ok(None);
+        };
+        rules.look(
+            || {
+                let vfs = self.vfs.upgrade()?;
+                // It failed at the start, perhaps because a disk was full.
+                if rules.defaults.is_some()
+                    && let Err(e) = count_for_default(&vfs)
+                {
+                    tracing::debug!(error = %e, "what people use still cannot be counted");
+                }
+                Some(Ok(vfs.quota_accounting()))
+            },
+            |after, most| Some(self.vfs.upgrade()?.list_quotas(after, most)),
+        )
     }
 }
 
@@ -1516,6 +1578,10 @@ pub trait AdminDataset: Send + Sync + 'static {
     ///
     /// As there.
     fn set_quota(&self, subject: QuotaSubject, limits: QuotaLimits) -> Result<()>;
+    /// Whether users without a limit have a default, for which the counting must stay on.
+    fn has_default_limits(&self) -> bool {
+        false
+    }
     /// See [`Vfs::verify_quotas`].
     ///
     /// # Errors
@@ -1926,6 +1992,12 @@ impl<S: DataStore + 'static> AdminDataset for VfsAdmin<S> {
 
     fn set_quota(&self, subject: QuotaSubject, limits: QuotaLimits) -> Result<()> {
         self.with(|vfs| vfs.set_quota(subject, limits))
+    }
+
+    fn has_default_limits(&self) -> bool {
+        self.vfs
+            .upgrade()
+            .is_some_and(|vfs| vfs.user_defaults().is_some())
     }
 
     fn verify_quotas(&self) -> Result<Vec<QuotaMismatch>> {
@@ -2413,7 +2485,8 @@ impl<S: DataStore + 'static> Dataset for RealDataset<S> {
         if uid == 0 || !self.vfs.quota_accounting() {
             return Ok(room);
         }
-        let QuotaStatus { usage, limits, .. } = self.vfs.quota(QuotaSubject::User(uid))?;
+        let found = self.vfs.quota(QuotaSubject::User(uid))?;
+        let (usage, limits) = (found.usage, found.in_force());
         if let Some(limit) = limits.bytes {
             let limit = u64::try_from(limit).unwrap_or(u64::MAX);
             let left = limit.saturating_sub(u64::try_from(usage.bytes).unwrap_or(u64::MAX));

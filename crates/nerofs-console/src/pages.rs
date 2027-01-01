@@ -258,6 +258,14 @@ fn typed<'w>(w: &'w Words, a: &Alert) -> Vec<(&'w str, &'static str)> {
             ),
             "sudo nerofs status",
         )],
+        "limit-near" => vec![(
+            w.t("Chi e quanto spazio usa:", "Who, and how much they use:"),
+            "sudo nerofs status",
+        )],
+        "limit-gap" => vec![(
+            w.t("Per quale utente:", "For which user:"),
+            "sudo nerofs status",
+        )],
         "snapshots-stopped" | "audit-broken" | "audit-stops-changes" | UNKNOWN => vec![(
             w.t("Motivo e soluzione:", "Reason and solution:"),
             "sudo nerofs status",
@@ -587,6 +595,31 @@ fn explain(w: &Words, a: &Alert, d: &Dataset) -> (String, String, String) {
             (
                 "Se nessun utente sta eseguendo questa operazione, disconnetti subito il dispositivo. I dati originali sono nelle versioni precedenti, se attive.",
                 "If no user is doing this, disconnect the device right away. The original data is in the previous versions, if they are on.",
+            ),
+        ),
+        "limit-near" => texts(
+            ("Quota quasi raggiunta", "Quota nearly reached"),
+            (
+                "Una o più persone hanno usato quasi tutto lo spazio o il numero di file a loro disposizione.",
+                "One or more people have used almost all of their space or number of files.",
+            ),
+            (
+                "Per ora funziona tutto. Possono eliminare qualcosa, oppure puoi aumentare la quota.",
+                "Everything works for now. They can delete something, or you can raise the quota.",
+            ),
+        ),
+        "limit-gap" => texts(
+            (
+                "La quota predefinita non vale per tutti",
+                "The default quota does not apply to everybody",
+            ),
+            (
+                "Un utente condiviso da più persone è senza quota, oppure lo spazio usato non viene contato.",
+                "A user shared by several people has no quota, or the space in use is not counted.",
+            ),
+            (
+                "Chi gestisce il server trova il motivo e il comando con: sudo nerofs status",
+                "Whoever runs the server finds the reason and the command with: sudo nerofs status",
             ),
         ),
         "many-changes" => texts(

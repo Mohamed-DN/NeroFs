@@ -787,3 +787,5 @@ All notable changes to NeroFS are recorded here. Format: Keep a Changelog; versi
 - 2027-01-01 — **New** (`nerofs-backup prune`): old backups go by a rule such as `7d,4w,6m`, by hand or after each nightly backup that passed its drill. The newest proven one of each dataset always stays, and
   nothing goes while many files were changed at once, while nobody looks for that, or if a dataset has lost more than half of its size. `setup` proposes the rule if each dataset has `[dataset.many_changes]`; without one nothing is removed,
   as before. The status of a dataset says in `changes_watched` whether it is watched. `docs/OPERATIONS.md`, section 6.1.
+- 2027-01-01 — **New** (`nerofs-server`): `[dataset.default_limits]` gives a limit for space and files to every user who has none of their own. Without the table nothing changes. The
+  notice `limit-near` says when somebody has used 90 % of what they may, and the warning `limit-gap` says whom the default leaves out. `docs/CONFIGURATION.md`, "A limit for everybody".

@@ -264,6 +264,8 @@ The codes of `nerofs_alert_open`. The log has the same lines (`alert`, `alert is
 | `damage-repaired` | A notice, for 30 days: something was damaged, and the server repaired it |
 | `store-unreachable` | The S3 store has not answered for an hour, or refuses uploads or reads (keys, bucket, certificate). Known from the requests that are made anyway: the server asks nothing extra, which could cost money. It ends with the next request that works, or when nothing needed the store for a day. The log line `failed; will retry` has the reason |
 | `many-changes` | One user deleted, overwrote or replaced many older files in a short time ([`[dataset.many_changes]`](#many-changes)): a program that encrypts files, a mistake, or a big clean-up. `sudo nerofs status` says how many, which user number and which snapshots are kept. Nobody is blocked. It ends only with `sudo nerofs changes ok DATASET` ([what to do](OPERATIONS.md), section 5.19) |
+| `limit-near` | A notice: a user, a group or all together have used more than 90 % of their space or number of files; it ends when nobody is above 85 %. For a space, whose deleted files count until the room is needed: less than 5 % free (10 GiB at most), until 7 % (14 GiB). Looked at every five minutes. `sudo nerofs status` says who |
+| `limit-gap` | The default of [`[dataset.default_limits]`](#default-limits) leaves somebody out: a user that an export with `all_squash` gives to everybody has no own limit, or nothing could be counted |
 
 The backup codes need the note that the backup units of the package write to `/var/lib/nerofs-backup/status.json`. The unit of the server names that
 file in the environment variable `NEROFS_BACKUP_NOTE`. Without the variable these codes do not exist. `disk-worn` needs the note of `nerofs-disks` in the same way, with `NEROFS_DISK_NOTE`.
@@ -326,7 +328,7 @@ These keys need `mode = "object"`; with `native` they are refused (`encryption =
 | `allow_unencrypted_s3` | boolean | `false` | Must be `true` to use `s3` with `encryption = false`: the store then holds readable data | Not back to `false` while `s3` is set |
 | `[dataset.snapshots]` | table | none | Snapshots by schedule ("Snapshots" below) | Yes |
 
-In both modes a dataset can also have the table [`[dataset.many_changes]`](#many-changes).
+In both modes a dataset can also have the tables [`[dataset.many_changes]`](#many-changes) and [`[dataset.default_limits]`](#default-limits).
 
 A change takes effect at the next start. A dataset that was created in one mode is never opened in
 the other, and encryption cannot be switched on or off: make a new dataset and copy the files.
@@ -395,6 +397,24 @@ files_a_day = 1000   # of one user in 24 hours; not below `files`, at most 1,000
 - Lower numbers notice more, and also ring for a normal clean-up. They are a choice, and were not measured in real homes.
 - What is open is kept in the server's own directory (`/var/lib/nerofs/state/many-changes-ID.json`), so a restart does not end it. Counting begins anew at each start.
 - If you take the table away, the alert goes, but its snapshots stay kept until `sudo nerofs snapshot release`.
+
+<a id="default-limits"></a>
+**A limit for everybody.** What each user may use who has no limit of their own. Without this table such a user has none.
+
+```toml
+[dataset.default_limits]
+space_gib = 100      # 1 to 1,048,576
+files = 1000000      # files, folders and links
+```
+
+- One of the two is enough. It is for users, not for groups; `root` has no limit.
+- `sudo nerofs quota set DATASET --user N` wins, with more or with less, for space and for files each on its own. `--space none` brings the default back.
+- The server counts what people use, as after `nerofs quota on`. At the first start with this table it counts all files before it serves them. `quota off` is refused.
+- Whoever has more than the default already keeps everything and cannot add to it. Another number takes effect at the next start.
+- **It is fairness and no wall.** Over NFS without NeroNet a computer says itself which user it is, and can name another one. Set a limit for all together too: `--total`.
+- With `all_squash` everybody is one user, and would share one person's limit. So the default leaves that user out, and the alert `limit-gap` asks for a limit for them: `--user` with the `anon_uid` of the export.
+- `root` of other computers becomes `anon_uid` too (`root_squash`); if no export with `all_squash` uses that number, all of them together have one default.
+- A dataset of `[spaces]` cannot have the table: each space has a limit already.
 
 **Uploads.** They run in batches of about a minute and make way for a collection that is due. A damaged
 pack is not uploaded as it is, but its readable data is. While some data has no readable copy, every

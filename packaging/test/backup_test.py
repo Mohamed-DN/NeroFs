@@ -1174,7 +1174,7 @@ class BackupTest(unittest.TestCase):
         self.server.write_text(f'#!/bin/sh\ncat "$3" > {kept}\n')
         extra = (
             's3 = "far"\nallow_unencrypted_s3 = true\n[dataset.snapshots]\nhourly = 24\ndaily = 30\nweekly = 0\n'
-            'monthly = 0\n[dataset.scrub]\nenabled = false\n[dataset.many_changes]\nfiles = 200\n'
+            'monthly = 0\n[dataset.default_limits]\nfiles = 5\n[dataset.scrub]\nenabled = false\n[dataset.many_changes]\nfiles = 200\n'
             '[[s3]]\nname = "far"\nendpoint = "https://s3.example"\npath_style = false\n'
             '[[s3]]\nname = "other"\n[[zone]]\nname = "lan"\n'
         )

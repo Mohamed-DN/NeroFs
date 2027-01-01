@@ -41,6 +41,8 @@ in the command; it goes to NeroNet with the others, which agreed never to ring f
 | `audit-short` | notice | The record was cut by its size before `keep_days` | It reaches far enough | `AuditSample` |
 | `store-unreachable` | warning | Uploads, or reads, of the S3 store have failed for 1 h from the first to the last try. The server asks nothing extra, because a request can cost money | A request of that kind that works, or a day in which none was needed | `StoreSample` |
 | `many-changes` | urgent | One user deleted, overwrote or replaced 200 files older than an hour in 10 min, or 1000 in 24 h (both can be set), and the snapshot for it was seen to; or the note about it cannot be read | `nerofs changes ok`, never by itself | `ManyChangesSample` (WP-3-BRAKE) |
+| `limit-near` | notice | A user, group or the dataset above 90 % of a limit; a space with less than 5 % or 10 GiB free | Nobody above 85 %; a space 7 % or 14 GiB free | `LimitsSample` (WP-3-LIMITS), every 5 min |
+| `limit-gap` | warning | A default limit that does not hold for an `all_squash` user without own limits, or nothing is counted | Own limits, or the count works | `LimitsSample` |
 | `disk-worn` | warning | A disk reports that it is failing, or counts new errors | Disk replaced, or 30 days without a new error if that was all. Silence ends nothing | Section 4b |
 
 - A code is about one dataset or about the whole server. Two directories on one disk give one alert for each dataset, not for each directory.

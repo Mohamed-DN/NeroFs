@@ -560,7 +560,10 @@ fn the_backup_tool_saves_proves_and_restores_an_encrypted_dataset() {
     let (code, text) = backup_tool(&create);
     assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("there is no good copy of its keys"), "{text}");
-    assert_eq!(std::fs::read_dir(to).unwrap().count(), 0);
+    let left = std::fs::read_dir(to).unwrap();
+    let left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
+    // The lock stays for the next one who asks.
+    assert_eq!(left, [".nerofs-lock"]);
     lab.key_copy_ok(&config, &["prepare"]);
     let (code, text) = backup_tool(&create);
     assert_eq!(code, Some(0), "{text}");

@@ -1303,21 +1303,40 @@ const fn doing(action: JobAction) -> &'static str {
     }
 }
 
+/// The limits that hold, each with a `*` where it is the default of the configuration.
+fn limits_in_force(q: &Quota) -> [String; 2] {
+    let text = |own: Option<String>, default: Option<String>| {
+        own.or_else(|| default.map(|d| format!("{d} *")))
+            .unwrap_or_else(|| "none".to_owned())
+    };
+    let count = |n: Option<u64>| n.map(|n| n.to_string());
+    [
+        text(q.space_limit.map(human), q.space_default.map(human)),
+        text(count(q.files_limit), count(q.files_default)),
+    ]
+}
+
 fn quota_table(quotas: &[Quota]) -> String {
     let mut out = format!(
         "{:<17} {:>11} {:>11} {:>13} {:>13}\n",
         "", "space used", "limit", "files used", "limit"
     );
     for q in quotas {
+        let [space, files] = limits_in_force(q);
         let _ = writeln!(
             out,
-            "{:<17} {:>11} {:>11} {:>13} {:>13}",
+            "{:<17} {:>11} {space:>11} {:>13} {files:>13}",
             whose(q.subject),
             human(q.space_used),
-            q.space_limit.map_or_else(|| "none".to_owned(), human),
             q.files_used,
-            q.files_limit
-                .map_or_else(|| "none".to_owned(), |n| n.to_string()),
+        );
+    }
+    if quotas
+        .iter()
+        .any(|q| q.space_default.is_some() || q.files_default.is_some())
+    {
+        out.push_str(
+            "* the default of this dataset, for whoever has no limit of their own ([dataset.default_limits])\n",
         );
     }
     out
@@ -1349,9 +1368,9 @@ fn change_text(dataset: &str, change: &QuotaChange, patch: &LimitsPatch) -> Stri
     let mut out = String::from("Done. The limits are now:\n");
     out.push_str(&quota_table(&[change.after]));
     let q = &change.after;
-    if q.space_limit.is_some_and(|l| q.space_used > l)
-        || q.files_limit.is_some_and(|l| q.files_used > l)
-    {
+    let space = q.space_limit.or(q.space_default);
+    let files = q.files_limit.or(q.files_default);
+    if space.is_some_and(|l| q.space_used > l) || files.is_some_and(|l| q.files_used > l) {
         out.push_str(
             "More than the limit is in use already. Nothing is deleted; only growing is refused.\n",
         );

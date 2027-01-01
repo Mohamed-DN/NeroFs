@@ -366,6 +366,7 @@ sudo nerofs audit list main --kind deleted    # who deleted what (section 5.17)
 sudo nerofs changes ok main         # many files were changed at once, and it was meant (section 5.19)
 ```
 
+- **A limit for everybody who has none** is the table `[dataset.default_limits]` in the configuration ([CONFIGURATION.md](CONFIGURATION.md#default-limits)). In `quota list` such a limit has a `*`.
 - **`quota on` and `quota repair` count every file, and everybody who writes to the dataset waits until the count is
   done.** With many clients writing, reading and other datasets can wait too. The command asks first; do it at a
   quiet time. `quota check` makes nobody wait.

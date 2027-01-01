@@ -41,6 +41,8 @@ use nerofs_server::NfsStack;
 mod backup_image;
 #[path = "modes/key_copies.rs"]
 mod key_copies;
+#[path = "modes/limits.rs"]
+mod limits;
 #[path = "modes/many_changes.rs"]
 mod many_changes;
 

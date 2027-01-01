@@ -1078,6 +1078,7 @@ impl AdminDataset for SlowDataset {
             subject,
             usage: QuotaUsage::default(),
             limits: QuotaLimits::default(),
+            default: QuotaLimits::default(),
         })
     }
     fn list_quotas(&self, after: Option<QuotaSubject>, limit: usize) -> Result<Vec<QuotaStatus>> {

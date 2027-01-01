@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::audit::AuditSample;
 use crate::datasets::DATASET_ID_FILE;
 use crate::key_copies::{KeyCopySample, KeyCopyState};
+use crate::limits::LimitsSample;
 use crate::maintenance::SNAPSHOT_PATIENCE;
 use crate::many_changes::ManyChangesSample;
 use crate::metrics::{DatasetSample, HealthSource};
@@ -100,8 +101,11 @@ const REPAIRED_IS_NEWS: i64 = 30 * 86_400;
 /// So long the S3 store must have failed.
 const STORE_GONE: Duration = Duration::from_secs(3600);
 
+/// How often the limits are read: they change slowly, and that can wait for the disk.
+const LIMITS_EVERY: Duration = Duration::from_secs(300);
+
 /// How many codes there are.
-const CODES: usize = 25;
+const CODES: usize = 27;
 
 const GIB: u64 = 1 << 30;
 
@@ -182,6 +186,10 @@ pub enum AlertCode {
     StoreUnreachable,
     /// One user deleted or rewrote many old files at once, and nobody has said that it was meant.
     ManyChanges,
+    /// Somebody has used most of what they may.
+    LimitNear,
+    /// The default limits do not hold for everybody.
+    LimitGap,
 }
 
 impl AlertCode {
@@ -214,6 +222,8 @@ impl AlertCode {
             Self::DamageRepaired => "damage-repaired",
             Self::StoreUnreachable => "store-unreachable",
             Self::ManyChanges => "many-changes",
+            Self::LimitNear => "limit-near",
+            Self::LimitGap => "limit-gap",
         }
     }
 
@@ -231,8 +241,11 @@ impl AlertCode {
             | Self::StoreUnreachable
             | Self::AuditBroken
             | Self::AuditDamaged
+            | Self::LimitGap
             | Self::AuditCrowded => Severity::Warning,
-            Self::BackupUnknown | Self::AuditShort | Self::DamageRepaired => Severity::Notice,
+            Self::BackupUnknown | Self::AuditShort | Self::DamageRepaired | Self::LimitNear => {
+                Severity::Notice
+            }
             _ => Severity::Urgent,
         }
     }
@@ -352,6 +365,16 @@ impl AlertCode {
                 "one user deleted or rewrote many of its older files at once",
                 "If nobody means to, stop that device or its share first. sudo nerofs status says more once the dataset is \
                  open; docs/OPERATIONS.md, section 5.19, says how to bring files back",
+            ),
+            // Who it is stands in `LimitsSample`.
+            Self::LimitNear => (
+                "somebody has used most of what they may",
+                "Everything still works; at the limit they can save nothing more. Who uses what: sudo nerofs quota list, or for \
+                 spaces: sudo nerofs space list",
+            ),
+            Self::LimitGap => (
+                "the limits of [dataset.default_limits] do not hold for everybody",
+                "sudo nerofs status says for whom once the dataset is open; docs/CONFIGURATION.md says why",
             ),
             // The reason is in `AuditSample`.
             Self::AuditBroken => (
@@ -509,6 +532,8 @@ struct Seen<'a> {
     backup: [(AlertCode, Sign); 3],
     snapshots: Sign,
     worn: Sign,
+    /// `None` while they are not known.
+    limits: Option<&'a LimitsSample>,
     /// How long the server runs, or since the machine was last asleep or its clock was set forward.
     up: Duration,
     /// Seconds since 1970.
@@ -735,6 +760,20 @@ fn judge(seen: &Seen<'_>) -> [(AlertCode, Sign); CODES] {
                     .as_ref()
                     .is_some_and(ManyChangesSample::is_open)),
             },
+        ),
+        (
+            AlertCode::LimitNear,
+            seen.limits.map_or(Sign::Between, |l| {
+                match (l.near.is_empty(), l.nearly.is_empty()) {
+                    (false, _) => Sign::On,
+                    (true, false) => Sign::Between,
+                    (true, true) => Sign::Off,
+                }
+            }),
+        ),
+        (
+            AlertCode::LimitGap,
+            seen.limits.map_or(Sign::Between, |l| is(l.has_gap())),
         ),
     ]
 }
@@ -1023,6 +1062,12 @@ struct Aside<T> {
     running: Option<(Receiver<T>, Duration)>,
 }
 
+impl<T: Send + 'static> Default for Aside<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: Send + 'static> Aside<T> {
     const fn new() -> Self {
         Self { running: None }
@@ -1181,6 +1226,31 @@ struct Watched {
     /// When it was made, by the wall clock; `None` if that cannot be told.
     created: Option<i64>,
     stalled: Option<Stalled>,
+    limits: Limits,
+}
+
+/// What is known about the limits of a dataset.
+#[derive(Default)]
+struct Limits {
+    question: Aside<nerofs_core::Result<Option<LimitsSample>>>,
+    asked: Option<Duration>,
+    /// `None` until the first answer, and while it cannot be read.
+    last: Option<LimitsSample>,
+}
+
+impl Limits {
+    fn ask(&mut self, now: Duration, health: &Arc<dyn HealthSource>) {
+        if let Some(answer) = self.question.take() {
+            self.last = answer.ok().flatten();
+        }
+        let due = self
+            .asked
+            .is_none_or(|t| now.saturating_sub(t) >= LIMITS_EVERY);
+        let health = Arc::clone(health);
+        if due && self.question.start(now, move || health.limits()) {
+            self.asked = Some(now);
+        }
+    }
 }
 
 impl Watched {
@@ -1227,7 +1297,11 @@ impl Watched {
             errors
         };
         let snapshots = judge_snapshots(health.as_ref(), &mut self.stalled, up, wall);
+        if let Some(health) = &self.health {
+            self.limits.ask(now, health);
+        }
         judge(&Seen {
+            limits: self.limits.last.as_ref(),
             snapshots,
             errors,
             opened: self.health.is_some(),
@@ -1282,6 +1356,8 @@ pub(crate) struct Facts {
     pub(crate) audit: Option<AuditSample>,
     /// Whether many old files were changed at once.
     pub(crate) many_changes: Option<ManyChangesSample>,
+    /// Who is near a limit, and whether everybody has one.
+    pub(crate) limits: Option<LimitsSample>,
     /// What its disks say about themselves, if somebody asked them lately.
     pub(crate) disks: Option<DiskHealth>,
 }
@@ -1611,6 +1687,7 @@ impl Watcher {
                     snapshots: sample.as_ref().and_then(|s| s.snapshots.clone()),
                     audit: sample.as_ref().and_then(|s| s.audit.clone()),
                     many_changes: sample.as_ref().and_then(|s| s.many_changes.clone()),
+                    limits: d.limits.last.clone(),
                     key_copy: sample.and_then(|s| s.key_copy),
                     disks: self
                         .disks
@@ -1758,6 +1835,7 @@ impl Alerts {
                         .ok()
                         .map(unix_time),
                     stalled: None,
+                    limits: Limits::default(),
                 }
             })
             .collect();
@@ -1837,6 +1915,15 @@ mod tests {
         }
     }
 
+    /// Nobody is near a limit.
+    static WELL: LimitsSample = LimitsSample {
+        near: Vec::new(),
+        nearly: Vec::new(),
+        spaces: false,
+        not_counting: false,
+        shared: Vec::new(),
+    };
+
     fn seen<'a>(health: &'a DatasetSample, space: &'a [SpaceAnswer]) -> Seen<'a> {
         Seen {
             opened: true,
@@ -1846,6 +1933,7 @@ mod tests {
             space,
             backup: Backups::NotAsked.judge("d", None, Duration::ZERO, 0),
             worn: Sign::Off,
+            limits: Some(&WELL),
             snapshots: Sign::Off,
             up: S(900_000),
             wall: 0,
@@ -1869,6 +1957,7 @@ mod tests {
             errors: Errors::default(),
             created: None,
             stalled: None,
+            limits: Limits::default(),
         };
         (watched, fake)
     }
@@ -1975,6 +2064,7 @@ mod tests {
         };
         assert!(on(judge(&seen(&failed, &[]))).contains(&many));
         let closed = Seen {
+            limits: None,
             opened: false,
             health: None,
             ..seen(&failed, &[])
@@ -1991,6 +2081,52 @@ mod tests {
         *fake.1.lock().unwrap() = Some(with(Some(ManyChangesSample::default())));
         w.tick(S(15), 915);
         assert_eq!(codes(&open), []);
+    }
+
+    #[test]
+    fn a_limit_is_near_until_everybody_is_well_below_it() {
+        use nerofs_metadata::schema::QuotaSubject::User;
+        let (watched, _) = watched("d");
+        let open = OpenAlerts::default();
+        let mut w = Watcher::new(vec![watched], None, open.clone());
+        let near = LimitsSample {
+            near: vec![(User(5), 95)],
+            ..LimitsSample::default()
+        };
+        let nearly = LimitsSample {
+            nearly: vec![(User(5), 88)],
+            ..LimitsSample::default()
+        };
+        let gap = LimitsSample {
+            shared: vec![7],
+            ..LimitsSample::default()
+        };
+        let well = LimitsSample::default();
+        let (limit, missing) = (AlertCode::LimitNear, AlertCode::LimitGap);
+        // `None`: it could not be read, and ends nothing.
+        for (n, (sample, want)) in [
+            (None, vec![]),
+            (Some(nearly.clone()), vec![]),
+            (Some(near), vec![limit]),
+            (Some(nearly), vec![limit]),
+            (None, vec![limit]),
+            (Some(gap), vec![missing]),
+            (Some(well), vec![]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Not asked again meanwhile.
+            let now = S(1 + 15 * n as u64);
+            w.datasets[0].limits = Limits {
+                asked: Some(now),
+                last: sample,
+                ..Limits::default()
+            };
+            w.tick(now, 1000);
+            assert_eq!(codes(&open), want, "{n}");
+        }
+        assert_eq!(limit.severity(), Severity::Notice);
     }
 
     #[test]
@@ -2196,6 +2332,7 @@ mod tests {
         };
         assert_eq!(on(judge(&and_no_backup)), [NewFilesRefused]);
         let closed = Seen {
+            limits: None,
             opened: false,
             health: None,
             stuck: Duration::ZERO,
