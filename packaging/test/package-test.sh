@@ -540,7 +540,8 @@ systemctl restart nerofs
 wait_ready
 mkdir "$work/two"
 nerofs-backup create --to "$work/two" --service nerofs --drill --workdir "$work"
-both="$(find "$work/two" -mindepth 1 -maxdepth 1)"
+# Directories only: the lock file stays beside the backups.
+both="$(find "$work/two" -mindepth 1 -maxdepth 1 -type d)"
 systemctl stop nerofs
 mv /var/lib/nerofs/metadata/extra "$work/extra-metadata"
 start_service
@@ -553,7 +554,7 @@ ok "the other dataset is served, and the damaged one is reported"
 refused 'dataset "extra" was not backed up' \
     nerofs-backup create --to "$work/two" --service nerofs --drill --workdir "$work"
 wait_ready
-partial="$(find "$work/two" -mindepth 1 -maxdepth 1 -newer "$both/manifest.json" ! -path "$both")"
+partial="$(find "$work/two" -mindepth 1 -maxdepth 1 -type d -newer "$both/manifest.json" ! -path "$both")"
 [[ -s "$partial/main.data.tar" && -e "$partial/drill-passed.json" ]] || die "the other dataset was not saved"
 refused "does not hold extra" nerofs-backup status --in "$work/two"
 ok "a backup saves the other dataset and says which one is missing"
