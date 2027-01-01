@@ -1,0 +1,26 @@
+{
+  "disks": {
+    "data": {
+      "available_bytes": 60063244288,
+      "mount": "ext4 rw,noatime",
+      "total_bytes": 67049664512
+    },
+    "journal": {
+      "available_bytes": 15841718272,
+      "mount": "ext4 rw,noatime",
+      "total_bytes": 16729894912
+    },
+    "metadata": {
+      "available_bytes": 15851020288,
+      "mount": "ext4 rw,noatime",
+      "total_bytes": 16729894912
+    }
+  },
+  "jobs_left": 148,
+  "loadavg": [
+    6.9404296875,
+    6.79443359375,
+    6.4091796875
+  ],
+  "started_utc": "2026-12-28T03:47:48Z"
+}
